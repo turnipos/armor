@@ -80,6 +80,69 @@ const GLUE_AREA: usize = 4096;
 /// `cbz`, `adr`, `ldr` literal: ±1 MiB) always reach.
 pub const WINDOW: usize = 1 << 20;
 
+/// Band size covered by each branch-veneer island (250 MiB < 2 × 128 MiB).
+const ISLAND_SPAN: usize = 250 << 20;
+/// Offset of an island from its band's start (125 MiB: max reach to/from any
+/// byte in `[band_start, band_start + ISLAND_SPAN)` is ±127 MiB < ±128 MiB).
+const ISLAND_MID: usize = 125 << 20;
+/// Reserved size of each island (2 MiB, window-aligned).
+const ISLAND_SIZE: usize = 2 << 20;
+/// Fixed glue-trampoline header at the start of every island:
+///   +0:  16-byte `arm_fp` trampoline (`ldr x16, .+8; br x16; .quad glue.arm_fp`)
+///   +16: 16-byte `indirect_exit` trampoline (`ldr x30, .+8; br x30; .quad glue.indirect_exit`)
+const ISLAND_HDR: usize = 32;
+const ISLAND_ARM_FP_OFF: u64 = 0;
+const ISLAND_INDIRECT_EXIT_OFF: u64 = 16;
+
+fn island_count(arena_size: usize) -> usize {
+    if arena_size < (128 << 20) {
+        0
+    } else {
+        arena_size.div_ceil(ISLAND_SPAN)
+    }
+}
+
+fn island_range(idx: usize, arena_size: usize) -> (usize, usize) {
+    let ideal = idx * ISLAND_SPAN + ISLAND_MID;
+    let raw = if ideal + ISLAND_SIZE <= arena_size {
+        ideal
+    } else {
+        arena_size.saturating_sub(ISLAND_SIZE)
+    };
+    let start = (raw / WINDOW) * WINDOW;
+    (start, (start + ISLAND_SIZE).min(arena_size))
+}
+
+fn island_for_off(off: usize, arena_size: usize) -> Option<usize> {
+    let n = island_count(arena_size);
+    if n == 0 {
+        None
+    } else {
+        Some((off / ISLAND_SPAN).min(n - 1))
+    }
+}
+
+fn island_end_containing(off: usize, arena_size: usize) -> Option<usize> {
+    for idx in 0..island_count(arena_size) {
+        let (s, e) = island_range(idx, arena_size);
+        if off >= s && off < e {
+            return Some(e);
+        }
+    }
+    None
+}
+
+fn island_end_overlapping(off: usize, len: usize, arena_size: usize) -> Option<usize> {
+    let end = off.saturating_add(len);
+    for idx in 0..island_count(arena_size) {
+        let (s, e) = island_range(idx, arena_size);
+        if off < e && end > s {
+            return Some(e);
+        }
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub arena_size: usize,
@@ -759,6 +822,8 @@ struct Arena {
     incoming_free: u32,
     /// Bump slab owning immutable `RegionInfo` + compact `pcs`/`faults`/`guest_bytes`.
     slab: MetaSlab,
+    /// Per-island bump offset (relative to each island's start, starting at [`ISLAND_HDR`]).
+    islands: Vec<usize>,
 }
 
 impl Default for Arena {
@@ -774,6 +839,7 @@ impl Default for Arena {
             incoming_pool: Vec::new(),
             incoming_free: NO_INCOMING,
             slab: MetaSlab::default(),
+            islands: Vec::new(),
         }
     }
 }
@@ -791,6 +857,7 @@ impl Arena {
     fn restart(&mut self, size: usize) {
         self.used = 0;
         self.cold_top = WINDOW.min(size);
+        self.islands = alloc::vec![ISLAND_HDR; island_count(size)];
     }
 
     /// Reserve `hot` bytes (header, prologue, hot code; 16-aligned start) and
@@ -811,6 +878,17 @@ impl Arena {
         let phase = hot % 16;
         let slot = self.metas.len();
         loop {
+            if let Some(after) = island_end_containing(self.used, size) {
+                for w in (self.used / WINDOW)..=(after / WINDOW) {
+                    ix.open_window(w, slot);
+                }
+                if after >= size {
+                    return None;
+                }
+                self.used = after;
+                self.cold_top = (after + WINDOW).min(size);
+                continue;
+            }
             if let Some(c) = self
                 .cold_top
                 .checked_sub(cold + phase)
@@ -823,8 +901,14 @@ impl Arena {
                 return Some((block, c));
             }
             if !self.used.is_multiple_of(WINDOW) {
-                // This window is full: the next.
-                let next = (self.used / WINDOW + 1) * WINDOW;
+                // This window is full: the next (skipping any reserved island).
+                let mut next = (self.used / WINDOW + 1) * WINDOW;
+                if let Some(after) = island_end_containing(next, size) {
+                    for w in (next / WINDOW)..(after / WINDOW) {
+                        ix.open_window(w, slot);
+                    }
+                    next = after;
+                }
                 if next >= size {
                     return None;
                 }
@@ -835,6 +919,17 @@ impl Arena {
             }
             // Bigger than a whole window: one piece, then a fresh window.
             let total = (hot + cold + 15) & !15;
+            if let Some(after) = island_end_overlapping(self.used, total, size) {
+                for w in (self.used / WINDOW)..=(after / WINDOW) {
+                    ix.open_window(w, slot);
+                }
+                if after >= size {
+                    return None;
+                }
+                self.used = after;
+                self.cold_top = (after + WINDOW).min(size);
+                continue;
+            }
             if self.used + total > size {
                 return None;
             }
@@ -888,10 +983,16 @@ struct Inner {
     /// Live regions compiled with unmasked `#XM` exception masks (`masks != 0x3f`),
     /// kept out of L2/L1/RAS so the all-masked (`0x3f`) fast path stays untouched.
     unmasked: BTreeMap<(u64, u8), u64>,
-    /// Native-exit trampolines in the active arena, keyed by `(ec_rip, handler)`:
+    /// Native-exit trampolines in the active arena, keyed by `(island_idx, ec_rip, handler)`:
     /// maps to `(stub_addr, pub_seq)` so direct exits (`JMP`/`CALL` into ARM64EC
-    /// fast-forward sequences) bypass the Rust dispatcher.
-    native_stubs: BTreeMap<(u64, u64), (u64, u64)>,
+    /// fast-forward sequences) bypass the Rust dispatcher even in >128 MiB arenas.
+    native_stubs: BTreeMap<(usize, u64, u64), (u64, u64)>,
+    /// Long-range branch veneers in the active arena's islands, keyed by
+    /// `(island_idx, target_host)` -> `(veneer_addr, pub_seq)` for links spanning >±128 MiB.
+    branch_veneers: BTreeMap<(usize, u64), (u64, u64)>,
+    /// Guarded veneers for `sets_mxcsr` direct exits, keyed by
+    /// `(island_idx, target_host, dst_guest)` -> `(veneer_addr, pub_seq)`.
+    mxcsr_veneers: BTreeMap<(usize, u64, u64), (u64, u64)>,
     limbo_l2: Vec<*mut Table>,
     limbo_slabs: Vec<MetaSlab>,
     limbo_threads: Vec<Thread>,
@@ -1286,7 +1387,7 @@ pub struct Cache<H: Host> {
     glue: Glue,
     cfg: Config,
     index: Box<CodeIndex>,
-    code: SpinLock<Inner>,
+    code: SpinLock<Box<Inner>>,
     thread_lock: SpinLock<()>,
     threads: Box<[AtomicPtr<CpuState>]>,
     /// One past the highest occupied index in `threads`, so `each_thread` only
@@ -1809,6 +1910,7 @@ fn take(x: &mut u64) -> u64 {
 }
 
 impl<H: Host> Cache<H> {
+    #[inline(never)]
     pub fn new(host: H, cfg: Config) -> Result<Cache<H>, Error> {
         if cfg.arena_size > u32::MAX as usize {
             return Err(Error::Internal("arena_size exceeds 4 GiB".into()));
@@ -1860,18 +1962,20 @@ impl<H: Host> Cache<H> {
             ro_blocks: Vec::new(),
             unmasked: BTreeMap::new(),
             native_stubs: BTreeMap::new(),
+            branch_veneers: BTreeMap::new(),
+            mxcsr_veneers: BTreeMap::new(),
             limbo_l2: Vec::new(),
             limbo_slabs: Vec::new(),
             limbo_threads: Vec::new(),
         };
-        Ok(Cache {
+        let cache = Cache {
             barrier: host.barrier_mode(),
             host,
             mem,
             glue: g.at(mem.exec as u64),
             cfg,
             index,
-            code: SpinLock::new(inner),
+            code: SpinLock::new(Box::new(inner)),
             thread_lock: SpinLock::new(()),
             threads: (0..cfg.max_threads)
                 .map(|_| AtomicPtr::new(core::ptr::null_mut()))
@@ -1900,7 +2004,9 @@ impl<H: Host> Cache<H> {
             disk_inval_seq: AtomicU64::new(0),
             scratch_pool: SpinLock::new(Vec::new()),
             stats: Stats::default(),
-        })
+        };
+        cache.init_islands(0);
+        Ok(cache)
     }
 
     #[inline(never)]
@@ -2304,21 +2410,167 @@ impl<H: Host> Cache<H> {
         &self.pub_seq
     }
 
-    /// Allocate or reuse a 32-byte native-exit trampoline in the active arena.
-    /// Returns `(stub_addr, pub_seq, arena_reused)`.
+    /// Write the fixed 32-byte glue trampolines (`arm_fp`, `indirect_exit`) at the
+    /// start of every island in arena `k`. Called once per arena on first activation.
+    #[inline(never)]
+    fn init_islands(&self, k: usize) {
+        let n = island_count(self.cfg.arena_size);
+        if n == 0 {
+            return;
+        }
+        let mut buf = [0u8; ISLAND_HDR];
+        // +0:  arm_fp trampoline: ldr x16, .+8; br x16; .quad glue.arm_fp (preserves lr & NZCV)
+        buf[0..4].copy_from_slice(&0x5800_0050u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0xd61f_0200u32.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.glue.arm_fp.to_le_bytes());
+        // +16: indirect_exit trampoline: ldr x30, .+8; br x30; .quad glue.indirect_exit (preserves x16 & NZCV)
+        buf[16..20].copy_from_slice(&0x5800_005eu32.to_le_bytes());
+        buf[20..24].copy_from_slice(&0xd61f_03c0u32.to_le_bytes());
+        buf[24..32].copy_from_slice(&self.glue.indirect_exit.to_le_bytes());
+        let arena_base = self.arena_base(k);
+        for idx in 0..n {
+            let (start, _) = island_range(idx, self.cfg.arena_size);
+            let addr = arena_base + start as u64;
+            // SAFETY: reserved island header in arena `k`, written before any region in `k` runs.
+            unsafe {
+                self.host.write_code(addr as *const u8, &buf);
+                self.host.flush_icache(addr as *const u8, ISLAND_HDR);
+            }
+        }
+    }
+
+    /// Return `self.glue.arm_fp` if within ±128 MiB of `block`'s `ARM_FP_STUB`,
+    /// else the arena island's `arm_fp` trampoline (always within ±127 MiB).
+    fn arm_fp_for(&self, k: usize, block: u64) -> u64 {
+        let call_site = block + HEADER as u64 + glue::ARM_FP_STUB as u64;
+        if glue::branch_like(0x9400_0000, call_site, self.glue.arm_fp).is_some() {
+            return self.glue.arm_fp;
+        }
+        let base = self.arena_base(k);
+        if let Some(off) = block.checked_sub(base).map(|d| d as usize)
+            && let Some(idx) = island_for_off(off, self.cfg.arena_size)
+        {
+            let (start, _) = island_range(idx, self.cfg.arena_size);
+            return base + start as u64 + ISLAND_ARM_FP_OFF;
+        }
+        self.glue.arm_fp
+    }
+
+    /// Allocate `size` bytes inside the island covering `site` (for arenas ≥ 128 MiB),
+    /// or fall back to normal arena bump allocation for smaller arenas.
+    fn alloc_island_bytes(
+        &self,
+        g: &mut Inner,
+        site: u64,
+        size: usize,
+    ) -> Option<(usize, u64, bool)> {
+        let k = g.active;
+        let reused = g.arenas[k].reused;
+        let base = self.arena_base(k);
+        if let Some(off) = site.checked_sub(base).map(|d| d as usize)
+            && let Some(idx) = island_for_off(off, self.cfg.arena_size)
+        {
+            let (start, end) = island_range(idx, self.cfg.arena_size);
+            let cap = end - start;
+            let used = g.arenas[k].islands[idx];
+            let next = used.checked_add(size)?;
+            if next > cap {
+                return None;
+            }
+            g.arenas[k].islands[idx] = next;
+            return Some((idx, base + (start + used) as u64, reused));
+        }
+        let (off, _) = g.arenas[k].take(size, 0, self.cfg.arena_size, &self.index.arenas[k])?;
+        Some((usize::MAX, base + off as u64, reused))
+    }
+
+    /// Allocate or reuse a 16-byte branch veneer (`ldr x16, .+8; br x16; .quad target`)
+    /// inside the island covering `site` so links spanning > ±128 MiB still direct-link.
+    /// Preserves `lr` (for `bl` RSB priming) and `NZCV`.
+    fn alloc_branch_veneer(
+        &self,
+        g: &mut Inner,
+        site: u64,
+        target: u64,
+    ) -> Option<(u64, u64, bool)> {
+        let k = g.active;
+        let reused = g.arenas[k].reused;
+        let base = self.arena_base(k);
+        let off = site.checked_sub(base)? as usize;
+        let idx = island_for_off(off, self.cfg.arena_size)?;
+        if let Some(&(addr, seq)) = g.branch_veneers.get(&(idx, target)) {
+            return Some((addr, seq, reused));
+        }
+        let (_, addr, _) = self.alloc_island_bytes(g, site, 16)?;
+        let seq = self.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut buf = [0u8; 16];
+        buf[0..4].copy_from_slice(&0x5800_0050u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0xd61f_0200u32.to_le_bytes());
+        buf[8..16].copy_from_slice(&target.to_le_bytes());
+        // SAFETY: freshly allocated 16-byte slot in the active arena's island.
+        unsafe {
+            self.host.write_code(addr as *const u8, &buf);
+            self.host.flush_icache(addr as *const u8, 16);
+        }
+        g.branch_veneers.insert((idx, target), (addr, seq));
+        Some((addr, seq, reused))
+    }
+
+    /// Allocate or reuse a 64-byte MXCSR-guarded veneer for a `sets_mxcsr` direct
+    /// exit: stays in JIT when all 6 `#XM` exceptions remain masked (`0x1f80`),
+    /// otherwise bounces through `glue.poll` so the dispatcher picks an unmasked
+    /// region.
+    fn alloc_mxcsr_veneer(
+        &self,
+        g: &mut Inner,
+        site: u64,
+        target: u64,
+        dst_guest: u64,
+    ) -> Option<(u64, u64, bool)> {
+        let k = g.active;
+        let reused = g.arenas[k].reused;
+        let base = self.arena_base(k);
+        let idx = site
+            .checked_sub(base)
+            .and_then(|d| island_for_off(d as usize, self.cfg.arena_size))
+            .unwrap_or(usize::MAX);
+        if let Some(&(addr, seq)) = g.mxcsr_veneers.get(&(idx, target, dst_guest)) {
+            return Some((addr, seq, reused));
+        }
+        let (_, addr, _) = self.alloc_island_bytes(g, site, glue::MXCSR_GUARD_VENEER)?;
+        let seq = self.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let buf = glue::mxcsr_guard_veneer(target, dst_guest);
+        // SAFETY: freshly allocated 64-byte slot in the active arena.
+        unsafe {
+            self.host.write_code(addr as *const u8, &buf);
+            self.host
+                .flush_icache(addr as *const u8, glue::MXCSR_GUARD_VENEER);
+        }
+        g.mxcsr_veneers
+            .insert((idx, target, dst_guest), (addr, seq));
+        Some((addr, seq, reused))
+    }
+
+    /// Allocate or reuse a 32-byte native-exit trampoline reachable from `site`
+    /// (in `site`'s island for ≥ 128 MiB arenas). Returns `(stub_addr, pub_seq, arena_reused)`.
     fn alloc_native_stub(
         &self,
         g: &mut Inner,
+        site: u64,
         ec_rip: u64,
         handler: u64,
     ) -> Option<(u64, u64, bool)> {
         let k = g.active;
         let reused = g.arenas[k].reused;
-        if let Some(&(addr, seq)) = g.native_stubs.get(&(ec_rip, handler)) {
+        let base = self.arena_base(k);
+        let idx = site
+            .checked_sub(base)
+            .and_then(|d| island_for_off(d as usize, self.cfg.arena_size))
+            .unwrap_or(usize::MAX);
+        if let Some(&(addr, seq)) = g.native_stubs.get(&(idx, ec_rip, handler)) {
             return Some((addr, seq, reused));
         }
-        let (off, _) = g.arenas[k].take(32, 0, self.cfg.arena_size, &self.index.arenas[k])?;
-        let addr = self.arena_base(k) + off as u64;
+        let (_, addr, _) = self.alloc_island_bytes(g, site, 32)?;
         let seq = self.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let mut buf = [0u8; 32];
         // +0:  ldr x16, .+16  (PC+16 = ec_rip)
@@ -2337,7 +2589,7 @@ impl<H: Host> Cache<H> {
             self.host.write_code(addr as *const u8, &buf);
             self.host.flush_icache(addr as *const u8, 32);
         }
-        g.native_stubs.insert((ec_rip, handler), (addr, seq));
+        g.native_stubs.insert((idx, ec_rip, handler), (addr, seq));
         Some((addr, seq, reused))
     }
 
@@ -2422,7 +2674,8 @@ impl<H: Host> Cache<H> {
         else {
             return;
         };
-        let Some((stub, stub_seq, reused)) = self.alloc_native_stub(&mut g, ec_rip, handler) else {
+        let Some((stub, stub_seq, reused)) = self.alloc_native_stub(&mut g, site, ec_rip, handler)
+        else {
             return;
         };
         if reused && self.request_isb_if_behind(st, stub_seq) {
@@ -2445,7 +2698,20 @@ impl<H: Host> Cache<H> {
     /// `b glue.indirect_exit` (`B → B`, CMODX-safe) so polymorphic misses skip
     /// `ic_miss_stub`, `mov x17, #0`, `ldr GLUE_EXIT`, `br`, and `cbnz x17`.
     fn route_ic_slow_to_l1(&self, slow_site: u64) {
-        if let Some(b_l1) = glue::branch(slow_site, self.glue.indirect_exit) {
+        let target = if glue::branch(slow_site, self.glue.indirect_exit).is_some() {
+            self.glue.indirect_exit
+        } else {
+            let rel = slow_site.wrapping_sub(self.index.lo);
+            let k = (rel / self.index.arena_size) as usize;
+            let base = self.arena_base(k);
+            let off = slow_site.saturating_sub(base) as usize;
+            let Some(idx) = island_for_off(off, self.cfg.arena_size) else {
+                return;
+            };
+            let (start, _) = island_range(idx, self.cfg.arena_size);
+            base + start as u64 + ISLAND_INDIRECT_EXIT_OFF
+        };
+        if let Some(b_l1) = glue::branch(slow_site, target) {
             // SAFETY: `slow_site` is a 4-byte `b` instruction in a live region; B→B is CMODX-safe.
             unsafe {
                 self.host
@@ -2511,7 +2777,9 @@ impl<H: Host> Cache<H> {
         if patched_rip != 0 {
             return;
         }
-        let Some((stub, stub_seq, reused)) = self.alloc_native_stub(&mut g, ec_rip, handler) else {
+        let Some((stub, stub_seq, reused)) =
+            self.alloc_native_stub(&mut g, branch, ec_rip, handler)
+        else {
             return;
         };
         let need_isb = repatch_seq.max(if reused { stub_seq } else { 0 });
@@ -2847,7 +3115,7 @@ impl<H: Host> Cache<H> {
         unsafe { &*self.l2.load(Ordering::Acquire) }
     }
 
-    fn lock_code(&self, st: Option<*mut CpuState>) -> crate::sync::Guard<'_, Inner> {
+    fn lock_code(&self, st: Option<*mut CpuState>) -> crate::sync::Guard<'_, Box<Inner>> {
         self.code.lock_with(|| {
             if let Some(st) = st {
                 // SAFETY: lock callers pass their own registered state.
@@ -3526,7 +3794,7 @@ impl<H: Host> Cache<H> {
             ) else {
                 continue;
             };
-            let arm_fp = self.cfg.live_fpsr.then_some(self.glue.arm_fp);
+            let arm_fp = self.cfg.live_fpsr.then(|| self.arm_fp_for(k, block));
             let Some(pro) = glue::prologue_for(block + HEADER as u64, slow, uses_fp, arm_fp) else {
                 g.arenas[k].ic_pool.truncate(ic_pool_len);
                 continue;
@@ -3632,7 +3900,14 @@ impl<H: Host> Cache<H> {
                 } else {
                     dst_poll_entry
                 };
-                let Some(word) = glue::branch_like(orig, site, target_host) else {
+                let word = if let Some(w) = glue::branch_like(orig, site, target_host) {
+                    w
+                } else if let Some((veneer, _, _)) =
+                    self.alloc_branch_veneer(&mut g, site, target_host)
+                    && let Some(w) = glue::branch_like(orig, site, veneer)
+                {
+                    w
+                } else {
                     continue;
                 };
                 // SAFETY: `site` is inside freshly written arena code not yet visible in L2.
@@ -4236,7 +4511,7 @@ impl<H: Host> Cache<H> {
             self.stats.checked_inline.fetch_add(1, Ordering::Relaxed);
         }
         let arm_fp = (self.cfg.live_fpsr && mxcsr_masks == MXCSR_ALL_MASKED && !checked)
-            .then_some(self.glue.arm_fp);
+            .then(|| self.arm_fp_for(k, block));
         let Some(pro) = glue::prologue_for(block + HEADER as u64, slow, uses_fp, arm_fp) else {
             g.arenas[k].ic_pool.truncate(ic_pool_len);
             return None;
@@ -4385,9 +4660,12 @@ impl<H: Host> Cache<H> {
         let k = g.active;
         let src = &g.arenas[k].metas[src_slot];
         let src_info = src.info();
+        let src_sets_mxcsr = src_info.sets_mxcsr();
+        let can_link = (!src_info.checked() || src_info.check_entry().is_some())
+            && src_info.mxcsr_masks == MXCSR_ALL_MASKED;
         let Some(off) = src_info
             .offset_of(site, 4)
-            .filter(|_| !src.is_dead() && links_out(src_info))
+            .filter(|_| !src.is_dead() && can_link)
         else {
             self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
             return;
@@ -4432,7 +4710,33 @@ impl<H: Host> Cache<H> {
         } else {
             dst_info.poll_entry()
         };
-        let Some(word) = glue::branch_like(orig, site, target) else {
+        let dst_guest = dst_info.guest;
+        let word = if src_sets_mxcsr {
+            let Some((veneer, v_seq, v_reused)) =
+                self.alloc_mxcsr_veneer(&mut g, site, target, dst_guest)
+            else {
+                return;
+            };
+            if v_reused && self.request_isb_if_behind(st, v_seq) {
+                return;
+            }
+            let Some(w) = glue::branch_like(orig, site, veneer) else {
+                return;
+            };
+            w
+        } else if let Some(w) = glue::branch_like(orig, site, target) {
+            w
+        } else if let Some((veneer, v_seq, v_reused)) =
+            self.alloc_branch_veneer(&mut g, site, target)
+        {
+            if v_reused && self.request_isb_if_behind(st, v_seq) {
+                return;
+            }
+            let Some(w) = glue::branch_like(orig, site, veneer) else {
+                return;
+            };
+            w
+        } else {
             return;
         };
         // SAFETY: `site` is a patchable `b` or `bl` inside a live region of
@@ -4527,7 +4831,27 @@ impl<H: Host> Cache<H> {
         } else {
             dst_info.poll_entry()
         };
-        let Some(b_word) = glue::branch_like(orig_branch, branch, target) else {
+        let b_word = if let Some(w) = glue::branch_like(orig_branch, branch, target) {
+            w
+        } else if let Some((veneer, v_seq, v_reused)) =
+            self.alloc_branch_veneer(&mut g, branch, target)
+        {
+            if v_reused && self.request_isb_if_behind(st, v_seq) {
+                return;
+            }
+            let Some(w) = glue::branch_like(orig_branch, branch, veneer) else {
+                // Out of ±128 MiB range: permanently fall back to fast L1.
+                // SAFETY: 8-byte aligned literal in a live region of this epoch.
+                unsafe {
+                    self.host
+                        .write_code(lit_addr as *const u8, &IC_DISABLED.to_le_bytes());
+                }
+                self.route_ic_slow_to_l1(slow_site);
+                g.arenas[k].ic_pool[ic_idx].patched_rip = IC_DISABLED;
+                return;
+            };
+            w
+        } else {
             // Out of ±128 MiB range: permanently fall back to fast L1.
             // SAFETY: 8-byte aligned literal in a live region of this epoch.
             unsafe {
@@ -5772,11 +6096,17 @@ impl<H: Host> Cache<H> {
             if a.reused {
                 self.has_reused.store(true, Ordering::Release);
             }
+            let first_use = !a.ever_used;
             a.ever_used = true;
+            if first_use {
+                self.init_islands(next);
+            }
             g.by_guest.clear();
             g.ro_blocks.clear();
             g.unmasked.clear();
             g.native_stubs.clear();
+            g.branch_veneers.clear();
+            g.mxcsr_veneers.clear();
             let fresh = Box::into_raw(Box::new(Table::new(self.cfg.l2_log2)));
             let old_l2 = self.l2.swap(fresh, Ordering::AcqRel);
             g.limbo_l2.push(old_l2);
@@ -7458,5 +7788,54 @@ mod tests {
         let last = c.index().region_at(published.last().unwrap().1).unwrap();
         assert!(c.index().region_at(last.end + 16).is_none());
         assert!(c.index().region_at(last.cold() - 16).is_none());
+    }
+
+    #[test]
+    fn arena_islands_cover_large_arenas_and_skip_in_take() {
+        assert_eq!(island_count(64 << 10), 0);
+        assert_eq!(island_count(32 << 20), 0);
+        assert_eq!(island_for_off(0, 32 << 20), None);
+        for size in [128 << 20, 256 << 20, 512 << 20] {
+            let n = island_count(size);
+            assert!(n >= 1, "size={size:#x}");
+            // Every 4-byte-aligned offset in [0, size) must reach both ends of its island via B/BL.
+            for off in (0..size).step_by(WINDOW) {
+                let idx = island_for_off(off, size).unwrap();
+                let (s, e) = island_range(idx, size);
+                assert!(s % WINDOW == 0 && e % WINDOW == 0 && e > s && e <= size);
+                assert!(
+                    glue::branch(off as u64, s as u64).is_some(),
+                    "size={size:#x} off={off:#x} -> start={s:#x}"
+                );
+                assert!(
+                    glue::branch(off as u64, (e - 4) as u64).is_some(),
+                    "size={size:#x} off={off:#x} -> end={e:#x}"
+                );
+            }
+        }
+        // `Arena::take` skips island windows and keeps `ArenaIndex::windows` monotone.
+        let size = 128 << 20;
+        let (isl_s, isl_e) = island_range(0, size);
+        let mut a = Arena::default();
+        let ix = ArenaIndex::new(0x1000_0000, 1024, size);
+        a.restart(size);
+        // Position `used` right before the island's start window.
+        a.used = isl_s - 64;
+        a.cold_top = isl_s;
+        let p0 = a.take(128, 64, size, &ix).unwrap();
+        assert_eq!(
+            p0.0, isl_e,
+            "must jump past island [{isl_s:#x}, {isl_e:#x})"
+        );
+        assert!(p0.1 >= isl_e && p0.1 < isl_e + WINDOW);
+        // Island windows are empty (`lo == hi`).
+        let w_s = isl_s / WINDOW;
+        let w_e = isl_e / WINDOW;
+        for w in w_s..w_e {
+            assert_eq!(
+                ix.windows[w].load(Ordering::Relaxed),
+                ix.windows[w + 1].load(Ordering::Relaxed)
+            );
+        }
     }
 }

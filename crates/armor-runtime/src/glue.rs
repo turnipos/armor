@@ -1195,6 +1195,68 @@ pub fn branch_like(orig: u32, site: u64, target: u64) -> Option<u32> {
 /// Bytes of an indirect-IC miss stub appended to a region's cold part at publish time.
 pub const IC_MISS_STUB: usize = 32;
 
+/// Bytes of a [`mxcsr_guard_veneer`] (16-byte aligned).
+pub const MXCSR_GUARD_VENEER: usize = 64;
+
+/// 64-byte flag-free veneer for direct exits from `sets_mxcsr` regions:
+/// checks `(CpuState.mxcsr & 0x1f80) == 0x1f80`; if all exceptions stay masked,
+/// jumps straight to `target_host` (preserving `lr` and `NZCV`); otherwise
+/// exits via `W_GLUE_POLL` with `x16 = dst_guest` so the dispatcher selects an
+/// unmasked region.
+pub fn mxcsr_guard_veneer(target_host: u64, dst_guest: u64) -> [u8; MXCSR_GUARD_VENEER] {
+    let mut a = Asm::new();
+    let slow = a.label();
+    let lit_target = a.label();
+    let lit_guest = a.label();
+    a.push(ldr32(SCRATCH0, STATE, state::MXCSR));
+    a.push(Inst::LogImm {
+        op: LogOp::And,
+        sz: Sz::W,
+        rd: SCRATCH0,
+        rn: SCRATCH0,
+        imm: 0x1f80,
+    });
+    a.push(Inst::LogImm {
+        op: LogOp::Eor,
+        sz: Sz::W,
+        rd: SCRATCH0,
+        rn: SCRATCH0,
+        imm: 0x1f80,
+    });
+    a.push(Inst::Cbz {
+        nz: true,
+        sz: Sz::W,
+        rt: SCRATCH0,
+        target: slow,
+    });
+    a.push(Inst::LdrLit {
+        rd: SCRATCH0,
+        target: lit_target,
+    });
+    a.push(Inst::Br(SCRATCH0));
+    a.bind(slow);
+    a.push(Inst::LdrLit {
+        rd: SCRATCH0,
+        target: lit_guest,
+    });
+    a.push(ldr(PReg::LR, STATE, off(W_GLUE_POLL)));
+    a.push(Inst::Br(PReg::LR));
+    a.push(Inst::Nop);
+    a.bind(lit_target);
+    a.push(Inst::Nop);
+    a.push(Inst::Nop);
+    a.bind(lit_guest);
+    a.push(Inst::Nop);
+    a.push(Inst::Nop);
+    let code = a.finish().expect("mxcsr_guard_veneer encodes");
+    debug_assert_eq!(code.len(), 56);
+    let mut out = [0u8; MXCSR_GUARD_VENEER];
+    out[..40].copy_from_slice(&code[..40]);
+    out[40..48].copy_from_slice(&target_host.to_le_bytes());
+    out[48..56].copy_from_slice(&dst_guest.to_le_bytes());
+    out
+}
+
 /// `b` from `site` to `target`, if in range (±128 MiB).
 pub fn branch(site: u64, target: u64) -> Option<u32> {
     branch_like(0x1400_0000, site, target)
@@ -1561,5 +1623,13 @@ mod tests {
         assert_eq!(sw(5), 0xd280_0011, "movz x17, #0");
         assert_eq!(sw(7), 0xd61f_03c0, "br x30");
         assert!(super::ic_miss_stub(0x20_0000, 0, 0).is_none());
+        let (tgt, dst) = (0x1234_5678_9abc_def0u64, 0x0000_7ff7_0001_2345u64);
+        let mv = super::mxcsr_guard_veneer(tgt, dst);
+        let mw = |i: usize| u32::from_le_bytes(mv[4 * i..4 * i + 4].try_into().unwrap());
+        assert_eq!(mv.len(), super::MXCSR_GUARD_VENEER);
+        assert_eq!(mw(5), 0xd61f_0200, "br x16");
+        assert_eq!(mw(8), 0xd61f_03c0, "br x30");
+        assert_eq!(u64::from_le_bytes(mv[40..48].try_into().unwrap()), tgt);
+        assert_eq!(u64::from_le_bytes(mv[48..56].try_into().unwrap()), dst);
     }
 }
