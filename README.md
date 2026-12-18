@@ -43,7 +43,8 @@
       <img src="https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/489830/library_600x900.jpg" width="76" alt="Skyrim SE" /><br />
       <strong>Skyrim SE</strong><br />
       <img alt="52.3 FPS · 7.4W · 80°C" src="https://img.shields.io/badge/52.3_FPS-7.4W_%C2%B7_80%C2%B0C-2da44e?style=flat-square" /><br />
-      <img alt="−24% power · 15°C cooler" src="https://img.shields.io/badge/%E2%88%9224%25_W-15%C2%B0C_cooler-0969da?style=flat-square" />
+      <img alt="−24% power · 15°C cooler" src="https://img.shields.io/badge/%E2%88%9224%25_W-15%C2%B0C_cooler-0969da?style=flat-square" /><br />
+      <sub>Medium matched · Low: 60 FPS, 6.9W, 77°C</sub>
     </td>
   </tr>
 </table>
