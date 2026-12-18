@@ -1,0 +1,40 @@
+[package]
+name = "armor-arm64ec"
+version = "0.0.0"
+edition = "2024"
+license-file = "../../LICENSE"
+publish = false
+build = "build.rs"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+name = "armorshim"  # DLL name Wine selects; must differ from libarm64ecfex.dll (statically imported)
+
+[dependencies]
+armor-arm64ec-pure = { path = "pure" }
+armor-core = { path = "../armor-core" }
+armor-pdata = { path = "../armor-pdata" }
+armor-runtime = { path = "../armor-runtime" }
+
+[features]
+# Standalone by default: ntdll.dll is the only import (the drop-in `libarm64ecarmor.dll`, `build.sh`).
+default = []
+# Statically import libarm64ecfex.dll so Wine maps it with the shim (needed to forward; see src/lib.rs).
+# Opt-in dev shims only: `build.sh --proxy`, `tools/build-armor-dll.sh --proxy`.
+proxy = []
+# Default to Armor mode + quiet logging when ARMOR_SHIM / ARMOR_SHIM_QUIET are unset (the drop-in libarm64ecarmor.dll).
+# Still honors explicit ARMOR_SHIM=proxy escape hatch and auto-falls back to libarm64ecfex.dll below Features::BASELINE.
+default-armor = []
+# Export the 4 DATA code labels as PE forwarders to libarm64ecfex.dll instead of trampolines (negative test).
+forward-data = []
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true
+codegen-units = 1
+debug = false
+
+[profile.dev]
+panic = "abort"

@@ -1,0 +1,343 @@
+# Code-size snapshot: host instructions per guest instruction, translated alone.
+# Count = instructions before the exit branch (flags written back to the edge format).
+
+mov rax,rbx | 1 insts | 4 bytes
+    mov x8, x27
+mov eax,ebx | 1 insts | 4 bytes
+    mov w8, w27
+mov al,bl | 1 insts | 4 bytes
+    bfxil x8, x27, #0, #8
+mov rax,5 | 1 insts | 4 bytes
+    mov x8, #5
+mov rax,[rbx] | 1 insts | 4 bytes
+    ldapur x8, [x27]
+mov rax,[rbx+8] | 1 insts | 4 bytes
+    ldapur x8, [x27, #8]
+mov [rbx+8],rax | 1 insts | 4 bytes
+    stlur x8, [x27, #8]
+mov eax,[rbx+rcx*4] | 2 insts | 8 bytes
+    add x9, x27, x0, lsl #2
+    ldapur w8, [x9]
+movzx rax,bl | 1 insts | 4 bytes
+    uxtb w8, w27
+movsx rax,bx | 1 insts | 4 bytes
+    sxth x8, w27
+movsxd rax,ebx | 1 insts | 4 bytes
+    sxtw x8, w27
+lea rax,[rax+rbx*4+10h] | 2 insts | 8 bytes
+    add x9, x8, x27, lsl #2
+    add x8, x9, #16
+add rax,rbx | 5 insts | 20 bytes
+    eor x9, x8, x27
+    adds x8, x8, x27
+    strb w8, [x28, #200]
+    eor x9, x9, x8
+    strb w9, [x28, #201]
+add eax,ebx | 5 insts | 20 bytes
+    eor x9, x8, x27
+    adds w8, w8, w27
+    strb w8, [x28, #200]
+    eor x9, x9, x8
+    strb w9, [x28, #201]
+add rax,8 | 5 insts | 20 bytes
+    eor x9, x8, #0x8
+    adds x8, x8, #8
+    strb w8, [x28, #200]
+    eor x9, x9, x8
+    strb w9, [x28, #201]
+sub rax,8 | 6 insts | 24 bytes
+    eor x9, x8, #0x8
+    subs x8, x8, #8
+    strb w8, [x28, #200]
+    eor x9, x9, x8
+    strb w9, [x28, #201]
+    cfinv
+sub rax,rbx | 6 insts | 24 bytes
+    eor x9, x8, x27
+    subs x8, x8, x27
+    strb w8, [x28, #200]
+    eor x9, x9, x8
+    strb w9, [x28, #201]
+    cfinv
+add [rbx],rax | 8 insts | 32 bytes
+    ldapur x9, [x27]
+    mrs x10, NZCV
+    adds x11, x9, x8
+    stlur x11, [x27]
+    strb w11, [x28, #200]
+    eor x9, x9, x8
+    eor x9, x9, x11
+    strb w9, [x28, #201]
+adc rax,rbx | 6 insts | 24 bytes
+    adcs x9, x8, x27
+    strb w9, [x28, #200]
+    eor x10, x8, x27
+    eor x10, x10, x9
+    strb w10, [x28, #201]
+    mov x8, x9
+sbb rax,rbx | 8 insts | 32 bytes
+    cfinv
+    sbcs x9, x8, x27
+    strb w9, [x28, #200]
+    eor x10, x8, x27
+    eor x10, x10, x9
+    strb w10, [x28, #201]
+    cfinv
+    mov x8, x9
+cmp rax,rbx; adc rcx,rdx | 8 insts | 32 bytes
+    cmp x8, x27
+    cfinv
+    adcs x9, x0, x1
+    strb w9, [x28, #200]
+    eor x10, x0, x1
+    eor x10, x10, x9
+    strb w10, [x28, #201]
+    mov x0, x9
+and rax,rbx | 2 insts | 8 bytes
+    ands x8, x8, x27
+    strb w8, [x28, #200]
+xor rax,rax | 2 insts | 8 bytes
+    ands x8, xzr, xzr
+    strb w8, [x28, #200]
+xor eax,eax | 3 insts | 12 bytes
+    strb wzr, [x28, #200]
+    tst wzr, wzr
+    mov x8, xzr
+cmp rax,rbx | 6 insts | 24 bytes
+    eor x9, x8, x27
+    subs x10, x8, x27
+    strb w10, [x28, #200]
+    eor x9, x9, x10
+    strb w9, [x28, #201]
+    cfinv
+test rax,rax | 2 insts | 8 bytes
+    ands x9, x8, x8
+    strb w9, [x28, #200]
+inc rax | 8 insts | 32 bytes
+    mrs x9, NZCV
+    adds x10, x8, #1
+    strb w10, [x28, #200]
+    eor x11, x8, #0x1
+    eor x11, x11, x10
+    strb w11, [x28, #201]
+    rmif x9, #28, #2
+    mov x8, x10
+neg rax | 6 insts | 24 bytes
+    eor x9, xzr, x8
+    negs x8, x8
+    strb w8, [x28, #200]
+    eor x9, x9, x8
+    strb w9, [x28, #201]
+    cfinv
+shl rax,5 | 9 insts | 36 bytes
+    lsl x9, x8, #5
+    strb w9, [x28, #200]
+    ubfx x10, x8, #59, #1
+    lsr x11, x9, #63
+    eor w11, w11, w10
+    tst x9, x9
+    rmif x10, #63, #2
+    rmif x11, #0, #1
+    mov x8, x9
+shr rax,5 | 8 insts | 32 bytes
+    lsr x9, x8, #5
+    strb w9, [x28, #200]
+    ubfx x10, x8, #4, #1
+    lsr x11, x8, #63
+    tst x9, x9
+    rmif x10, #63, #2
+    rmif x11, #0, #1
+    mov x8, x9
+shl rax,cl | 13 insts | 52 bytes
+    and x9, x0, #0x3f
+    lsl x10, x8, x9
+    cbz x9, #40
+    strb w10, [x28, #200]
+    neg w9, w9
+    lsr x9, x8, x9
+    ubfx x9, x9, #0, #1
+    lsr x11, x10, #63
+    eor w11, w11, w9
+    tst x10, x10
+    rmif x9, #63, #2
+    rmif x11, #0, #1
+    mov x8, x10
+ror rax,cl | 8 insts | 32 bytes
+    and x9, x0, #0x3f
+    ror x8, x8, x9
+    cbz x9, #24
+    lsr x9, x8, #63
+    ubfx x10, x8, #62, #1
+    eor w10, w9, w10
+    rmif x9, #63, #2
+    rmif x10, #0, #1
+rol rax,5 | 6 insts | 24 bytes
+    ror x8, x8, #59
+    ubfx x9, x8, #0, #1
+    lsr x10, x8, #63
+    eor w10, w10, w9
+    rmif x9, #63, #2
+    rmif x10, #0, #1
+sete al | 2 insts | 8 bytes
+    cset w9, eq
+    bfxil x8, x9, #0, #8
+cmove rax,rbx | 1 insts | 4 bytes
+    csel x8, x27, x8, eq
+cmovl rax,rbx | 1 insts | 4 bytes
+    csel x8, x27, x8, lt
+push rax | 3 insts | 12 bytes
+    mov x9, sp
+    sub sp, x9, #8
+    stlur x8, [x9, #-8]
+pop rax | 3 insts | 12 bytes
+    mov x9, sp
+    ldapur x8, [x9]
+    add sp, x9, #8
+cmp rax,rbx; je short 0000008000000005h | 8 insts | 32 bytes
+    eor x9, x8, x27
+    subs x10, x8, x27
+    strb w10, [x28, #200]
+    eor x9, x9, x10
+    strb w9, [x28, #201]
+    cfinv
+    b.ne #8
+    b #8
+lock add [rbx],rax | 6 insts | 24 bytes
+    ldaddal x8, x9, [x27]
+    eor x10, x9, x8
+    adds x9, x9, x8
+    strb w9, [x28, #200]
+    eor x9, x10, x9
+    strb w9, [x28, #201]
+lock inc qword ptr [rbx] | 9 insts | 36 bytes
+    mov x9, #1
+    ldaddal x9, x9, [x27]
+    mrs x10, NZCV
+    adds x11, x9, #1
+    strb w11, [x28, #200]
+    eor x9, x9, #0x1
+    eor x9, x9, x11
+    strb w9, [x28, #201]
+    rmif x10, #28, #2
+lock or dword ptr [rsp],0 | 4 insts | 16 bytes
+    mov x9, sp
+    ldsetal wzr, w9, [x9]
+    strb w9, [x28, #200]
+    tst w9, w9
+xchg [rbx],rax | 1 insts | 4 bytes
+    swpal x8, x8, [x27]
+lock xadd [rbx],rax | 7 insts | 28 bytes
+    ldaddal x8, x9, [x27]
+    eor x10, x9, x8
+    adds x11, x9, x8
+    strb w11, [x28, #200]
+    eor x10, x10, x11
+    strb w10, [x28, #201]
+    mov x8, x9
+lock cmpxchg [rbx],rcx | 9 insts | 36 bytes
+    mov x9, x8
+    casal x9, x0, [x27]
+    eor x10, x8, x9
+    subs x11, x8, x9
+    strb w11, [x28, #200]
+    eor x10, x10, x11
+    strb w10, [x28, #201]
+    cfinv
+    mov x8, x9
+mfence | 1 insts | 4 bytes
+    dmb ish
+addss xmm0,xmm1 | 1 insts | 4 bytes
+    fadd s0, s0, s1
+addsd xmm0,xmm1 | 1 insts | 4 bytes
+    fadd d0, d0, d1
+divsd xmm0,[rbx] | 3 insts | 12 bytes
+    ldapur x9, [x27]
+    fmov d16, x9
+    fdiv d0, d0, d16
+minsd xmm0,xmm1 | 1 insts | 4 bytes
+    fmin d0, d0, d1
+sqrtss xmm0,xmm1 | 1 insts | 4 bytes
+    fsqrt s0, s1
+cvtss2sd xmm0,xmm1 | 1 insts | 4 bytes
+    fcvt d0, s1
+cvtsi2sd xmm0,rax | 1 insts | 4 bytes
+    scvtf d0, x8
+cvttsd2si eax,xmm0 | 2 insts | 8 bytes
+    frint32z d16, d0
+    fcvtzs w8, d16
+comiss xmm0,xmm1 | 5 insts | 20 bytes
+    fcmpe s0, s1
+    cset w9, vc
+    strh w9, [x28, #200]
+    axflag
+    cfinv
+ucomisd xmm0,xmm1; jp short 0000008000000006h | 9 insts | 36 bytes
+    fcmp d0, d1
+    cset w9, vc
+    strh w9, [x28, #200]
+    b.vc #16
+    axflag
+    cfinv
+    b #16
+    axflag
+    cfinv
+cmpltss xmm0,xmm1 | 1 insts | 4 bytes
+    fcmgt s0, s1, s0
+cmpnltss xmm0,xmm1 | 3 insts | 12 bytes
+    fcmgt s16, s1, s0
+    movi d17, #0x000000ffffffff
+    eor v0.16b, v16.16b, v17.16b
+mulps xmm0,xmm1 | 1 insts | 4 bytes
+    fmul v0.4s, v0.4s, v1.4s
+cmpunordpd xmm0,xmm1 | 4 insts | 16 bytes
+    fcmeq v16.2d, v0.2d, v0.2d
+    fcmeq v17.2d, v1.2d, v1.2d
+    and v16.16b, v16.16b, v17.16b
+    mvn v0.16b, v16.16b
+cvtps2dq xmm0,xmm1 | 2 insts | 8 bytes
+    frint32x v16.4s, v1.4s
+    fcvtzs v0.4s, v16.4s
+cvtdq2pd xmm0,xmm1 | 2 insts | 8 bytes
+    sshll v16.2d, v1.2s, #0
+    scvtf v0.2d, v16.2d
+shufps xmm0,xmm1,1Bh | 2 insts | 8 bytes
+    ext v16.16b, v0.16b, v1.16b, #8
+    rev64 v0.4s, v16.4s
+pshufd xmm0,xmm1,4Eh | 1 insts | 4 bytes
+    ext v0.16b, v1.16b, v1.16b, #8
+punpcklbw xmm0,xmm1 | 1 insts | 4 bytes
+    zip1 v0.16b, v0.16b, v1.16b
+packsswb xmm0,xmm1 | 2 insts | 8 bytes
+    sqxtn v0.8b, v0.8h
+    sqxtn2 v0.16b, v1.8h
+pmaddwd xmm0,xmm1 | 3 insts | 12 bytes
+    smull v16.4s, v0.4h, v1.4h
+    smull2 v17.4s, v0.8h, v1.8h
+    addp v0.4s, v16.4s, v17.4s
+pmulhw xmm0,xmm1 | 3 insts | 12 bytes
+    smull v16.4s, v0.4h, v1.4h
+    smull2 v17.4s, v0.8h, v1.8h
+    uzp2 v0.8h, v16.8h, v17.8h
+pslld xmm0,5 | 1 insts | 4 bytes
+    shl v0.4s, v0.4s, #5
+pslld xmm0,xmm1 | 5 insts | 20 bytes
+    uqxtn v16.2s, v1.2d
+    movi v17.4s, #32
+    umin v16.4s, v16.4s, v17.4s
+    dup v16.16b, v16.b[0]
+    ushl v0.4s, v0.4s, v16.4s
+pslldq xmm0,4 | 2 insts | 8 bytes
+    movi v16.2d, #0000000000000000
+    ext v0.16b, v16.16b, v0.16b, #12
+pmovmskb eax,xmm0 | 7 insts | 28 bytes
+    ushr v16.16b, v0.16b, #7
+    usra v16.8h, v16.8h, #7
+    usra v16.4s, v16.4s, #14
+    usra v16.2d, v16.2d, #28
+    umov w9, v16.b[0]
+    umov w10, v16.b[8]
+    orr w8, w9, w10, lsl #8
+movhlps xmm0,xmm1 | 1 insts | 4 bytes
+    mov v0.d[0], v1.d[1]
+
+total 265 insts over 73 guest instructions

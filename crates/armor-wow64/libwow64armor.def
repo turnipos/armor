@@ -1,0 +1,29 @@
+; Wine WoW64 CPU interface (BTInterface) of libwow64armor.dll.
+; Must match src/exports.rs EXPORTS (unit-tested). No forwarders: Wine's
+; RtlFindExportedRoutineByName returns NULL for them.
+LIBRARY libwow64armor.dll
+
+EXPORTS
+  BTCpuFlushInstructionCache2
+  BTCpuFlushInstructionCacheHeavy
+  BTCpuGetBopCode
+  BTCpuGetContext
+  BTCpuIsProcessorFeaturePresent
+  BTCpuNotifyMapViewOfSection
+  BTCpuNotifyMemoryAlloc
+  BTCpuNotifyMemoryDirty
+  BTCpuNotifyMemoryFree
+  BTCpuNotifyMemoryProtect
+  BTCpuNotifyProcessExecuteFlagsChange
+  BTCpuNotifyReadFile
+  BTCpuNotifyUnmapViewOfSection
+  BTCpuProcessInit
+  BTCpuProcessTerm
+  BTCpuResetToConsistentState
+  BTCpuSetContext
+  BTCpuSimulate
+  BTCpuSuspendLocalThread
+  BTCpuThreadInit
+  BTCpuThreadTerm
+  BTCpuUpdateProcessorInformation
+  __wine_get_unix_opcode

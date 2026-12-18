@@ -1,0 +1,25 @@
+[package]
+name = "armor-exec"
+version = "0.0.0"
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "Armor on a macOS dev host: MAP_JIT memory, fault handling, the oracle Executor"
+
+[lints]
+workspace = true
+
+[dependencies]
+armor-core = { path = "../../crates/armor-core" }
+armor-runtime = { path = "../../crates/armor-runtime" }
+armor-oracle = { path = "../oracle", default-features = false }
+libc = "0.2"
+# Opt-in, dev-only (`--features unicorn`): Unicorn cross-checks in tests. GPL-2.0.
+unicorn-engine = { version = "2.1", default-features = false, features = ["arch_x86"], optional = true }
+
+[features]
+unicorn = ["dep:unicorn-engine"]
+
+[dev-dependencies]
+armor-pdata = { path = "../../crates/armor-pdata" }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info"] }

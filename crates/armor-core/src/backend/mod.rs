@@ -1,0 +1,594 @@
+//! IR → ARM64: lowering to [`a64::Inst`] over virtual registers, register
+//! allocation (fixed ARM64EC guest homes + linear scan for temps), encoding.
+//!
+//! Private JIT ABI on top of the ARM64EC map (docs/ir.md § Registers):
+//! x28 points at the [`crate::state::CpuState`], x16/x17 are glue and
+//! parallel-move scratch, x18 is never touched (macOS and Windows own it).
+
+pub mod a64;
+mod flags;
+pub mod fpenv;
+mod loops;
+mod lower;
+mod ra;
+mod stubs;
+
+use crate::ir::Func;
+use crate::{Error, Features, Stage};
+use a64::{Asm, Inst, Label, PReg};
+use alloc::vec::Vec;
+
+/// Host home of each guest GPR at region edges (x86 order; RSP is SP).
+pub const HOMES: [PReg; 16] = [
+    PReg(8),
+    PReg(0),
+    PReg(1),
+    PReg(27),
+    PReg::SP,
+    PReg(29),
+    PReg(25),
+    PReg(26),
+    PReg(2),
+    PReg(3),
+    PReg(4),
+    PReg(5),
+    PReg(19),
+    PReg(20),
+    PReg(21),
+    PReg(22),
+];
+/// Guest GPR `g` / XMM `x` has no architectural state in `f`'s mode: in
+/// [`crate::Mode::X86`] only `gpr[0..8]` (slot 4 = the host stack),
+/// `gpr[X86_ESP]` and `xmm[0..8]` exist (the WoW64 `STATE_CONVENTIONS`).
+/// Their homes need not keep the entry value up to an exit, so the
+/// allocator may use them as scratch; `CpuState` then holds garbage there.
+pub(crate) fn dead_gpr(f: &Func, g: usize) -> bool {
+    f.x86 && g >= 8 && g != crate::state::X86_ESP
+}
+
+/// See [`dead_gpr`].
+pub(crate) fn dead_xmm(f: &Func, x: usize) -> bool {
+    f.x86 && x >= 8
+}
+
+/// Holds the `CpuState` pointer in translated code.
+pub const STATE: PReg = PReg(28);
+pub const SCRATCH0: PReg = PReg(16);
+pub const SCRATCH1: PReg = PReg(17);
+
+/// A register before allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Reg {
+    V(u32),
+    P(PReg),
+}
+
+pub const ZR: Reg = Reg::P(PReg::ZR);
+
+/// Lowered code before register allocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MInst {
+    I(Inst<Reg>),
+    Label(Label),
+    /// Start of a guest instruction (fault side table).
+    GuestPc(u64),
+    /// Move values into fixed registers at once (exit edges).
+    ParMove(Vec<(PReg, Reg)>),
+    /// A side exit's code follows; the allocator saves its state here…
+    SideExitBegin,
+    /// …and restores it here, where the main trace resumes.
+    SideExitEnd,
+    /// A side-exit trap follows (allocated on the state at the branch, placed
+    /// out of line after exit stubs and before fault-recovery stubs)…
+    TrapBegin,
+    /// …up to here.
+    TrapEnd,
+    /// A short forward-skipped block (`cbz` skips to the label right after
+    /// `SkipEnd`); no value defined inside may escape, and the allocator
+    /// reconciles any evicted register before `SkipEnd`.
+    SkipBegin,
+    SkipEnd,
+    /// The next instruction is a guest access whose fault recovery stub
+    /// starts at this label.
+    FaultPoint(Label),
+    /// Recovery stub code follows (allocated like a side exit on the state
+    /// after the access, placed out of line)…
+    FaultBegin,
+    /// …up to here.
+    FaultEnd,
+    /// Start of IR block `b` in a multi-block forward DAG (restores the
+    /// block's incoming register allocation state).
+    BlockBegin(u32),
+    /// Internal CFG edge targeting IR block `to`, binding its non-flags block
+    /// params `(param_vreg, arg_reg)`. Reconciles register homes without
+    /// modifying NZCV.
+    Edge {
+        to: u32,
+        moves: Vec<(u32, Reg)>,
+    },
+    /// Conditional branch fork to two single-predecessor, param-free blocks
+    /// (captures the current register allocation state for both targets).
+    Fork {
+        targets: [u32; 2],
+    },
+    /// Boundary between the loop preheader and `loop_top:` (binds pinned guest
+    /// homes and locks live preheader-invariant registers across the loop body).
+    LoopHeader,
+    /// Decrement loop trip register `trip` in place (`sub trip, trip, #1`) and
+    /// branch to `on_zero` if it hits 0 (zero `NZCV` clobber).
+    LoopDec {
+        trip: u32,
+        sz: a64::Sz,
+        on_zero: Label,
+    },
+    /// Marks an in-region back-edge to `LoopHeader` for RA liveness (followed by `B(loop_top)`).
+    LoopBack,
+    /// Marks the transition from hot `in_loop` code to `!in_loop` post-loop code
+    /// (releases locked loop registers and stops counting hot-loop spills).
+    LoopExit,
+}
+
+/// A direct exit: its patchable `b` and the guest target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExitSite {
+    pub offset: u32,
+    pub target: u64,
+}
+
+/// Kind of patchable monomorphic indirect-branch inline cache site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IcKind {
+    /// Indirect jump (`jmp r/m`): patched `branch_offset` is `b target`.
+    Jump,
+    /// Indirect call (`call r/m`): patched `branch_offset` is `b target` after RAS push.
+    Call,
+}
+
+/// Patchable 1-slot monomorphic inline cache metadata for an indirect exit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IcSite {
+    /// Byte offset in `Compiled.code` of the 8-byte aligned cached guest RIP literal (initially 0).
+    pub literal_offset: u32,
+    /// Byte offset in `Compiled.code` of the patchable `b` instruction (initially `b slow_l1`).
+    pub branch_offset: u32,
+    /// Byte offset in `Compiled.code` of `slow_l1` (for unpatching on unlink/flush).
+    pub slow_offset: u32,
+    pub kind: IcKind,
+}
+
+/// Backend compilation flags (all optional perf knobs default to off/compatible).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompileOpts {
+    pub fuel_poll: bool,
+    pub in_region_loops: bool,
+    pub indirect_ic: bool,
+    /// Inline L1 probe at indirect exits (`Options.inline_l1_indirect`).
+    pub inline_l1: bool,
+    /// Inline RAS push/pop at `CallDirect`/`Ret` exits (`Options.inline_ras`).
+    pub inline_ras: bool,
+    /// i386 `[x + d]` without the 32-bit wrap (`Options.wrap_guard`).
+    pub wrap_guard: bool,
+}
+
+impl Default for CompileOpts {
+    fn default() -> Self {
+        CompileOpts {
+            fuel_poll: true,
+            in_region_loops: false,
+            indirect_ic: false,
+            inline_l1: false,
+            inline_ras: false,
+            wrap_guard: false,
+        }
+    }
+}
+
+/// A translated region. Position independent; exits reach the glue through
+/// addresses in the `CpuState`.
+///
+/// `code[..hot_len]` is the hot part, entered at offset 0: the main trace and
+/// its inline side exits. `code[hot_len..]` is the cold part: exit,
+/// continuation, timeout and IC-miss stubs, side-exit traps, fault-recovery
+/// stubs, IC literals and any unaligned fallback. As one buffer `code` runs
+/// anywhere; the runtime may also place the cold part elsewhere within ±1 MiB
+/// of the hot part after [`Compiled::relocate`]. Every offset below is into
+/// `code` as one buffer.
+#[derive(Clone, Debug, Default)]
+pub struct Compiled {
+    pub code: Vec<u8>,
+    /// Bytes of the hot part; `0` means all of `code` is hot (no split).
+    pub hot_len: u32,
+    /// Offsets of the PC-relative instructions (`b`/`bl`/`b.cond`/`cbz`/
+    /// `cbnz`/`adr`/`ldr` literal) whose target lies on the other side of
+    /// `hot_len`, ascending.
+    pub relocs: Vec<u32>,
+    pub exits: Vec<ExitSite>,
+    /// Patchable monomorphic inline-cache sites (`Options.indirect_ic`).
+    pub ic_sites: Vec<IcSite>,
+    /// (host offset, guest pc) at each guest instruction start, ascending.
+    pub pcs: Vec<(u32, u64)>,
+    pub guest_len: u64,
+    pub guest_insts: usize,
+    /// Spill stores and reloads (register pressure; code-size gate).
+    pub spills: u32,
+    /// Provenance of every relaxed guest access in the code (empty under
+    /// `Policy::Strict`). Fault handling and audits read it.
+    pub relaxed: Vec<crate::policy::Relaxed>,
+    /// (host offset of a faulting guest access, offset of its recovery
+    /// stub), ascending. The stub writes the exact guest state of that
+    /// instruction back and leaves through the trap glue.
+    pub faults: Vec<(u32, u32)>,
+    /// True iff the region executes `Op::SetMxcsr` (`LDMXCSR`/`FXRSTOR`),
+    /// changing guest `MXCSR` exception masks. Hoisted x87 `FPCR` saves/restores
+    /// keep `MXCSR` unchanged and leave this `false`.
+    pub sets_mxcsr: bool,
+}
+
+impl Compiled {
+    /// Bytes of the hot part ([`Compiled::hot_len`], `code.len()` when unsplit).
+    pub fn hot(&self) -> usize {
+        match self.hot_len as usize {
+            0 => self.code.len(),
+            n => n.min(self.code.len()),
+        }
+    }
+
+    /// Patch [`Compiled::relocs`] for the cold part placed `delta` bytes
+    /// after its offset in `code` (relative to the hot part). `Err` if a
+    /// target leaves its instruction's range; then `code` is unchanged.
+    pub fn relocate(&mut self, delta: i64) -> Result<(), Error> {
+        if delta == 0 {
+            return Ok(());
+        }
+        let hot = self.hot();
+        let mut words = Vec::with_capacity(self.relocs.len());
+        for &at in &self.relocs {
+            let at = at as usize;
+            let w = self
+                .code
+                .get(at..at + 4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes)
+                .ok_or_else(|| Error::Internal("reloc outside the code".into()))?;
+            // A hot instruction reaches `delta` further into cold code; a cold
+            // one reaches `delta` less far back into hot code.
+            let d = if at < hot { delta } else { -delta };
+            words.push(
+                a64::retarget(w, d)
+                    .ok_or_else(|| Error::Backend("cold part out of branch range".into()))?,
+            );
+        }
+        for (&at, w) in self.relocs.iter().zip(words) {
+            self.code[at as usize..at as usize + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
+pub fn compile(f: &Func, feat: &Features) -> Result<Compiled, Error> {
+    compile_with_opts(f, feat, CompileOpts::default())
+}
+
+pub fn compile_with_fuel(f: &Func, feat: &Features, fuel_poll: bool) -> Result<Compiled, Error> {
+    compile_with_opts(
+        f,
+        feat,
+        CompileOpts {
+            fuel_poll,
+            ..CompileOpts::default()
+        },
+    )
+}
+
+pub fn compile_with_opts(f: &Func, feat: &Features, opts: CompileOpts) -> Result<Compiled, Error> {
+    compile_probed(f, feat, opts, &mut |_| {}, &mut Scratch::default())
+}
+
+/// Buffers the backend reuses across compiles (part of [`crate::Scratch`]).
+#[derive(Default)]
+pub struct Scratch {
+    lower: lower::LowerBufs,
+    ra: ra::RaBufs,
+    stubs: stubs::StubBufs,
+    asm: Asm,
+    labels: Vec<Label>,
+    points: Vec<(u32, Label)>,
+    /// Per IR value: still in a block (`assemble`'s `relaxed` filter).
+    placed: Vec<bool>,
+    /// The last [`compile_probed`] emitted an in-region loop.
+    pub(crate) looped: bool,
+}
+
+impl core::fmt::Debug for Scratch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("backend::Scratch")
+    }
+}
+
+/// [`compile_with_opts`] in `s`'s buffers, calling `probe` at the end of
+/// every backend [`Stage`].
+#[inline(never)]
+pub fn compile_probed(
+    f: &Func,
+    feat: &Features,
+    opts: CompileOpts,
+    probe: &mut dyn FnMut(Stage),
+    s: &mut Scratch,
+) -> Result<Compiled, Error> {
+    s.looped = false;
+    if opts.in_region_loops {
+        let low = lower::lower(f, feat, opts, probe, &mut s.lower)?;
+        if low.is_loop {
+            match ra::allocate_loop(&low, &mut s.ra) {
+                Ok((code, spills, 0, hot_end)) => {
+                    probe(Stage::Ra);
+                    let needs_fallback = low.unaligned_fallback.is_some();
+                    let c = assemble(f, &low, &code, spills, hot_end, s);
+                    probe(Stage::Emit);
+                    s.ra.recycle(code);
+                    if let Ok(mut c) = c {
+                        s.lower.recycle(low);
+                        s.looped = true;
+                        if !needs_fallback {
+                            return Ok(c);
+                        }
+                        // Append the non-looped fallback for cold misaligned entry (I3 exact).
+                        let plain = CompileOpts {
+                            in_region_loops: false,
+                            ..opts
+                        };
+                        let fb_low = lower::lower(f, feat, plain, probe, &mut s.lower)?;
+                        if let Ok(fb) = allocate_assemble(f, fb_low, probe, s) {
+                            // The whole fallback (entered only on a misaligned
+                            // entry) joins the cold part: its own hot/cold
+                            // branches stay inside it, so need no relocs.
+                            let base = c.code.len() as u32;
+                            c.code.extend_from_slice(&fb.code);
+                            c.exits.extend(fb.exits.into_iter().map(|e| ExitSite {
+                                offset: e.offset + base,
+                                target: e.target,
+                            }));
+                            c.faults
+                                .extend(fb.faults.into_iter().map(|(a, b)| (a + base, b + base)));
+                            c.ic_sites.extend(fb.ic_sites.into_iter().map(|ic| IcSite {
+                                literal_offset: ic.literal_offset + base,
+                                branch_offset: ic.branch_offset + base,
+                                slow_offset: ic.slow_offset + base,
+                                kind: ic.kind,
+                            }));
+                            c.pcs
+                                .extend(fb.pcs.into_iter().map(|(o, pc)| (o + base, pc)));
+                            return Ok(c);
+                        }
+                        let fb_low = lower::lower(f, feat, plain, probe, &mut s.lower)?;
+                        return allocate_assemble(f, fb_low, probe, s);
+                    }
+                }
+                Ok(_) | Err(Error::RegAlloc | Error::Backend(_)) => probe(Stage::Ra),
+                Err(e) => return Err(e),
+            }
+            s.lower.recycle(low);
+            let plain = CompileOpts {
+                in_region_loops: false,
+                ..opts
+            };
+            let low = lower::lower(f, feat, plain, probe, &mut s.lower)?;
+            return allocate_assemble(f, low, probe, s);
+        }
+        return allocate_assemble(f, low, probe, s);
+    }
+    let low = lower::lower(f, feat, opts, probe, &mut s.lower)?;
+    allocate_assemble(f, low, probe, s)
+}
+
+fn allocate_assemble(
+    f: &Func,
+    low: lower::Lowered,
+    probe: &mut dyn FnMut(Stage),
+    s: &mut Scratch,
+) -> Result<Compiled, Error> {
+    let (code, spills, hot_end) = ra::allocate(&low, &mut s.ra)?;
+    probe(Stage::Ra);
+    let c = assemble(f, &low, &code, spills, hot_end, s);
+    probe(Stage::Emit);
+    s.ra.recycle(code);
+    s.lower.recycle(low);
+    c
+}
+
+/// Encode allocated `code`; `code[hot_end..]` is the cold part.
+fn assemble(
+    f: &Func,
+    low: &lower::Lowered,
+    code: &[ra::AInst],
+    spills: u32,
+    hot_end: usize,
+    s: &mut Scratch,
+) -> Result<Compiled, Error> {
+    let mut nlabels = low.labels;
+    let mut pinned: Vec<Label> = low.exits.iter().map(|&(l, _)| l).collect();
+    for &(a, b, c, _) in &low.ic_sites {
+        pinned.extend([a, b, c]);
+    }
+    pinned.extend(low.unaligned_fallback);
+    let shared =
+        stubs::share_fault_stubs(code, hot_end, &mut nlabels, f.x86, &pinned, &mut s.stubs);
+    let code = if shared { &s.stubs.out[..] } else { code };
+    let asm = &mut s.asm;
+    asm.clear();
+    let mut labels = core::mem::take(&mut s.labels);
+    labels.clear();
+    labels.extend((0..nlabels).map(|_| asm.label()));
+    let mut pcs = Vec::with_capacity(f.guest_insts);
+    let mut points = core::mem::take(&mut s.points);
+    points.clear();
+    let is_patchable_site = |l: Label| {
+        low.exits.iter().any(|&(el, _)| el == l)
+            || low.ic_sites.iter().any(|&(_, bl, _, _)| bl == l)
+    };
+    let mut hot_len = None;
+    let mut idx = 0;
+    while idx < code.len() {
+        if idx >= hot_end && hot_len.is_none() {
+            hot_len = Some(asm.offset());
+        }
+        // A branch never falls through across the split: the parts may move apart.
+        let part_end = if idx < hot_end { hot_end } else { code.len() };
+        match code[idx] {
+            // Invert `cbz rt, cold_yield; b loop_top` -> `cbnz rt, loop_top; b cold_yield`
+            // so the hot 63/64 back-edge executes 1 taken branch instead of 2.
+            ra::AInst::I(Inst::Cbz {
+                nz: false,
+                sz,
+                rt,
+                target: yield_lbl,
+            }) if idx + 1 < part_end
+                && matches!(
+                    code[idx + 1],
+                    ra::AInst::I(Inst::B(loop_lbl))
+                        if asm.label_offset(labels[loop_lbl.0 as usize]).is_some()
+                ) =>
+            {
+                let ra::AInst::I(Inst::B(loop_lbl)) = code[idx + 1] else {
+                    unreachable!();
+                };
+                asm.push(Inst::Cbz {
+                    nz: true,
+                    sz,
+                    rt,
+                    target: loop_lbl,
+                });
+                asm.push(Inst::B(yield_lbl));
+                idx += 2;
+                continue;
+            }
+            ra::AInst::I(Inst::B(target))
+                if !matches!(idx.checked_sub(1).and_then(|p| code.get(p)), Some(ra::AInst::Label(l)) if is_patchable_site(*l))
+                    && falls_through_to(&code[idx + 1..part_end], target) => {}
+            ra::AInst::I(i) => asm.push(i),
+            ra::AInst::Label(l) => asm.bind(labels[l.0 as usize]),
+            ra::AInst::GuestPc(pc) => pcs.push((asm.offset(), pc)),
+            ra::AInst::Fault(l) => points.push((asm.offset(), l)),
+        }
+        idx += 1;
+    }
+    let hot_len = hot_len.unwrap_or(asm.offset());
+    debug_assert!(pcs.windows(2).all(|w| w[0].0 <= w[1].0));
+    debug_assert!(points.windows(2).all(|w| w[0].0 < w[1].0));
+    let mut faults = Vec::with_capacity(points.len());
+    for &(at, l) in &points {
+        let stub = asm
+            .label_offset(labels[l.0 as usize])
+            .ok_or_else(|| Error::Internal("unbound fault stub".into()))?;
+        faults.push((at, stub));
+    }
+    let mut exits = Vec::with_capacity(low.exits.len());
+    for &(l, target) in &low.exits {
+        let offset = asm
+            .label_offset(labels[l.0 as usize])
+            .ok_or_else(|| Error::Internal("unbound exit site".into()))?;
+        exits.push(ExitSite { offset, target });
+    }
+    let mut ic_sites = Vec::with_capacity(low.ic_sites.len());
+    if !low.ic_sites.is_empty() {
+        asm.align8();
+        for &(lit_lbl, branch_lbl, slow_lbl, kind) in &low.ic_sites {
+            asm.bind(labels[lit_lbl.0 as usize]);
+            let literal_offset = asm.offset();
+            asm.push_u64(0);
+            let branch_offset = asm
+                .label_offset(labels[branch_lbl.0 as usize])
+                .ok_or_else(|| Error::Internal("unbound IC branch site".into()))?;
+            let slow_offset = asm
+                .label_offset(labels[slow_lbl.0 as usize])
+                .ok_or_else(|| Error::Internal("unbound IC slow path".into()))?;
+            ic_sites.push(IcSite {
+                literal_offset,
+                branch_offset,
+                slow_offset,
+                kind,
+            });
+        }
+    }
+    if let Some(lbl) = low.unaligned_fallback {
+        asm.align8();
+        asm.bind(labels[lbl.0 as usize]);
+    }
+    let mut relocs = Vec::new();
+    if hot_len < asm.offset() {
+        asm.cross_refs(hot_len, &mut relocs);
+    }
+    let code = asm
+        .encode()
+        .map_err(|_| Error::Backend("unencodable instruction (branch range?)".into()));
+    s.labels = labels;
+    s.points = points;
+    let code = code?;
+    let sets_mxcsr = f.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|&v| matches!(f.op(v), crate::ir::Op::SetMxcsr(_)))
+    });
+    // Values still in a block (one table instead of a block scan per record).
+    let mut placed = core::mem::take(&mut s.placed);
+    placed.clear();
+    placed.resize(f.insts.len(), false);
+    for b in &f.blocks {
+        for &v in &b.insts {
+            placed[v.0 as usize] = true;
+        }
+    }
+    // Accesses DCE removed have no code to explain.
+    let relaxed = f
+        .provenance
+        .iter()
+        .filter(|r| {
+            placed.get(r.value.0 as usize).copied().unwrap_or(false)
+                || f.blocks.iter().any(|b| {
+                    matches!(
+                        b.term,
+                        Some(crate::ir::Term::Exit {
+                            kind: crate::ir::ExitKind::RepString { pc, ord, .. },
+                            ..
+                        }) if pc == r.pc && ord == crate::ir::Ordering::Plain
+                    )
+                })
+        })
+        .copied()
+        .collect();
+    s.placed = placed;
+    Ok(Compiled {
+        hot_len: if hot_len as usize >= code.len() {
+            0
+        } else {
+            hot_len
+        },
+        relocs,
+        code,
+        exits,
+        ic_sites,
+        pcs,
+        guest_len: f.guest_len,
+        guest_insts: f.guest_insts,
+        spills,
+        relaxed,
+        faults,
+        sets_mxcsr,
+    })
+}
+
+/// True if `rest` reaches `Label(target)` with only intervening labels (no
+/// instructions, guest PC markers, or fault points).
+fn falls_through_to(rest: &[ra::AInst], target: Label) -> bool {
+    for a in rest {
+        match *a {
+            ra::AInst::Label(l) if l == target => return true,
+            ra::AInst::Label(_) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests;

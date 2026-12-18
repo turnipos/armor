@@ -1,0 +1,21 @@
+[package]
+name = "armor-compile-bench"
+version = "0.0.0"
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "Compile-throughput bench and bit-exact golden corpus for armor_core::translate"
+
+[lints]
+workspace = true
+
+[dependencies]
+armor-core = { path = "../../crates/armor-core" }
+armor-codegen = { path = "../codegen" }
+armor-pdata = { path = "../../crates/armor-pdata" }
+libc = "0.2"
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder"] }
+
+[dev-dependencies]
+# `examples/hotcold.rs`: the runtime's prologue sizes and FP classifier.
+armor-runtime = { path = "../../crates/armor-runtime" }

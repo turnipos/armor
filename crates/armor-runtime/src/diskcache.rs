@@ -1,0 +1,4004 @@
+//! Persistent per-PE-module on-disk code cache (`.armorcache`).
+//!
+//! Armor's compiled ARM64 regions (`Compiled.code` before `publish` patches
+//! `ic_sites` or `link` patches direct exits) are position-independent: every
+//! glue exit goes through `[x28, #W_GLUE_*]`, direct `ExitSite`s start unpatched,
+//! and `IcSite` literals start `0`.
+//!
+//! Each mapped PE64 module gets one `.armorcache` file per Armor
+//! configuration, keyed by `(magic, version, build_tag, host_features,
+//! opts_bits, pe_timestamp, pe_size_of_image, pe_checksum, pe_header_hash,
+//! module_load_base)`. Any Armor rebuild, CPU feature/policy/option change,
+//! DLL update, or ASLR rebase misses cleanly. Truncated or corrupt files fail
+//! validation and fall back to JIT with zero panics.
+//!
+//! The file name ([`cache_filename`]) hashes the module identity and the
+//! configuration half of the key (`host_features`, `opts_bits`;
+//! [`CacheKey::config`]), not `build_tag`: a launch with other switches
+//! (`ARMOR_STACK_TSO`, `ARMOR_INLINE_RAS`, a FEX preset) gets its own file,
+//! while a new Armor build replaces its predecessor's. (Hashing the identity
+//! alone made A/B launches with alternating switches miss on each other's
+//! file and then overwrite it, so the next launch missed too.)
+//!
+//! A file is one or more segments, each a full image (80-byte header with the
+//! key, region count, payload length and CRC-32C, then its records and a
+//! trailer). A full write (`ProcessTerm` only) leaves one segment; a mid-run
+//! checkpoint only ever appends one, so it never re-reads or rewrites the
+//! file on the game thread that missed. The first segment must validate; a
+//! later one that does not (an append cut short) ends the file.
+//!
+//! Version 7 trailer, after the records: `u32` tombstone count + `(lo, hi)`
+//! RVA ranges, then `u32` unaligned count + ascending RVAs.
+//!
+//! - A tombstone drops every record of an *earlier* segment overlapping it
+//!   (SMC, protect, unaligned mark, load-time rejection). Records in its own
+//!   or a later segment were compiled after it and stay.
+//! - A later segment's record replaces an earlier one at the same RVA.
+//! - Unaligned RVAs (guest instructions whose access crossed 16 bytes, §5.4)
+//!   accumulate over segments; a warm load seeds `Cache::mark_unaligned`'s set
+//!   with them, so those sites compile with split accesses instead of
+//!   faulting again.
+//! - A file whose segments hold no region and no unaligned RVA is a miss.
+//!
+//! Verified records (format 8, `FLAG_VERIFIED`) cover code in a module's
+//! writable executable sections (a packed image's RWX `.text`: MH Rise,
+//! SteamStub, Denuvo) and pages that left `exec_ranges` mid-run. The bytes
+//! there may differ between launches (an unpacker may not have run yet), so
+//! each record also carries the exact guest bytes it was compiled from and a
+//! fingerprint of the policy hints over them ([`hints_fingerprint`]). A load
+//! never publishes them: `DiskCacheTable::verified_candidate` hands one to
+//! `Cache::compile` on a miss at its RIP, which uses it in place of a
+//! translation only when the live bytes, the hints and the options match,
+//! then tracks its pages like any compile.
+
+use crate::cache::{Config, HEADER, MAX_GUEST, entry_off};
+use crate::glue;
+use crate::hints::PeIdentity;
+use crate::host::HostFeatures;
+use crate::rt;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::string::String;
+use alloc::vec::Vec;
+use armor_core::backend::{Compiled, ExitSite, IcKind, IcSite};
+use armor_core::policy::{AddrRange, Policy};
+use armor_core::state;
+
+/// 8-byte file magic (`ARMORCC\0`).
+pub const MAGIC: [u8; 8] = *b"ARMORCC\0";
+/// On-disk format version (bump whenever the binary schema or proof semantics change).
+/// 4: hot/cold split (`hot_len` + cross-part relocations per region).
+/// 5: `Mode::X86` keeps x87 slots in `d8..d15` and checks the entry `TOP`.
+/// 6: `RAS_SP` is an address in a size-aligned ring (inline RAS code wraps it with `bfxil`).
+/// 7: CRC-32C payload checksum; per-segment trailer (tombstones, unaligned
+///    RVAs); segments may hold no region; `FLAG_SPLIT` records.
+/// 8: `FLAG_VERIFIED` records (hints fingerprint + guest bytes after the code).
+pub const FORMAT_VERSION: u32 = 8;
+/// Fixed header size in bytes.
+pub const HEADER_BYTES: usize = 80;
+/// Maximum serialized `.armorcache` size per PE module (128 MiB).
+pub const MAX_MODULE_CACHE_BYTES: usize = 128 << 20;
+/// Maximum total staged disk-cache payload across all modules in one process (256 MiB).
+pub const MAX_TOTAL_CACHE_BYTES: usize = 256 << 20;
+
+const MAX_REGIONS_PER_MODULE: usize = 524_288;
+const MAX_REGION_CODE_BYTES: usize = 256 << 10;
+const MAX_EXITS_PER_REGION: usize = 512;
+const MAX_IC_SITES_PER_REGION: usize = 256;
+const MAX_PCS_PER_REGION: usize = 512;
+const MAX_FAULTS_PER_REGION: usize = 512;
+const MAX_RELOCS_PER_REGION: usize = 4096;
+/// New regions a module needs before a mid-run checkpoint writes its file
+/// again (`ProcessTerm` writes any delta).
+const RECHECKPOINT_MIN_DELTA: usize = 64;
+/// A module that never goes quiet (a 40-75 s boot compiling all along: MH
+/// Rise) is checkpointed anyway once its oldest unsaved region is this old,
+/// [`STALE_CHECKPOINT_BYTES`] at a time, so a launch killed mid-boot keeps
+/// most of what it compiled.
+pub const STALE_NS: u64 = 15_000_000_000;
+/// Payload one stale checkpoint writes: a short write on the game thread
+/// that missed (the rest waits for the next tick, 5 s later).
+pub const STALE_CHECKPOINT_BYTES: usize = 8 << 20;
+/// Segments one file may hold: past it, the next checkpoint merges the file
+/// into one segment again.
+pub const MAX_SEGMENTS: usize = 64;
+/// Fixed bytes of a record before its code.
+const RECORD_HEADER: usize = 30;
+/// Tombstones one segment may hold (more: the checkpoint waits for `ProcessTerm`).
+pub const MAX_TOMBSTONES_PER_SEGMENT: usize = 1 << 16;
+/// Unaligned RVAs one module keeps on disk.
+pub const MAX_UNALIGNED_PER_MODULE: usize = 1 << 16;
+
+const FLAG_SETS_MXCSR: u8 = 1 << 0;
+const FLAG_USED_RO_HINT: u8 = 1 << 1;
+const FLAG_COMPILED_LOOP: u8 = 1 << 2;
+/// Compiled with split accesses for its unaligned sites: loads even when it
+/// overlaps a known unaligned RIP.
+const FLAG_SPLIT: u8 = 1 << 3;
+/// Code outside the module's immutable `exec_ranges`: the record ends with
+/// its hints fingerprint (`u64`) and its `guest_len` guest bytes, and is used
+/// only after both match the live process ([`Verify`]).
+const FLAG_VERIFIED: u8 = 1 << 4;
+const FLAGS_KNOWN: u8 =
+    FLAG_SETS_MXCSR | FLAG_USED_RO_HINT | FLAG_COMPILED_LOOP | FLAG_SPLIT | FLAG_VERIFIED;
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+const fn fnv1a_const(mut h: u64, bytes: &[u8]) -> u64 {
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+        i += 1;
+    }
+    h
+}
+
+const fn fnv1a_const_u64(h: u64, v: u64) -> u64 {
+    fnv1a_const(h, &v.to_le_bytes())
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = FNV_OFFSET;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+/// Monotonic codegen / policy revision mixed into [`DEFAULT_BUILD_TAG`].
+/// Bump whenever codegen or `.pdata` analysis changes invalidate old cached
+/// machine code without changing ABI offsets or [`FORMAT_VERSION`].
+pub const CODEGEN_REV: u64 = 9;
+
+/// Default build tag mixing crate version, format version, [`CODEGEN_REV`],
+/// optional `ARMOR_BUILD_TAG`, and runtime/core ABI layout constants.
+pub const DEFAULT_BUILD_TAG: u64 = {
+    let mut h = FNV_OFFSET;
+    h = fnv1a_const(h, env!("CARGO_PKG_VERSION").as_bytes());
+    if let Some(tag) = option_env!("ARMOR_BUILD_TAG") {
+        h = fnv1a_const(h, tag.as_bytes());
+    }
+    h = fnv1a_const_u64(h, FORMAT_VERSION as u64);
+    h = fnv1a_const_u64(h, CODEGEN_REV);
+    h = fnv1a_const_u64(h, state::GPR as u64);
+    h = fnv1a_const_u64(h, state::XMM as u64);
+    h = fnv1a_const_u64(h, state::YMM_HI as u64);
+    h = fnv1a_const_u64(h, state::YMM_CLEAN as u64);
+    h = fnv1a_const_u64(h, state::RT as u64);
+    h = fnv1a_const_u64(h, glue::PROLOGUE as u64);
+    h = fnv1a_const_u64(h, glue::COMPACT_PROLOGUE as u64);
+    h = fnv1a_const_u64(h, glue::FRAME_BYTES as u64);
+    h = fnv1a_const_u64(h, HEADER as u64);
+    h = fnv1a_const_u64(h, entry_off(true));
+    h = fnv1a_const_u64(h, entry_off(false));
+    h = fnv1a_const_u64(h, rt::W_L1 as u64);
+    h = fnv1a_const_u64(h, rt::W_POLL as u64);
+    h = fnv1a_const_u64(h, rt::W_RAS_BASE as u64);
+    h = fnv1a_const_u64(h, rt::OFF_FP_ARMED as u64);
+    h
+};
+
+/// Full validation key written in every `.armorcache` file header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheKey {
+    pub build_tag: u64,
+    pub host_features: u32,
+    pub opts_bits: u32,
+    pub pe_timestamp: u32,
+    pub pe_size_of_image: u32,
+    pub pe_checksum: u32,
+    pub pe_header_hash: u64,
+    pub module_load_base: u64,
+}
+
+impl CacheKey {
+    /// Construct the cache key for `identity` under `cfg` and `host_features`.
+    pub fn for_module(
+        build_tag: u64,
+        cfg: &Config,
+        host_features: HostFeatures,
+        identity: PeIdentity,
+    ) -> Self {
+        let f = cfg.opts.features;
+        let afp = f.afp && host_features.afp;
+        let aes = f.aes && host_features.aes;
+        let pmull = f.pmull && host_features.pmull;
+        let sha = f.sha && host_features.sha;
+        // `frecpe`/`frsqrte` for RCP*/RSQRT* need both.
+        let rpres = afp && f.rpres && host_features.rpres;
+        let host_bits: u32 = u32::from(f.lse)
+            | (u32::from(f.lse2) << 1)
+            | (u32::from(f.lrcpc) << 2)
+            | (u32::from(f.lrcpc2) << 3)
+            | (u32::from(f.lrcpc3) << 4)
+            | (u32::from(f.flagm) << 5)
+            | (u32::from(f.flagm2) << 6)
+            | (u32::from(afp) << 7)
+            | (u32::from(cfg.live_fpsr) << 8)
+            | (u32::from(cfg.check_fuel) << 9)
+            | (u32::from(cfg.smc) << 10)
+            | (u32::from(cfg.opts.guest_base != 0) << 11)
+            | (u32::from(aes) << 12)
+            | (u32::from(pmull) << 13)
+            | (u32::from(sha) << 14)
+            | (u32::from(cfg.pdata_hints && cfg.pdata_whole) << 15)
+            | (u32::from(cfg.opts.wrap_guard && cfg.opts.mode == armor_core::Mode::X86) << 16)
+            | (u32::from(cfg.opts.relax_stack_tso) << 17)
+            // Bit 20: `Options::tso_forward` (it acts under `Proven` only).
+            | (u32::from(cfg.opts.tso_forward && cfg.opts.policy == Policy::Proven) << 20)
+            | (u32::from(rpres) << 21);
+        let policy_bits: u32 = match cfg.opts.policy {
+            Policy::Strict => 0,
+            Policy::Proven => 1,
+            Policy::UnsoundPlain => 2,
+        };
+        let mode_bit: u32 = match cfg.opts.mode {
+            armor_core::Mode::X64 => 0,
+            armor_core::Mode::X86 => 1,
+        };
+        let max_insts = (cfg.opts.max_insts.min(0xfff)) as u32;
+        let opts_bits: u32 = (policy_bits & 0x3)
+            | (u32::from(cfg.opts.denormal_flag) << 2)
+            | (u32::from(cfg.opts.fuel_poll) << 3)
+            | (u32::from(cfg.opts.in_region_loops) << 4)
+            | (u32::from(cfg.opts.indirect_ic) << 5)
+            | (u32::from(cfg.opts.avx) << 6)
+            | (u32::from(cfg.opts.inline_l1_indirect) << 7)
+            | ((u32::from(cfg.opts.mxcsr_masks) & 0x3f) << 8)
+            | (u32::from(cfg.pdata_hints) << 14)
+            | (mode_bit << 15)
+            | (max_insts << 16)
+            | (u32::from(cfg.opts.relax_vector_tso) << 28)
+            | (u32::from(cfg.opts.relax_memcpy_tso) << 29)
+            | (u32::from(cfg.volatile_metadata) << 30)
+            | (u32::from(cfg.opts.inline_ras) << 31);
+        CacheKey {
+            build_tag,
+            host_features: host_bits,
+            opts_bits,
+            pe_timestamp: identity.time_date_stamp,
+            pe_size_of_image: identity.size_of_image,
+            pe_checksum: identity.checksum,
+            pe_header_hash: identity.header_hash,
+            module_load_base: identity.image_base,
+        }
+    }
+
+    /// The configuration half of the key (`host_features`, `opts_bits`):
+    /// what [`cache_filename`] mixes in besides the module identity.
+    pub fn config(&self) -> u64 {
+        (u64::from(self.host_features) << 32) | u64::from(self.opts_bits)
+    }
+}
+
+/// Deterministic ASCII filename for a PE module under one configuration
+/// ([`CacheKey::config`]): `m_<16-hex>.armorcache`.
+pub fn cache_filename(id: &PeIdentity, config: u64) -> String {
+    let mut buf = [0u8; 36];
+    buf[0..4].copy_from_slice(&id.time_date_stamp.to_le_bytes());
+    buf[4..8].copy_from_slice(&id.size_of_image.to_le_bytes());
+    buf[8..12].copy_from_slice(&id.checksum.to_le_bytes());
+    buf[12..20].copy_from_slice(&id.header_hash.to_le_bytes());
+    buf[20..28].copy_from_slice(&id.image_base.to_le_bytes());
+    buf[28..36].copy_from_slice(&config.to_le_bytes());
+    let h = fnv1a64(&buf);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(29);
+    s.push_str("m_");
+    for sh in (0..16).rev() {
+        s.push(HEX[((h >> (sh * 4)) & 0xf) as usize] as char);
+    }
+    s.push_str(".armorcache");
+    s
+}
+
+/// Unpatched, position-independent compiled region ready for serialization or
+/// warm re-publication through `Cache::publish_cached_batch`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskRegion {
+    pub rip_rva: u32,
+    pub guest_len: u16,
+    pub guest_insts: u16,
+    pub sets_mxcsr: bool,
+    pub used_ro_hint: bool,
+    pub compiled_loop: bool,
+    /// Compiled with split accesses (`FLAG_SPLIT`).
+    pub split: bool,
+    pub code: Vec<u8>,
+    pub exits: Vec<ExitSite>,
+    pub ic_sites: Vec<IcSite>,
+    /// `(host_offset, guest_rva)` ascending by `host_offset`.
+    pub pcs: Vec<(u32, u32)>,
+    /// `(fault_host_offset, recovery_stub_offset)` strictly ascending by `fault_host_offset`.
+    pub faults: Vec<(u32, u32)>,
+    /// [`Compiled::hot_len`] (`0`: unsplit).
+    pub hot_len: u32,
+    /// [`Compiled::relocs`], strictly ascending.
+    pub relocs: Vec<u32>,
+    /// Set for code that may change between launches (`FLAG_VERIFIED`).
+    pub verify: Option<Verify>,
+}
+
+/// What a verified record was compiled from: its exact guest bytes and
+/// [`hints_fingerprint`] over them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verify {
+    pub hints: u64,
+    pub bytes: Vec<u8>,
+}
+
+impl Verify {
+    /// True when `live` (the bytes fetched at the record's RIP, possibly
+    /// longer) starts with the compiled bytes and `hints` matches.
+    pub fn matches(&self, live: &[u8], hints: u64) -> bool {
+        self.hints == hints && live.get(..self.bytes.len()) == Some(&self.bytes[..])
+    }
+}
+
+/// Everything besides the guest bytes that decides how `[rip, rip + len)`
+/// translates and may differ between launches with the same `CacheKey`:
+/// the policy hint ranges over it (clipped, relative to `rip`; the
+/// translator only asks whether each guest PC lies in one), the unaligned
+/// PCs compiled split, and the pinned x87 `TOP`. The rest of `Options` is
+/// fixed by the key and the staging rules (all-masked MXCSR, not Checked,
+/// the configured `max_insts`).
+pub fn hints_fingerprint(
+    rip: u64,
+    len: u64,
+    lists: [&[AddrRange]; 5],
+    split: &[u64],
+    x87_top: Option<u8>,
+) -> u64 {
+    let hi = rip.saturating_add(len);
+    let mut h = FNV_OFFSET;
+    for (i, list) in lists.into_iter().enumerate() {
+        h = fnv1a_const_u64(h, 0xa000 + i as u64);
+        let from = list.partition_point(|r| r.end <= rip);
+        for r in list[from..].iter().take_while(|r| r.start < hi) {
+            let (lo, end) = (r.start.max(rip), r.end.min(hi));
+            if lo < end {
+                h = fnv1a_const_u64(h, lo - rip);
+                h = fnv1a_const_u64(h, end - rip);
+            }
+        }
+    }
+    h = fnv1a_const_u64(h, 0xb000);
+    for &pc in split.iter().filter(|&&pc| pc >= rip && pc < hi) {
+        h = fnv1a_const_u64(h, pc - rip);
+    }
+    fnv1a_const_u64(h, x87_top.map_or(0x100, u64::from))
+}
+
+impl DiskRegion {
+    /// Capture an unmutated `Compiled` region relative to `module_base`.
+    /// Returns `None` if any field exceeds on-disk format limits.
+    pub fn from_compiled(
+        module_base: u64,
+        module_size: u32,
+        rip: u64,
+        c: &Compiled,
+        used_ro_hint: bool,
+        compiled_loop: bool,
+    ) -> Option<Self> {
+        let rip_rva = u32::try_from(rip.checked_sub(module_base)?).ok()?;
+        let guest_len = u16::try_from(c.guest_len).ok()?;
+        let guest_insts = u16::try_from(c.guest_insts).ok()?;
+        if guest_len == 0
+            || guest_len as u64 > MAX_GUEST
+            || guest_insts == 0
+            || rip_rva.checked_add(guest_len as u32)? > module_size
+        {
+            return None;
+        }
+        if c.code.is_empty()
+            || !c.code.len().is_multiple_of(4)
+            || c.code.len() > MAX_REGION_CODE_BYTES
+            || c.exits.len() > MAX_EXITS_PER_REGION
+            || c.ic_sites.len() > MAX_IC_SITES_PER_REGION
+            || c.pcs.is_empty()
+            || c.pcs.len() > MAX_PCS_PER_REGION
+            || c.faults.len() > MAX_FAULTS_PER_REGION
+            || c.relocs.len() > MAX_RELOCS_PER_REGION
+        {
+            return None;
+        }
+        let mut pcs = Vec::with_capacity(c.pcs.len());
+        for &(off, gpc) in &c.pcs {
+            let rva = u32::try_from(gpc.checked_sub(module_base)?).ok()?;
+            if rva < rip_rva || rva >= rip_rva + guest_len as u32 {
+                return None;
+            }
+            pcs.push((off, rva));
+        }
+        Some(DiskRegion {
+            rip_rva,
+            guest_len,
+            guest_insts,
+            sets_mxcsr: c.sets_mxcsr,
+            used_ro_hint,
+            compiled_loop,
+            split: false,
+            code: c.code.clone(),
+            exits: c.exits.clone(),
+            ic_sites: c.ic_sites.clone(),
+            pcs,
+            faults: c.faults.clone(),
+            hot_len: c.hot_len,
+            relocs: c.relocs.clone(),
+            verify: None,
+        })
+    }
+
+    /// Exact serialized byte length of this record.
+    pub fn serialized_size(&self) -> usize {
+        RECORD_HEADER
+            + self.code.len()
+            + self.exits.len() * 12
+            + self.ic_sites.len() * 13
+            + self.pcs.len() * 8
+            + self.faults.len() * 8
+            + self.relocs.len() * 4
+            + self.verify.as_ref().map_or(0, |v| 8 + v.bytes.len())
+    }
+
+    /// Reconstruct a [`Compiled`] suitable for `Cache::publish_cached_batch`.
+    pub fn to_compiled(&self, module_base: u64) -> Compiled {
+        Compiled {
+            code: self.code.clone(),
+            hot_len: self.hot_len,
+            relocs: self.relocs.clone(),
+            exits: self.exits.clone(),
+            ic_sites: self.ic_sites.clone(),
+            pcs: self
+                .pcs
+                .iter()
+                .map(|&(off, rva)| (off, module_base + rva as u64))
+                .collect(),
+            guest_len: self.guest_len as u64,
+            guest_insts: self.guest_insts as usize,
+            spills: 0,
+            relaxed: Vec::new(),
+            faults: self.faults.clone(),
+            sets_mxcsr: self.sets_mxcsr,
+        }
+    }
+}
+
+fn encode_record(out: &mut Vec<u8>, r: &DiskRegion) {
+    out.extend_from_slice(&r.rip_rva.to_le_bytes());
+    out.extend_from_slice(&r.guest_len.to_le_bytes());
+    out.extend_from_slice(&r.guest_insts.to_le_bytes());
+    let flags = (u8::from(r.sets_mxcsr) * FLAG_SETS_MXCSR)
+        | (u8::from(r.used_ro_hint) * FLAG_USED_RO_HINT)
+        | (u8::from(r.compiled_loop) * FLAG_COMPILED_LOOP)
+        | (u8::from(r.split) * FLAG_SPLIT)
+        | (u8::from(r.verify.is_some()) * FLAG_VERIFIED);
+    out.push(flags);
+    out.push(0); // pad
+    out.extend_from_slice(&(r.exits.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(r.ic_sites.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(r.pcs.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(r.faults.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(r.code.len() as u32).to_le_bytes());
+    out.extend_from_slice(&r.hot_len.to_le_bytes());
+    out.extend_from_slice(&(r.relocs.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // pad
+    out.extend_from_slice(&r.code);
+    for x in &r.exits {
+        out.extend_from_slice(&x.offset.to_le_bytes());
+        out.extend_from_slice(&x.target.to_le_bytes());
+    }
+    for s in &r.ic_sites {
+        out.extend_from_slice(&s.literal_offset.to_le_bytes());
+        out.extend_from_slice(&s.branch_offset.to_le_bytes());
+        out.extend_from_slice(&s.slow_offset.to_le_bytes());
+        out.push(match s.kind {
+            IcKind::Jump => 0,
+            IcKind::Call => 1,
+        });
+    }
+    for &(off, rva) in &r.pcs {
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&rva.to_le_bytes());
+    }
+    for &(at, stub) in &r.faults {
+        out.extend_from_slice(&at.to_le_bytes());
+        out.extend_from_slice(&stub.to_le_bytes());
+    }
+    for &at in &r.relocs {
+        out.extend_from_slice(&at.to_le_bytes());
+    }
+    if let Some(v) = &r.verify {
+        out.extend_from_slice(&v.hints.to_le_bytes());
+        out.extend_from_slice(&v.bytes);
+    }
+}
+
+/// Fill the 80-byte header of `out` (payload already appended after it).
+fn finish_header(out: &mut [u8], key: &CacheKey, count: usize) {
+    let payload_len = out.len() - HEADER_BYTES;
+    let payload_crc = crate::crc32c::crc32c(&out[HEADER_BYTES..]);
+    out[0..8].copy_from_slice(&MAGIC);
+    out[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    out[12..16].copy_from_slice(&(count as u32).to_le_bytes());
+    out[16..24].copy_from_slice(&key.build_tag.to_le_bytes());
+    out[24..28].copy_from_slice(&key.host_features.to_le_bytes());
+    out[28..32].copy_from_slice(&key.opts_bits.to_le_bytes());
+    out[32..36].copy_from_slice(&key.pe_timestamp.to_le_bytes());
+    out[36..40].copy_from_slice(&key.pe_size_of_image.to_le_bytes());
+    out[40..44].copy_from_slice(&key.pe_checksum.to_le_bytes());
+    out[44..48].copy_from_slice(&0u32.to_le_bytes());
+    out[48..56].copy_from_slice(&key.pe_header_hash.to_le_bytes());
+    out[56..64].copy_from_slice(&key.module_load_base.to_le_bytes());
+    out[64..72].copy_from_slice(&(payload_len as u64).to_le_bytes());
+    out[72..80].copy_from_slice(&u64::from(payload_crc).to_le_bytes());
+}
+
+/// Bytes of a trailer holding `tombs` tombstones and `unaligned` RVAs.
+const fn trailer_size(tombs: usize, unaligned: usize) -> usize {
+    8 + tombs * 8 + unaligned * 4
+}
+
+fn encode_trailer(out: &mut Vec<u8>, tombs: &[(u32, u32)], unaligned: &[u32]) {
+    out.extend_from_slice(&(tombs.len() as u32).to_le_bytes());
+    for &(lo, hi) in tombs {
+        out.extend_from_slice(&lo.to_le_bytes());
+        out.extend_from_slice(&hi.to_le_bytes());
+    }
+    out.extend_from_slice(&(unaligned.len() as u32).to_le_bytes());
+    for &r in unaligned {
+        out.extend_from_slice(&r.to_le_bytes());
+    }
+}
+
+/// One segment: `regions`, then the trailer. `tombs` are `lo < hi` ranges and
+/// `unaligned` strictly ascending (callers normalize). `None` when it would
+/// hold nothing or break a format limit.
+fn encode_one(
+    key: &CacheKey,
+    regions: &[&DiskRegion],
+    tombs: &[(u32, u32)],
+    unaligned: &[u32],
+) -> Option<Vec<u8>> {
+    if (regions.is_empty() && tombs.is_empty() && unaligned.is_empty())
+        || regions.len() > MAX_REGIONS_PER_MODULE
+        || tombs.len() > MAX_TOMBSTONES_PER_SEGMENT
+        || unaligned.len() > MAX_UNALIGNED_PER_MODULE
+    {
+        return None;
+    }
+    let mut payload_len = trailer_size(tombs.len(), unaligned.len());
+    for r in regions {
+        payload_len = payload_len.checked_add(r.serialized_size())?;
+    }
+    let total = HEADER_BYTES.checked_add(payload_len)?;
+    if total > MAX_MODULE_CACHE_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(total);
+    // Reserve header, fill after the payload checksum is computed.
+    out.resize(HEADER_BYTES, 0);
+    for r in regions {
+        encode_record(&mut out, r);
+    }
+    encode_trailer(&mut out, tombs, unaligned);
+    debug_assert_eq!(out.len(), total);
+    finish_header(&mut out, key, regions.len());
+    Some(out)
+}
+
+/// Serialize `key` and `regions` into a one-segment `.armorcache` image (empty
+/// trailer). Returns `None` if `regions` is empty or exceeds
+/// [`MAX_MODULE_CACHE_BYTES`].
+pub fn encode(key: &CacheKey, regions: &[DiskRegion]) -> Option<Vec<u8>> {
+    if regions.is_empty() {
+        return None;
+    }
+    let refs: Vec<&DiskRegion> = regions.iter().collect();
+    encode_one(key, &refs, &[], &[])
+}
+
+/// Result of [`merge_encode`]: the new file image plus the sorted RVAs it holds.
+#[derive(Debug)]
+pub struct Merged {
+    /// Full `.armorcache` image (no region and no unaligned RVA: decodes as a miss).
+    pub blob: Vec<u8>,
+    /// Sorted, deduplicated `rip_rva`s stored in `blob`.
+    pub rvas: Vec<u32>,
+    /// Serialized payload bytes in `blob` (excluding the header).
+    pub payload_bytes: usize,
+    /// Sorted unaligned RVAs stored in `blob`.
+    pub unaligned: Vec<u32>,
+}
+
+/// One validated segment: `(region count, payload start, payload end)`.
+type Segment = (usize, usize, usize);
+
+/// Every valid segment of a `.armorcache` image, in file order, and the
+/// length they cover. A full write leaves one segment; a mid-run checkpoint
+/// appends one more ([`encode_segment`]). The first segment must be valid;
+/// the walk stops at the first later one that is not (an append cut short),
+/// so the valid prefix still loads.
+fn segments(bytes: &[u8], expected: &CacheKey) -> Option<(Vec<Segment>, usize)> {
+    if bytes.len() > MAX_MODULE_CACHE_BYTES {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() && out.len() < MAX_SEGMENTS {
+        let Some((n, end)) = check_segment(bytes, pos, expected) else {
+            break;
+        };
+        out.push((n, pos + HEADER_BYTES, end));
+        pos = end;
+    }
+    (!out.is_empty()).then_some((out, pos))
+}
+
+/// Keep only the last span per RVA (a later segment's record replaces an
+/// earlier one), in file order.
+fn latest_per_rva<T>(items: &mut Vec<T>, rva: impl Fn(&T) -> u32) {
+    let mut seen = alloc::collections::BTreeSet::new();
+    let mut keep: Vec<bool> = items.iter().rev().map(|x| seen.insert(rva(x))).collect();
+    keep.reverse();
+    let mut i = 0;
+    items.retain(|_| {
+        i += 1;
+        keep[i - 1]
+    });
+}
+
+/// Validate the segment header at `pos` against `expected` (magic, version,
+/// key, payload length and CRC-32C). Returns the region count and the
+/// payload's end.
+fn check_segment(bytes: &[u8], pos: usize, expected: &CacheKey) -> Option<(usize, usize)> {
+    let hdr = bytes.get(pos..pos.checked_add(HEADER_BYTES)?)?;
+    let mut c = Cursor { buf: hdr, pos: 0 };
+    if c.take(8)? != MAGIC {
+        return None;
+    }
+    if c.u32()? != FORMAT_VERSION {
+        return None;
+    }
+    let region_count = c.u32()? as usize;
+    if region_count > MAX_REGIONS_PER_MODULE {
+        return None;
+    }
+    let file_key = CacheKey {
+        build_tag: c.u64()?,
+        host_features: c.u32()?,
+        opts_bits: c.u32()?,
+        pe_timestamp: c.u32()?,
+        pe_size_of_image: c.u32()?,
+        pe_checksum: c.u32()?,
+        pe_header_hash: {
+            if c.u32()? != 0 {
+                return None;
+            }
+            c.u64()?
+        },
+        module_load_base: c.u64()?,
+    };
+    if file_key != *expected {
+        return None;
+    }
+    let payload_len = usize::try_from(c.u64()?).ok()?;
+    let payload_crc = c.u64()?;
+    let start = pos + HEADER_BYTES;
+    let end = start.checked_add(payload_len)?;
+    if payload_len < trailer_size(0, 0)
+        || payload_crc >> 32 != 0
+        || u64::from(crate::crc32c::crc32c(bytes.get(start..end)?)) != payload_crc
+    {
+        return None;
+    }
+    Some((region_count, end))
+}
+
+/// A segment's trailer: tombstones (`lo < hi`) and strictly ascending
+/// unaligned RVAs, all inside the image.
+#[derive(Debug, Default)]
+struct Trailer {
+    tombs: Vec<(u32, u32)>,
+    unaligned: Vec<u32>,
+}
+
+/// Parse the trailer in `bytes[start..end]` (it must end exactly at `end`).
+fn parse_trailer(bytes: &[u8], start: usize, end: usize, img_size: u32) -> Option<Trailer> {
+    let mut c = Cursor {
+        buf: &bytes[..end],
+        pos: start,
+    };
+    let nt = c.u32()? as usize;
+    if nt > MAX_TOMBSTONES_PER_SEGMENT {
+        return None;
+    }
+    let mut tombs = Vec::with_capacity(nt.min((end - start) / 8));
+    for _ in 0..nt {
+        let (lo, hi) = (c.u32()?, c.u32()?);
+        if lo >= hi || hi > img_size {
+            return None;
+        }
+        tombs.push((lo, hi));
+    }
+    let nu = c.u32()? as usize;
+    if nu > MAX_UNALIGNED_PER_MODULE {
+        return None;
+    }
+    let mut unaligned: Vec<u32> = Vec::with_capacity(nu.min((end - start) / 4));
+    for _ in 0..nu {
+        let r = c.u32()?;
+        if r >= img_size || unaligned.last().is_some_and(|&p| r <= p) {
+            return None;
+        }
+        unaligned.push(r);
+    }
+    (c.pos == end).then_some(Trailer { tombs, unaligned })
+}
+
+/// A file's tombstones as disjoint `[start, end)` RVA intervals, each with the
+/// latest segment whose tombstone covers it. A record of segment `s` is dead
+/// when an interval it overlaps has a later segment. Built in O(k log k) for
+/// `k` tombstones, queried in O(log k) per record (records are at most
+/// `MAX_GUEST` bytes, so they overlap few intervals).
+struct TombIndex(Vec<(u32, u32, u32)>);
+
+impl TombIndex {
+    /// `raw`: `(lo, hi, segment)` with `lo < hi`.
+    fn new(raw: &[(u32, u32, u32)]) -> Self {
+        let mut ev: Vec<(u32, bool, u32)> = Vec::with_capacity(raw.len() * 2);
+        for &(lo, hi, seg) in raw {
+            ev.push((lo, true, seg));
+            ev.push((hi, false, seg));
+        }
+        ev.sort_unstable();
+        let mut active: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut out: Vec<(u32, u32, u32)> = Vec::new();
+        let mut i = 0;
+        while i < ev.len() {
+            let pos = ev[i].0;
+            while let Some(&(p, start, seg)) = ev.get(i)
+                && p == pos
+            {
+                if start {
+                    *active.entry(seg).or_insert(0) += 1;
+                } else if let Some(n) = active.get_mut(&seg) {
+                    *n -= 1;
+                    if *n == 0 {
+                        active.remove(&seg);
+                    }
+                }
+                i += 1;
+            }
+            if let (Some((&max, _)), Some(&(next, ..))) = (active.last_key_value(), ev.get(i)) {
+                match out.last_mut() {
+                    Some(l) if l.1 == pos && l.2 == max => l.1 = next,
+                    _ => out.push((pos, next, max)),
+                }
+            }
+        }
+        TombIndex(out)
+    }
+
+    /// A record of segment `seg` at `[rva, rva + len)` lies under a tombstone
+    /// of a later segment.
+    fn kills(&self, rva: u32, len: u16, seg: u32) -> bool {
+        let hi = rva.saturating_add(u32::from(len.max(1)));
+        let mut i = self.0.partition_point(|iv| iv.1 <= rva);
+        while let Some(&(start, _, max)) = self.0.get(i) {
+            if start >= hi {
+                return false;
+            }
+            if max > seg {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+/// A record's `(rip_rva, guest_len, start, end, verified)` in a file image.
+type Span = (u32, u16, usize, usize, bool);
+
+/// Byte spans of every record in the validated segment payload, and where
+/// the records end (the trailer starts), or `None` on any structural error.
+fn record_spans(bytes: &[u8], (count, start, end): Segment) -> Option<(Vec<Span>, usize)> {
+    let mut c = Cursor {
+        buf: &bytes[..end],
+        pos: start,
+    };
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let start = c.pos;
+        let rip_rva = c.u32()?;
+        let guest_len = c.u16()?;
+        c.take(2)?; // guest_insts
+        let flags = c.u8()?;
+        c.take(1)?; // pad
+        let exits = c.u16()? as usize;
+        let ic = c.u16()? as usize;
+        let pcs = c.u16()? as usize;
+        let faults = c.u16()? as usize;
+        let code = c.u32()? as usize;
+        c.take(4)?; // hot_len
+        let relocs = c.u16()? as usize;
+        c.take(2)?; // pad
+        if guest_len == 0
+            || code > MAX_REGION_CODE_BYTES
+            || exits > MAX_EXITS_PER_REGION
+            || ic > MAX_IC_SITES_PER_REGION
+            || pcs > MAX_PCS_PER_REGION
+            || faults > MAX_FAULTS_PER_REGION
+            || relocs > MAX_RELOCS_PER_REGION
+        {
+            return None;
+        }
+        let verify = if flags & FLAG_VERIFIED != 0 {
+            8 + guest_len as usize
+        } else {
+            0
+        };
+        c.take(code + exits * 12 + ic * 13 + pcs * 8 + faults * 8 + relocs * 4 + verify)?;
+        out.push((rip_rva, guest_len, start, c.pos, verify != 0));
+    }
+    Some((out, c.pos))
+}
+
+/// What an existing file holds for a full merge: record spans that survive
+/// its own tombstones and later records (`(rva, len, start, end)`), and its
+/// unaligned RVAs (sorted, deduplicated).
+type OldFile = (Vec<Span>, Vec<u32>);
+
+fn read_old(bytes: &[u8], key: &CacheKey, invalidated: &[(u32, u32)]) -> Option<OldFile> {
+    let (segs, _) = segments(bytes, key)?;
+    let mut spans: Vec<(Span, u32)> = Vec::new();
+    let mut tombs: Vec<(u32, u32, u32)> = Vec::new();
+    let mut unaligned = Vec::new();
+    for (i, &seg) in segs.iter().enumerate() {
+        let (sp, rec_end) = record_spans(bytes, seg)?;
+        let t = parse_trailer(bytes, rec_end, seg.2, key.pe_size_of_image)?;
+        let i = i as u32;
+        spans.extend(sp.into_iter().map(|s| (s, i)));
+        tombs.extend(t.tombs.into_iter().map(|(lo, hi)| (lo, hi, i)));
+        unaligned.extend(t.unaligned);
+    }
+    // This process's invalidations are newer than every record on disk.
+    tombs.extend(
+        invalidated
+            .iter()
+            .filter(|&&(lo, hi)| lo < hi)
+            .map(|&(lo, hi)| (lo, hi, u32::MAX)),
+    );
+    if !tombs.is_empty() {
+        let idx = TombIndex::new(&tombs);
+        spans.retain(|(s, seg)| !idx.kills(s.0, s.1, *seg));
+    }
+    if segs.len() > 1 {
+        latest_per_rva(&mut spans, |(s, _)| s.0);
+    }
+    unaligned.sort_unstable();
+    unaligned.dedup();
+    Some((spans.into_iter().map(|(s, _)| s).collect(), unaligned))
+}
+
+/// Full merge into one segment (`ProcessTerm`; no `DiskRegion` decode of the
+/// old file).
+///
+/// Copies every record of `existing` (segments whose header matches `key`)
+/// that survives the file's tombstones and later records, still lies in
+/// `exec_ranges` (verified records need not: their bytes are checked at use,
+/// and they are only ever staged inside the module's static code sections),
+/// overlaps no `invalidated` RVA range and is not superseded by `pending`
+/// (sorted by `rip_rva`), then appends `pending`. `pending` is newer than
+/// every `invalidated` range (`Cache` stages no region whose compile
+/// overlapped an invalidation), so only `exec_ranges` filters it.
+/// The file's unaligned RVAs and `unaligned` (sorted) are kept. Respects
+/// [`MAX_MODULE_CACHE_BYTES`] and the per-module region cap.
+pub fn merge_encode(
+    key: &CacheKey,
+    existing: Option<&[u8]>,
+    exec_ranges: &[AddrRange],
+    invalidated: &[(u32, u32)],
+    pending: &[DiskRegion],
+    unaligned: &[u32],
+) -> Merged {
+    let base = key.module_load_base;
+    let in_exec = |rva: u32, len: u16, verified: bool| {
+        verified || span_in_ranges(exec_ranges, base + rva as u64, len as u64)
+    };
+    let old = existing.and_then(|b| read_old(b, key, invalidated).map(|o| (b, o)));
+    let img = key.pe_size_of_image;
+    let mut all_unaligned = merge_sorted(
+        old.as_ref().map_or(&[][..], |(_, (_, u))| u),
+        unaligned.iter().copied().filter(|&r| r < img),
+    );
+    all_unaligned.dedup();
+    all_unaligned.truncate(MAX_UNALIGNED_PER_MODULE);
+    let old_bytes: usize = old.as_ref().map_or(0, |(_, (s, _))| {
+        s.iter().map(|&(_, _, a, e, _)| e - a).sum()
+    });
+    let new_bytes: usize = pending.iter().map(DiskRegion::serialized_size).sum();
+    let tail = trailer_size(0, all_unaligned.len());
+    let cap = (HEADER_BYTES + old_bytes + new_bytes + tail).min(MAX_MODULE_CACHE_BYTES);
+    let mut out = Vec::with_capacity(cap);
+    out.resize(HEADER_BYTES, 0);
+    let mut rvas =
+        Vec::with_capacity(old.as_ref().map_or(0, |(_, (s, _))| s.len()) + pending.len());
+    let fits = |out: &Vec<u8>, n: usize, sz: usize| {
+        n < MAX_REGIONS_PER_MODULE && out.len() + sz + tail <= MAX_MODULE_CACHE_BYTES
+    };
+    if let Some((b, (spans, _))) = &old {
+        for &(rva, len, s, e, verified) in spans {
+            if !in_exec(rva, len, verified)
+                || pending.binary_search_by_key(&rva, |r| r.rip_rva).is_ok()
+                || !fits(&out, rvas.len(), e - s)
+            {
+                continue;
+            }
+            out.extend_from_slice(&b[s..e]);
+            rvas.push(rva);
+        }
+    }
+    for r in pending {
+        if !in_exec(r.rip_rva, r.guest_len, r.verify.is_some())
+            || !fits(&out, rvas.len(), r.serialized_size())
+        {
+            continue;
+        }
+        encode_record(&mut out, r);
+        rvas.push(r.rip_rva);
+    }
+    // No region and no unaligned RVA: an empty segment that `decode` rejects
+    // as a clean miss, so stale records of an older file cannot resurrect.
+    encode_trailer(&mut out, &[], &all_unaligned);
+    finish_header(&mut out, key, rvas.len());
+    rvas.sort_unstable();
+    rvas.dedup();
+    Merged {
+        payload_bytes: out.len() - HEADER_BYTES,
+        blob: out,
+        rvas,
+        unaligned: all_unaligned,
+    }
+}
+
+struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        let s = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        Some(s)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Option<u16> {
+        let b = self.take(2)?;
+        Some(u16::from_le_bytes([b[0], b[1]]))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        let b = self.take(4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        let b = self.take(8)?;
+        Some(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+}
+
+fn span_in_ranges(ranges: &[AddrRange], start: u64, len: u64) -> bool {
+    if len == 0 || ranges.is_empty() {
+        return false;
+    }
+    let idx = ranges.partition_point(|r| r.start <= start);
+    let Some(r) = idx.checked_sub(1).and_then(|i| ranges.get(i)) else {
+        return false;
+    };
+    r.contains_span(start, len)
+}
+
+/// Sort, clip to the image and coalesce RVA ranges (tombstones to write).
+pub fn normalize_ranges(ranges: &[(u32, u32)], img_size: u32) -> Vec<(u32, u32)> {
+    let mut v: Vec<(u32, u32)> = ranges
+        .iter()
+        .map(|&(lo, hi)| (lo, hi.min(img_size)))
+        .filter(|&(lo, hi)| lo < hi)
+        .collect();
+    v.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(v.len());
+    for (lo, hi) in v {
+        match out.last_mut() {
+            Some(l) if lo <= l.1 => l.1 = l.1.max(hi),
+            _ => out.push((lo, hi)),
+        }
+    }
+    out
+}
+
+/// One segment to append to a module's file at a mid-run checkpoint:
+/// `pending` (those still in `exec_ranges`), tombstones for `invalidated`
+/// (they drop the overlapping records of every earlier segment) and the new
+/// `unaligned` RVAs. O(new data) instead of re-reading, re-hashing and
+/// rewriting the whole file. Returns the segment and its region count,
+/// `None` when nothing is left to write (or a limit is hit).
+pub fn encode_segment(
+    key: &CacheKey,
+    exec_ranges: &[AddrRange],
+    pending: &[DiskRegion],
+    invalidated: &[(u32, u32)],
+    unaligned: &[u32],
+) -> Option<(Vec<u8>, usize)> {
+    let base = key.module_load_base;
+    let img = key.pe_size_of_image;
+    let keep: Vec<&DiskRegion> = pending
+        .iter()
+        .filter(|r| {
+            r.verify.is_some()
+                || span_in_ranges(exec_ranges, base + r.rip_rva as u64, r.guest_len as u64)
+        })
+        .collect();
+    let tombs = normalize_ranges(invalidated, img);
+    let mut un: Vec<u32> = unaligned.iter().copied().filter(|&r| r < img).collect();
+    un.sort_unstable();
+    un.dedup();
+    encode_one(key, &keep, &tombs, &un).map(|b| (b, keep.len()))
+}
+
+/// What [`decode_with_layout`] found besides the regions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    /// Valid segments.
+    pub segments: u32,
+    /// The file's length when every byte belongs to a valid segment (a new
+    /// segment may go right after it); `None` after a cut-short append.
+    pub appendable_len: Option<usize>,
+}
+
+/// A decoded `.armorcache` file ([`decode_module`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decoded {
+    /// Live records (tombstoned and superseded ones dropped).
+    pub regions: Vec<DiskRegion>,
+    pub layout: Layout,
+    /// Sorted unaligned RVAs of every segment.
+    pub unaligned: Vec<u32>,
+    /// `[lo, hi)` RVA spans of well-formed records that left the module's
+    /// current `exec_ranges` (a page made writable before this load):
+    /// skipped, for the next write to drop.
+    pub outside: Vec<(u32, u32)>,
+}
+
+/// Strictly validate and decode a `.armorcache` image against `expected` and
+/// the module's current immutable `exec_ranges`. Any mismatch, truncation, or
+/// corruption returns `None` with zero panics.
+pub fn decode(
+    bytes: &[u8],
+    expected: &CacheKey,
+    exec_ranges: &[AddrRange],
+) -> Option<Vec<DiskRegion>> {
+    decode_module(bytes, expected, exec_ranges, exec_ranges).map(|d| d.regions)
+}
+
+/// [`decode`], plus the file's segment layout.
+pub fn decode_with_layout(
+    bytes: &[u8],
+    expected: &CacheKey,
+    exec_ranges: &[AddrRange],
+) -> Option<(Vec<DiskRegion>, Layout)> {
+    decode_module(bytes, expected, exec_ranges, exec_ranges).map(|d| (d.regions, d.layout))
+}
+
+/// [`decode`], plus the layout and the unaligned RVAs. The first segment must
+/// be valid; a later one that is not (an append cut short) ends the file.
+/// Tombstones drop earlier segments' records; a later record replaces an
+/// earlier one at the same RVA. A well-formed record outside `exec_ranges`
+/// is skipped ([`Decoded::outside`]), not a reason to drop the file: pages
+/// leave `exec_ranges` whole while a process runs (a protect, an SMC write,
+/// `mark_single`) but tombstones cover only the bytes hit, so a file can
+/// hold records on such a page, and the next process may see the page go
+/// writable before its first miss in the module. Before 2026-12-12 that
+/// launch loaded nothing (`disk_loaded=0`) and replaced the file. A verified
+/// record (`FLAG_VERIFIED`) must lie in `code_ranges` (the module's
+/// executable sections) instead. `None` when nothing (no region, no
+/// unaligned RVA) is left.
+pub fn decode_module(
+    bytes: &[u8],
+    expected: &CacheKey,
+    exec_ranges: &[AddrRange],
+    code_ranges: &[AddrRange],
+) -> Option<Decoded> {
+    let (segs, valid_len) = segments(bytes, expected)?;
+    let total: usize = segs.iter().map(|s| s.0).sum();
+    let mut regions = Vec::with_capacity(total.min(4096));
+    let mut seg_ends = Vec::with_capacity(segs.len());
+    let mut tombs: Vec<(u32, u32, u32)> = Vec::new();
+    let mut unaligned = Vec::new();
+    let mut outside = Vec::new();
+    for (i, &seg) in segs.iter().enumerate() {
+        let rec_end = decode_segment(
+            bytes,
+            seg,
+            expected,
+            [exec_ranges, code_ranges],
+            &mut regions,
+            &mut outside,
+        )?;
+        let t = parse_trailer(bytes, rec_end, seg.2, expected.pe_size_of_image)?;
+        seg_ends.push(regions.len());
+        tombs.extend(t.tombs.into_iter().map(|(lo, hi)| (lo, hi, i as u32)));
+        unaligned.extend(t.unaligned);
+    }
+    if !tombs.is_empty() {
+        let idx = TombIndex::new(&tombs);
+        let (mut k, mut seg) = (0usize, 0usize);
+        regions.retain(|r| {
+            while seg_ends[seg] <= k {
+                seg += 1;
+            }
+            k += 1;
+            !idx.kills(r.rip_rva, r.guest_len, seg as u32)
+        });
+    }
+    if segs.len() > 1 {
+        latest_per_rva(&mut regions, |r| r.rip_rva);
+    }
+    unaligned.sort_unstable();
+    unaligned.dedup();
+    unaligned.truncate(MAX_UNALIGNED_PER_MODULE);
+    if regions.is_empty() && unaligned.is_empty() {
+        return None;
+    }
+    Some(Decoded {
+        regions,
+        layout: Layout {
+            segments: segs.len() as u32,
+            appendable_len: (valid_len == bytes.len()).then_some(valid_len),
+        },
+        unaligned,
+        outside,
+    })
+}
+
+/// Decode one segment's records into `regions` (those outside the ranges
+/// they must lie in only as spans into `outside`); returns where they end
+/// (the trailer starts). `[exec_ranges, code_ranges]`: a record must lie in
+/// the first, a verified one in the second.
+fn decode_segment(
+    bytes: &[u8],
+    (region_count, start, end): Segment,
+    expected: &CacheKey,
+    [exec_ranges, code_ranges]: [&[AddrRange]; 2],
+    regions: &mut Vec<DiskRegion>,
+    outside: &mut Vec<(u32, u32)>,
+) -> Option<usize> {
+    let mut c = Cursor {
+        buf: &bytes[..end],
+        pos: start,
+    };
+    let base = expected.module_load_base;
+    for _ in 0..region_count {
+        let r = decode_record(&mut c, base, expected.pe_size_of_image)?;
+        let ranges = if r.verify.is_some() {
+            code_ranges
+        } else {
+            exec_ranges
+        };
+        // Well-formed, but its code may have changed: never load it.
+        if !span_in_ranges(ranges, base + r.rip_rva as u64, r.guest_len as u64) {
+            outside.push((r.rip_rva, r.rip_rva + r.guest_len as u32));
+            continue;
+        }
+        regions.push(r);
+    }
+    Some(c.pos)
+}
+
+/// Decode and validate the record at `c` of a module loaded at `base` with
+/// `img_size` bytes.
+fn decode_record(c: &mut Cursor<'_>, base: u64, img_size: u32) -> Option<DiskRegion> {
+    let rip_rva = c.u32()?;
+    let guest_len = c.u16()?;
+    let guest_insts = c.u16()?;
+    let flags = c.u8()?;
+    let pad = c.u8()?;
+    let exits_len = c.u16()? as usize;
+    let ic_sites_len = c.u16()? as usize;
+    let pcs_len = c.u16()? as usize;
+    let faults_len = c.u16()? as usize;
+    let code_len = c.u32()? as usize;
+    let hot_len = c.u32()?;
+    let relocs_len = c.u16()? as usize;
+    let pad2 = c.u16()?;
+
+    if guest_len == 0
+        || guest_len as u64 > MAX_GUEST
+        || guest_insts == 0
+        || (flags & !FLAGS_KNOWN) != 0
+        || pad != 0
+        || rip_rva.checked_add(guest_len as u32)? > img_size
+        || code_len < 4
+        || !code_len.is_multiple_of(4)
+        || code_len > MAX_REGION_CODE_BYTES
+        || exits_len > MAX_EXITS_PER_REGION
+        || ic_sites_len > MAX_IC_SITES_PER_REGION
+        || pcs_len == 0
+        || pcs_len > MAX_PCS_PER_REGION
+        || faults_len > MAX_FAULTS_PER_REGION
+        || pad2 != 0
+        || !hot_len.is_multiple_of(4)
+        || hot_len as usize >= code_len
+        || relocs_len > MAX_RELOCS_PER_REGION
+        || (hot_len == 0 && relocs_len != 0)
+        || (flags & FLAG_VERIFIED != 0 && flags & FLAG_USED_RO_HINT != 0)
+    {
+        return None;
+    }
+    base.checked_add(rip_rva as u64)?;
+    let code = c.take(code_len)?.to_vec();
+    let code_u32 = code_len as u32;
+
+    let mut exits = Vec::with_capacity(exits_len);
+    for _ in 0..exits_len {
+        let offset = c.u32()?;
+        let target = c.u64()?;
+        if !offset.is_multiple_of(4) || offset.checked_add(4)? > code_u32 {
+            return None;
+        }
+        exits.push(ExitSite { offset, target });
+    }
+
+    let mut ic_sites = Vec::with_capacity(ic_sites_len);
+    for _ in 0..ic_sites_len {
+        let literal_offset = c.u32()?;
+        let branch_offset = c.u32()?;
+        let slow_offset = c.u32()?;
+        let kind = match c.u8()? {
+            0 => IcKind::Jump,
+            1 => IcKind::Call,
+            _ => return None,
+        };
+        if !literal_offset.is_multiple_of(8)
+            || literal_offset.checked_add(8)? > code_u32
+            || !branch_offset.is_multiple_of(4)
+            || branch_offset.checked_add(4)? > code_u32
+            || !slow_offset.is_multiple_of(4)
+            || slow_offset.checked_add(8)? > code_u32
+        {
+            return None;
+        }
+        ic_sites.push(IcSite {
+            literal_offset,
+            branch_offset,
+            slow_offset,
+            kind,
+        });
+    }
+
+    let mut pcs = Vec::with_capacity(pcs_len);
+    let mut prev_off = 0u32;
+    for i in 0..pcs_len {
+        let host_off = c.u32()?;
+        let guest_rva = c.u32()?;
+        if (i > 0 && host_off < prev_off)
+            || !host_off.is_multiple_of(4)
+            || host_off > code_u32
+            || guest_rva < rip_rva
+            || guest_rva >= rip_rva + guest_len as u32
+        {
+            return None;
+        }
+        prev_off = host_off;
+        pcs.push((host_off, guest_rva));
+    }
+
+    let mut faults = Vec::with_capacity(faults_len);
+    let mut prev_fault = 0u32;
+    for i in 0..faults_len {
+        let at = c.u32()?;
+        let stub = c.u32()?;
+        if (i > 0 && at <= prev_fault)
+            || !at.is_multiple_of(4)
+            || at.checked_add(4)? > code_u32
+            || !stub.is_multiple_of(4)
+            || stub.checked_add(4)? > code_u32
+        {
+            return None;
+        }
+        prev_fault = at;
+        faults.push((at, stub));
+    }
+
+    let mut relocs = Vec::with_capacity(relocs_len);
+    for i in 0..relocs_len {
+        let at = c.u32()?;
+        if (i > 0 && at <= relocs[i - 1]) || !at.is_multiple_of(4) || at.checked_add(4)? > code_u32
+        {
+            return None;
+        }
+        relocs.push(at);
+    }
+
+    let verify = if flags & FLAG_VERIFIED != 0 {
+        let hints = c.u64()?;
+        Some(Verify {
+            hints,
+            bytes: c.take(guest_len as usize)?.to_vec(),
+        })
+    } else {
+        None
+    };
+    Some(DiskRegion {
+        rip_rva,
+        guest_len,
+        guest_insts,
+        sets_mxcsr: (flags & FLAG_SETS_MXCSR) != 0,
+        used_ro_hint: (flags & FLAG_USED_RO_HINT) != 0,
+        compiled_loop: (flags & FLAG_COMPILED_LOOP) != 0,
+        split: (flags & FLAG_SPLIT) != 0,
+        code,
+        exits,
+        ic_sites,
+        pcs,
+        faults,
+        hot_len,
+        relocs,
+        verify,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadState {
+    Unloaded,
+    Loading,
+    Loaded,
+}
+
+/// The module's `(identity, file name, exec_ranges, code_ranges)`.
+pub(crate) type LoadClaim = (
+    u64,
+    LoadState,
+    Option<(PeIdentity, String, Vec<AddrRange>, Vec<AddrRange>)>,
+);
+
+/// A module's verified records from its file, waiting for a miss at their
+/// RIP ([`DiskCacheTable::verified_candidate`]): one encoded blob and an
+/// index sorted by RVA, so a warm boot holds about the file's size, not a
+/// `DiskRegion` per record.
+#[derive(Debug, Default)]
+pub(crate) struct Lazy {
+    blob: Vec<u8>,
+    /// `(rip_rva, offset into blob)`, sorted by RVA.
+    index: Vec<(u32, u32)>,
+    /// Last hit (or the load), for [`DiskCacheTable::release_idle_lazy`].
+    last_use_ns: u64,
+}
+
+/// Per-module `.armorcache` state. Regions already on disk are tracked only by
+/// their sorted `rip_rva` (4 bytes each); only `pending` (compiled since the
+/// last successful write) keeps full [`DiskRegion`] payloads in RAM.
+#[derive(Debug)]
+pub(crate) struct ModuleDiskCache {
+    pub identity: PeIdentity,
+    pub end: u64,
+    pub exec_ranges: Vec<AddrRange>,
+    /// Every executable section, writable or not (static for the module's
+    /// life): code outside `exec_ranges` here stages verified records.
+    pub code_ranges: Vec<AddrRange>,
+    /// Verified records loaded from the file, not yet released.
+    pub lazy: Option<Lazy>,
+    pub filename: String,
+    pub state: LoadState,
+    pub dirty: bool,
+    pub last_dirty_ns: u64,
+    /// When the oldest region in `pending` was staged (0: none).
+    pub first_unsaved_ns: u64,
+    /// Sorted `rip_rva`s present in the on-disk file (or in an in-flight write).
+    pub persisted_rvas: Vec<u32>,
+    /// Serialized payload bytes on disk (an upper bound after invalidations).
+    pub persisted_bytes: usize,
+    /// Regions compiled since the last write, not yet on disk.
+    pub pending: BTreeMap<u32, DiskRegion>,
+    pub pending_bytes: usize,
+    /// RVA ranges `[lo, hi)` whose on-disk records must go: tombstones in the
+    /// next appended segment, or filtered out by the next full merge (SMC,
+    /// protect, unaligned mark or load-time rejection).
+    pub invalidated: Vec<(u32, u32)>,
+    /// Sorted unaligned RVAs on disk (or in an in-flight write).
+    pub unaligned_disk: Vec<u32>,
+    /// Sorted unaligned RVAs marked since the last write.
+    pub unaligned_new: Vec<u32>,
+    /// Length of the file as this process last loaded or wrote it, when every
+    /// byte is a valid segment: a checkpoint may append a segment there.
+    pub file_len: Option<usize>,
+    /// Segments in that file.
+    pub segments: u32,
+    /// `ProcessTerm` merges the file even with nothing new: a torn tail or
+    /// [`MAX_SEGMENTS`] segments would block every mid-run append.
+    pub compact: bool,
+}
+
+impl ModuleDiskCache {
+    fn bytes(&self) -> usize {
+        self.persisted_bytes + self.pending_bytes
+    }
+
+    /// Anything on disk a write must keep: a fresh file (no read, no merge)
+    /// would lose it.
+    fn has_disk_data(&self) -> bool {
+        self.state != LoadState::Loaded
+            || !self.persisted_rvas.is_empty()
+            || !self.invalidated.is_empty()
+            || !self.unaligned_disk.is_empty()
+    }
+}
+
+/// One module's delta handed to the writer: `pending` regions are moved out of
+/// the table (never cloned) and merged with the existing file outside the lock.
+#[derive(Debug)]
+pub(crate) struct DiskSnapshot {
+    pub base: u64,
+    pub identity: PeIdentity,
+    pub filename: String,
+    pub exec_ranges: Vec<AddrRange>,
+    /// Merge with the existing file (false only when it is known to be absent/invalid).
+    pub read_existing: bool,
+    pub invalidated: Vec<(u32, u32)>,
+    pub pending: Vec<DiskRegion>,
+    /// Unaligned RVAs not yet on disk (sorted).
+    pub unaligned: Vec<u32>,
+    /// Mid-run checkpoint: append `pending`, tombstones and `unaligned` as one
+    /// segment if the file is still this long ([`encode_segment`]); `None`:
+    /// a fresh file (mid-run, nothing on disk to keep) or the full merge
+    /// (`ProcessTerm`).
+    pub append_at: Option<usize>,
+    /// Taken by a mid-run checkpoint: it never reads, merges or rewrites an
+    /// existing file.
+    pub mid_run: bool,
+}
+
+/// What a finished full write left on disk ([`DiskCacheTable::commit_saved`]).
+#[derive(Debug)]
+pub(crate) struct Saved {
+    pub rvas: Vec<u32>,
+    pub payload_bytes: usize,
+    pub file_len: usize,
+    pub unaligned: Vec<u32>,
+}
+
+impl Merged {
+    /// [`Merged::into_saved`] without consuming (tests).
+    #[cfg(test)]
+    pub(crate) fn saved(&self) -> Saved {
+        Saved {
+            file_len: self.blob.len(),
+            rvas: self.rvas.clone(),
+            payload_bytes: self.payload_bytes,
+            unaligned: self.unaligned.clone(),
+        }
+    }
+
+    /// The bookkeeping half of a full write, dropping the image.
+    pub(crate) fn into_saved(self) -> Saved {
+        Saved {
+            file_len: self.blob.len(),
+            rvas: self.rvas,
+            payload_bytes: self.payload_bytes,
+            unaligned: self.unaligned,
+        }
+    }
+}
+
+/// Merge two sorted, deduplicated RVA lists.
+fn merge_sorted(a: &[u32], b: impl Iterator<Item = u32>) -> Vec<u32> {
+    let mut out = Vec::with_capacity(a.len() + b.size_hint().0);
+    let mut i = 0;
+    for x in b {
+        while i < a.len() && a[i] < x {
+            out.push(a[i]);
+            i += 1;
+        }
+        if i < a.len() && a[i] == x {
+            i += 1;
+        }
+        out.push(x);
+    }
+    out.extend_from_slice(&a[i..]);
+    out
+}
+
+/// Remove persisted RVAs whose region may overlap `[lo, hi)`; true if any.
+fn drop_persisted(rvas: &mut Vec<u32>, lo: u32, hi: u32) -> bool {
+    let from = rvas.partition_point(|&r| (r as u64) + MAX_GUEST <= lo as u64);
+    let to = rvas.partition_point(|&r| r < hi);
+    if from >= to {
+        return false;
+    }
+    rvas.drain(from..to);
+    true
+}
+
+/// Process-wide per-module staging table for `.armorcache` load/save.
+#[derive(Debug, Default)]
+pub(crate) struct DiskCacheTable {
+    modules: BTreeMap<u64, ModuleDiskCache>,
+    total_staged_bytes: usize,
+    /// Modules a mid-run checkpoint left for `ProcessTerm` (only a full
+    /// rewrite could save them), since the last [`Self::take_deferred`].
+    deferred: u64,
+    /// [`CacheKey::config`] of this process: part of every file name.
+    config: u64,
+    /// Page-widened ranges of the last [`INVAL_LOG`] invalidations that
+    /// touched a registered module, oldest first, with their sequence number
+    /// (see [`Self::note_invalidation`]).
+    inval_log: VecDeque<(u64, u64, u64)>,
+    /// Bounding range and newest sequence number of every entry evicted from
+    /// `inval_log`: a conservative stand-in for them.
+    inval_floor: Option<(u64, u64, u64)>,
+}
+
+/// Invalidations [`DiskCacheTable::invalidated_since`] tracks exactly.
+const INVAL_LOG: usize = 64;
+
+impl DiskCacheTable {
+    /// An empty table whose files are named for `config` ([`CacheKey::config`]).
+    pub fn new(config: u64) -> Self {
+        DiskCacheTable {
+            config,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn register_module(&mut self, identity: PeIdentity, end: u64, exec_ranges: Vec<AddrRange>) {
+        self.register_module_code(identity, end, exec_ranges, Vec::new());
+    }
+
+    /// [`Self::register_module`] with the module's executable sections
+    /// (`code_ranges`, writable ones included): code in them outside
+    /// `exec_ranges` persists as verified records.
+    pub fn register_module_code(
+        &mut self,
+        identity: PeIdentity,
+        end: u64,
+        exec_ranges: Vec<AddrRange>,
+        code_ranges: Vec<AddrRange>,
+    ) {
+        if identity.image_base == 0
+            || end <= identity.image_base
+            || (exec_ranges.is_empty() && code_ranges.is_empty())
+        {
+            return;
+        }
+        // Evict any stale overlapping module entry.
+        self.remove_overlap(identity.image_base, end);
+        let filename = cache_filename(&identity, self.config);
+        self.modules.insert(
+            identity.image_base,
+            ModuleDiskCache {
+                identity,
+                end,
+                exec_ranges,
+                code_ranges,
+                lazy: None,
+                filename,
+                state: LoadState::Unloaded,
+                dirty: false,
+                last_dirty_ns: 0,
+                first_unsaved_ns: 0,
+                persisted_rvas: Vec::new(),
+                persisted_bytes: 0,
+                pending: BTreeMap::new(),
+                pending_bytes: 0,
+                invalidated: Vec::new(),
+                unaligned_disk: Vec::new(),
+                unaligned_new: Vec::new(),
+                file_len: None,
+                segments: 0,
+                compact: false,
+            },
+        );
+    }
+
+    pub fn remove_containing(&mut self, addr: u64) {
+        let found = self
+            .modules
+            .range(..=addr)
+            .next_back()
+            .and_then(|(&base, m)| (addr < m.end).then_some(base));
+        if let Some(base) = found
+            && let Some(m) = self.modules.remove(&base)
+        {
+            self.total_staged_bytes = self.total_staged_bytes.saturating_sub(m.bytes());
+        }
+    }
+
+    pub fn remove_overlap(&mut self, lo: u64, hi: u64) {
+        if lo >= hi {
+            return;
+        }
+        let victims: Vec<u64> = self
+            .modules
+            .iter()
+            .filter(|(_, m)| m.end > lo && m.identity.image_base < hi)
+            .map(|(&b, _)| b)
+            .collect();
+        for b in victims {
+            if let Some(m) = self.modules.remove(&b) {
+                self.total_staged_bytes = self.total_staged_bytes.saturating_sub(m.bytes());
+            }
+        }
+    }
+
+    /// Drop any staged regions overlapping `[lo, hi)` and remove those pages
+    /// from the module's immutable `exec_ranges` (called on `VirtualProtect(RW)`,
+    /// SMC write fault, `NotifyMemoryDirty`, `NotifyReadFile`, or `mark_single`).
+    /// True when the range touched a registered module.
+    pub fn taint_writable_range(&mut self, lo: u64, hi: u64) -> bool {
+        if lo >= hi || self.modules.is_empty() {
+            return false;
+        }
+        let page_lo = lo & !0xfff;
+        let page_hi = hi.saturating_add(0xfff) & !0xfff;
+        let mut touched = false;
+        for m in self.modules.values_mut() {
+            if m.end <= page_lo || m.identity.image_base >= page_hi {
+                continue;
+            }
+            touched = true;
+            subtract_range(&mut m.exec_ranges, page_lo, page_hi);
+            Self::drop_staged_in_module(m, &mut self.total_staged_bytes, lo, hi);
+        }
+        touched
+    }
+
+    /// Drop staged regions overlapping `[lo, hi)` without removing `exec_ranges`
+    /// (e.g. benign `FlushInstructionCache` or `RX -> RX` protect). True when
+    /// the range touched a registered module.
+    /// Log invalidation `seq` (it touched a registered module) of
+    /// `[lo, hi)`, so a compile that fetched its bytes before it can tell
+    /// whether the invalidation reached its own range.
+    pub fn note_invalidation(&mut self, seq: u64, lo: u64, hi: u64) {
+        let (lo, hi) = (lo & !0xfff, hi.saturating_add(0xfff) & !0xfff);
+        if self.inval_log.len() == INVAL_LOG
+            && let Some((s, l, h)) = self.inval_log.pop_front()
+        {
+            self.inval_floor = Some(match self.inval_floor {
+                Some((fs, fl, fh)) => (fs.max(s), fl.min(l), fh.max(h)),
+                None => (s, l, h),
+            });
+        }
+        self.inval_log.push_back((seq, lo, hi));
+    }
+
+    /// Whether an invalidation newer than `seq` may have dropped a staged
+    /// region over `[lo, hi)` (its pages): a region compiled from bytes
+    /// fetched at `seq` must not be staged then. Exact for the last
+    /// [`INVAL_LOG`] invalidations, conservative for older ones.
+    pub fn invalidated_since(&self, seq: u64, lo: u64, hi: u64) -> bool {
+        let (lo, hi) = (lo & !0xfff, hi.saturating_add(0xfff) & !0xfff);
+        let hits = |&(s, l, h): &(u64, u64, u64)| s > seq && l < hi && lo < h;
+        self.inval_floor.as_ref().is_some_and(hits) || self.inval_log.iter().any(hits)
+    }
+
+    pub fn remove_staged_range(&mut self, lo: u64, hi: u64) -> bool {
+        if lo >= hi || self.modules.is_empty() {
+            return false;
+        }
+        let mut touched = false;
+        for m in self.modules.values_mut() {
+            if m.end <= lo || m.identity.image_base >= hi {
+                continue;
+            }
+            touched = true;
+            Self::drop_staged_in_module(m, &mut self.total_staged_bytes, lo, hi);
+        }
+        touched
+    }
+
+    fn drop_staged_in_module(
+        m: &mut ModuleDiskCache,
+        total_staged_bytes: &mut usize,
+        lo: u64,
+        hi: u64,
+    ) {
+        let base = m.identity.image_base;
+        let mut removed_bytes = 0usize;
+        let mut removed_any = false;
+        // Only RVAs in `[lo - MAX_GUEST, hi)` can overlap (a region covers at
+        // most `MAX_GUEST` bytes): every SMC write, patch store, protect and
+        // unaligned mark lands here under the disk lock, so a module with
+        // tens of thousands of staged regions must not be walked whole.
+        let end = hi.saturating_sub(base);
+        let mut from = lo.saturating_sub(base).saturating_sub(MAX_GUEST);
+        while from < end && from <= u32::MAX as u64 {
+            let hit = m
+                .pending
+                .range(from as u32..)
+                .take_while(|&(&rva, _)| (rva as u64) < end)
+                .find(|&(&rva, r)| {
+                    let r_lo = base + rva as u64;
+                    r_lo + r.guest_len as u64 > lo && r_lo < hi
+                })
+                .map(|(&rva, _)| rva);
+            let Some(rva) = hit else {
+                break;
+            };
+            if let Some(r) = m.pending.remove(&rva) {
+                removed_bytes += r.serialized_size();
+                removed_any = true;
+            }
+            from = rva as u64 + 1;
+        }
+        if removed_any {
+            m.pending_bytes = m.pending_bytes.saturating_sub(removed_bytes);
+            *total_staged_bytes = total_staged_bytes.saturating_sub(removed_bytes);
+            m.dirty = true;
+        }
+        // On-disk records: forget their RVAs (so a recompile can re-stage) and
+        // remember the range: a tombstone in the next appended segment, or a
+        // filter in the next full merge.
+        let size = m.identity.size_of_image as u64;
+        let rva_lo = lo.saturating_sub(base).min(size) as u32;
+        let rva_hi = hi.saturating_sub(base).min(size) as u32;
+        if rva_lo < rva_hi && drop_persisted(&mut m.persisted_rvas, rva_lo, rva_hi) {
+            m.invalidated.push((rva_lo, rva_hi));
+            m.dirty = true;
+        }
+    }
+
+    /// The guest instruction at `rip` crossed 16 bytes and faulted
+    /// (`Cache::mark_unaligned`): keep its RVA for the module's file, so the
+    /// next process compiles it with split accesses from the start. True when
+    /// it is new to the module.
+    pub fn note_unaligned(&mut self, rip: u64) -> bool {
+        let Some((_, m)) = self.modules.range_mut(..=rip).next_back() else {
+            return false;
+        };
+        if rip >= m.end {
+            return false;
+        }
+        let Ok(rva) = u32::try_from(rip - m.identity.image_base) else {
+            return false;
+        };
+        if m.unaligned_disk.binary_search(&rva).is_ok()
+            || m.unaligned_disk.len() + m.unaligned_new.len() >= MAX_UNALIGNED_PER_MODULE
+        {
+            return false;
+        }
+        let Err(i) = m.unaligned_new.binary_search(&rva) else {
+            return false;
+        };
+        m.unaligned_new.insert(i, rva);
+        m.dirty = true;
+        true
+    }
+
+    /// Look up the module whose immutable `exec_ranges` or `code_ranges`
+    /// contain `rip`. Returns `(base, state, Option<(identity, filename,
+    /// exec_ranges, code_ranges)>)` and transitions `Unloaded -> Loading`
+    /// when claiming a load.
+    pub fn begin_load_for_pc(&mut self, rip: u64) -> Option<LoadClaim> {
+        let (&base, m) = self.modules.range_mut(..=rip).next_back()?;
+        if rip >= m.end
+            || !(span_in_ranges(&m.exec_ranges, rip, 1) || span_in_ranges(&m.code_ranges, rip, 1))
+        {
+            return None;
+        }
+        match m.state {
+            LoadState::Unloaded => {
+                m.state = LoadState::Loading;
+                Some((
+                    base,
+                    LoadState::Unloaded,
+                    Some((
+                        m.identity,
+                        m.filename.clone(),
+                        m.exec_ranges.clone(),
+                        m.code_ranges.clone(),
+                    )),
+                ))
+            }
+            other => Some((base, other, None)),
+        }
+    }
+
+    /// Complete a module load. `loaded` (already published into the code arena)
+    /// is reduced to its sorted RVAs and dropped: warm runs keep zero
+    /// `DiskRegion` payloads in RAM. Its verified records were not published:
+    /// they go to the module's lazy store, encoded, for misses at their RIPs. `rejected` are `[lo, hi)` RVA spans of
+    /// on-disk records skipped at load; the next write drops them. Warm
+    /// runs with no new compiles stay clean and skip writing on `ProcessTerm`.
+    /// `layout`: the file that was read (`None`: none, or it did not decode);
+    /// `unaligned`: its unaligned RVAs (sorted).
+    pub fn finish_load(
+        &mut self,
+        base: u64,
+        loaded: Vec<DiskRegion>,
+        rejected: Vec<(u32, u32)>,
+        layout: Option<Layout>,
+        unaligned: Vec<u32>,
+    ) {
+        let Some(m) = self.modules.get_mut(&base) else {
+            return;
+        };
+        m.file_len = layout.and_then(|l| l.appendable_len);
+        m.segments = layout.map_or(0, |l| l.segments);
+        // A torn tail or a full segment budget blocks every mid-run append.
+        m.compact = layout
+            .is_some_and(|l| l.appendable_len.is_none() || l.segments as usize >= MAX_SEGMENTS);
+        let mut rvas: Vec<u32> = loaded.iter().map(|r| r.rip_rva).collect();
+        let bytes: usize = loaded.iter().map(DiskRegion::serialized_size).sum();
+        let mut lazy = Lazy::default();
+        for r in loaded.iter().filter(|r| r.verify.is_some()) {
+            let Ok(off) = u32::try_from(lazy.blob.len()) else {
+                break;
+            };
+            lazy.index.push((r.rip_rva, off));
+            encode_record(&mut lazy.blob, r);
+        }
+        drop(loaded);
+        if !lazy.index.is_empty() {
+            lazy.index.sort_unstable_by_key(|&(rva, _)| rva);
+            lazy.blob.shrink_to_fit();
+            m.lazy = Some(lazy);
+        }
+        rvas.sort_unstable();
+        rvas.dedup();
+        m.persisted_rvas = merge_sorted(&m.persisted_rvas, rvas.into_iter());
+        m.persisted_bytes += bytes;
+        self.total_staged_bytes += bytes;
+        // Regions another thread compiled while this load ran are on disk already.
+        if !m.pending.is_empty() {
+            let mut dup_bytes = 0usize;
+            let rv = &m.persisted_rvas;
+            m.pending.retain(|rva, r| {
+                let dup = rv.binary_search(rva).is_ok();
+                if dup {
+                    dup_bytes += r.serialized_size();
+                }
+                !dup
+            });
+            m.pending_bytes = m.pending_bytes.saturating_sub(dup_bytes);
+            self.total_staged_bytes = self.total_staged_bytes.saturating_sub(dup_bytes);
+        }
+        // Sites marked while this load ran stay new unless the file has them.
+        m.unaligned_new
+            .retain(|r| unaligned.binary_search(r).is_err());
+        m.unaligned_disk = unaligned;
+        if !rejected.is_empty() {
+            m.invalidated.extend(rejected);
+            m.dirty = true;
+        }
+        m.state = LoadState::Loaded;
+    }
+
+    /// Stage a freshly compiled cacheable region if `[rip, rip + guest_len)`
+    /// lies inside a registered PE module's immutable `exec_ranges` and is not
+    /// already on disk or staged. `split`: compiled with split accesses.
+    #[cfg(test)]
+    pub fn record_compiled(
+        &mut self,
+        rip: u64,
+        c: &Compiled,
+        used_ro_hint: bool,
+        compiled_loop: bool,
+        split: bool,
+        now_ns: u64,
+    ) {
+        self.record_compiled_with(rip, c, used_ro_hint, compiled_loop, split, now_ns, || None);
+    }
+
+    /// [`Self::record_compiled`]; a region outside `exec_ranges` but inside the
+    /// module's `code_ranges` is staged as a verified record when `verify`
+    /// (called under the disk lock, only then) gives its bytes and hints, and
+    /// it used no read-only proof (those cover other modules' data too).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_compiled_with(
+        &mut self,
+        rip: u64,
+        c: &Compiled,
+        used_ro_hint: bool,
+        compiled_loop: bool,
+        split: bool,
+        now_ns: u64,
+        verify: impl FnOnce() -> Option<Verify>,
+    ) {
+        let Some((_, m)) = self.modules.range_mut(..=rip).next_back() else {
+            return;
+        };
+        let len = c.guest_len.max(1);
+        if rip >= m.end {
+            return;
+        }
+        let verify = if span_in_ranges(&m.exec_ranges, rip, len) {
+            None
+        } else if !used_ro_hint && span_in_ranges(&m.code_ranges, rip, len) {
+            match verify() {
+                Some(v) if v.bytes.len() as u64 == c.guest_len => Some(v),
+                _ => return,
+            }
+        } else {
+            return;
+        };
+        let Ok(rva) = u32::try_from(rip - m.identity.image_base) else {
+            return;
+        };
+        if m.persisted_rvas.binary_search(&rva).is_ok() || m.pending.contains_key(&rva) {
+            return;
+        }
+        let Some(mut r) = DiskRegion::from_compiled(
+            m.identity.image_base,
+            m.identity.size_of_image,
+            rip,
+            c,
+            used_ro_hint,
+            compiled_loop,
+        ) else {
+            return;
+        };
+        r.split = split;
+        r.verify = verify;
+        let sz = r.serialized_size();
+        if HEADER_BYTES + m.bytes() + sz > MAX_MODULE_CACHE_BYTES
+            || self.total_staged_bytes + sz > MAX_TOTAL_CACHE_BYTES
+            || m.persisted_rvas.len() + m.pending.len() >= MAX_REGIONS_PER_MODULE
+        {
+            return;
+        }
+        m.pending_bytes += sz;
+        self.total_staged_bytes += sz;
+        if m.pending.is_empty() {
+            m.first_unsaved_ns = now_ns;
+        }
+        m.pending.insert(rva, r);
+        m.dirty = true;
+        m.last_dirty_ns = now_ns;
+    }
+
+    /// Move `m.pending` and `m.unaligned_new` out (no cloning) and
+    /// optimistically mark them as on disk so no thread re-stages them while
+    /// the write runs.
+    fn take_module(base: u64, m: &mut ModuleDiskCache) -> DiskSnapshot {
+        Self::take_module_upto(base, m, usize::MAX, 0)
+    }
+
+    /// [`Self::take_module`], moving out only the pending regions (in RVA
+    /// order) that fit `budget` payload bytes; the rest stays pending, as
+    /// staged at `now_ns`.
+    fn take_module_upto(
+        base: u64,
+        m: &mut ModuleDiskCache,
+        budget: usize,
+        now_ns: u64,
+    ) -> DiskSnapshot {
+        let read_existing = m.has_disk_data();
+        let mut taken_bytes = 0usize;
+        let cut = m
+            .pending
+            .iter()
+            .find(|(_, r)| {
+                taken_bytes += r.serialized_size();
+                taken_bytes > budget
+            })
+            .map(|(&rva, r)| {
+                taken_bytes -= r.serialized_size();
+                rva
+            });
+        let pending: Vec<DiskRegion> = match cut {
+            Some(rva) => {
+                let rest = m.pending.split_off(&rva);
+                m.first_unsaved_ns = now_ns;
+                core::mem::replace(&mut m.pending, rest)
+                    .into_values()
+                    .collect()
+            }
+            None => {
+                taken_bytes = m.pending_bytes;
+                m.first_unsaved_ns = 0;
+                core::mem::take(&mut m.pending).into_values().collect()
+            }
+        };
+        m.persisted_rvas = merge_sorted(&m.persisted_rvas, pending.iter().map(|r| r.rip_rva));
+        m.persisted_bytes += taken_bytes;
+        m.pending_bytes -= taken_bytes;
+        let unaligned = core::mem::take(&mut m.unaligned_new);
+        m.unaligned_disk = merge_sorted(&m.unaligned_disk, unaligned.iter().copied());
+        m.dirty = !m.pending.is_empty();
+        m.compact = false;
+        DiskSnapshot {
+            base,
+            identity: m.identity,
+            filename: m.filename.clone(),
+            exec_ranges: m.exec_ranges.clone(),
+            read_existing,
+            invalidated: m.invalidated.clone(),
+            pending,
+            unaligned,
+            append_at: None,
+            mid_run: false,
+        }
+    }
+
+    /// Take up to `max_modules` dirty modules with new regions that have been
+    /// quiet (no new staged regions) for at least `quiet_ns` nanoseconds.
+    /// Ensures long-running apps that hard-exit via `TerminateProcess(self)`
+    /// (bypassing Wine's `ProcessTerm` hook, e.g. `.NET` `Process.Kill()`)
+    /// still persist their warm PE caches incrementally without stalling boot.
+    /// Already-persisted modules are only re-checkpointed mid-run once they
+    /// accumulate at least 64 new regions (avoiding write amplification on warm
+    /// runs; `ProcessTerm` still persists smaller deltas on clean exit).
+    pub fn take_quiescent_dirty_snapshots(
+        &mut self,
+        now_ns: u64,
+        quiet_ns: u64,
+        max_modules: usize,
+    ) -> Vec<DiskSnapshot> {
+        self.take_checkpoint_snapshots(now_ns, quiet_ns, max_modules, RECHECKPOINT_MIN_DELTA)
+    }
+
+    /// [`DiskCacheTable::take_quiescent_dirty_snapshots`] with any minimum delta.
+    ///
+    /// Strictly append-only: a module whose file this process knows byte for
+    /// byte gets one segment (new regions, tombstones, unaligned RVAs) on its
+    /// end; a module with nothing on disk to keep gets a fresh file. Anything
+    /// else (a torn or replaced file, [`MAX_SEGMENTS`] segments, a size or
+    /// tombstone limit) would need the read-merge-rewrite, so it waits for
+    /// `ProcessTerm` ([`Self::take_deferred`] counts it).
+    pub fn take_checkpoint_snapshots(
+        &mut self,
+        now_ns: u64,
+        quiet_ns: u64,
+        max_modules: usize,
+        min_delta: usize,
+    ) -> Vec<DiskSnapshot> {
+        let mut out = Vec::new();
+        for (&base, m) in self.modules.iter_mut() {
+            if out.len() >= max_modules {
+                break;
+            }
+            if !m.dirty || m.pending.is_empty() {
+                continue;
+            }
+            // Never quiet but long unsaved: write the oldest part now.
+            let stale = quiet_ns > 0
+                && m.first_unsaved_ns != 0
+                && now_ns.saturating_sub(m.first_unsaved_ns) >= STALE_NS;
+            if now_ns.saturating_sub(m.last_dirty_ns) < quiet_ns && !stale {
+                continue;
+            }
+            if !m.persisted_rvas.is_empty() && m.pending.len() < min_delta {
+                continue;
+            }
+            let budget = if stale && now_ns.saturating_sub(m.last_dirty_ns) < quiet_ns {
+                STALE_CHECKPOINT_BYTES
+            } else {
+                usize::MAX
+            };
+            let seg = HEADER_BYTES
+                + m.pending_bytes.min(budget)
+                + trailer_size(m.invalidated.len(), m.unaligned_new.len());
+            let append_at = m.file_len.filter(|&len| {
+                m.state == LoadState::Loaded
+                    && (m.segments as usize) < MAX_SEGMENTS
+                    && m.invalidated.len() <= MAX_TOMBSTONES_PER_SEGMENT
+                    && len + seg <= MAX_MODULE_CACHE_BYTES
+            });
+            if append_at.is_none() && m.has_disk_data() {
+                self.deferred += 1;
+                continue;
+            }
+            let mut s = Self::take_module_upto(base, m, budget, now_ns);
+            s.append_at = append_at;
+            s.mid_run = true;
+            out.push(s);
+        }
+        out
+    }
+
+    /// Mid-run deferrals since the last call (`ARMOR_STATS` `ckpt_deferred`).
+    pub fn take_deferred(&mut self) -> u64 {
+        core::mem::take(&mut self.deferred)
+    }
+
+    /// Take every module with anything to persist (new regions, invalidated
+    /// on-disk records, unaligned RVAs, or a file to compact) for the full
+    /// merge, clearing `dirty` so repeated `ProcessTerm` calls do not rewrite
+    /// unchanged caches.
+    pub fn take_dirty_snapshots(&mut self) -> Vec<DiskSnapshot> {
+        let mut out = Vec::new();
+        for (&base, m) in self.modules.iter_mut() {
+            let news =
+                !m.pending.is_empty() || !m.invalidated.is_empty() || !m.unaligned_new.is_empty();
+            if !(m.compact || (m.dirty && news)) {
+                m.dirty = false;
+                continue;
+            }
+            out.push(Self::take_module(base, m));
+        }
+        out
+    }
+
+    fn module_for(&mut self, base: u64, identity: &PeIdentity) -> Option<&mut ModuleDiskCache> {
+        self.modules
+            .get_mut(&base)
+            .filter(|m| m.identity == *identity)
+    }
+
+    /// Record a finished full write: the file now holds exactly `saved`, and
+    /// the first `applied_invalidations` ranges are done. Invalidations that
+    /// arrived during the write are re-applied.
+    pub fn commit_saved(
+        &mut self,
+        base: u64,
+        identity: &PeIdentity,
+        saved: Saved,
+        applied_invalidations: usize,
+    ) {
+        let mut total = self.total_staged_bytes;
+        let Some(m) = self.module_for(base, identity) else {
+            return;
+        };
+        total = total.saturating_sub(m.persisted_bytes) + saved.payload_bytes;
+        m.persisted_bytes = saved.payload_bytes;
+        // An empty file (nothing survived) never decodes: nothing to append to.
+        let one = !saved.rvas.is_empty() || !saved.unaligned.is_empty();
+        m.file_len = one.then_some(saved.file_len);
+        m.segments = u32::from(one);
+        m.persisted_rvas = saved.rvas;
+        m.unaligned_new
+            .retain(|r| saved.unaligned.binary_search(r).is_err());
+        m.unaligned_disk = saved.unaligned;
+        let n = applied_invalidations.min(m.invalidated.len());
+        m.invalidated.drain(..n);
+        for &(lo, hi) in &m.invalidated {
+            drop_persisted(&mut m.persisted_rvas, lo, hi);
+        }
+        if !m.invalidated.is_empty() || !m.unaligned_new.is_empty() {
+            m.dirty = true;
+        }
+        self.total_staged_bytes = total;
+    }
+
+    /// A segment went on the end of the file, which is now `file_len` bytes
+    /// (its regions and unaligned RVAs were marked on disk when the snapshot
+    /// was taken), carrying tombstones for the first `applied_invalidations`
+    /// ranges.
+    pub fn commit_appended(
+        &mut self,
+        base: u64,
+        identity: &PeIdentity,
+        file_len: usize,
+        applied_invalidations: usize,
+    ) {
+        let Some(m) = self.module_for(base, identity) else {
+            return;
+        };
+        m.file_len = Some(file_len);
+        m.segments += 1;
+        let n = applied_invalidations.min(m.invalidated.len());
+        m.invalidated.drain(..n);
+        if !m.invalidated.is_empty() {
+            m.dirty = true;
+        }
+    }
+
+    /// A write failed: put the moved-out regions and unaligned RVAs back.
+    /// `file_changed`: an append found the file not as this process left it,
+    /// so only `ProcessTerm`'s full merge may write it now.
+    pub fn restore_failed(
+        &mut self,
+        base: u64,
+        identity: &PeIdentity,
+        regions: Vec<DiskRegion>,
+        unaligned: Vec<u32>,
+        file_changed: bool,
+    ) {
+        let Some(m) = self.module_for(base, identity) else {
+            return;
+        };
+        let mut superseded = 0usize;
+        for r in regions {
+            let sz = r.serialized_size();
+            m.persisted_bytes = m.persisted_bytes.saturating_sub(sz);
+            if let Ok(i) = m.persisted_rvas.binary_search(&r.rip_rva) {
+                m.persisted_rvas.remove(i);
+            }
+            if let alloc::collections::btree_map::Entry::Vacant(e) = m.pending.entry(r.rip_rva) {
+                m.pending_bytes += sz;
+                e.insert(r);
+            } else {
+                superseded += sz;
+            }
+        }
+        m.unaligned_disk
+            .retain(|r| unaligned.binary_search(r).is_err());
+        m.unaligned_new = merge_sorted(&m.unaligned_new, unaligned.into_iter());
+        if file_changed {
+            m.file_len = None;
+        }
+        m.dirty = true;
+        self.total_staged_bytes = self.total_staged_bytes.saturating_sub(superseded);
+    }
+
+    /// The verified record for a miss at `rip`, with its module's base, if the
+    /// module's lazy store has one. The caller checks it against the live
+    /// bytes and hints ([`Verify::matches`]) and reports a mismatch through
+    /// [`Self::verify_failed`].
+    pub fn verified_candidate(&mut self, rip: u64, now_ns: u64) -> Option<(u64, DiskRegion)> {
+        let (&base, m) = self.modules.range_mut(..=rip).next_back()?;
+        let lazy = m.lazy.as_mut()?;
+        let rva = u32::try_from(rip.checked_sub(base)?).ok()?;
+        let i = lazy.index.binary_search_by_key(&rva, |&(r, _)| r).ok()?;
+        let mut c = Cursor {
+            buf: &lazy.blob,
+            pos: lazy.index[i].1 as usize,
+        };
+        let r = decode_record(&mut c, base, m.identity.size_of_image)?;
+        lazy.last_use_ns = now_ns.max(1);
+        Some((base, r))
+    }
+
+    /// A verified record at `rip` did not match this process (other bytes or
+    /// hints): drop it from the lazy store and from the RVAs known on disk, so
+    /// the region compiled instead is staged and replaces it in the file.
+    pub fn verify_failed(&mut self, rip: u64) {
+        let Some((&base, m)) = self.modules.range_mut(..=rip).next_back() else {
+            return;
+        };
+        let Ok(rva) = u32::try_from(rip - base) else {
+            return;
+        };
+        if let Some(lazy) = m.lazy.as_mut()
+            && let Ok(i) = lazy.index.binary_search_by_key(&rva, |&(r, _)| r)
+        {
+            lazy.index.remove(i);
+            if lazy.index.is_empty() {
+                m.lazy = None;
+            }
+        }
+        if let Ok(i) = m.persisted_rvas.binary_search(&rva) {
+            m.persisted_rvas.remove(i);
+        }
+    }
+
+    /// Free the lazy stores no miss has used for `idle_ns` (a game past its
+    /// boot keeps no file-sized blob). Returns the bytes freed.
+    pub fn release_idle_lazy(&mut self, now_ns: u64, idle_ns: u64) -> usize {
+        let mut freed = 0;
+        for m in self.modules.values_mut() {
+            let Some(l) = m.lazy.as_mut() else {
+                continue;
+            };
+            if l.last_use_ns == 0 {
+                // Loaded since the last call: its clock starts now.
+                l.last_use_ns = now_ns.max(1);
+            } else if now_ns.saturating_sub(l.last_use_ns) >= idle_ns {
+                freed += m.lazy.take().map_or(0, |l| l.blob.len());
+            }
+        }
+        freed
+    }
+
+    /// Whether any module holds verified records waiting for a miss.
+    pub fn has_lazy(&self) -> bool {
+        self.modules.values().any(|m| m.lazy.is_some())
+    }
+
+    /// `(persisted_rvas, pending regions, staged payload bytes)` for `base` (tests).
+    #[cfg(test)]
+    pub fn module_counts(&self, base: u64) -> Option<(usize, usize, usize)> {
+        self.modules
+            .get(&base)
+            .map(|m| (m.persisted_rvas.len(), m.pending.len(), m.bytes()))
+    }
+
+    /// `(unaligned on disk, unaligned new)` for `base` (tests).
+    #[cfg(test)]
+    pub fn module_unaligned(&self, base: u64) -> Option<(Vec<u32>, Vec<u32>)> {
+        self.modules
+            .get(&base)
+            .map(|m| (m.unaligned_disk.clone(), m.unaligned_new.clone()))
+    }
+}
+
+fn subtract_range(ranges: &mut Vec<AddrRange>, lo: u64, hi: u64) {
+    if ranges.is_empty() || lo >= hi {
+        return;
+    }
+    let first = ranges.partition_point(|r| r.end <= lo);
+    if first >= ranges.len() || ranges[first].start >= hi {
+        return;
+    }
+    let mut out = Vec::with_capacity(ranges.len() + 1);
+    out.extend_from_slice(&ranges[..first]);
+    let mut i = first;
+    while i < ranges.len() && ranges[i].start < hi {
+        let r = ranges[i];
+        if r.start < lo {
+            out.push(AddrRange::new(r.start, lo));
+        }
+        if r.end > hi {
+            out.push(AddrRange::new(hi, r.end));
+        }
+        i += 1;
+    }
+    out.extend_from_slice(&ranges[i..]);
+    *ranges = out;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn invalidated_since_is_per_page_and_conservative_after_eviction() {
+        let mut d = DiskCacheTable::new(0);
+        let (code, data) = (0x1_0000_0000u64, 0x1_0000_1000u64);
+        assert!(!d.invalidated_since(0, code, code + 8));
+        // A write to the next page (an unpacker patching handlers) leaves a
+        // compile of the code page free to stage; one on the page does not.
+        d.note_invalidation(1, data + 0x10, data + 0x14);
+        assert!(!d.invalidated_since(0, code + 0x800, code + 0x806));
+        assert!(d.invalidated_since(0, data, data + 1));
+        assert!(
+            !d.invalidated_since(1, data, data + 1),
+            "only newer ones count"
+        );
+        // A region that ends on the page boundary still shares the page.
+        assert!(d.invalidated_since(0, code + 0xffc, code + 0x1001));
+        // Evicted entries fold into one conservative floor.
+        d.note_invalidation(2, code + 0x10, code + 0x11);
+        for seq in 3..3 + INVAL_LOG as u64 {
+            d.note_invalidation(seq, data, data + 4);
+        }
+        assert!(
+            d.invalidated_since(1, code, code + 4),
+            "the evicted code write"
+        );
+        assert!(!d.invalidated_since(2, code, code + 4));
+        assert!(!d.invalidated_since(0, code + 0x2000, code + 0x2004));
+    }
+
+    fn sample_id(base: u64) -> PeIdentity {
+        PeIdentity {
+            image_base: base,
+            time_date_stamp: 0x6700_1234,
+            size_of_image: 0x10_000,
+            checksum: 0xdead_beef,
+            header_hash: 0x0123_4567_89ab_cdef,
+        }
+    }
+
+    fn sample_key(base: u64) -> CacheKey {
+        let mut cfg = Config::default();
+        cfg.opts.policy = Policy::Proven;
+        cfg.opts.avx = true;
+        cfg.opts.in_region_loops = true;
+        cfg.opts.indirect_ic = true;
+        CacheKey::for_module(
+            DEFAULT_BUILD_TAG,
+            &cfg,
+            HostFeatures {
+                lse: true,
+                lse2: true,
+                lrcpc: true,
+                lrcpc2: true,
+                flagm: true,
+                flagm2: true,
+                afp: true,
+                ..HostFeatures::default()
+            },
+            sample_id(base),
+        )
+    }
+
+    fn sample_region(base: u64) -> DiskRegion {
+        let c = Compiled {
+            hot_len: 0,
+            relocs: Vec::new(),
+            code: vec![
+                0x1f, 0x20, 0x03, 0xd5, // nop (0)
+                0x1f, 0x20, 0x03, 0xd5, // nop (4)
+                0x1f, 0x20, 0x03, 0xd5, // nop (8)
+                0x1f, 0x20, 0x03, 0xd5, // nop (12)
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 8-byte literal at 16
+            ],
+            exits: vec![ExitSite {
+                offset: 4,
+                target: base + 0x1040,
+            }],
+            ic_sites: vec![IcSite {
+                literal_offset: 16,
+                branch_offset: 8,
+                slow_offset: 0,
+                kind: IcKind::Call,
+            }],
+            pcs: vec![(0, base + 0x1000), (8, base + 0x1005)],
+            guest_len: 12,
+            guest_insts: 2,
+            spills: 0,
+            relaxed: Vec::new(),
+            faults: vec![(0, 12)],
+            sets_mxcsr: false,
+        };
+        DiskRegion::from_compiled(base, 0x10_000, base + 0x1000, &c, true, true).unwrap()
+    }
+
+    #[test]
+    fn roundtrip_and_key_mismatches() {
+        let base = 0x1_4000_0000u64;
+        let key = sample_key(base);
+        let exec = [AddrRange::new(base + 0x1000, base + 0x4000)];
+        let r = sample_region(base);
+        let blob = encode(&key, core::slice::from_ref(&r)).expect("encode");
+        let decoded = decode(&blob, &key, &exec).expect("decode");
+        assert_eq!(decoded, vec![r]);
+
+        // Every key field mismatch must reject cleanly.
+        let mut k = key;
+        k.build_tag ^= 1;
+        assert!(decode(&blob, &k, &exec).is_none());
+
+        let mut k = key;
+        k.host_features ^= 1 << 7; // AFP bit
+        assert!(decode(&blob, &k, &exec).is_none());
+
+        let mut k = key;
+        k.opts_bits ^= 1 << 6; // AVX bit
+        assert!(decode(&blob, &k, &exec).is_none());
+
+        // Strict-vec vs relaxed-vec keys must never collide in `.armorcache`.
+        let mut cfg_relaxed = Config::default();
+        cfg_relaxed.opts.policy = Policy::Proven;
+        cfg_relaxed.opts.avx = true;
+        cfg_relaxed.opts.in_region_loops = true;
+        cfg_relaxed.opts.indirect_ic = true;
+        cfg_relaxed.opts.relax_vector_tso = true;
+        let key_relaxed = CacheKey::for_module(
+            DEFAULT_BUILD_TAG,
+            &cfg_relaxed,
+            HostFeatures {
+                lse: true,
+                lse2: true,
+                lrcpc: true,
+                lrcpc2: true,
+                flagm: true,
+                flagm2: true,
+                afp: true,
+                ..HostFeatures::default()
+            },
+            sample_id(base),
+        );
+        assert_eq!(key.opts_bits ^ key_relaxed.opts_bits, 1 << 28);
+        assert!(decode(&blob, &key_relaxed, &exec).is_none());
+
+        let mut k = key;
+        k.pe_timestamp ^= 1;
+        assert!(decode(&blob, &k, &exec).is_none());
+
+        let mut k = key;
+        k.pe_size_of_image += 0x1000;
+        assert!(decode(&blob, &k, &exec).is_none());
+
+        let mut k = key;
+        k.pe_checksum ^= 1;
+        assert!(decode(&blob, &k, &exec).is_none());
+
+        let mut k = key;
+        k.pe_header_hash ^= 1;
+        assert!(decode(&blob, &k, &exec).is_none());
+
+        let mut k = key;
+        k.module_load_base += 0x10000;
+        assert!(decode(&blob, &k, &exec).is_none());
+
+        // Exec range excluding the region rejects cleanly.
+        assert!(decode(&blob, &key, &[AddrRange::new(base + 0x2000, base + 0x4000)]).is_none());
+    }
+
+    /// Inline RAS has its own key bit (31): Bet #8 turns it off by default
+    /// for 32-bit code, so a 32-bit file written with it on (`478e860` and
+    /// earlier, or `ARMOR_INLINE_RAS=1`) is a clean miss, never mixed in,
+    /// and the same holds both ways and for 64-bit.
+    #[test]
+    fn inline_ras_keys_apart_both_ways() {
+        let base = 0x40_0000u64;
+        let exec = [AddrRange::new(base + 0x1000, base + 0x4000)];
+        let host = HostFeatures::default();
+        let mk = |mode: armor_core::Mode, ras: bool| {
+            let mut cfg = Config::default();
+            cfg.opts.mode = mode;
+            cfg.opts.inline_ras = ras;
+            CacheKey::for_module(DEFAULT_BUILD_TAG, &cfg, host, sample_id(base))
+        };
+        let r = sample_region(base);
+        for mode in [armor_core::Mode::X86, armor_core::Mode::X64] {
+            let (on, off) = (mk(mode, true), mk(mode, false));
+            assert_eq!(on.opts_bits ^ off.opts_bits, 1 << 31);
+            let blob_on = encode(&on, core::slice::from_ref(&r)).expect("encode");
+            let blob_off = encode(&off, core::slice::from_ref(&r)).expect("encode");
+            assert!(decode(&blob_on, &on, &exec).is_some());
+            assert!(decode(&blob_off, &off, &exec).is_some());
+            assert!(
+                decode(&blob_on, &off, &exec).is_none(),
+                "{mode:?} on -> off"
+            );
+            assert!(
+                decode(&blob_off, &on, &exec).is_none(),
+                "{mode:?} off -> on"
+            );
+            // A merge under the new key drops the old file's records.
+            let m = merge_encode(&off, Some(&blob_on), &exec, &[], &[], &[]);
+            assert!(m.rvas.is_empty() && decode(&m.blob, &off, &exec).is_none());
+        }
+        assert_ne!(
+            mk(armor_core::Mode::X86, false).opts_bits,
+            mk(armor_core::Mode::X64, false).opts_bits
+        );
+    }
+
+    #[test]
+    fn memcpy_tso_mismatch_rejects_cache_both_ways() {
+        let base = 0x1_4000_0000u64;
+        let exec = [AddrRange::new(base + 0x1000, base + 0x4000)];
+        let host = HostFeatures {
+            lse: true,
+            lse2: true,
+            lrcpc: true,
+            lrcpc2: true,
+            flagm: true,
+            flagm2: true,
+            afp: true,
+            ..HostFeatures::default()
+        };
+        let mk = |memcpy: bool, vector: bool| {
+            let mut cfg = Config::default();
+            cfg.opts.policy = Policy::Proven;
+            cfg.opts.avx = true;
+            cfg.opts.relax_memcpy_tso = memcpy;
+            cfg.opts.relax_vector_tso = vector;
+            CacheKey::for_module(DEFAULT_BUILD_TAG, &cfg, host, sample_id(base))
+        };
+        let strict = mk(false, false);
+        let relaxed = mk(true, false);
+        // Own bit: no collision with relax_vector_tso (bit 28) or anything else.
+        assert_eq!(strict.opts_bits ^ relaxed.opts_bits, 1 << 29);
+        assert_ne!(relaxed.opts_bits, mk(false, true).opts_bits);
+        assert_eq!(
+            mk(true, true).opts_bits,
+            strict.opts_bits | (1 << 28) | (1 << 29)
+        );
+
+        // `/volatileMetadata` relaxation has its own bit too: caches built
+        // with and without it never mix.
+        let mut cfg = Config::default();
+        cfg.opts.policy = Policy::Proven;
+        cfg.opts.avx = true;
+        cfg.volatile_metadata = true;
+        let vmeta = CacheKey::for_module(DEFAULT_BUILD_TAG, &cfg, host, sample_id(base));
+        assert_eq!(strict.opts_bits ^ vmeta.opts_bits, 1 << 30);
+
+        // `ARMOR_PDATA=whole` proofs key apart from the default model's, and
+        // only when `.pdata` proofs are on at all.
+        let mut cfg = Config::default();
+        cfg.opts.policy = Policy::Proven;
+        cfg.opts.avx = true;
+        cfg.pdata_hints = true;
+        let flow = CacheKey::for_module(DEFAULT_BUILD_TAG, &cfg, host, sample_id(base));
+        cfg.pdata_whole = true;
+        let whole = CacheKey::for_module(DEFAULT_BUILD_TAG, &cfg, host, sample_id(base));
+        assert_eq!(flow.opts_bits, whole.opts_bits);
+        assert_eq!(flow.host_features ^ whole.host_features, 1 << 15);
+        cfg.pdata_hints = false;
+        let off = CacheKey::for_module(DEFAULT_BUILD_TAG, &cfg, host, sample_id(base));
+        assert_eq!(off.host_features, strict.host_features);
+
+        let r = sample_region(base);
+        let blob_strict = encode(&strict, core::slice::from_ref(&r)).expect("encode");
+        let blob_relaxed = encode(&relaxed, core::slice::from_ref(&r)).expect("encode");
+        assert!(decode(&blob_strict, &strict, &exec).is_some());
+        assert!(decode(&blob_relaxed, &relaxed, &exec).is_some());
+        assert!(decode(&blob_strict, &relaxed, &exec).is_none());
+        assert!(decode(&blob_relaxed, &strict, &exec).is_none());
+    }
+
+    #[test]
+    fn crypto_feature_mismatches_reject_cache() {
+        let base = 0x1_4000_0000u64;
+        let exec = [AddrRange::new(base + 0x1000, base + 0x4000)];
+        let id = sample_id(base);
+        let r = sample_region(base);
+
+        let mk_key = |host: HostFeatures, opts_crypto: (bool, bool, bool)| {
+            let mut cfg = Config::default();
+            cfg.opts.features = host.to_core();
+            cfg.opts.features.aes = opts_crypto.0;
+            cfg.opts.features.pmull = opts_crypto.1;
+            cfg.opts.features.sha = opts_crypto.2;
+            CacheKey::for_module(DEFAULT_BUILD_TAG, &cfg, host, id)
+        };
+
+        let host_all = HostFeatures {
+            lse: true,
+            lse2: true,
+            lrcpc: true,
+            lrcpc2: true,
+            flagm: true,
+            flagm2: true,
+            afp: true,
+            aes: true,
+            pmull: true,
+            sha: true,
+            page_size: 4096,
+            ..HostFeatures::default()
+        };
+        let key_all = mk_key(host_all, (true, true, true));
+        let blob_all = encode(&key_all, core::slice::from_ref(&r)).expect("encode");
+        assert_eq!(decode(&blob_all, &key_all, &exec), Some(vec![r.clone()]));
+
+        // Dropping any single crypto bit on the host or in options must reject.
+        let cases: [(HostFeatures, (bool, bool, bool), u32); 6] = [
+            (
+                HostFeatures {
+                    aes: false,
+                    ..host_all
+                },
+                (true, true, true),
+                1 << 12,
+            ),
+            (
+                HostFeatures {
+                    pmull: false,
+                    ..host_all
+                },
+                (true, true, true),
+                1 << 13,
+            ),
+            (
+                HostFeatures {
+                    sha: false,
+                    ..host_all
+                },
+                (true, true, true),
+                1 << 14,
+            ),
+            (host_all, (false, true, true), 1 << 12),
+            (host_all, (true, false, true), 1 << 13),
+            (host_all, (true, true, false), 1 << 14),
+        ];
+        for (h, oc, bit) in cases {
+            let k = mk_key(h, oc);
+            assert_eq!(key_all.host_features ^ k.host_features, bit);
+            assert!(decode(&blob_all, &k, &exec).is_none());
+        }
+
+        // Reverse: cache built without crypto must reject on a crypto-enabled host.
+        let host_none = HostFeatures {
+            aes: false,
+            pmull: false,
+            sha: false,
+            ..host_all
+        };
+        let key_none = mk_key(host_none, (false, false, false));
+        let blob_none = encode(&key_none, core::slice::from_ref(&r)).expect("encode");
+        assert!(decode(&blob_none, &key_all, &exec).is_none());
+        assert!(decode(&blob_none, &mk_key(host_all, (true, false, false)), &exec).is_none());
+        assert!(decode(&blob_none, &mk_key(host_all, (false, true, false)), &exec).is_none());
+        assert!(decode(&blob_none, &mk_key(host_all, (false, false, true)), &exec).is_none());
+    }
+
+    #[test]
+    fn split_regions_round_trip_and_bad_splits_miss() {
+        let base = 0x1_4000_0000u64;
+        let key = sample_key(base);
+        let exec = [AddrRange::new(base + 0x1000, base + 0x4000)];
+        // mov rax,[rbx]; xor rdx,rdx; div rcx (#DE trap: a cold side-exit); ret
+        let code = [0x48, 0x8b, 0x03, 0x48, 0x31, 0xd2, 0x48, 0xf7, 0xf1, 0xc3];
+        let c =
+            armor_core::translate(&code, base + 0x1000, &armor_core::Options::default()).unwrap();
+        assert!(c.hot_len > 0 && !c.relocs.is_empty());
+        let r = DiskRegion::from_compiled(base, 0x1_0000, base + 0x1000, &c, false, false).unwrap();
+        let blob = encode(&key, core::slice::from_ref(&r)).unwrap();
+        let back = decode(&blob, &key, &exec).unwrap();
+        assert_eq!(back, vec![r.clone()]);
+        let c2 = back[0].to_compiled(base);
+        assert_eq!(
+            (c2.hot_len, &c2.relocs, &c2.code),
+            (c.hot_len, &c.relocs, &c.code)
+        );
+        // A version-3 file (no split fields) misses cleanly.
+        let mut v3 = blob.clone();
+        v3[8..12].copy_from_slice(&3u32.to_le_bytes());
+        assert!(decode(&v3, &key, &exec).is_none());
+        // Inconsistent splits miss, even with a valid hash.
+        let forged = |f: &dyn Fn(&mut DiskRegion)| {
+            let mut bad = r.clone();
+            f(&mut bad);
+            decode(&encode(&key, &[bad]).unwrap(), &key, &exec)
+        };
+        assert!(forged(&|_| {}).is_some());
+        assert!(forged(&|b| b.hot_len = b.code.len() as u32).is_none());
+        assert!(forged(&|b| b.hot_len += 2).is_none());
+        assert!(forged(&|b| b.hot_len = 0).is_none());
+        assert!(forged(&|b| b.relocs.push(b.code.len() as u32)).is_none());
+        assert!(forged(&|b| b.relocs.insert(0, b.relocs[0])).is_none());
+        assert!(forged(&|b| b.relocs[0] |= 2).is_none());
+    }
+
+    /// A record whose page left `exec_ranges` (made writable before this
+    /// process's first miss in the module) is skipped and reported; the
+    /// rest of the file still loads, in a one-segment file and in a cold
+    /// run's shape (fresh checkpoint plus an appended segment). Before
+    /// 2026-12-12 either file decoded to `None`: `disk_loaded=0`.
+    #[test]
+    fn records_outside_exec_ranges_are_skipped_not_fatal() {
+        let base = 0x1_4000_0000u64;
+        let key = sample_key(base);
+        let r1 = sample_region(base);
+        let mut r2 = r1.clone();
+        r2.rip_rva += 0x1000;
+        for pc in &mut r2.pcs {
+            pc.1 += 0x1000;
+        }
+        let span2 = (r2.rip_rva, r2.rip_rva + u32::from(r2.guest_len));
+        let all = [AddrRange::new(base + 0x1000, base + 0x4000)];
+        // Page 0x2000 went writable: `taint_writable_range` cut it out.
+        let tainted = [
+            AddrRange::new(base + 0x1000, base + 0x2000),
+            AddrRange::new(base + 0x3000, base + 0x4000),
+        ];
+        let one = encode(&key, &[r1.clone(), r2.clone()]).unwrap();
+        let (seg, n) = encode_segment(&key, &all, core::slice::from_ref(&r2), &[], &[]).unwrap();
+        assert_eq!(n, 1);
+        let mut two = encode(&key, core::slice::from_ref(&r1)).unwrap();
+        two.extend_from_slice(&seg);
+        for blob in [&one, &two] {
+            let d = decode_module(blob, &key, &all, &all).unwrap();
+            assert_eq!(d.regions, vec![r1.clone(), r2.clone()]);
+            assert!(d.outside.is_empty());
+            let d = decode_module(blob, &key, &tainted, &tainted).expect("the rest still loads");
+            assert_eq!(d.regions, vec![r1.clone()]);
+            assert_eq!(d.outside, vec![span2]);
+            assert_eq!(d.layout.appendable_len, Some(blob.len()));
+        }
+        // Nothing left inside: a miss, as before.
+        let only_page1 = [AddrRange::new(base + 0x3000, base + 0x4000)];
+        assert!(decode_module(&one, &key, &only_page1, &only_page1).is_none());
+        // The next full write drops the skipped record.
+        let m = merge_encode(&key, Some(&one), &tainted, &[span2], &[], &[]);
+        assert_eq!(m.rvas, vec![r1.rip_rva]);
+    }
+
+    #[test]
+    fn rejects_corrupt_and_truncated_blobs_without_panic() {
+        let base = 0x1_4000_0000u64;
+        let key = sample_key(base);
+        let exec = [AddrRange::new(base + 0x1000, base + 0x4000)];
+        let blob = encode(&key, &[sample_region(base)]).expect("encode");
+
+        // Every prefix truncation fails cleanly.
+        for cut in 0..blob.len() {
+            assert!(decode(&blob[..cut], &key, &exec).is_none());
+        }
+        // Trailing garbage is a cut-short appended segment: the valid first
+        // segment loads, and nothing may be appended after it.
+        let mut extra = blob.clone();
+        extra.push(0);
+        let (r, layout) = decode_with_layout(&extra, &key, &exec).unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(layout.appendable_len, None);
+
+        // Single bit flip anywhere in header or payload fails cleanly.
+        for i in 0..blob.len() {
+            let mut bad = blob.clone();
+            bad[i] ^= 0x80;
+            assert!(decode(&bad, &key, &exec).is_none(), "byte {i} accepted");
+        }
+
+        // Valid hash over malformed payload (out-of-bounds exit offset) still rejected.
+        let mut forged = blob.clone();
+        // Flip exit offset high byte and recompute payload hash.
+        let exit_off_pos = HEADER_BYTES + RECORD_HEADER + 24; // after header + rec hdr + 24-byte code
+        forged[exit_off_pos + 3] = 0x7f;
+        let h = u64::from(crate::crc32c::crc32c(&forged[HEADER_BYTES..]));
+        forged[72..80].copy_from_slice(&h.to_le_bytes());
+        assert!(decode(&forged, &key, &exec).is_none());
+    }
+
+    #[test]
+    fn filename_is_stable_ascii_and_distinct() {
+        let id1 = sample_id(0x1_4000_0000);
+        let id2 = sample_id(0x1_5000_0000);
+        let n1 = cache_filename(&id1, 0);
+        let n2 = cache_filename(&id2, 0);
+        assert!(n1.starts_with("m_") && n1.ends_with(".armorcache") && n1.len() == 29);
+        assert_ne!(n1, n2);
+        assert_eq!(n1, cache_filename(&id1, 0));
+    }
+
+    /// Two configurations of one module (here `ARMOR_STACK_TSO=1` vs the
+    /// default, cache key bit 17) never share a file, so an A/B launch
+    /// cannot overwrite the other arm's cache; a rebuild (`build_tag`) keeps
+    /// the name and replaces the old build's file.
+    #[test]
+    fn filename_separates_configurations_but_not_builds() {
+        use crate::host::HostFeatures;
+        let id = sample_id(0x1_4000_0000);
+        let name = |tag: u64, relax: bool| {
+            let mut cfg = Config::default();
+            cfg.opts.policy = Policy::Proven;
+            cfg.opts.relax_stack_tso = relax;
+            let key = CacheKey::for_module(tag, &cfg, HostFeatures::default(), id);
+            cache_filename(&id, key.config())
+        };
+        assert_ne!(
+            name(DEFAULT_BUILD_TAG, false),
+            name(DEFAULT_BUILD_TAG, true)
+        );
+        assert_eq!(
+            name(DEFAULT_BUILD_TAG, true),
+            name(DEFAULT_BUILD_TAG ^ 1, true)
+        );
+        // The table names its modules' files with its own configuration.
+        let mut cfg = Config::default();
+        cfg.opts.relax_stack_tso = true;
+        let key = CacheKey::for_module(1, &cfg, HostFeatures::default(), id);
+        let mut tbl = DiskCacheTable::new(key.config());
+        tbl.register_module(
+            id,
+            id.image_base + 0x10_000,
+            vec![AddrRange::new(
+                id.image_base + 0x1000,
+                id.image_base + 0x8000,
+            )],
+        );
+        let claim = tbl.begin_load_for_pc(id.image_base + 0x1000);
+        let (_, _, Some((_, fname, _, _))) = claim.expect("registered") else {
+            panic!("load claim");
+        };
+        assert_eq!(fname, cache_filename(&id, key.config()));
+    }
+
+    #[test]
+    fn quiescent_snapshots_only_emit_quiet_dirty_modules() {
+        let mut tbl = DiskCacheTable::default();
+        let base_a = 0x1_4000_0000u64;
+        let base_b = 0x1_5000_0000u64;
+        let id_a = sample_id(base_a);
+        let id_b = sample_id(base_b);
+        tbl.register_module(
+            id_a,
+            base_a + 0x10_000,
+            vec![AddrRange::new(base_a + 0x1000, base_a + 0x8000)],
+        );
+        tbl.register_module(
+            id_b,
+            base_b + 0x10_000,
+            vec![AddrRange::new(base_b + 0x1000, base_b + 0x8000)],
+        );
+        // A compile tries the module's file first: both found none.
+        tbl.finish_load(base_a, Vec::new(), Vec::new(), None, Vec::new());
+        tbl.finish_load(base_b, Vec::new(), Vec::new(), None, Vec::new());
+
+        let comp = |rip: u64| Compiled {
+            hot_len: 0,
+            relocs: Vec::new(),
+            code: vec![0x1f, 0x20, 0x03, 0xd5],
+            guest_len: 4,
+            guest_insts: 1,
+            exits: Vec::new(),
+            ic_sites: Vec::new(),
+            pcs: vec![(0, rip)],
+            faults: Vec::new(),
+            sets_mxcsr: false,
+            relaxed: Vec::new(),
+            spills: 0,
+        };
+        tbl.record_compiled(
+            base_a + 0x1000,
+            &comp(base_a + 0x1000),
+            false,
+            false,
+            false,
+            1_000,
+        );
+        tbl.record_compiled(
+            base_b + 0x1000,
+            &comp(base_b + 0x1000),
+            false,
+            false,
+            false,
+            4_500,
+        );
+
+        // At t=5000 with quiet=3000, only module A (age 4000) is quiet; module B (age 500) waits.
+        let s1 = tbl.take_quiescent_dirty_snapshots(5_000, 3_000, 8);
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s1[0].identity.image_base, base_a);
+
+        // Repeated call at t=6000 emits neither (A is clean, B is still < 3000 old).
+        assert!(
+            tbl.take_quiescent_dirty_snapshots(6_000, 3_000, 8)
+                .is_empty()
+        );
+
+        // At t=8000, B is now quiet (age 3500) and emitted once.
+        let s2 = tbl.take_quiescent_dirty_snapshots(8_000, 3_000, 8);
+        assert_eq!(s2.len(), 1);
+        assert_eq!(s2[0].identity.image_base, base_b);
+
+        // A small trickle (< 64 new regions) into already-saved A does not trigger
+        // mid-run write amplification, but `ProcessTerm` (`take_dirty_snapshots`) saves it.
+        tbl.record_compiled(
+            base_a + 0x1010,
+            &comp(base_a + 0x1010),
+            false,
+            false,
+            false,
+            9_000,
+        );
+        assert!(
+            tbl.take_quiescent_dirty_snapshots(20_000, 3_000, 8)
+                .is_empty()
+        );
+        let s3 = tbl.take_dirty_snapshots();
+        assert_eq!(s3.len(), 1);
+        assert_eq!(s3[0].identity.image_base, base_a);
+        // Only the delta moves out; the first region is already persisted.
+        assert_eq!(s3[0].pending.len(), 1);
+        assert!(s3[0].read_existing);
+        assert!(tbl.take_dirty_snapshots().is_empty());
+    }
+
+    const MOD_BASE: u64 = 0x1_4000_0000;
+
+    fn exec_of(base: u64) -> Vec<AddrRange> {
+        vec![AddrRange::new(base + 0x1000, base + 0x8000)]
+    }
+
+    fn nop_compiled(rip: u64) -> Compiled {
+        Compiled {
+            code: vec![0x1f, 0x20, 0x03, 0xd5],
+            hot_len: 0,
+            relocs: Vec::new(),
+            guest_len: 4,
+            guest_insts: 1,
+            exits: Vec::new(),
+            ic_sites: Vec::new(),
+            pcs: vec![(0, rip)],
+            faults: Vec::new(),
+            sets_mxcsr: false,
+            relaxed: Vec::new(),
+            spills: 0,
+        }
+    }
+
+    fn nop_region(base: u64, rva: u32) -> DiskRegion {
+        let rip = base + rva as u64;
+        DiskRegion::from_compiled(base, 0x10_000, rip, &nop_compiled(rip), false, false).unwrap()
+    }
+
+    fn table_with_module() -> DiskCacheTable {
+        let mut tbl = DiskCacheTable::default();
+        tbl.register_module(sample_id(MOD_BASE), MOD_BASE + 0x10_000, exec_of(MOD_BASE));
+        tbl
+    }
+
+    fn rvas_in(blob: &[u8]) -> Vec<u32> {
+        let mut v: Vec<u32> = decode(blob, &sample_key(MOD_BASE), &exec_of(MOD_BASE))
+            .expect("decode")
+            .iter()
+            .map(|r| r.rip_rva)
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn finish_load_keeps_zero_payloads_and_blocks_restaging() {
+        let mut tbl = table_with_module();
+        let loaded: Vec<DiskRegion> = [0x1000, 0x1010, 0x1020]
+            .iter()
+            .map(|&rva| nop_region(MOD_BASE, rva))
+            .collect();
+        let bytes: usize = loaded.iter().map(DiskRegion::serialized_size).sum();
+        tbl.finish_load(MOD_BASE, loaded, Vec::new(), None, Vec::new());
+        // Three RVAs remembered, zero `DiskRegion` payloads in RAM.
+        assert_eq!(tbl.module_counts(MOD_BASE), Some((3, 0, bytes)));
+        // Recompiling an on-disk region must not stage a duplicate.
+        tbl.record_compiled(
+            MOD_BASE + 0x1010,
+            &nop_compiled(MOD_BASE + 0x1010),
+            false,
+            false,
+            false,
+            1,
+        );
+        assert_eq!(tbl.module_counts(MOD_BASE), Some((3, 0, bytes)));
+        // Clean warm run: nothing to write.
+        assert!(tbl.take_dirty_snapshots().is_empty());
+    }
+
+    #[test]
+    fn incremental_checkpoint_merges_delta_and_drops_pending() {
+        let key = sample_key(MOD_BASE);
+        let exec = exec_of(MOD_BASE);
+        let old = encode(
+            &key,
+            &[nop_region(MOD_BASE, 0x1000), nop_region(MOD_BASE, 0x1010)],
+        )
+        .unwrap();
+
+        let mut tbl = table_with_module();
+        let loaded = decode(&old, &key, &exec).unwrap();
+        tbl.finish_load(MOD_BASE, loaded, Vec::new(), None, Vec::new());
+        tbl.record_compiled(
+            MOD_BASE + 0x1020,
+            &nop_compiled(MOD_BASE + 0x1020),
+            false,
+            false,
+            false,
+            1,
+        );
+        tbl.record_compiled(
+            MOD_BASE + 0x1030,
+            &nop_compiled(MOD_BASE + 0x1030),
+            false,
+            false,
+            false,
+            1,
+        );
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 2);
+
+        let mut snaps = tbl.take_dirty_snapshots();
+        assert_eq!(snaps.len(), 1);
+        let snap = snaps.pop().unwrap();
+        assert!(snap.read_existing);
+        assert_eq!(snap.pending.len(), 2);
+        // Pending moved out at once; its RVAs count as persisted during the write.
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().0, 4);
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 0);
+
+        let m = merge_encode(
+            &key,
+            Some(&old),
+            &snap.exec_ranges,
+            &snap.invalidated,
+            &snap.pending,
+            &[],
+        );
+        assert_eq!(m.rvas, vec![0x1000, 0x1010, 0x1020, 0x1030]);
+        assert_eq!(rvas_in(&m.blob), m.rvas);
+        assert_eq!(m.payload_bytes, m.blob.len() - HEADER_BYTES);
+        tbl.commit_saved(MOD_BASE, &snap.identity, m.saved(), 0);
+        assert_eq!(tbl.module_counts(MOD_BASE), Some((4, 0, m.payload_bytes)));
+        assert!(tbl.take_dirty_snapshots().is_empty());
+
+        // Second warm load of the merged file restores every region.
+        let mut tbl2 = table_with_module();
+        let warm = decode(&m.blob, &key, &exec).unwrap();
+        assert_eq!(warm.len(), 4);
+        tbl2.finish_load(MOD_BASE, warm, Vec::new(), None, Vec::new());
+        assert_eq!(tbl2.module_counts(MOD_BASE).unwrap().0, 4);
+
+        // Cold module (load found nothing) skips reading the old file.
+        let mut cold = table_with_module();
+        cold.finish_load(MOD_BASE, Vec::new(), Vec::new(), None, Vec::new());
+        cold.record_compiled(
+            MOD_BASE + 0x1000,
+            &nop_compiled(MOD_BASE + 0x1000),
+            false,
+            false,
+            false,
+            1,
+        );
+        assert!(!cold.take_dirty_snapshots()[0].read_existing);
+    }
+
+    /// SMC invalidations drop exactly the staged regions a full scan would
+    /// (regions start up to `MAX_GUEST` bytes before the range), looking only
+    /// at RVAs that can reach it.
+    #[test]
+    fn staged_drops_match_a_full_scan() {
+        let mut tbl = table_with_module();
+        let mut model: Vec<(u32, u32)> = Vec::new();
+        for i in 0..200u32 {
+            let rva = 0x1000 + 29 * i;
+            let len = 1 + (i * 97) % MAX_GUEST as u32;
+            if rva + len > 0x8000 {
+                continue;
+            }
+            let rip = MOD_BASE + rva as u64;
+            let mut c = nop_compiled(rip);
+            c.guest_len = len as u64;
+            tbl.record_compiled(rip, &c, false, false, false, 1);
+            model.push((rva, len));
+        }
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, model.len());
+        let ranges: [(u64, u64); 6] = [
+            (0x1400, 0x1401), // one byte, inside long regions that start earlier
+            (0x0, 0x1000),    // below every region
+            (0x1b00, 0x1c40),
+            (0x2400, 0x2404),
+            (0x7fff, 0x9000), // past the last region's start
+            (0x1000, 0x1001),
+        ];
+        for (lo, hi) in ranges {
+            tbl.remove_staged_range(MOD_BASE + lo, MOD_BASE + hi);
+            model.retain(|&(rva, len)| !(rva as u64 + len as u64 > lo && (rva as u64) < hi));
+            let left: Vec<u32> = tbl.modules[&MOD_BASE].pending.keys().copied().collect();
+            let want: Vec<u32> = model.iter().map(|&(rva, _)| rva).collect();
+            assert_eq!(left, want, "after dropping [{lo:#x}, {hi:#x})");
+        }
+        // Byte accounting follows the drops.
+        let bytes: usize = tbl.modules[&MOD_BASE]
+            .pending
+            .values()
+            .map(DiskRegion::serialized_size)
+            .sum();
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().2, bytes);
+        assert_eq!(tbl.total_staged_bytes, bytes);
+    }
+
+    #[test]
+    fn invalidated_disk_regions_never_resurrect() {
+        let key = sample_key(MOD_BASE);
+        let exec = exec_of(MOD_BASE);
+        let old = encode(
+            &key,
+            &[nop_region(MOD_BASE, 0x1000), nop_region(MOD_BASE, 0x2000)],
+        )
+        .unwrap();
+        let mut tbl = table_with_module();
+        tbl.finish_load(
+            MOD_BASE,
+            decode(&old, &key, &exec).unwrap(),
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
+
+        // SMC write into the region at 0x2000.
+        tbl.remove_staged_range(MOD_BASE + 0x2002, MOD_BASE + 0x2003);
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().0, 1);
+        let snap = tbl
+            .take_dirty_snapshots()
+            .pop()
+            .expect("invalidation dirties");
+        assert_eq!(snap.invalidated, vec![(0x2002, 0x2003)]);
+        assert!(snap.pending.is_empty());
+        let m = merge_encode(
+            &key,
+            Some(&old),
+            &snap.exec_ranges,
+            &snap.invalidated,
+            &snap.pending,
+            &[],
+        );
+        assert_eq!(rvas_in(&m.blob), vec![0x1000]);
+        tbl.commit_saved(MOD_BASE, &snap.identity, m.saved(), snap.invalidated.len());
+        assert!(tbl.take_dirty_snapshots().is_empty());
+
+        // A fresh compile of the same RVA after the write is staged and wins.
+        tbl.record_compiled(
+            MOD_BASE + 0x2000,
+            &nop_compiled(MOD_BASE + 0x2000),
+            false,
+            false,
+            false,
+            1,
+        );
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 1);
+
+        // Tainted pages (now writable) drop on-disk records via `exec_ranges` too.
+        let mut t2 = table_with_module();
+        t2.finish_load(
+            MOD_BASE,
+            decode(&old, &key, &exec).unwrap(),
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
+        t2.taint_writable_range(MOD_BASE + 0x2000, MOD_BASE + 0x2001);
+        let snap = t2.take_dirty_snapshots().pop().unwrap();
+        let m = merge_encode(&key, Some(&old), &snap.exec_ranges, &[], &snap.pending, &[]);
+        assert_eq!(m.rvas, vec![0x1000]);
+
+        // Everything invalidated: header-only image that decodes as a miss.
+        let m = merge_encode(&key, Some(&old), &exec, &[(0x1000, 0x3000)], &[], &[]);
+        assert!(m.rvas.is_empty());
+        assert_eq!(m.blob.len(), HEADER_BYTES + 8);
+        assert!(decode(&m.blob, &key, &exec).is_none());
+    }
+
+    #[test]
+    fn invalidation_during_write_and_failed_write_are_kept() {
+        let mut tbl = table_with_module();
+        tbl.finish_load(MOD_BASE, Vec::new(), Vec::new(), None, Vec::new());
+        tbl.record_compiled(
+            MOD_BASE + 0x1000,
+            &nop_compiled(MOD_BASE + 0x1000),
+            false,
+            false,
+            false,
+            1,
+        );
+        tbl.record_compiled(
+            MOD_BASE + 0x3000,
+            &nop_compiled(MOD_BASE + 0x3000),
+            false,
+            false,
+            false,
+            1,
+        );
+        let snap = tbl.take_dirty_snapshots().pop().unwrap();
+        // Invalidation lands while the write is in flight.
+        tbl.remove_staged_range(MOD_BASE + 0x3000, MOD_BASE + 0x3001);
+        let key = sample_key(MOD_BASE);
+        let m = merge_encode(
+            &key,
+            None,
+            &snap.exec_ranges,
+            &snap.invalidated,
+            &snap.pending,
+            &[],
+        );
+        tbl.commit_saved(MOD_BASE, &snap.identity, m.saved(), snap.invalidated.len());
+        // The late range survives the commit and forces another rewrite.
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().0, 1);
+        let again = tbl
+            .take_dirty_snapshots()
+            .pop()
+            .expect("late invalidation pending");
+        assert_eq!(again.invalidated, vec![(0x3000, 0x3001)]);
+        let m2 = merge_encode(
+            &key,
+            Some(&m.blob),
+            &again.exec_ranges,
+            &again.invalidated,
+            &[],
+            &[],
+        );
+        assert_eq!(m2.rvas, vec![0x1000]);
+
+        // Failed write: regions return to `pending` and stay dirty.
+        let mut t2 = table_with_module();
+        t2.finish_load(MOD_BASE, Vec::new(), Vec::new(), None, Vec::new());
+        t2.record_compiled(
+            MOD_BASE + 0x1000,
+            &nop_compiled(MOD_BASE + 0x1000),
+            false,
+            false,
+            false,
+            1,
+        );
+        let before = t2.module_counts(MOD_BASE).unwrap();
+        let snap = t2.take_dirty_snapshots().pop().unwrap();
+        t2.restore_failed(MOD_BASE, &snap.identity, snap.pending, Vec::new(), false);
+        assert_eq!(t2.module_counts(MOD_BASE), Some((0, 1, before.2)));
+        assert_eq!(t2.take_dirty_snapshots().len(), 1);
+    }
+
+    /// A region at `rva` whose code differs from [`nop_region`]'s (`brk #n`).
+    fn marked_region(base: u64, rva: u32, n: u8) -> DiskRegion {
+        let mut r = nop_region(base, rva);
+        r.code = vec![n, 0x00, 0x20, 0xd4];
+        r
+    }
+
+    #[test]
+    fn appended_segments_load_and_a_later_record_wins() {
+        let key = sample_key(MOD_BASE);
+        let exec = exec_of(MOD_BASE);
+        let base = encode(
+            &key,
+            &[nop_region(MOD_BASE, 0x1000), nop_region(MOD_BASE, 0x1010)],
+        )
+        .unwrap();
+        // A segment outside `exec_ranges` keeps only what is inside.
+        let (seg, n) = encode_segment(
+            &key,
+            &exec,
+            &[
+                marked_region(MOD_BASE, 0x1010, 7),
+                nop_region(MOD_BASE, 0x1020),
+                nop_region(MOD_BASE, 0x9000),
+            ],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(n, 2);
+        let mut file = base.clone();
+        file.extend_from_slice(&seg);
+        let (regions, layout) = decode_with_layout(&file, &key, &exec).unwrap();
+        let mut got: Vec<(u32, u8)> = regions.iter().map(|r| (r.rip_rva, r.code[0])).collect();
+        got.sort_unstable();
+        assert_eq!(got, vec![(0x1000, 0x1f), (0x1010, 7), (0x1020, 0x1f)]);
+        assert_eq!(
+            layout,
+            Layout {
+                segments: 2,
+                appendable_len: Some(file.len()),
+            }
+        );
+        // The full merge compacts it back into one segment, latest record kept.
+        let m = merge_encode(&key, Some(&file), &exec, &[], &[], &[]);
+        assert_eq!(m.rvas, vec![0x1000, 0x1010, 0x1020]);
+        let (again, l2) = decode_with_layout(&m.blob, &key, &exec).unwrap();
+        assert_eq!(l2.segments, 1);
+        assert!(again.iter().any(|r| r.rip_rva == 0x1010 && r.code[0] == 7));
+        // Nothing left to write: no segment.
+        assert!(encode_segment(&key, &exec, &[nop_region(MOD_BASE, 0x9000)], &[], &[]).is_none());
+    }
+
+    #[test]
+    fn a_cut_short_or_foreign_segment_ends_the_file() {
+        let key = sample_key(MOD_BASE);
+        let exec = exec_of(MOD_BASE);
+        let base = encode(&key, &[nop_region(MOD_BASE, 0x1000)]).unwrap();
+        let (seg, _) =
+            encode_segment(&key, &exec, &[nop_region(MOD_BASE, 0x1020)], &[], &[]).unwrap();
+        for cut in [1, HEADER_BYTES - 1, HEADER_BYTES, seg.len() - 1] {
+            let mut file = base.clone();
+            file.extend_from_slice(&seg[..cut]);
+            let (regions, layout) = decode_with_layout(&file, &key, &exec).unwrap();
+            assert_eq!(regions.len(), 1, "cut {cut}");
+            assert_eq!(layout.segments, 1);
+            assert_eq!(layout.appendable_len, None, "no append after a torn tail");
+            // The full merge drops the torn tail.
+            let m = merge_encode(&key, Some(&file), &exec, &[], &[], &[]);
+            assert_eq!(m.rvas, vec![0x1000]);
+        }
+        // A segment written under another key (another build) ends the file too.
+        let mut other = key;
+        other.build_tag ^= 1;
+        let mut file = base.clone();
+        file.extend_from_slice(&encode(&other, &[nop_region(MOD_BASE, 0x1020)]).unwrap());
+        let (regions, layout) = decode_with_layout(&file, &key, &exec).unwrap();
+        assert_eq!((regions.len(), layout.appendable_len), (1, None));
+        // A bad first segment is a miss, whatever follows.
+        let mut bad = base.clone();
+        bad[HEADER_BYTES] ^= 1;
+        bad.extend_from_slice(&seg);
+        assert!(decode(&bad, &key, &exec).is_none());
+        assert!(
+            merge_encode(&key, Some(&bad), &exec, &[], &[], &[])
+                .rvas
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn quiet_checkpoints_append_only_to_a_file_known_byte_for_byte() {
+        let key = sample_key(MOD_BASE);
+        let exec = exec_of(MOD_BASE);
+        let old = encode(&key, &[nop_region(MOD_BASE, 0x1000)]).unwrap();
+        let stage = |tbl: &mut DiskCacheTable, from: u32, n: u32| {
+            for i in 0..n {
+                let rip = MOD_BASE + (from + 0x10 * i) as u64;
+                tbl.record_compiled(rip, &nop_compiled(rip), false, false, false, 1);
+            }
+        };
+        let quiet = |tbl: &mut DiskCacheTable| tbl.take_quiescent_dirty_snapshots(10, 5, 8);
+
+        // Loaded whole: the checkpoint appends at the file's end.
+        let mut tbl = table_with_module();
+        let (loaded, layout) = decode_with_layout(&old, &key, &exec).unwrap();
+        tbl.finish_load(MOD_BASE, loaded, Vec::new(), Some(layout), Vec::new());
+        stage(&mut tbl, 0x2000, 64);
+        let snap = quiet(&mut tbl).pop().unwrap();
+        assert_eq!(snap.append_at, Some(old.len()));
+        let (seg, n) = encode_segment(&key, &snap.exec_ranges, &snap.pending, &[], &[]).unwrap();
+        assert_eq!(n, 64);
+        tbl.commit_appended(MOD_BASE, &snap.identity, old.len() + seg.len(), 0);
+        let mut file = old.clone();
+        file.extend_from_slice(&seg);
+        assert_eq!(rvas_in(&file).len(), 65);
+        // The next one appends after it; `ProcessTerm` never appends.
+        stage(&mut tbl, 0x3000, 64);
+        assert_eq!(quiet(&mut tbl).pop().unwrap().append_at, Some(file.len()));
+        stage(&mut tbl, 0x4000, 1);
+        assert_eq!(tbl.take_dirty_snapshots().pop().unwrap().append_at, None);
+
+        // After a torn tail, never rewritten mid-run: deferred to
+        // `ProcessTerm`, which compacts it even with nothing new.
+        let mut torn = old.clone();
+        torn.extend_from_slice(&seg[..10]);
+        let mut t2 = table_with_module();
+        let (loaded, layout) = decode_with_layout(&torn, &key, &exec).unwrap();
+        t2.finish_load(MOD_BASE, loaded, Vec::new(), Some(layout), Vec::new());
+        stage(&mut t2, 0x2000, 64);
+        assert!(quiet(&mut t2).is_empty());
+        assert_eq!(t2.take_deferred(), 1);
+        assert_eq!(t2.module_counts(MOD_BASE).unwrap().1, 64, "pending kept");
+        let full = t2.take_dirty_snapshots().pop().unwrap();
+        assert!(full.read_existing && !full.mid_run && full.append_at.is_none());
+        let mut t2b = table_with_module();
+        let (loaded, layout) = decode_with_layout(&torn, &key, &exec).unwrap();
+        t2b.finish_load(MOD_BASE, loaded, Vec::new(), Some(layout), Vec::new());
+        assert_eq!(t2b.take_dirty_snapshots().len(), 1, "torn file compacts");
+
+        // An invalidation rides along as a tombstone: still an append.
+        let mut t3 = table_with_module();
+        let (loaded, layout) = decode_with_layout(&old, &key, &exec).unwrap();
+        t3.finish_load(MOD_BASE, loaded, Vec::new(), Some(layout), Vec::new());
+        t3.remove_staged_range(MOD_BASE + 0x1000, MOD_BASE + 0x1001);
+        stage(&mut t3, 0x2000, 64);
+        let snap = quiet(&mut t3).pop().unwrap();
+        assert_eq!(snap.append_at, Some(old.len()));
+        assert_eq!(snap.invalidated, vec![(0x1000, 0x1001)]);
+        let (seg3, _) = encode_segment(
+            &key,
+            &snap.exec_ranges,
+            &snap.pending,
+            &snap.invalidated,
+            &snap.unaligned,
+        )
+        .unwrap();
+        t3.commit_appended(
+            MOD_BASE,
+            &snap.identity,
+            old.len() + seg3.len(),
+            snap.invalidated.len(),
+        );
+        let mut f3 = old.clone();
+        f3.extend_from_slice(&seg3);
+        let got = rvas_in(&f3);
+        assert_eq!(got.len(), 64);
+        assert!(!got.contains(&0x1000), "tombstoned record loaded");
+        // Applied: nothing left for `ProcessTerm`.
+        assert!(t3.take_dirty_snapshots().is_empty());
+
+        // No file: a fresh one (nothing on disk to keep).
+        let mut t4 = table_with_module();
+        t4.finish_load(MOD_BASE, Vec::new(), Vec::new(), None, Vec::new());
+        stage(&mut t4, 0x2000, 3);
+        let snap = quiet(&mut t4).pop().unwrap();
+        assert_eq!(snap.append_at, None);
+        assert!(snap.mid_run && !snap.read_existing);
+        // After a full write the file is known again (one segment).
+        let m = merge_encode(&key, None, &snap.exec_ranges, &[], &snap.pending, &[]);
+        t4.commit_saved(MOD_BASE, &snap.identity, m.saved(), 0);
+        stage(&mut t4, 0x3000, 64);
+        assert_eq!(quiet(&mut t4).pop().unwrap().append_at, Some(m.blob.len()));
+
+        // At `MAX_SEGMENTS` the checkpoint waits; `ProcessTerm` merges.
+        let mut t5 = table_with_module();
+        let (loaded, mut layout) = decode_with_layout(&old, &key, &exec).unwrap();
+        layout.segments = MAX_SEGMENTS as u32;
+        t5.finish_load(MOD_BASE, loaded, Vec::new(), Some(layout), Vec::new());
+        stage(&mut t5, 0x2000, 64);
+        assert!(quiet(&mut t5).is_empty());
+        assert_eq!(t5.take_deferred(), 1);
+        assert_eq!(t5.take_dirty_snapshots().pop().unwrap().append_at, None);
+    }
+
+    /// Tombstones drop only earlier segments' records: a record compiled
+    /// after the invalidation (same or later segment) survives, reloads and
+    /// survives the `ProcessTerm` compaction, which drops the tombstones.
+    #[test]
+    fn tombstones_drop_only_earlier_segments_and_compaction_applies_them() {
+        let key = sample_key(MOD_BASE);
+        let exec = exec_of(MOD_BASE);
+        let mut file = encode(
+            &key,
+            &[
+                nop_region(MOD_BASE, 0x1000),
+                nop_region(MOD_BASE, 0x1010),
+                nop_region(MOD_BASE, 0x1020),
+            ],
+        )
+        .unwrap();
+        // Segment 2: 0x1000 invalidated, then recompiled (same segment).
+        let (s2, n2) = encode_segment(
+            &key,
+            &exec,
+            &[marked_region(MOD_BASE, 0x1000, 9)],
+            &[(0x1000, 0x1001)],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(n2, 1);
+        file.extend_from_slice(&s2);
+        // Segment 3: tombstone only, over 0x1010 (and a range spanning
+        // nothing else).
+        let (s3, n3) = encode_segment(&key, &exec, &[], &[(0x100c, 0x1012)], &[]).unwrap();
+        assert_eq!(n3, 0);
+        file.extend_from_slice(&s3);
+        let d = decode_module(&file, &key, &exec, &exec).unwrap();
+        let mut got: Vec<(u32, u8)> = d.regions.iter().map(|r| (r.rip_rva, r.code[0])).collect();
+        got.sort_unstable();
+        assert_eq!(got, vec![(0x1000, 9), (0x1020, 0x1f)]);
+        assert_eq!(d.layout.segments, 3);
+        assert_eq!(d.layout.appendable_len, Some(file.len()));
+        // A later segment re-adding 0x1010 brings it back.
+        let (s4, _) =
+            encode_segment(&key, &exec, &[nop_region(MOD_BASE, 0x1010)], &[], &[]).unwrap();
+        let mut f4 = file.clone();
+        f4.extend_from_slice(&s4);
+        assert_eq!(rvas_in(&f4), vec![0x1000, 0x1010, 0x1020]);
+        // Compaction: one segment, same live set, no tombstone left.
+        let m = merge_encode(&key, Some(&file), &exec, &[], &[], &[]);
+        assert_eq!(m.rvas, vec![0x1000, 0x1020]);
+        let c = decode_module(&m.blob, &key, &exec, &exec).unwrap();
+        assert_eq!(c.layout.segments, 1);
+        assert!(
+            c.regions
+                .iter()
+                .any(|r| r.rip_rva == 0x1000 && r.code[0] == 9)
+        );
+        assert_eq!(
+            m.blob.len(),
+            HEADER_BYTES
+                + c.regions
+                    .iter()
+                    .map(DiskRegion::serialized_size)
+                    .sum::<usize>()
+                + 8
+        );
+        // Everything tombstoned: a miss.
+        let (s5, _) = encode_segment(&key, &exec, &[], &[(0x1000, 0x2000)], &[]).unwrap();
+        let mut f5 = file.clone();
+        f5.extend_from_slice(&s5);
+        assert!(decode_module(&f5, &key, &exec, &exec).is_none());
+        // Bad tombstones (empty or past the image) fail the segment, which
+        // then ends the file.
+        let mut bad = encode(&key, &[nop_region(MOD_BASE, 0x1000)]).unwrap();
+        let mut seg = encode_segment(&key, &exec, &[], &[(0x1000, 0x1001)], &[])
+            .unwrap()
+            .0;
+        let at = HEADER_BYTES + 4; // tombstone `lo`
+        seg[at..at + 4].copy_from_slice(&0x1001u32.to_le_bytes());
+        let crc = u64::from(crate::crc32c::crc32c(&seg[HEADER_BYTES..]));
+        seg[72..80].copy_from_slice(&crc.to_le_bytes());
+        bad.extend_from_slice(&seg);
+        assert!(
+            decode_module(&bad, &key, &exec, &exec).is_none(),
+            "lo == hi accepted"
+        );
+    }
+
+    /// Unaligned RVAs: written in segments, merged over them and kept by the
+    /// compaction; a file holding only them still loads; `FLAG_SPLIT`
+    /// round-trips; the table notes each RVA once and moves it to disk.
+    #[test]
+    fn unaligned_rvas_round_trip_through_segments_merge_and_table() {
+        let key = sample_key(MOD_BASE);
+        let exec = exec_of(MOD_BASE);
+        let mut split = nop_region(MOD_BASE, 0x1000);
+        split.split = true;
+        let mut file = encode(&key, core::slice::from_ref(&split)).unwrap();
+        let (s2, _) =
+            encode_segment(&key, &exec, &[], &[], &[0x1008, 0x1004, 0x1004, 0x2_0000]).unwrap();
+        file.extend_from_slice(&s2);
+        let (s3, _) = encode_segment(&key, &exec, &[], &[], &[0x1004, 0x3000]).unwrap();
+        file.extend_from_slice(&s3);
+        let d = decode_module(&file, &key, &exec, &exec).unwrap();
+        assert_eq!(
+            d.unaligned,
+            vec![0x1004, 0x1008, 0x3000],
+            "outside the image dropped"
+        );
+        assert!(d.regions[0].split);
+        let m = merge_encode(&key, Some(&file), &exec, &[], &[], &[0x1006, 0x3000]);
+        assert_eq!(m.unaligned, vec![0x1004, 0x1006, 0x1008, 0x3000]);
+        let c = decode_module(&m.blob, &key, &exec, &exec).unwrap();
+        assert_eq!((c.unaligned, c.layout.segments), (m.unaligned.clone(), 1));
+        // Only unaligned RVAs survive: the file still loads.
+        let m2 = merge_encode(&key, Some(&file), &exec, &[(0x1000, 0x1001)], &[], &[]);
+        assert!(m2.rvas.is_empty());
+        let only = decode_module(&m2.blob, &key, &exec, &exec).unwrap();
+        assert!(only.regions.is_empty());
+        assert_eq!(only.unaligned, vec![0x1004, 0x1008, 0x3000]);
+
+        // Table: note once, snapshot, commit, never noted again.
+        let mut tbl = table_with_module();
+        tbl.finish_load(MOD_BASE, Vec::new(), Vec::new(), None, vec![0x1004]);
+        assert!(!tbl.note_unaligned(MOD_BASE + 0x1004), "already on disk");
+        assert!(tbl.note_unaligned(MOD_BASE + 0x2004));
+        assert!(!tbl.note_unaligned(MOD_BASE + 0x2004), "noted twice");
+        assert!(
+            !tbl.note_unaligned(MOD_BASE + 0x10_000),
+            "outside the module"
+        );
+        let snap = tbl
+            .take_dirty_snapshots()
+            .pop()
+            .expect("unaligned alone dirties");
+        assert_eq!(snap.unaligned, vec![0x2004]);
+        assert_eq!(
+            tbl.module_unaligned(MOD_BASE).unwrap(),
+            (vec![0x1004, 0x2004], vec![])
+        );
+        // A failed write puts it back.
+        tbl.restore_failed(
+            MOD_BASE,
+            &snap.identity,
+            snap.pending,
+            snap.unaligned,
+            false,
+        );
+        assert_eq!(
+            tbl.module_unaligned(MOD_BASE).unwrap(),
+            (vec![0x1004], vec![0x2004])
+        );
+        let snap = tbl.take_dirty_snapshots().pop().unwrap();
+        let m = merge_encode(&key, None, &snap.exec_ranges, &[], &[], &snap.unaligned);
+        tbl.commit_saved(MOD_BASE, &snap.identity, m.saved(), 0);
+        assert_eq!(
+            tbl.module_unaligned(MOD_BASE).unwrap(),
+            (vec![0x2004], vec![])
+        );
+        assert!(tbl.take_dirty_snapshots().is_empty());
+    }
+
+    /// `TombIndex` agrees with the naive rule (a later segment's tombstone
+    /// overlapping the record) on random inputs.
+    #[test]
+    fn tomb_index_matches_naive_overlap() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: u32| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as u32
+        };
+        for _ in 0..200 {
+            let k = 1 + rnd(12);
+            let raw: Vec<(u32, u32, u32)> = (0..k)
+                .map(|_| {
+                    let lo = rnd(4000);
+                    let len = if rnd(4) == 0 {
+                        1 + rnd(2000)
+                    } else {
+                        1 + rnd(8)
+                    };
+                    (lo, lo + len, rnd(5))
+                })
+                .collect();
+            let idx = TombIndex::new(&raw);
+            for _ in 0..200 {
+                let (rva, len, seg) = (rnd(4200), rnd(40) as u16, rnd(5));
+                let hi = rva + u32::from(len.max(1));
+                let naive = raw.iter().any(|&(lo, h, s)| s > seg && lo < hi && h > rva);
+                assert_eq!(idx.kills(rva, len, seg), naive, "{raw:?} {rva} {len} {seg}");
+            }
+        }
+    }
+
+    /// A record compiled from code outside `exec_ranges` with its bytes.
+    fn verified_region(base: u64, rva: u32, bytes: [u8; 4]) -> DiskRegion {
+        let mut r = nop_region(base, rva);
+        r.verify = Some(Verify {
+            hints: 0x1234,
+            bytes: bytes.to_vec(),
+        });
+        r
+    }
+
+    /// Format 8: a verified record round-trips with its bytes and hints, is
+    /// kept by both writers outside `exec_ranges`, and loads only inside
+    /// `code_ranges`. A verified record claiming a read-only proof is corrupt.
+    #[test]
+    fn verified_records_round_trip_and_need_code_ranges() {
+        let key = sample_key(MOD_BASE);
+        let v = verified_region(MOD_BASE, 0x9000, [1, 2, 3, 4]);
+        let plain = nop_region(MOD_BASE, 0x2000);
+        assert_eq!(v.serialized_size(), plain.serialized_size() + 8 + 4);
+        let code = vec![AddrRange::new(MOD_BASE + 0x9000, MOD_BASE + 0xa000)];
+        // Full merge and appended segment both keep it outside `exec_ranges`.
+        let m = merge_encode(
+            &key,
+            None,
+            &exec_of(MOD_BASE),
+            &[],
+            &[plain.clone(), v.clone()],
+            &[],
+        );
+        assert_eq!(m.rvas, vec![0x2000, 0x9000]);
+        let (seg, n) = encode_segment(
+            &key,
+            &exec_of(MOD_BASE),
+            core::slice::from_ref(&v),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(n, 1);
+        // Copied raw by a later merge too.
+        let m2 = merge_encode(&key, Some(&m.blob), &exec_of(MOD_BASE), &[], &[], &[]);
+        assert_eq!(m2.rvas, vec![0x2000, 0x9000]);
+        for blob in [&m.blob, &m2.blob, &seg] {
+            let d = decode_module(blob, &key, &exec_of(MOD_BASE), &code).unwrap();
+            assert!(d.regions.contains(&v), "{:?}", d.regions);
+            // Outside the code sections: skipped for the next write to drop.
+            let d = decode_module(blob, &key, &exec_of(MOD_BASE), &[]).unwrap_or(Decoded {
+                regions: Vec::new(),
+                layout: Layout {
+                    segments: 0,
+                    appendable_len: None,
+                },
+                unaligned: Vec::new(),
+                outside: Vec::new(),
+            });
+            assert!(!d.regions.contains(&v));
+        }
+        let mut bad = v.clone();
+        bad.used_ro_hint = true;
+        let blob = encode(&key, &[bad]).unwrap();
+        assert!(decode_module(&blob, &key, &exec_of(MOD_BASE), &code).is_none());
+    }
+
+    #[test]
+    fn verify_matches_bytes_prefix_and_hints() {
+        let v = Verify {
+            hints: 7,
+            bytes: vec![1, 2, 3],
+        };
+        assert!(v.matches(&[1, 2, 3], 7));
+        assert!(v.matches(&[1, 2, 3, 9, 9], 7)); // a longer fetch
+        assert!(!v.matches(&[1, 2, 4, 9], 7));
+        assert!(!v.matches(&[1, 2], 7)); // fewer bytes readable
+        assert!(!v.matches(&[1, 2, 3], 8));
+    }
+
+    /// Only what the translator asks about the region's own PCs counts:
+    /// ranges clipped to `[rip, rip + len)`, relative to `rip`.
+    #[test]
+    fn hints_fingerprint_sees_only_the_regions_pcs() {
+        let rip = 0x1000;
+        let r = |a, b| AddrRange::new(a, b);
+        let none: [&[AddrRange]; 5] = [&[], &[], &[], &[], &[]];
+        let base = hints_fingerprint(rip, 0x20, none, &[], None);
+        // Ranges outside the region, or split PCs outside it: no change.
+        let far = [r(0x2000, 0x3000)];
+        assert_eq!(
+            hints_fingerprint(rip, 0x20, [&far, &far, &far, &far, &far], &[0x1020], None),
+            base
+        );
+        // A frame range starting before the region and covering it equals one
+        // that starts at it (the same answer for every PC).
+        let a = [r(0x800, 0x1010)];
+        let b = [r(0x1000, 0x1010)];
+        assert_eq!(
+            hints_fingerprint(rip, 0x20, [&a, &[], &[], &[], &[]], &[], None),
+            hints_fingerprint(rip, 0x20, [&b, &[], &[], &[], &[]], &[], None)
+        );
+        assert_ne!(
+            hints_fingerprint(rip, 0x20, [&a, &[], &[], &[], &[]], &[], None),
+            base
+        );
+        // Which list a range is in matters, and so do split PCs and x87 TOP.
+        assert_ne!(
+            hints_fingerprint(rip, 0x20, [&b, &[], &[], &[], &[]], &[], None),
+            hints_fingerprint(rip, 0x20, [&[], &[], &[], &[], &b], &[], None)
+        );
+        assert_ne!(hints_fingerprint(rip, 0x20, none, &[0x1004], None), base);
+        assert_ne!(hints_fingerprint(rip, 0x20, none, &[], Some(0)), base);
+        assert_ne!(
+            hints_fingerprint(rip, 0x20, none, &[], Some(0)),
+            hints_fingerprint(rip, 0x20, none, &[], Some(1))
+        );
+    }
+
+    /// The table side: a load moves verified records into the lazy store
+    /// (not published), a miss finds them by RIP, a mismatch drops one so the
+    /// region compiled instead stages and replaces it, records stage only in
+    /// `code_ranges` with bytes of the right length, and an idle store is freed.
+    #[test]
+    fn lazy_store_finds_drops_restages_and_releases() {
+        let mut tbl = DiskCacheTable::default();
+        let code = vec![AddrRange::new(MOD_BASE + 0x9000, MOD_BASE + 0xa000)];
+        tbl.register_module_code(
+            sample_id(MOD_BASE),
+            MOD_BASE + 0x10_000,
+            exec_of(MOD_BASE),
+            code,
+        );
+        let claim = tbl
+            .begin_load_for_pc(MOD_BASE + 0x9000)
+            .expect("code_ranges claim a load");
+        assert_eq!(claim.1, LoadState::Unloaded);
+        let v = verified_region(MOD_BASE, 0x9000, [1, 2, 3, 4]);
+        let w = verified_region(MOD_BASE, 0x9100, [4, 3, 2, 1]);
+        tbl.finish_load(
+            MOD_BASE,
+            vec![nop_region(MOD_BASE, 0x2000), v.clone(), w.clone()],
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
+        assert!(tbl.has_lazy());
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().0, 3);
+        let (base, got) = tbl.verified_candidate(MOD_BASE + 0x9000, 5).unwrap();
+        assert_eq!((base, &got), (MOD_BASE, &v));
+        assert!(
+            tbl.verified_candidate(MOD_BASE + 0x2000, 5).is_none(),
+            "published, not lazy"
+        );
+        assert!(tbl.verified_candidate(MOD_BASE + 0x9004, 5).is_none());
+
+        // Staging: inside `code_ranges` only, and only with bytes for every
+        // guest byte; on disk already: nothing.
+        let rip = MOD_BASE + 0x9000;
+        let vb = || {
+            Some(Verify {
+                hints: 9,
+                bytes: vec![5, 6, 7, 8],
+            })
+        };
+        tbl.record_compiled_with(rip, &nop_compiled(rip), false, false, false, 1, vb);
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 0);
+        // The bytes changed: the record goes, the new region stages.
+        tbl.verify_failed(rip);
+        assert!(tbl.verified_candidate(rip, 6).is_none());
+        tbl.record_compiled_with(rip, &nop_compiled(rip), true, false, false, 1, vb);
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 0, "read-only proof");
+        let short = || {
+            Some(Verify {
+                hints: 9,
+                bytes: vec![5],
+            })
+        };
+        tbl.record_compiled_with(rip, &nop_compiled(rip), false, false, false, 1, short);
+        assert_eq!(
+            tbl.module_counts(MOD_BASE).unwrap().1,
+            0,
+            "bytes != guest_len"
+        );
+        tbl.record_compiled_with(rip, &nop_compiled(rip), false, false, false, 1, vb);
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 1);
+        let out = MOD_BASE + 0xb000;
+        tbl.record_compiled_with(out, &nop_compiled(out), false, false, false, 1, vb);
+        assert_eq!(
+            tbl.module_counts(MOD_BASE).unwrap().1,
+            1,
+            "outside every code range"
+        );
+        let snap = tbl.take_dirty_snapshots().pop().unwrap();
+        assert_eq!(snap.pending[0].verify, vb());
+
+        // Idle release: last used at 5 above.
+        assert_eq!(tbl.release_idle_lazy(30, 60), 0);
+        assert_eq!(tbl.verified_candidate(MOD_BASE + 0x9100, 50).unwrap().1, w);
+        assert_eq!(tbl.release_idle_lazy(100, 60), 0);
+        assert!(tbl.release_idle_lazy(110, 60) > 0);
+        assert!(!tbl.has_lazy());
+        // Never used: the first tick after the load starts its clock.
+        let mut t2 = DiskCacheTable::default();
+        t2.register_module_code(
+            sample_id(MOD_BASE),
+            MOD_BASE + 0x10_000,
+            Vec::new(),
+            exec_of(MOD_BASE),
+        );
+        t2.begin_load_for_pc(MOD_BASE + 0x2000).unwrap();
+        t2.finish_load(
+            MOD_BASE,
+            vec![verified_region(MOD_BASE, 0x2000, [1; 4])],
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
+        assert_eq!(t2.release_idle_lazy(1_000, 60), 0);
+        assert_eq!(t2.release_idle_lazy(1_059, 60), 0);
+        assert!(t2.release_idle_lazy(1_060, 60) > 0);
+        // A mismatch on the last record frees the store at once.
+        let mut t3 = DiskCacheTable::default();
+        t3.register_module_code(
+            sample_id(MOD_BASE),
+            MOD_BASE + 0x10_000,
+            Vec::new(),
+            exec_of(MOD_BASE),
+        );
+        t3.begin_load_for_pc(MOD_BASE + 0x2000).unwrap();
+        t3.finish_load(
+            MOD_BASE,
+            vec![verified_region(MOD_BASE, 0x2000, [1; 4])],
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
+        t3.verify_failed(MOD_BASE + 0x2000);
+        assert!(!t3.has_lazy());
+    }
+
+    /// A module that compiles all along never goes quiet: once its oldest
+    /// unsaved region is [`STALE_NS`] old, a checkpoint writes the oldest
+    /// [`STALE_CHECKPOINT_BYTES`] of it anyway and keeps the rest pending.
+    #[test]
+    fn a_never_quiet_module_checkpoints_in_bounded_parts_once_stale() {
+        const S: u64 = 1_000_000_000;
+        let mut tbl = DiskCacheTable::default();
+        tbl.register_module(
+            sample_id(MOD_BASE),
+            MOD_BASE + 0x100_0000,
+            vec![AddrRange::new(MOD_BASE + 0x1000, MOD_BASE + 0x100_0000)],
+        );
+        tbl.begin_load_for_pc(MOD_BASE + 0x1000).unwrap();
+        tbl.finish_load(MOD_BASE, Vec::new(), Vec::new(), None, Vec::new());
+        // Big regions so the budget cuts: each nop region padded to 64 KiB.
+        let big = |rip: u64| {
+            let mut c = nop_compiled(rip);
+            c.code = alloc::vec![0x1f; 64 << 10];
+            c
+        };
+        let per = DiskRegion::from_compiled(
+            MOD_BASE,
+            0x100_0000,
+            MOD_BASE + 0x1000,
+            &big(MOD_BASE + 0x1000),
+            false,
+            false,
+        )
+        .unwrap()
+        .serialized_size();
+        let n = 2 * STALE_CHECKPOINT_BYTES / per + 2;
+        // One region a second... too slow for a test: stage them all at 1 s,
+        // then keep the module busy (last staged just now).
+        for i in 0..n as u64 {
+            let rip = MOD_BASE + 0x1000 + i * 0x10;
+            tbl.record_compiled(rip, &big(rip), false, false, false, S);
+        }
+        let busy = |tbl: &mut DiskCacheTable, now: u64| {
+            let rip = MOD_BASE + 0x9000 + now / S;
+            tbl.record_compiled(rip, &nop_compiled(rip), false, false, false, now);
+        };
+        // Busy, not yet stale: nothing.
+        busy(&mut tbl, 10 * S);
+        assert!(
+            tbl.take_quiescent_dirty_snapshots(10 * S, 3 * S, 8)
+                .is_empty()
+        );
+        // Stale (staged at 1 s, now 16 s) but still busy: one bounded part.
+        busy(&mut tbl, 16 * S);
+        let snaps = tbl.take_quiescent_dirty_snapshots(16 * S, 3 * S, 8);
+        assert_eq!(snaps.len(), 1);
+        let taken: usize = snaps[0]
+            .pending
+            .iter()
+            .map(DiskRegion::serialized_size)
+            .sum();
+        assert!(
+            taken <= STALE_CHECKPOINT_BYTES && taken + per > STALE_CHECKPOINT_BYTES,
+            "{taken}"
+        );
+        assert!(snaps[0].mid_run);
+        let (_, left, _) = tbl.module_counts(MOD_BASE).unwrap();
+        assert_eq!(left + snaps[0].pending.len(), n + 2);
+        // The writer's fresh file (`write_disk_snapshots`).
+        let key = sample_key(MOD_BASE);
+        let m = merge_encode(
+            &key,
+            None,
+            &snaps[0].exec_ranges,
+            &[],
+            &snaps[0].pending,
+            &[],
+        );
+        tbl.commit_saved(MOD_BASE, &sample_id(MOD_BASE), m.into_saved(), 0);
+        // The rest counts as staged now: not stale again until 15 s later.
+        busy(&mut tbl, 20 * S);
+        assert!(
+            tbl.take_quiescent_dirty_snapshots(20 * S, 3 * S, 8)
+                .is_empty()
+        );
+        // Quiet at last: everything left goes in one appended segment.
+        let snaps = tbl.take_quiescent_dirty_snapshots(24 * S, 3 * S, 8);
+        assert_eq!(snaps.len(), 1);
+        assert!(snaps[0].append_at.is_some());
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 0);
+    }
+}

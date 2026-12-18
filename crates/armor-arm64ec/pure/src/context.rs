@@ -1,0 +1,617 @@
+//! ARM64EC / AMD64 context layout, conversion, CPSR/RFLAGS/MXCSR/AVX mapping,
+//! `KiFrame` layout, EC bitmap lookup, SIMD FP exception decoding, and outer
+//! SMC stack-overflow frame validation.
+
+use armor_core::backend::HOMES;
+use armor_core::backend::a64::PReg;
+use armor_core::state::CpuState;
+use armor_runtime::flags::{ec_fp_env, load_flags, store_flags};
+use armor_runtime::xstate::{ARM_V16_OFF, CONTEXT_ARM64_FEX_YMMSTATE, CONTEXT_ARM64_FULL};
+use core::mem::offset_of;
+
+// AMD64 `CONTEXT` offsets.
+pub const CTX_FLAGS: usize = 0x30;
+pub const CTX_MXCSR: usize = 0x34;
+pub const CTX_SEG_CS: usize = 0x38;
+pub const CTX_EFLAGS: usize = 0x44;
+pub const CTX_GPR: usize = 0x78;
+pub const CTX_RIP: usize = 0xf8;
+pub const CTX_FCW: usize = 0x100;
+pub const CTX_FXSAVE_MXCSR: usize = 0x118;
+pub const CTX_XMM: usize = 0x1a0;
+pub const CONTEXT_AMD64_FULL: u32 = 0x0010_001f;
+
+// `ARM64_NT_CONTEXT`: x0..x30 then Sp from 0x8, Pc at 0x108 (size 0x390).
+pub const ARM_X0: usize = 0x8;
+pub const ARM_SP: usize = 0x100;
+pub const ARM_PC: usize = 0x108;
+pub const ARM_V0: usize = 0x110;
+pub const ARM_FPCR: usize = 0x310;
+pub const ARM_FPSR: usize = 0x314;
+pub const ARM_CTX_SIZE: usize = 0x390;
+
+// Wine `setup_raise_exception` (`dlls/ntdll/unix/signal_arm64.c`) stack layout:
+// `ARM64_NT_CONTEXT` at +0, `EXCEPTION_RECORD` at +0x3b0, total frame 0x470.
+pub const WINE_EXC_REC_OFF: u64 = 0x3b0;
+pub const WINE_EXC_FRAME_SIZE: u64 = 0x470;
+pub const STATUS_GUARD_PAGE_VIOLATION: u64 = 0x8000_0001;
+pub const STATUS_DATATYPE_MISALIGNMENT: u64 = 0x8000_0002;
+pub const STATUS_STACK_OVERFLOW: u64 = 0xC000_00FD;
+pub const STATUS_EMULATION_SYSCALL: u32 = 0x4000_0039;
+pub const EXCEPTION_EXECUTE_FAULT: u64 = 8;
+
+/// The ARM64EC homes hard-coded in `ec.rs` assembly, in x86 register order.
+pub const ASM_HOMES: [PReg; 16] = [
+    PReg(8),
+    PReg(0),
+    PReg(1),
+    PReg(27),
+    PReg::SP,
+    PReg(29),
+    PReg(25),
+    PReg(26),
+    PReg(2),
+    PReg(3),
+    PReg(4),
+    PReg(5),
+    PReg(19),
+    PReg(20),
+    PReg(21),
+    PReg(22),
+];
+
+const _: () = {
+    let mut i = 0;
+    while i < 16 {
+        assert!(HOMES[i].0 == ASM_HOMES[i].0);
+        i += 1;
+    }
+};
+
+/// An `ARM64_NT_CONTEXT` (16-byte aligned, `0x390` bytes).
+#[repr(C, align(16))]
+#[derive(Clone, Debug)]
+pub struct ArmContext(pub [u8; ARM_CTX_SIZE]);
+
+/// The stack frame Wine's ARM64EC `KiUserExceptionDispatcher` expects at SP
+/// (`dlls/ntdll/signal_arm64ec.c`: `rec = sp + 0x3b0`, `arm_ctx = sp`).
+#[repr(C, align(16))]
+#[derive(Debug)]
+pub struct KiFrame {
+    pub ctx: ArmContext,
+    /// Reserved after the context on newer Windows (SVE).
+    pub pad: [u64; 4],
+    /// `EXCEPTION_RECORD` (0x98 bytes).
+    pub rec: [u64; 19],
+    pub align: u64,
+    pub redzone: [u64; 2],
+}
+
+const _: () = assert!(offset_of!(KiFrame, rec) == WINE_EXC_REC_OFF as usize);
+const _: () = assert!(core::mem::size_of::<KiFrame>() == 0x460);
+
+/// `ThreadInit` defaults (spec §5.7): CS 0x33, DS/ES/GS/SS 0x2b, FS 0x53,
+/// EFLAGS 0x202, MXCSR 0x1f80, FCW 0x27f.
+///
+/// # Safety
+/// `c` points at a writable `0x4d0`-byte AMD64 `CONTEXT`.
+pub unsafe fn context_defaults(c: *mut u8) {
+    // SAFETY: offsets inside the 0x4d0-byte CONTEXT.
+    unsafe {
+        let w16 = |off: usize, v: u16| (c.add(off) as *mut u16).write_unaligned(v);
+        let w32 = |off: usize, v: u32| (c.add(off) as *mut u32).write_unaligned(v);
+        w32(CTX_FLAGS, CONTEXT_AMD64_FULL);
+        for (k, sel) in [0x33u16, 0x2b, 0x2b, 0x53, 0x2b, 0x2b].iter().enumerate() {
+            w16(CTX_SEG_CS + 2 * k, *sel);
+        }
+        w32(CTX_EFLAGS, 0x202);
+        w32(CTX_MXCSR, 0x1f80);
+        w16(CTX_FCW, 0x27f);
+        w32(CTX_FXSAVE_MXCSR, 0x1f80);
+    }
+}
+
+/// GPRs, RIP, RFLAGS, MXCSR, XMM0-15 and (when `CONTEXT_XSTATE` is present)
+/// YMM0-15 upper halves from an AMD64 `CONTEXT`.
+///
+/// # Safety
+/// `st` is this thread's state, `c` an AMD64 `CONTEXT` (followed by `CONTEXT_EX`
+/// when `CONTEXT_AMD64_XSTATE` is set in `ContextFlags`).
+pub unsafe fn load_context(st: *mut CpuState, c: *const u8, avx_enabled: bool) {
+    // SAFETY: offsets inside the CONTEXT; `st` is uniquely owned by this thread.
+    unsafe {
+        let r64 = |off: usize| (c.add(off) as *const u64).read_unaligned();
+        let s = &mut *st;
+        for (i, g) in s.gpr.iter_mut().enumerate() {
+            *g = r64(CTX_GPR + 8 * i);
+        }
+        s.rip = r64(CTX_RIP);
+        load_flags(s, (c.add(CTX_EFLAGS) as *const u32).read_unaligned() as u64);
+        s.mxcsr = (c.add(CTX_MXCSR) as *const u32).read_unaligned();
+        for (i, x) in s.xmm.iter_mut().enumerate() {
+            *x = (c.add(CTX_XMM + 16 * i) as *const u128).read_unaligned();
+        }
+        s.ymm_hi = armor_runtime::xstate::load_xstate_ymm_hi(c, avx_enabled);
+        s.ymm_dirty();
+    }
+}
+
+/// Encode x86 RFLAGS into ARM64EC `Cpsr`:
+/// `N = SF (31), Z = ZF (30), C = CF (29), V = OF (28)`,
+/// plus Wine's extended eflags bits: `AF (27), PF (26), TF (21)`.
+pub fn pack_cpsr(flags: u64) -> u32 {
+    let bit = |n: u32| ((flags >> n) & 1) as u32;
+    (bit(7) << 31)
+        | (bit(6) << 30)
+        | (bit(0) << 29)
+        | (bit(11) << 28)
+        | (bit(4) << 27)
+        | (bit(2) << 26)
+        | (bit(8) << 21)
+}
+
+/// Pack `st` at `rip` as an `ARM64_NT_CONTEXT` (spec §5.2): the ARM64EC
+/// register mapping, CPSR/NZCV + Wine extended eflags, v0–v15 = XMM,
+/// v16–v31 = YMM_Hi128 (with `CONTEXT_ARM64_FEX_YMMSTATE` when `avx` is set),
+/// FPCR/FPSR from MXCSR in Wine's encoding.
+///
+/// Returns `(context, full_rflags)` so the caller can park `full_rflags`
+/// (which includes bits the ARM64 context drops such as `DF`, `AC`, `ID`, `NT`).
+pub fn pack_arm_context(st: &CpuState, rip: u64, teb: u64, avx: bool) -> (ArmContext, u64) {
+    let mut c = ArmContext([0; ARM_CTX_SIZE]);
+    let p = c.0.as_mut_ptr();
+    let flags = store_flags(st);
+    let (fpcr, fpsr) = ec_fp_env(st.mxcsr);
+    let ctx_flags = if avx {
+        CONTEXT_ARM64_FULL | CONTEXT_ARM64_FEX_YMMSTATE
+    } else {
+        CONTEXT_ARM64_FULL
+    };
+    // SAFETY: every offset is statically bounded within the `0x390`-byte `ArmContext`.
+    unsafe {
+        let w64 = |off: usize, v: u64| (p.add(off) as *mut u64).write_unaligned(v);
+        let w32 = |off: usize, v: u32| (p.add(off) as *mut u32).write_unaligned(v);
+        w32(0, ctx_flags);
+        w32(4, pack_cpsr(flags));
+        for (i, r) in ASM_HOMES.iter().enumerate() {
+            // Sp follows x0..x30 in the context.
+            let slot = if *r == PReg::SP { 31 } else { r.0 as usize };
+            w64(ARM_X0 + 8 * slot, st.gpr[i]);
+        }
+        w64(ARM_X0 + 8 * 18, teb);
+        w64(ARM_PC, rip);
+        for (i, x) in st.xmm.iter().enumerate() {
+            (p.add(ARM_V0 + 16 * i) as *mut u128).write_unaligned(*x);
+        }
+        if avx {
+            for (i, y) in st.ymm_hi.iter().enumerate() {
+                (p.add(ARM_V16_OFF + 16 * i) as *mut u128).write_unaligned(*y);
+            }
+        }
+        w32(ARM_FPCR, fpcr as u32);
+        w32(ARM_FPSR, fpsr as u32);
+    }
+    (c, flags)
+}
+
+/// Decode unmasked MXCSR status flags into the Windows NTSTATUS code per
+/// Windows x64 / Wine `signal_x86_64.c`.
+pub fn decode_simd_fp_exception(mxcsr: u32) -> u32 {
+    let active = (mxcsr & 0x3f) & !((mxcsr >> 7) & 0x3f);
+    match active {
+        0x01 => 0xC000_0090,                    // STATUS_FLOAT_INVALID_OPERATION
+        0x02 => 0xC000_008D,                    // STATUS_FLOAT_DENORMAL_OPERAND
+        0x04 => 0xC000_008E,                    // STATUS_FLOAT_DIVIDE_BY_ZERO
+        0x08 => 0xC000_0091,                    // STATUS_FLOAT_OVERFLOW
+        0x10 => 0xC000_0093,                    // STATUS_FLOAT_UNDERFLOW
+        0x20 => 0xC000_008F,                    // STATUS_FLOAT_INEXACT_RESULT
+        _ if active & 0x07 != 0 => 0xC000_02B4, // STATUS_FLOAT_MULTIPLE_FAULTS
+        _ => 0xC000_02B5,                       // STATUS_FLOAT_MULTIPLE_TRAPS
+    }
+}
+
+/// Check the ARM64EC code bitmap (1 bit per 4 KiB page) for `rip` on a bounded
+/// slice. Addresses at or above `2^47` are never EC code.
+pub fn is_ec_code_in_bitmap(bitmap: &[u8], rip: u64) -> bool {
+    if rip >> 47 != 0 {
+        return false;
+    }
+    let idx = (rip >> 15) as usize;
+    let Some(&byte) = bitmap.get(idx) else {
+        return false;
+    };
+    (byte >> ((rip >> 12) & 7)) & 1 != 0
+}
+
+/// Raw-pointer form of [`is_ec_code_in_bitmap`] for `PEB+0x368`.
+///
+/// # Safety
+/// If `map` is non-null, it must cover the user address space `[0, 2^47)`.
+pub unsafe fn is_ec_code_raw(map: *const u8, rip: u64) -> bool {
+    if map.is_null() || rip >> 47 != 0 {
+        return false;
+    }
+    // SAFETY: `rip < 2^47`, so `rip >> 15 < 2^32`, within Wine's EC bitmap.
+    let byte = unsafe { *map.add((rip >> 15) as usize) };
+    (byte >> ((rip >> 12) & 7)) & 1 != 0
+}
+
+/// Validate a Wine `setup_raise_exception` frame at `cand` built for an SMC
+/// write fault in translated code `[lo, hi)`.
+///
+/// Returns `Some((pc1, fault_addr))` when `cand` is a valid 16-byte-aligned
+/// frame inside `[guard_page + 4096, stack_base)` whose `ARM64_NT_CONTEXT`
+/// PC lies in `[lo, hi)`, whose saved `Sp` matches `cand`, and whose
+/// `EXCEPTION_RECORD` at `cand + 0x3b0` is a write AV (`0xC000_0005`,
+/// `ExceptionAddress == pc1`, `ExceptionInformation[0] == 1`).
+pub fn validate_outer_smc_frame(
+    cand: u64,
+    guard_page: u64,
+    stack_base: u64,
+    lo: u64,
+    hi: u64,
+    read_u32: impl Fn(u64) -> Option<u32>,
+    read_u64: impl Fn(u64) -> Option<u64>,
+) -> Option<(u64, u64)> {
+    let min_committed = guard_page.checked_add(4096)?;
+    if (cand & 15) != 0
+        || cand < min_committed
+        || cand.checked_add(WINE_EXC_FRAME_SIZE)? > stack_base
+    {
+        return None;
+    }
+    let pc1 = read_u64(cand + ARM_PC as u64)?;
+    if !(lo..hi).contains(&pc1) {
+        return None;
+    }
+    let sp1 = read_u64(cand + ARM_SP as u64)?;
+    if sp1 < min_committed || (sp1 & !15).wrapping_sub(WINE_EXC_FRAME_SIZE) != cand {
+        return None;
+    }
+    let rec1 = cand + WINE_EXC_REC_OFF;
+    let code1 = read_u32(rec1)? as u64;
+    let exc_addr1 = read_u64(rec1 + 0x10)?;
+    let info0 = read_u64(rec1 + 0x20)?;
+    let info1 = read_u64(rec1 + 0x28)?;
+    if code1 == 0xC000_0005 && exc_addr1 == pc1 && info0 == 1 {
+        Some((pc1, info1))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use armor_runtime::flags::{ParkedFlags, mxcsr_from_ec};
+    use armor_runtime::xstate::{CONTEXT_AMD64_XSTATE, XSTATE_AVX_BIT};
+
+    #[repr(C, align(16))]
+    struct Amd64CtxBuf([u8; 0x700]);
+
+    fn rd32(b: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+    }
+    fn rd16(b: &[u8], off: usize) -> u16 {
+        u16::from_le_bytes(b[off..off + 2].try_into().unwrap())
+    }
+    fn rd64(b: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+    }
+    fn rd128(b: &[u8], off: usize) -> u128 {
+        u128::from_le_bytes(b[off..off + 16].try_into().unwrap())
+    }
+    fn wr32(b: &mut [u8], off: usize, v: u32) {
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn wr64(b: &mut [u8], off: usize, v: u64) {
+        b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    fn wr128(b: &mut [u8], off: usize, v: u128) {
+        b[off..off + 16].copy_from_slice(&v.to_le_bytes());
+    }
+
+    #[test]
+    fn context_defaults_sets_expected_selectors_and_fp() {
+        let mut buf = Amd64CtxBuf([0xaa; 0x700]);
+        // SAFETY: `buf` is larger than `0x4d0` bytes and 16-byte aligned.
+        unsafe { context_defaults(buf.0.as_mut_ptr()) };
+        assert_eq!(rd32(&buf.0, CTX_FLAGS), CONTEXT_AMD64_FULL);
+        assert_eq!(rd16(&buf.0, CTX_SEG_CS), 0x33);
+        assert_eq!(rd16(&buf.0, CTX_SEG_CS + 2), 0x2b); // DS
+        assert_eq!(rd16(&buf.0, CTX_SEG_CS + 4), 0x2b); // ES
+        assert_eq!(rd16(&buf.0, CTX_SEG_CS + 6), 0x53); // FS
+        assert_eq!(rd16(&buf.0, CTX_SEG_CS + 8), 0x2b); // GS
+        assert_eq!(rd16(&buf.0, CTX_SEG_CS + 10), 0x2b); // SS
+        assert_eq!(rd32(&buf.0, CTX_EFLAGS), 0x202);
+        assert_eq!(rd32(&buf.0, CTX_MXCSR), 0x1f80);
+        assert_eq!(rd16(&buf.0, CTX_FCW), 0x27f);
+        assert_eq!(rd32(&buf.0, CTX_FXSAVE_MXCSR), 0x1f80);
+    }
+
+    #[test]
+    fn load_and_pack_context_roundtrip_all_gprs_xmm_ymm_and_fp() {
+        let mut ctx = Amd64CtxBuf([0; 0x700]);
+        wr32(
+            &mut ctx.0,
+            CTX_FLAGS,
+            CONTEXT_AMD64_FULL | CONTEXT_AMD64_XSTATE,
+        );
+        for i in 0..16 {
+            wr64(
+                &mut ctx.0,
+                CTX_GPR + 8 * i,
+                0x1000_0000_0000_0000 + i as u64 * 0x1111,
+            );
+        }
+        wr64(&mut ctx.0, CTX_RIP, 0x0000_0001_4000_1234);
+        // Set CF(0), PF(2), AF(4), ZF(6), SF(7), TF(8), DF(10), OF(11) + reserved bit 1
+        let eflags = 0x2
+            | (1 << 0)
+            | (1 << 2)
+            | (1 << 4)
+            | (1 << 6)
+            | (1 << 7)
+            | (1 << 8)
+            | (1 << 10)
+            | (1 << 11);
+        wr32(&mut ctx.0, CTX_EFLAGS, eflags);
+        // Non-default MXCSR: FZ(15)=1, round-down RC(13)=1, DAZ(6)=1, all masked, ZE(2)|PE(5) sticky
+        let mxcsr = 0x1f80 | (1 << 15) | (1 << 13) | (1 << 6) | (1 << 2) | (1 << 5);
+        wr32(&mut ctx.0, CTX_MXCSR, mxcsr);
+        for i in 0..16 {
+            wr128(
+                &mut ctx.0,
+                CTX_XMM + 16 * i,
+                ((i as u128 + 1) << 64) | (0xdead_0000 + i as u128),
+            );
+        }
+        // Append CONTEXT_EX at 0x4d0 pointing to XSTATE at 0x500 (AVX upper halves at +0x40)
+        // CONTEXT_EX: All(0..8), Legacy(8..16), XState(16..24): each (i32 offset, u32 length)
+        let ex_off = 0x4d0usize;
+        let xstate_off = 0x500usize;
+        wr32(&mut ctx.0, ex_off, (-(ex_off as i32)) as u32); // All.Offset = -0x4d0
+        wr32(&mut ctx.0, ex_off + 4, (xstate_off + 0x140) as u32); // All.Length
+        wr32(&mut ctx.0, ex_off + 8, (-(ex_off as i32)) as u32); // Legacy.Offset
+        wr32(&mut ctx.0, ex_off + 12, ex_off as u32); // Legacy.Length
+        wr32(&mut ctx.0, ex_off + 16, (xstate_off - ex_off) as u32); // XState.Offset = 0x30
+        wr32(&mut ctx.0, ex_off + 20, 0x140); // header (0x40) + 16*16 (0x100)
+        wr64(&mut ctx.0, xstate_off, XSTATE_AVX_BIT); // Mask
+        for i in 0..16 {
+            wr128(
+                &mut ctx.0,
+                xstate_off + 0x40 + 16 * i,
+                ((0xbeef_0000 + i as u128) << 64) | (i as u128 * 3 + 7),
+            );
+        }
+
+        let mut st = CpuState::default();
+        // SAFETY: `ctx` has a valid `CONTEXT` + `CONTEXT_EX` + `XSTATE` layout.
+        unsafe { load_context(&mut st, ctx.0.as_ptr(), true) };
+
+        assert_eq!(st.rip, 0x0000_0001_4000_1234);
+        assert_eq!(st.mxcsr, mxcsr);
+        assert_eq!(st.gpr[0], 0x1000_0000_0000_0000);
+        assert_eq!(st.gpr[4], 0x1000_0000_0000_0000 + 4 * 0x1111);
+        assert_eq!(st.ymm_hi[15], ((0xbeef_000fu128) << 64) | (15 * 3 + 7));
+
+        let teb = 0x0000_0000_7ff0_0000u64;
+        let (arm, full_flags) = pack_arm_context(&st, st.rip, teb, true);
+
+        // ContextFlags must include FEX YMM state when AVX is enabled.
+        assert_eq!(
+            rd32(&arm.0, 0),
+            CONTEXT_ARM64_FULL | CONTEXT_ARM64_FEX_YMMSTATE
+        );
+        // CPSR bits: N=SF(31), Z=ZF(30), C=CF(29), V=OF(28), AF(27), PF(26), TF(21).
+        assert_eq!(
+            rd32(&arm.0, 4),
+            (1 << 31) | (1 << 30) | (1 << 29) | (1 << 28) | (1 << 27) | (1 << 26) | (1 << 21)
+        );
+        // Full flags preserve DF(10) even though CPSR drops DF!
+        assert_ne!(full_flags & (1 << 10), 0);
+
+        // Check every GPR lands in its exact ARM64EC home slot (SP at slot 31).
+        for (i, r) in ASM_HOMES.iter().enumerate() {
+            let slot = if *r == PReg::SP { 31 } else { r.0 as usize };
+            assert_eq!(rd64(&arm.0, ARM_X0 + 8 * slot), st.gpr[i], "gpr[{i}]");
+        }
+        assert_eq!(rd64(&arm.0, ARM_X0 + 8 * 18), teb);
+        assert_eq!(rd64(&arm.0, ARM_PC), st.rip);
+        for i in 0..16 {
+            assert_eq!(rd128(&arm.0, ARM_V0 + 16 * i), st.xmm[i], "xmm[{i}]");
+            assert_eq!(
+                rd128(&arm.0, ARM_V16_OFF + 16 * i),
+                st.ymm_hi[i],
+                "ymm_hi[{i}]"
+            );
+        }
+        let fpcr = rd32(&arm.0, ARM_FPCR) as u64;
+        let fpsr = rd32(&arm.0, ARM_FPSR) as u64;
+        assert_eq!(mxcsr_from_ec(0x1f80, fpcr, fpsr), mxcsr);
+
+        // AVX disabled: omits CONTEXT_ARM64_FEX_YMMSTATE and leaves v16..v31 zero.
+        let (arm_no_avx, _) = pack_arm_context(&st, st.rip, teb, false);
+        assert_eq!(rd32(&arm_no_avx.0, 0), CONTEXT_ARM64_FULL);
+        for i in 0..16 {
+            assert_eq!(rd128(&arm_no_avx.0, ARM_V16_OFF + 16 * i), 0);
+        }
+    }
+
+    #[test]
+    fn parked_flags_preserve_df_pf_af_ac_id_nt_across_arm64_exit_and_begin() {
+        // Simulate an exit (exception/suspend) where Wine only round-trips NZCV
+        // through ARM64 CPSR and drops DF(10), PF(2), AF(4), NT(14), AC(18), ID(21).
+        let mut st = CpuState::default();
+        let rip = 0x1_4000_5000u64;
+        let rsp = 0x0010_ff00u64;
+        st.gpr[4] = rsp;
+        let orig_flags: u64 = 0x2
+            | (1 << 0)
+            | (1 << 2)
+            | (1 << 4)
+            | (1 << 7)
+            | (1 << 10)
+            | (1 << 14)
+            | (1 << 18)
+            | (1 << 21);
+        load_flags(&mut st, orig_flags);
+
+        let (_arm, full_flags) = pack_arm_context(&st, rip, 0x7ff0_0000, false);
+        assert_eq!(full_flags, orig_flags);
+        let mut parked = ParkedFlags::new();
+        parked.park(rip, rsp, full_flags);
+
+        // Wine returns through BeginSimulation with only NZCV + IF surviving (DF/PF/AF/NT/AC/ID cleared).
+        let wine_eflags = 0x202 | (1 << 0) | (1 << 7);
+        let restored = parked.resume(rip, rsp, wine_eflags);
+        assert_eq!(restored, orig_flags);
+
+        // Second resume consumes the parked entry (one-shot) and does not leak to later entries.
+        assert_eq!(parked.resume(rip, rsp, wine_eflags), wine_eflags);
+
+        // If a VEH modified RIP (or RSP), parked flags must NOT be applied.
+        parked.park(rip, rsp, full_flags);
+        assert_eq!(parked.resume(rip + 4, rsp, wine_eflags), wine_eflags);
+    }
+
+    #[test]
+    fn decode_simd_fp_exception_maps_single_and_multiple_unmasked_flags() {
+        // Mask all except IE(0) -> INVALID_OPERATION
+        assert_eq!(
+            decode_simd_fp_exception((0x3f ^ 0x01) << 7 | 0x01),
+            0xC000_0090
+        );
+        // DE(1) -> DENORMAL_OPERAND
+        assert_eq!(
+            decode_simd_fp_exception((0x3f ^ 0x02) << 7 | 0x02),
+            0xC000_008D
+        );
+        // ZE(2) -> DIVIDE_BY_ZERO
+        assert_eq!(
+            decode_simd_fp_exception((0x3f ^ 0x04) << 7 | 0x04),
+            0xC000_008E
+        );
+        // OE(3) -> OVERFLOW
+        assert_eq!(
+            decode_simd_fp_exception((0x3f ^ 0x08) << 7 | 0x08),
+            0xC000_0091
+        );
+        // UE(4) -> UNDERFLOW
+        assert_eq!(
+            decode_simd_fp_exception((0x3f ^ 0x10) << 7 | 0x10),
+            0xC000_0093
+        );
+        // PE(5) -> INEXACT_RESULT
+        assert_eq!(
+            decode_simd_fp_exception((0x3f ^ 0x20) << 7 | 0x20),
+            0xC000_008F
+        );
+        // Multiple faults (IE + DE unmasked, or ZE + PE unmasked) -> MULTIPLE_FAULTS
+        assert_eq!(decode_simd_fp_exception(0x03), 0xC000_02B4);
+        assert_eq!(decode_simd_fp_exception(0x24), 0xC000_02B4);
+        // Multiple traps (OE + PE unmasked, no IE/DE/ZE) -> MULTIPLE_TRAPS
+        assert_eq!(decode_simd_fp_exception(0x28), 0xC000_02B5);
+        // Masked bits ignored: IE set & masked, ZE set & unmasked -> DIVIDE_BY_ZERO
+        assert_eq!(
+            decode_simd_fp_exception((0x3f ^ 0x04) << 7 | 0x05),
+            0xC000_008E
+        );
+    }
+
+    #[test]
+    fn ec_bitmap_lookup_handles_page_bits_and_47bit_limit() {
+        let mut map = [0u8; 16];
+        // Page 0 -> bit 0 of byte 0; page 5 -> bit 5 of byte 0; page 11 -> bit 3 of byte 1
+        map[0] = (1 << 0) | (1 << 5);
+        map[1] = 1 << 3;
+        assert!(is_ec_code_in_bitmap(&map, 0x0000));
+        assert!(is_ec_code_in_bitmap(&map, 0x0fff));
+        assert!(!is_ec_code_in_bitmap(&map, 0x1000));
+        assert!(is_ec_code_in_bitmap(&map, 5 * 0x1000 + 0x123));
+        assert!(is_ec_code_in_bitmap(&map, 11 * 0x1000 + 0x4));
+        assert!(!is_ec_code_in_bitmap(&map, 12 * 0x1000));
+        // Out of slice bounds
+        assert!(!is_ec_code_in_bitmap(&map, 16 * 8 * 0x1000));
+        // Above 47-bit VA limit (even if raw pointer were checked)
+        assert!(!is_ec_code_in_bitmap(&map, 1u64 << 47));
+        assert!(!is_ec_code_in_bitmap(&map, u64::MAX));
+        // SAFETY: null pointer is explicitly checked before dereference.
+        assert!(!unsafe { is_ec_code_raw(core::ptr::null(), 0x1000) });
+    }
+
+    #[test]
+    fn validate_outer_smc_frame_accepts_valid_and_rejects_corrupt() {
+        let guard_page = 0x0020_1000u64;
+        let min_committed = guard_page + 0x1000; // 0x20_2000
+        let stack_base = 0x0021_0000u64;
+        let jit_lo = 0x1000_0000u64;
+        let jit_hi = 0x2000_0000u64;
+
+        let sp1 = 0x0020_2808u64; // misaligned by 8; (sp1 & !15) - 0x470 = 0x20_2390
+        let cand = (sp1 & !15) - WINE_EXC_FRAME_SIZE;
+        let pc1 = 0x1000_4320u64;
+        let smc_addr = 0x0001_4000_9990u64;
+
+        let mut stack = vec![0u8; (stack_base - min_committed) as usize];
+        let off = (cand - min_committed) as usize;
+        wr64(&mut stack, off + ARM_PC, pc1);
+        wr64(&mut stack, off + ARM_SP, sp1);
+        let rec_off = off + WINE_EXC_REC_OFF as usize;
+        wr32(&mut stack, rec_off, 0xC000_0005);
+        wr64(&mut stack, rec_off + 0x10, pc1);
+        wr64(&mut stack, rec_off + 0x20, 1); // write AV
+        wr64(&mut stack, rec_off + 0x28, smc_addr);
+
+        let r32 = |a: u64| -> Option<u32> {
+            let i = usize::try_from(a.checked_sub(min_committed)?).ok()?;
+            Some(rd32(&stack, i))
+        };
+        let r64 = |a: u64| -> Option<u64> {
+            let i = usize::try_from(a.checked_sub(min_committed)?).ok()?;
+            Some(rd64(&stack, i))
+        };
+
+        assert_eq!(
+            validate_outer_smc_frame(cand, guard_page, stack_base, jit_lo, jit_hi, r32, r64),
+            Some((pc1, smc_addr))
+        );
+        // Misaligned cand rejected
+        assert_eq!(
+            validate_outer_smc_frame(cand + 8, guard_page, stack_base, jit_lo, jit_hi, r32, r64),
+            None
+        );
+        // Below min_committed rejected
+        assert_eq!(
+            validate_outer_smc_frame(guard_page, guard_page, stack_base, jit_lo, jit_hi, r32, r64),
+            None
+        );
+        // PC outside JIT range rejected
+        assert_eq!(
+            validate_outer_smc_frame(
+                cand,
+                guard_page,
+                stack_base,
+                jit_hi,
+                jit_hi + 0x1000,
+                r32,
+                r64
+            ),
+            None
+        );
+        // Read AV (info0 == 0) rejected
+        wr64(&mut stack, rec_off + 0x20, 0);
+        let r32b = |a: u64| -> Option<u32> {
+            let i = usize::try_from(a.checked_sub(min_committed)?).ok()?;
+            Some(rd32(&stack, i))
+        };
+        let r64b = |a: u64| -> Option<u64> {
+            let i = usize::try_from(a.checked_sub(min_committed)?).ok()?;
+            Some(rd64(&stack, i))
+        };
+        assert_eq!(
+            validate_outer_smc_frame(cand, guard_page, stack_base, jit_lo, jit_hi, r32b, r64b),
+            None
+        );
+    }
+}

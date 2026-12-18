@@ -1,0 +1,52 @@
+name: ISA bug
+description: An x86 instruction (or short sequence) gives a different result under ARMOR than on x86 hardware.
+labels: [isa]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The fastest path to a fix is a reduced reproducer. On macOS arm64, `difffuzz` finds and reduces one for you:
+        `cargo run --release -p difffuzz -- run --a rosetta --b armor --set <set> --n 10000 --out /tmp/fuzz`
+        then attach the JSON from `/tmp/fuzz/disagreements/`. See CONTRIBUTING.md, "Reducing an ISA bug".
+  - type: textarea
+    id: bytes
+    attributes:
+      label: Instruction bytes and disassembly
+      description: Hex bytes of the shortest sequence that shows the bug, with Intel-syntax disassembly.
+      placeholder: |
+        48 0f c7 0e    cmpxchg16b [rsi]
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: bitness
+    attributes:
+      label: Guest bitness
+      options:
+        - 64-bit (x86-64)
+        - 32-bit (i386 / WoW64)
+        - both
+    validations:
+      required: true
+  - type: textarea
+    id: state
+    attributes:
+      label: Input state, expected and actual result
+      description: Registers, flags, MXCSR or memory before; what x86 hardware (or the SDM) gives; what ARMOR gives. A difffuzz JSON covers all of this.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: cpu
+    attributes:
+      label: Host CPU features
+      description: SoC or CPU and its AArch64 features (e.g. `grep Features /proc/cpuinfo`, or `sysctl hw.optional.arm` on macOS). Note AFP, FlagM2, LRCPC3, AES/SHA.
+    validations:
+      required: true
+  - type: textarea
+    id: switches
+    attributes:
+      label: Switches and version
+      description: ARMOR commit, and any ARMOR_* / FEX_* variables set (e.g. ARMOR_TSO=strict, ARMOR_NO_AFP=1).
+    validations:
+      required: true

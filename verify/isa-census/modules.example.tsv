@@ -1,0 +1,5 @@
+Unity	$ARMOR_GAME_CACHE/game-a/UnityPlayer.dll
+Unity IL2CPP	$ARMOR_GAME_CACHE/game-a/GameAssembly.dll
+UE4	$ARMOR_GAME_CACHE/game-b/Binaries/Win64/Game-Win64-Shipping.exe
+.NET CoreCLR	$ARMOR_GAME_CACHE/game-c/coreclr.dll
+Wine/DXVK	$ARMOR_PROTON_DIR/files/lib/wine/dxvk/x86_64-windows/d3d11.dll

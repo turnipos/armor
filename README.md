@@ -1,0 +1,134 @@
+<p align="center"><img src="assets/armor-icon.svg" width="72" alt="ARMOR" /></p>
+
+<h1 align="center">ARMOR</h1>
+
+<p align="center">
+  <strong>x86-64 &amp; i386 → AArch64 binary translator in Rust.</strong><br />
+  Standalone Wine ARM64EC / WoW64 DLLs &amp; Linux ELF runner.
+</p>
+
+<p align="center">
+  <img alt="Rust 1.99.1" src="https://img.shields.io/badge/Rust-1.99.1-b7410e?style=flat-square&logo=rust&logoColor=white" />
+  <a href="https://github.com/turnipos/armor/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/turnipos/armor/actions/workflows/ci.yml/badge.svg?branch=main" /></a>
+  <img alt="FEX Corpus 2,388 pass" src="https://img.shields.io/badge/FEX_.asm-2%2C388_pass-2da44e?style=flat-square" />
+  <img alt="Rosetta 4,500/4,500" src="https://img.shields.io/badge/Rosetta-4%2C500%2F4%2C500-2da44e?style=flat-square" />
+  <img alt="Warm cache 11.7x" src="https://img.shields.io/badge/warm_cache-11.7%C3%97-0969da?style=flat-square" />
+</p>
+
+<p align="center">
+  <a href="https://turnipos.com"><img src="assets/turnipos-icon.svg" width="52" alt="TurnipOS" /></a>
+</p>
+
+<h3 align="center">Tested with <a href="https://turnipos.com">TurnipOS</a></h3>
+
+<p align="center">
+  <sub>Controller-first gaming OS for ARM handhelds · 48+ verified Steam games · <a href="https://turnipos.com">turnipos.com →</a></sub>
+</p>
+
+<table align="center">
+  <tr>
+    <td align="center" width="210">
+      <img src="https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/413150/library_600x900.jpg" width="76" alt="Stardew Valley" /><br />
+      <strong>Stardew Valley</strong><br />
+      <img alt="60 FPS · 2.25W" src="https://img.shields.io/badge/60_FPS-2.25W-2da44e?style=flat-square" /><br />
+      <img alt="−44% power · +4.5h" src="https://img.shields.io/badge/%E2%88%9244%25_W-%2B4.5h-0969da?style=flat-square" />
+    </td>
+    <td align="center" width="210">
+      <img src="https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/202970/library_600x900.jpg" width="76" alt="Black Ops II Zombies" /><br />
+      <strong>Black Ops II Zombies</strong><br />
+      <img alt="60 FPS · 4.9W · 71°C" src="https://img.shields.io/badge/60_FPS-4.9W_%C2%B7_71%C2%B0C-2da44e?style=flat-square" /><br />
+      <img alt="−46% power · 25°C cooler" src="https://img.shields.io/badge/%E2%88%9246%25_W-25%C2%B0C_cooler-0969da?style=flat-square" />
+    </td>
+    <td align="center" width="210">
+      <img src="https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/489830/library_600x900.jpg" width="76" alt="Skyrim SE" /><br />
+      <strong>Skyrim SE</strong><br />
+      <img alt="51.5 FPS · 7.6W · 80°C" src="https://img.shields.io/badge/51.5_FPS-7.6W_%C2%B7_80%C2%B0C-2da44e?style=flat-square" /><br />
+      <img alt="−21% power · 15°C cooler" src="https://img.shields.io/badge/%E2%88%9221%25_W-15%C2%B0C_cooler-0969da?style=flat-square" />
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <sub>Full-stack on the same 8 GB Retroid Pocket 6 (720p, 60 FPS cap, Smart fan): <strong>TurnipOS + ARMOR</strong> vs. stock Android + DroidDeck 0.7.11 · <a href="https://turnipos.com/games">All games →</a></sub>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/rp6-power-dark.svg" />
+    <img src="assets/rp6-power-light.svg" width="100%" alt="RP6 power and thermal comparison: Stardew -44%, BO2 Zombies -46% and 25 C cooler, Skyrim SE -21% and 15 C cooler." />
+  </picture>
+</p>
+
+## Translator benchmarks
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.svg" />
+    <img src="assets/benchmarks-light.svg" width="100%" alt="ARMOR vs FEX checked-page SMC, Linux compute vs native arm64 and QEMU, and .armorcache compile times." />
+  </picture>
+</p>
+
+<p align="center">
+  <img alt="SMC −24% vs FEX" src="https://img.shields.io/badge/SMC_(1_region)-%E2%88%9224%25_vs_FEX-2da44e?style=flat-square" />
+  <img alt="Compute 97% native" src="https://img.shields.io/badge/compute-97%25_native_%C2%B7_4.8%C3%97_QEMU-0969da?style=flat-square" />
+  <img alt="Warm compile 29 ms" src="https://img.shields.io/badge/20k_fns_warm-29_ms-0969da?style=flat-square" />
+  <img alt="Zero FEX fallback" src="https://img.shields.io/badge/Wine_DLLs-standalone_%C2%B7_no__std-57606a?style=flat-square" />
+</p>
+
+<p align="center">
+  <sub>Single-region SMC: 0.32 vs. 0.42 ns/pass (two-region: 0.57 vs. 0.50); passes cross-thread SMC checks missed by tested FEX. <a href="docs/BENCHMARKS.md">Methods &amp; limits</a> · <a href="docs/MATCHED-BENCHMARKS.md">Matched game protocol</a></sub>
+</p>
+
+## Architecture
+
+```text
+ARM64EC · WoW64 · Linux  →  armor-runtime (no_std)  →  armor-core (no_std)  →  AArch64
+```
+
+| Crate | Role | Target / Verification |
+|---|---|---|
+| [`armor-core`](crates/armor-core) | Decode, SSA IR, TSO policy, ARM64 lowering | SSE–SSE4.2, AVX/AVX2, FMA3, BMI1/2 · **2,388** FEX `.asm` tests |
+| [`armor-pdata`](crates/armor-pdata) | `.pdata` stack-escape analysis | **4,500 / 4,500** Rosetta 2 `difffuzz` smoke |
+| [`armor-runtime`](crates/armor-runtime) | Code cache, SMC, exact faults, `.armorcache` | TSO litmus soak + negative controls |
+| [`armor-arm64ec`](crates/armor-arm64ec) | Standalone Wine ARM64EC DLL (`ntdll.dll` only) | Reproducible builds · 30-program [Wine suite](verify/wine/README.md) |
+| [`armor-wow64`](crates/armor-wow64) | Standalone Wine WoW64 32-bit DLL (`ntdll` + `wow64`) | Reproducible builds · Wine i686 suite |
+| [`armor-linux`](crates/armor-linux) | Static-PIE x86-64 / i386 ELF runner | 48-bit VA (x64) / 39-bit (i386) · Linux ELF smoke |
+
+<sub>Limits: 4 KiB pages, x87 as `f64`, no AVX-512, no kernel anti-cheat. Deep dives: <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="docs/runtime.md">Runtime</a> · <a href="docs/TESTING.md">Testing</a> · <a href="docs/linux-elf.md">Linux ELF</a></sub>
+
+## Quick start
+
+```sh
+# Standalone Wine DLLs (zero FEX fallback)
+tools/build-armor-dll.sh --standalone
+crates/armor-wow64/build.sh --standalone
+
+# Static-PIE Linux ELF runner
+crates/armor-linux/build.sh /tmp/armor-linux
+/tmp/armor-linux --rootfs /path/to/x86-64-rootfs /bin/echo hello
+```
+
+<details>
+<summary>Run a Windows x64/x86 binary in a clean ARM64EC Wine prefix</summary>
+
+```sh
+(
+  set -e
+  WINEPREFIX=$(mktemp -d)
+  export WINEPREFIX
+  wine wineboot -u
+  cp crates/armor-arm64ec/out/libarm64ecarmor.dll crates/armor-wow64/out/standalone/libwow64armor.dll \
+     "$WINEPREFIX/drive_c/windows/system32/"
+  wine reg add 'HKLM\Software\Microsoft\Wow64\amd64' /ve /t REG_SZ /d libarm64ecarmor.dll /f /reg:64
+  wine reg add 'HKLM\Software\Microsoft\Wow64\x86'   /ve /t REG_SZ /d libwow64armor.dll   /f /reg:64
+  ARMOR_SHIM_QUIET=0 ARMOR_WOW64_QUIET=0 ARMOR_STATS=1 wine /path/to/program.exe
+)
+```
+
+See [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md#diagnostics) and [verify/wine](verify/wine/README.md#setup).
+
+</details>
+
+---
+
+<sub>Source-available under the <a href="LICENSE">ARMOR Personal-Use License</a> (redistribution &amp; commercial use require written approval: <code>ignacio@post.com</code>) · <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="THIRD_PARTY.md">Third party</a> · <a href="CHANGELOG.md">Changelog</a></sub>

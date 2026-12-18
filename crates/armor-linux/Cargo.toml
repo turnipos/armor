@@ -1,0 +1,21 @@
+[package]
+name = "armor-linux"
+version = "0.0.0"
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "Armor's Linux ELF user-mode frontend: x86-64/i386 Linux guests on aarch64 Linux"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "armor-linux"
+path = "src/main.rs"
+
+[dependencies]
+armor-core = { path = "../armor-core" }
+armor-runtime = { path = "../armor-runtime" }
+
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+libc = "0.2"

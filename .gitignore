@@ -1,0 +1,10 @@
+target/
+crates/*/out/
+verify/wine/bins/
+verify/wine/logs/
+*.armorcache
+.DS_Store
+*.profraw
+*.swp
+proto/
+shots/

@@ -1,0 +1,40 @@
+ARMOR Personal-Use License
+
+Copyright (c) 2026 Ignacio
+
+All rights reserved, except as expressly granted below.
+
+1. Personal, Non-Commercial Use
+You are granted a non-exclusive, revocable, royalty-free right to view, clone,
+compile, modify, and run this software solely for your own personal,
+non-commercial use on devices you personally own or control.
+
+2. GitHub Forks and Contributions
+You may fork this repository on GitHub and submit pull requests to this
+repository in accordance with GitHub's Terms of Service and CONTRIBUTING.md.
+
+3. Restrictions (Distribution and Commercial Use Require Written Approval)
+Without prior written approval from the copyright holder, you may NOT:
+  (a) redistribute, publish, host, bundle, or otherwise make available this
+      software or any modified version, binary, library, or derivative work
+      to any third party (whether free of charge or for a fee);
+  (b) use this software, in whole or in part, for any commercial purpose,
+      including bundling it with hardware, operating systems, launchers,
+      apps, games, cloud or streaming services, or internal business use; or
+  (c) remove or alter this license or copyright notice.
+
+4. Licensing Inquiries
+To request written approval for distribution or commercial use, contact:
+  Ignacio <ignacio@post.com>
+
+5. Third-Party Components
+Third-party libraries and files used by this project remain under their
+respective licenses as documented in THIRD_PARTY.md.
+
+6. No Warranty
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

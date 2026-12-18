@@ -1,0 +1,29 @@
+# kind|name|x86 (Intel)|hex: hand-written bench blocks (assembled with llvm-mc)
+tiny|precode stub|mov rax, 0x7ff812345678; jmp rax|48b878563412f87f0000ffe0
+tiny|indirect thunk|jmp qword ptr [rip+0x100]|ff2500010000
+tiny|fixup thunk|mov r10, [rip+0x100]; jmp qword ptr [rip+0x200]|4c8b1500010000ff2500020000
+tiny|frame call|push rbp; mov rbp, rsp; sub rsp, 0x20; call qword ptr [rip+0x1000]|554889e54883ec20ff1500100000
+tiny|getter|mov rax, [rcx+8]; ret|488b4108c3
+tiny|zero ret|xor eax, eax; ret|31c0c3
+tiny|lea ret|lea rax, [rcx+rdx*8+0x10]; ret|488d44d110c3
+tiny|null check|test rcx, rcx; je out|4885c97400
+tiny|vcall|mov rcx, [rcx]; mov rax, [rcx+0x18]; jmp rax|488b09488b4118ffe0
+tiny|field cmp|cmp dword ptr [rcx+0x10], 0; jne out|837910007500
+tiny|store ret|mov [rcx+0x20], rdx; ret|48895120c3
+tiny|call rel|mov rcx, rbx; call out|4889d9e800000000
+loop|strlen|top: cmp byte ptr [rcx+rax], 0; lea rax, [rax+1]; jne top|803c0100488d400175f6
+loop|sum i32|top: add eax, [rcx+rdx*4]; inc rdx; cmp rdx, r8; jl top|03049148ffc24c39c27cf5
+loop|memset|top: mov [rcx+rax*8], rdx; add rax, 1; cmp rax, r8; jb top|488914c14883c0014c39c072f3
+loop|dot sse|top: movups xmm1, [rcx+rax]; mulps xmm1, [rdx+rax]; addps xmm0, xmm1; add rax, 16; cmp rax, r8; jb top|0f100c010f590c020f58c14883c0104c39c072ec
+loop|list walk|top: mov rax, [rax]; add rdx, [rax+8]; test rax, rax; jne top|488b00480350084885c075f4
+loop|avx fma|top: vmovups ymm0, [rcx]; vfmadd231ps ymm2, ymm0, [rdx]; add rcx, 32; add rdx, 32; cmp rcx, r9; jb top|c5fc1001c4e27db8124883c1204883c2204c39c972ea
+loop|crc bytes|top: movzx r9d, byte ptr [rcx]; xor r9d, eax; and r9d, 0xff; shr eax, 8; xor eax, [rdx+r9*4]; inc rcx; dec r8; jne top|440fb6094131c14181e1ff000000c1e8084233048a48ffc149ffc875e3
+loop|x87 sum|top: fadd qword ptr [rcx+rax*8]; inc rax; cmp rax, rdx; jl top|dc04c148ffc04839d07cf5
+fp|avx dot|vmovups ymm0, [rcx]; vmovups ymm1, [rdx]; vfmadd231ps ymm2, ymm0, ymm1; vmulps ymm3, ymm0, ymm1; vaddps ymm2, ymm2, ymm3; vextractf128 xmm4, ymm2, 1; vaddps xmm2, xmm2, xmm4; vhaddps xmm2, xmm2, xmm2; vmovss [r8], xmm2; ret|c5fc1001c5fc100ac4e27db8d1c5fc59d9c5ec58d3c4e37d19d401c5e858d4c5eb7cd2c4c17a1110c3
+fp|avx2 int|vmovdqu ymm0, [rcx]; vpaddd ymm0, ymm0, [rdx]; vpmulld ymm1, ymm0, ymm0; vpshufb ymm1, ymm1, ymm3; vpsrld ymm2, ymm1, 3; vpxor ymm0, ymm2, ymm1; vpermq ymm0, ymm0, 0x4e; vmovdqu [r8], ymm0; vzeroupper; ret|c5fe6f01c5fdfe02c4e27d40c8c4e27500cbc5ed72d103c5edefc1c4e3fd00c04ec4c17e7f00c5f877c3
+fp|fma scalar|vmovss xmm0, [rcx]; vfmadd213ss xmm0, xmm1, [rdx]; vfnmadd231ss xmm0, xmm2, xmm3; vsqrtss xmm0, xmm0, xmm0; vcvttss2si eax, xmm0; vmovss [r8], xmm0; ret|c5fa1001c4e271a902c4e269bdc3c5fa51c0c5fa2cc0c4c17a1100c3
+fp|matrix sse|movaps xmm0, [rcx]; movaps xmm1, [rcx+16]; movaps xmm2, [rcx+32]; movaps xmm3, [rcx+48]; movss xmm4, [rdx]; shufps xmm4, xmm4, 0; mulps xmm4, xmm0; movss xmm5, [rdx+4]; shufps xmm5, xmm5, 0; mulps xmm5, xmm1; addps xmm4, xmm5; movss xmm5, [rdx+8]; shufps xmm5, xmm5, 0; mulps xmm5, xmm2; addps xmm4, xmm5; addps xmm4, xmm3; movaps [r8], xmm4; ret|0f28010f2849100f2851200f285930f30f10220fc6e4000f59e0f30f106a040fc6ed000f59e90f58e5f30f106a080fc6ed000f59ea0f58e50f58e3410f2920c3
+fp|scalar double|cvtsi2sd xmm0, rax; mulsd xmm0, [rip+0x100]; addsd xmm0, xmm1; divsd xmm0, xmm2; sqrtsd xmm0, xmm0; ucomisd xmm0, xmm3; jbe out; cvttsd2si rax, xmm0; ret|f2480f2ac0f20f590500010000f20f58c1f20f5ec2f20f51c0660f2ec37606f2480f2cc0c3
+fp|x87 poly|fld qword ptr [rcx]; fld st(0); fmul st, st(1); fmul qword ptr [rdx]; fadd qword ptr [rdx+8]; fmulp st(1), st; fadd qword ptr [rdx+16]; fstp qword ptr [r8]; ret|dd01d9c0d8c9dc0adc4208dec9dc421041dd18c3
+fp|x87 compare|fld dword ptr [rcx]; fcomp dword ptr [rdx]; fnstsw ax; test ah, 0x41; jne out; fild dword ptr [r8]; fistp qword ptr [r9]; ret|d901d81adfe0f6c441750741db0041df39c3
+fp|f16c bmi|vcvtph2ps ymm0, xmm1; vcvtps2ph xmm2, ymm0, 0; andn eax, ecx, edx; bextr eax, ecx, edx; shlx rax, rcx, rdx; pdep rax, rcx, rdx; tzcnt rax, rcx; ret|c4e27d13c1c4e37d1dc200c4e270f2c2c4e268f7c1c4e2e9f7c1c4e2f3f5c2f3480fbcc1c3

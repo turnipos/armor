@@ -1,0 +1,411 @@
+//! Where the `Mode::X86` core meets the WoW64 DLL (docs/ARCHITECTURE.md,
+//! WoW64).
+//!
+//! 1. [`x86_options`]: the translator options for 32-bit guest code.
+//! 2. [`STATE_CONVENTIONS`]: the 32-bit `CpuState` contract (`armor_core::state`).
+//! 3. Guest exits: the bridge is reached through `Stop::Native { rip }` (a
+//!    `call` to the bridge page, never translated) or through
+//!    `Reason::Wow64Syscall` / `Reason::Wow64UnixCall` (a translated
+//!    `int 0x2e` / `int 0x2f`); guest exceptions through `Stop::Fault`
+//!    ([`crate::bridge::raise_for`]).
+
+use armor_core::policy::Policy;
+use armor_core::{Mode, Options};
+
+/// Runtime switches (`ARMOR_*`, then FEX-compatible `FEX_*` settings), shared
+/// with the ARM64EC DLL and armor-linux: `armor_runtime::knobs`.
+pub use armor_runtime::knobs::Knobs;
+
+/// An environment variable into a caller buffer (UTF-16 units; `None` when
+/// unset or longer than the buffer): what `sim::process_init` may read
+/// before Armor's heap exists.
+pub type RawGetter<'a> = &'a dyn Fn(&str, &mut [u16; 64]) -> Option<usize>;
+
+/// [`Knobs::wrap_guard`] without allocating. `sim::process_init` reserves the
+/// 4 GiB guard before the heap's high reservation (which could land on it)
+/// and creates the heap before [`Knobs::from_env`] (its getter builds
+/// `String`s: before the heap they hit a null allocator, `handle_alloc_error`,
+/// and Wine's unwinder spun on the `brk`, hanging every 32-bit game whenever
+/// a `FEX_*`/`ARMOR_*` variable was set).
+pub fn wrap_guard_wanted(get: RawGetter<'_>) -> bool {
+    let mut b = [0u16; 64];
+    !matches!(get("ARMOR_WRAP_GUARD", &mut b), Some(1) if b[0] == u16::from(b'0'))
+}
+
+/// Translator options for 32-bit WoW64 guest code. `base` carries the host
+/// features. The guest is mapped 1:1 in the low 4 GiB (`guest_base` 0). AVX
+/// stays off: `WOW64_CONTEXT` carries FXSAVE only (no XSTATE yet) and the
+/// guest CPU advertises none (`cpu.rs`).
+pub fn x86_options(base: Options, k: Knobs) -> Option<Options> {
+    let mut features = base.features;
+    if k.no_afp {
+        features.afp = false;
+    }
+    Some(Options {
+        mode: Mode::X86,
+        guest_base: 0,
+        policy: if k.strict_tso {
+            Policy::Strict
+        } else {
+            Policy::Proven
+        },
+        relax_vector_tso: !k.strict_tso && k.relax_vector_tso,
+        relax_memcpy_tso: !k.strict_tso && k.relax_memcpy_tso,
+        relax_stack_tso: !k.strict_tso && k.relax_stack_tso,
+        features,
+        fuel_poll: false,
+        in_region_loops: k.in_region_loops,
+        indirect_ic: k.indirect_ic,
+        inline_l1_indirect: k.inline_l1_indirect,
+        // Off unless `ARMOR_INLINE_RAS=1` (`Knobs::inline_ras_for`).
+        inline_ras: k.inline_ras_for(Mode::X86),
+        // `sim::process_init` keeps it only once the 4 GiB guard is reserved.
+        wrap_guard: k.wrap_guard,
+        avx: false,
+        tso_forward: k.tso_forward,
+        ..base
+    })
+}
+
+/// Pick up to 4 nearest unanalyzed candidate anchors `<= rva` (within 64 KiB)
+/// from `roots` and `verified`. Stops walking earlier anchors once an already-
+/// analyzed function entry is reached (since valid analyzed functions are
+/// non-overlapping and `m.analyzed[k - 1]` cannot match an earlier function),
+/// while continuing past `failed` anchors in case an interior false root bailed.
+pub fn pick_pdata_cands<T>(
+    roots: &[u32],
+    verified: &[u32],
+    analyzed: &[T],
+    entry_of: impl Fn(&T) -> u32,
+    failed: &[u32],
+    rva: u32,
+) -> ([u32; 4], usize) {
+    const MAX_FN_BYTES: u32 = 64 << 10;
+    let mut raw = [0u32; 6];
+    let mut n = 0usize;
+    let kr = roots.partition_point(|&x| x <= rva);
+    for &e in roots[..kr].iter().rev().take(3) {
+        if rva - e < MAX_FN_BYTES {
+            raw[n] = e;
+            n += 1;
+        }
+    }
+    let kv = verified.partition_point(|&x| x <= rva);
+    for &e in verified[..kv].iter().rev().take(3) {
+        if rva - e < MAX_FN_BYTES {
+            raw[n] = e;
+            n += 1;
+        }
+    }
+    // Sort descending (at most 6 elements).
+    for i in 1..n {
+        let v = raw[i];
+        let mut j = i;
+        while j > 0 && raw[j - 1] < v {
+            raw[j] = raw[j - 1];
+            j -= 1;
+        }
+        raw[j] = v;
+    }
+    let mut out = [0u32; 4];
+    let mut m = 0usize;
+    let mut prev = u32::MAX;
+    for &e in &raw[..n] {
+        if e == prev {
+            continue;
+        }
+        prev = e;
+        if analyzed.binary_search_by_key(&e, &entry_of).is_ok() {
+            break;
+        }
+        if failed.binary_search(&e).is_ok() {
+            continue;
+        }
+        out[m] = e;
+        m += 1;
+        if m == out.len() {
+            break;
+        }
+    }
+    (out, m)
+}
+
+/// What the WoW64 DLL assumes about a 32-bit `CpuState` (checked by the
+/// `context` and `bridge` tests, relied on by the simulator).
+pub const STATE_CONVENTIONS: &[(&str, &str)] = &[
+    (
+        "gpr[0..4], gpr[5..8]",
+        "EAX ECX EDX EBX, EBP ESI EDI, zero-extended",
+    ),
+    (
+        "gpr[12] (state::X86_ESP)",
+        "ESP, zero-extended (CpuState::esp / set_esp)",
+    ),
+    (
+        "gpr[4]",
+        "16-byte-aligned host stack (the glue loads it into SP); never guest ESP",
+    ),
+    ("rip", "EIP, < 2^32; the core wraps EIP arithmetic at 4 GiB"),
+    (
+        "seg_base[0]",
+        "FS base = 32-bit TEB (TEB64 + WowTebOffset); set at every Simulate entry",
+    ),
+    ("seg_base[1]", "GS base = 0"),
+    (
+        "nzcv/pf/af/df/eflags_sys",
+        "EFLAGS, as armor_runtime::flags packs it; IF reads as 1",
+    ),
+    (
+        "x87_*",
+        "the x87 stack in f64 (physical slots), FCW/FSW/FTW; binary80 only at context boundaries",
+    ),
+    (
+        "mxcsr, xmm[0..8]",
+        "SSE state; xmm[8..16] and ymm_hi unused",
+    ),
+    ("rt[W_POLL] low 32 bits", "the CPU area's SuspendDoorbell"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_select_the_32_bit_core() {
+        let base = Options {
+            features: armor_core::Features::BASELINE,
+            ..Options::default()
+        };
+        let o = x86_options(base, Knobs::default()).unwrap();
+        assert_eq!(o.mode, Mode::X86);
+        assert_eq!(o.guest_base, 0);
+        assert_eq!(o.policy, Policy::Proven);
+        assert!(!o.fuel_poll && !o.avx);
+        assert!(o.in_region_loops && o.indirect_ic && o.inline_l1_indirect);
+        assert!(!o.inline_ras, "32-bit default: no inline RAS");
+        let ras = Knobs {
+            inline_ras: Some(true),
+            ..Knobs::default()
+        };
+        assert!(
+            x86_options(base, ras).unwrap().inline_ras,
+            "ARMOR_INLINE_RAS=1"
+        );
+        assert!(o.tso_forward, "load reuse on by default");
+        let no_fwd = Knobs {
+            tso_forward: false,
+            ..Knobs::default()
+        };
+        assert!(
+            !x86_options(base, no_fwd).unwrap().tso_forward,
+            "ARMOR_TSO_FORWARD=0"
+        );
+        assert!(
+            o.wrap_guard,
+            "asked for; process_init drops it without the guard"
+        );
+        assert_eq!(
+            o.features,
+            armor_core::Features::BASELINE,
+            "host features kept"
+        );
+        let s = x86_options(
+            base,
+            Knobs {
+                strict_tso: true,
+                relax_vector_tso: true,
+                relax_memcpy_tso: true,
+                relax_stack_tso: true,
+                in_region_loops: false,
+                indirect_ic: false,
+                inline_l1_indirect: false,
+                inline_ras: Some(false),
+                wrap_guard: false,
+                ..Knobs::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s.policy, Policy::Strict);
+        assert!(
+            !s.relax_vector_tso,
+            "strict_tso must override relax_vector_tso"
+        );
+        assert!(
+            !s.relax_memcpy_tso,
+            "strict_tso must override relax_memcpy_tso"
+        );
+        assert!(
+            !s.relax_stack_tso,
+            "strict_tso must override relax_stack_tso"
+        );
+        assert!(!s.in_region_loops && !s.indirect_ic && !s.inline_l1_indirect && !s.inline_ras);
+        assert!(!s.wrap_guard);
+        assert!(STATE_CONVENTIONS.iter().any(|(k, _)| k.contains("X86_ESP")));
+        assert!(Knobs::default().pdata());
+        assert!(
+            !Knobs {
+                strict_tso: true,
+                ..Knobs::default()
+            }
+            .pdata()
+        );
+        assert!(
+            !Knobs {
+                pdata_hints: false,
+                ..Knobs::default()
+            }
+            .pdata()
+        );
+        // armor_core keeps the slots this crate relies on.
+        assert_eq!(armor_core::state::X86_ESP, 12);
+        assert_eq!(crate::context::gpr::ESP, armor_core::state::X86_ESP);
+    }
+
+    #[test]
+    fn env_precedence_for_vector_tso_and_no_afp() {
+        let parse = |vars: &[(&str, &str)]| {
+            Knobs::from_env(&|k: &str| {
+                vars.iter()
+                    .find(|&&(ek, _)| ek == k)
+                    .map(|&(_, v)| alloc::string::String::from(v))
+            })
+        };
+        let opts_for = |vars: &[(&str, &str)]| {
+            let base = Options {
+                features: armor_core::Features::MODERN,
+                ..Options::default()
+            };
+            x86_options(base, parse(vars)).unwrap()
+        };
+
+        // 5. Default (unset): Proven, strict vector TSO (relax_vector_tso = false), AFP kept.
+        let o = opts_for(&[]);
+        assert_eq!(o.policy, Policy::Proven);
+        assert!(!o.relax_vector_tso);
+        assert!(o.features.afp);
+
+        // 5b. FEX_VECTORTSOENABLED=1 (compat rungs 1/2): strict vector TSO.
+        let o = opts_for(&[("FEX_VECTORTSOENABLED", "1")]);
+        assert_eq!(o.policy, Policy::Proven);
+        assert!(!o.relax_vector_tso);
+
+        // 4. FEX_VECTORTSOENABLED=0 (a performance preset): relaxed vector TSO.
+        let o = opts_for(&[("FEX_VECTORTSOENABLED", "0")]);
+        assert_eq!(o.policy, Policy::Proven);
+        assert!(o.relax_vector_tso);
+
+        // 3. ARMOR_VECTOR_TSO=0 overrides FEX_VECTORTSOENABLED=1 (and unset).
+        assert!(opts_for(&[("ARMOR_VECTOR_TSO", "0")]).relax_vector_tso);
+        assert!(
+            opts_for(&[("ARMOR_VECTOR_TSO", "0"), ("FEX_VECTORTSOENABLED", "1")]).relax_vector_tso
+        );
+
+        // 2. ARMOR_VECTOR_TSO=1 overrides FEX_VECTORTSOENABLED=0.
+        let o = opts_for(&[("ARMOR_VECTOR_TSO", "1"), ("FEX_VECTORTSOENABLED", "0")]);
+        assert_eq!(o.policy, Policy::Proven);
+        assert!(!o.relax_vector_tso);
+
+        // 1. ARMOR_TSO=strict always wins over both ARMOR_VECTOR_TSO=0 and FEX_VECTORTSOENABLED=0.
+        let o = opts_for(&[
+            ("ARMOR_TSO", "strict"),
+            ("ARMOR_VECTOR_TSO", "0"),
+            ("FEX_VECTORTSOENABLED", "0"),
+        ]);
+        assert_eq!(o.policy, Policy::Strict);
+        assert!(!o.relax_vector_tso);
+
+        // ARMOR_NO_AFP=1 disables host FEAT_AFP while preserving other features.
+        let o = opts_for(&[("ARMOR_NO_AFP", "1")]);
+        assert!(!o.features.afp);
+        assert!(o.features.flagm2);
+        assert!(opts_for(&[("ARMOR_NO_AFP", "0")]).features.afp);
+    }
+
+    #[test]
+    fn env_precedence_for_memcpy_tso() {
+        let parse = |vars: &[(&str, &str)]| {
+            Knobs::from_env(&|k: &str| {
+                vars.iter()
+                    .find(|&&(ek, _)| ek == k)
+                    .map(|&(_, v)| alloc::string::String::from(v))
+            })
+        };
+        let opts_for = |vars: &[(&str, &str)]| {
+            let base = Options {
+                features: armor_core::Features::MODERN,
+                ..Options::default()
+            };
+            x86_options(base, parse(vars)).unwrap()
+        };
+
+        // 5. Default (unset): strict.
+        assert!(!opts_for(&[]).relax_memcpy_tso);
+        // 5b. FEX_MEMCPYSETTSOENABLED=1: strict.
+        assert!(!opts_for(&[("FEX_MEMCPYSETTSOENABLED", "1")]).relax_memcpy_tso);
+        // 4. FEX_MEMCPYSETTSOENABLED=0 (performance-tso preset): relaxed.
+        let o = opts_for(&[("FEX_MEMCPYSETTSOENABLED", "0")]);
+        assert_eq!(o.policy, Policy::Proven);
+        assert!(o.relax_memcpy_tso);
+        // 3. ARMOR_MEMCPY_TSO=0 relaxes, even over FEX_MEMCPYSETTSOENABLED=1.
+        assert!(opts_for(&[("ARMOR_MEMCPY_TSO", "0")]).relax_memcpy_tso);
+        assert!(
+            opts_for(&[("ARMOR_MEMCPY_TSO", "0"), ("FEX_MEMCPYSETTSOENABLED", "1")])
+                .relax_memcpy_tso
+        );
+        // 2. ARMOR_MEMCPY_TSO=1 overrides FEX_MEMCPYSETTSOENABLED=0.
+        assert!(
+            !opts_for(&[("ARMOR_MEMCPY_TSO", "1"), ("FEX_MEMCPYSETTSOENABLED", "0")])
+                .relax_memcpy_tso
+        );
+        // 1. ARMOR_TSO=strict wins over everything.
+        let o = opts_for(&[
+            ("ARMOR_TSO", "strict"),
+            ("ARMOR_MEMCPY_TSO", "0"),
+            ("FEX_MEMCPYSETTSOENABLED", "0"),
+        ]);
+        assert_eq!(o.policy, Policy::Strict);
+        assert!(!o.relax_memcpy_tso);
+        // Independent of vector TSO.
+        let o = opts_for(&[("FEX_MEMCPYSETTSOENABLED", "0")]);
+        assert!(!o.relax_vector_tso);
+        let o = opts_for(&[("FEX_VECTORTSOENABLED", "0")]);
+        assert!(o.relax_vector_tso && !o.relax_memcpy_tso);
+        // Stack relaxation (FEX `IsNonTSOReg` parity) is on by default and
+        // independent: ARMOR_STACK_TSO=1 or ARMOR_TSO=strict turn it off.
+        let o = opts_for(&[]);
+        assert!(o.relax_stack_tso && !o.relax_memcpy_tso && !o.relax_vector_tso);
+        assert_eq!(o.policy, Policy::Proven);
+        assert!(opts_for(&[("FEX_TSOENABLED", "0")]).relax_stack_tso);
+        assert!(opts_for(&[("ARMOR_STACK_TSO", "0")]).relax_stack_tso);
+        assert!(!opts_for(&[("ARMOR_STACK_TSO", "1")]).relax_stack_tso);
+        assert!(!opts_for(&[("ARMOR_TSO", "strict")]).relax_stack_tso);
+    }
+
+    #[test]
+    fn pick_pdata_cands_stops_at_analyzed_but_skips_failed() {
+        let roots = [0x1000u32, 0x1100, 0x1200, 0x1300];
+        let verified = [0x1250u32];
+        // 0x1200 is already analyzed (and did not cover 0x1350): do not walk past it to 0x1100/0x1000.
+        let analyzed = [0x1200u32];
+        // 0x1300 bailed (e.g. false interior root): skip it and still consider 0x1250.
+        let failed = [0x1300u32];
+        let (cands, n) = pick_pdata_cands(&roots, &verified, &analyzed, |&e| e, &failed, 0x1350);
+        assert_eq!(&cands[..n], &[0x1250]);
+
+        // If the nearest anchor itself is already analyzed, return 0 candidates (no wasted walk).
+        let analyzed2 = [0x1300u32];
+        let (_, n2) = pick_pdata_cands(&roots, &verified, &analyzed2, |&e| e, &[], 0x1350);
+        assert_eq!(n2, 0);
+
+        // Dedup between roots and verified and respect the 64 KiB cap.
+        let (cands3, n3) = pick_pdata_cands(
+            &[0x1000, 0x2_0000],
+            &[0x2_0000],
+            &[],
+            |&e: &u32| e,
+            &[],
+            0x2_0040,
+        );
+        assert_eq!(&cands3[..n3], &[0x2_0000]);
+    }
+}

@@ -1,0 +1,104 @@
+# Benchmarks
+
+These are historical project measurements, not release scores. They do not include raw samples, spread or hashes of the timed DLLs. The commands below run the fixtures; they cannot recreate an unidentified build. None measures game FPS.
+
+## Self-modifying code: Checked pages
+
+**Wine in an arm64 Linux VM on Apple M4.** [`checked_loop`](../verify/wine/src/checked_loop.c#L31-L62) rewrites a loop count before each call. The split variant adds a forward branch. The time includes the rewrite and sum check, divided by total inner-loop passes. The fixture attempts 40 warmup calls (return value ignored), then checks sums over 200 timed calls.
+
+| Loop, ns/pass (lower is better) | ARMOR inline (default) | FEX build tested | ARMOR dispatcher |
+|---|---:|---:|---:|
+| One region (`self`) | **0.32** | 0.42 | 31.4 |
+| Two regions (`split`) | 0.57 | **0.50** | 30.3 |
+
+Compared with the tested FEX build, ARMOR inline took about **24% less time** on one region and **14% more** on two. Both improved over ARMOR with `ARMOR_CHECKED_INLINE=0` (dispatcher). The [CI revision of FEX](../.github/workflows/ci.yml) identifies assembly tests, not the Wine DLL.
+
+**Correctness is separate.** In the same program, [cross-thread checks](../verify/wine/src/checked_loop.c#L68-L109) reported both rewrites seen with ARMOR inline and both missed with the dispatcher and the tested FEX build. The inline elapsed times (21–23 ms and 24–31 ms) include a deliberate 20 ms sleep. They are not patch latency. The timed rows above describe subcases; a missed rewrite fails the program.
+
+**Spin stress test.** [`hooked_ntdll`](../verify/wine/src/hooked_ntdll.c#L70-L140) reported 10,397 runs for ARMOR inline, 475 for its dispatcher and 7,633 for the tested FEX build. **21.9× compares ARMOR with itself** (10,397 / 475); the count ratio to FEX is 1.36×. The original report does not say whether it used the main counter or a sum. The fixture logs separate 6.5 s and 2.5 s counters, varies loop length, sleeps periodically, requests ARMOR sampling and accepts 10 of 19 hooks by default. Treat these as stress-test counts, not a throughput ranking.
+
+After [building standalone DLLs](../README.md#wine) and preparing the [Wine environment](../verify/wine/README.md#setup) with both FEX DLLs available:
+
+```sh
+export DLLDIR="$PWD/crates/armor-arm64ec/out"
+export WOW64_DLLDIR="$PWD/crates/armor-wow64/out/standalone"
+cd verify/wine
+./run.sh up && ./run.sh init && ./build.sh checked_loop hooked_ntdll
+./run-all.sh "fex armor" checked_loop hooked_ntdll
+
+# Separate ARMOR dispatcher controls. Check each exit status and RESULT.
+./run.sh sel armor && ./run.sh wine ARMOR_SHIM=armor ARMOR_CHECKED_INLINE=0 -- /w/checked_loop.exe
+./run.sh sel armor && ./run.sh wine ARMOR_SHIM=armor ARMOR_CHECKED_INLINE=0 -- /w/hooked_ntdll.exe
+```
+
+For new comparisons, follow the [matched ARM64 protocol](MATCHED-BENCHMARKS.md). Pin the hardware, VM, Wine build, patches, DLL and guest hashes, effective options (including inherited [`FEX_*` settings](ENVIRONMENT.md)) and cache state. Verify the engine for each process. Interleave repeated trials and publish raw logs, spread, failures and skips. Exclude incomplete or incorrect runs from performance scores.
+
+**macOS arm64 development runner, Apple M4.** [`checked_loop_bench`](../verify/armor-exec/tests/checked_loop.rs#L240-L273) compares ARMOR paths without Wine (best of five). Dispatcher → inline: 20.90 → 0.36 ns/pass for one region, 21.02 → 0.60 for two.
+
+```sh
+cargo test --release -p armor-exec --test checked_loop -- --ignored --nocapture
+```
+
+## Linux frontend (`armor-linux`)
+
+Arm64 Linux container on Apple M4, 48-bit virtual addresses. ARMOR and QEMU used the same x86-64 binary; the native column is a separate arm64 build of [`t6_bench.c`](../crates/armor-linux/guest/t6_bench.c). No Linux FEX time was recorded.
+
+| Sum of integer hash, float dot product and vector loop times | ARMOR | Native arm64 | qemu-x86_64 |
+|---|---:|---:|---:|
+| `t6_bench` | 0.143 s | **0.139 s** | 0.692 s |
+| `ARMOR_TSO=strict` | 0.148 s | | |
+
+The original report notes matching printed checksums. The float result prints only three decimal places. The [Docker smoke script](../crates/armor-linux/tools/docker-smoke.sh) runs ARMOR and QEMU. To include the native and strict controls, run from the repository root in the same arm64 Linux environment with `armor-linux` built and both compilers installed:
+
+```sh
+src=crates/armor-linux/guest/t6_bench.c
+x86_64-linux-gnu-gcc -O2 -static -no-pie -o /tmp/t6-x64 "$src"
+cc -O2 -o /tmp/t6-native "$src"
+/tmp/armor-linux /tmp/t6-x64
+ARMOR_TSO=strict /tmp/armor-linux /tmp/t6-x64
+qemu-x86_64 /tmp/t6-x64
+/tmp/t6-native
+```
+
+## `.armorcache` verified records
+
+[`verified_record_cost_bench`](../verify/armor-exec/src/diskcache_tests.rs#L1454-L1496), macOS arm64, Apple M4, release: one call to each of 20,000 synthetic functions in a writable executable module. The benchmark asserts completion and reports compile time separately from run, load and save times.
+
+| Launch | Compile ms | Translations | Hits | Misses | Load ms |
+|---|---:|---:|---:|---:|---:|
+| Cold | 339 | 20,000 | 0 | 0 | 0 |
+| Warm | **29** | 0 | 20,000 | 0 | 7.1 |
+| Every function changed | 372 | 20,000 | 0 | 20,000 | 5.4 |
+
+The 11.7× ratio compares cold to warm **compile time** (339 / 29), not total startup time. Replacing every function increased compile time by about 10% over cold. File size was about 390 bytes per record.
+
+```sh
+cargo test --release -p armor-exec verified_record_cost_bench -- --ignored --nocapture
+```
+
+The separate [Wine cache fixture](../verify/wine/src/rwx_armorcache.c) uses 3,000 functions and four child processes sharing one cache directory. The report lists 3,103 cold translations versus zero translations and 3,000 hits warm, with child time falling from 35 to 17 ms (`./run-all.sh armor rwx_armorcache` in `verify/wine`).
+
+## Compile throughput (`armor-compile-bench`)
+
+Historical Apple M4 Pro release results, best thread CPU time per input. **Base** predates the compile-speed work; its revision and command were not recorded here. **Scratch** reuses per-thread buffers. The ratios describe that historical comparison, not a speedup reproducible by toggling buffer reuse today.
+
+| Mix | Inputs | Base ns/input | `Scratch` ns/input | Speedup | Inputs/s | Allocations per compile (base → `Scratch`) |
+|---|---:|---:|---:|---:|---:|---|
+| `tiny_jit` (1–4 instructions) | 535 | 13,380 | 6,756 | 1.98× | 148k | 282 → 16 |
+| `medium_branch` (10–40, branches, calls, memory) | 1,538 | 55,756 | 30,849 | 1.81× | 32k | 964 → 51 |
+| `inner_loop` (self-loops) | 309 | 41,565 | 22,068 | 1.88× | 45k | 899 → 75 |
+| `avx_fp` (SSE/AVX2/FMA/x87) | 1,088 | 33,630 | 18,117 | 1.86× | 55k | 640 → 53 |
+
+The [current harness](../verify/compile-bench/src/main.rs#L158-L221) compares fresh and reused buffers **at one revision**. It divides time by all attempted inputs, counting emitted bytes only for successes. It reports best and median for fresh buffers, best only for reuse. The optional [WoW64 PE preset](../verify/compile-bench/src/lib.rs#L385-L400) relaxes vector but not stack accesses, the reverse of the [frontend defaults](../crates/armor-wow64/src/engine.rs#L372-L381). The [golden tests](../verify/compile-bench/tests/golden.rs) compare fingerprints of translation results, including errors.
+
+```sh
+cargo run --release -p armor-compile-bench -- --rounds 5
+```
+
+## Code density (`armor-codegen`)
+
+[`budget.txt`](../verify/codegen/budget.txt) tracks the number of ARM64 instructions emitted for a fixed corpus including MSVC prologues, vtable calls, loops and SSE math. The gate rejects unrecorded changes. Growth requires review and a recorded reason.
+
+```sh
+cargo test -p armor-codegen
+```

@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "armor-arm64ec-pure"
+version = "0.0.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+publish = false
+description = "Pure OS-independent logic of armor-arm64ec, testable on any host"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+armor-core = { path = "../../armor-core" }
+armor-pdata = { path = "../../armor-pdata" }
+armor-runtime = { path = "../../armor-runtime" }

@@ -1,0 +1,1755 @@
+//! `ARMOR_WOW64=armor`: Armor runs the 32-bit guest. Process and thread
+//! state, the simulate loop with the two-tier bridge, context get/set,
+//! fault recovery and the memory notifications.
+
+use super::diskio;
+use super::heap::HEAP;
+use super::host::{self, Wow64Host, query_cached, query_raw};
+use super::nt::*;
+use super::rt::{self, line, teb};
+use crate::bridge::{self, AreaSync, Bridge, DataFault, Kind, Raise};
+use crate::context::{Wow64Context, X86Extra, gpr};
+use crate::{engine, mem};
+use alloc::boxed::Box;
+use armor_core::state::{CpuState, Reason};
+use armor_runtime::rt::{W_FAULT_ADDR, W_POLL};
+use armor_runtime::{Cache, Config, Stop, Thread};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering::*};
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static NTDLL_HINTED: AtomicBool = AtomicBool::new(false);
+static CACHE: AtomicPtr<Cache<Wow64Host>> = AtomicPtr::new(core::ptr::null_mut());
+static BRIDGE_BASE: AtomicU32 = AtomicU32::new(0);
+static UNIX_DISPATCH: AtomicUsize = AtomicUsize::new(0);
+static EXEC_FLAGS: AtomicU32 = AtomicU32::new(0);
+
+pub fn active() -> bool {
+    ACTIVE.load(Acquire)
+}
+
+pub fn bridge() -> Bridge {
+    Bridge {
+        base: BRIDGE_BASE.load(Relaxed),
+    }
+}
+
+fn cache() -> &'static Cache<Wow64Host> {
+    // SAFETY: set once in `process_init` before ACTIVE, never freed.
+    unsafe { &*CACHE.load(Acquire) }
+}
+
+/// `CHPE_V2_CPU_AREA_INFO` (Wine `include/winternl.h`): Wine reads
+/// `InSimulation` and rings `SuspendDoorbell` to suspend a simulating thread.
+#[repr(C)]
+#[derive(Debug)]
+struct CpuAreaInfo {
+    /// Written with atomic stores so LTO cannot dead-store-eliminate the `0`
+    /// before host syscalls (`SIGUSR1` / `usr1_handler` reads this async).
+    in_simulation: AtomicU8,
+    in_syscall_callback: AtomicU8,
+    _pad: [u8; 6],
+    emulator_stack_base: u64,
+    emulator_stack_limit: u64,
+    context_amd64: u64,
+    suspend_doorbell: *mut u32,
+    loading_module_modflag: u64,
+    emulator_data: [u64; 4],
+    emulator_data_inline: u64,
+}
+
+/// One per guest thread, in `TlsSlots[TLS_ARMOR_THREAD]`.
+#[derive(Debug)]
+struct ThreadData {
+    thread: Thread,
+    extra: X86Extra,
+    sync: AreaSync,
+    /// This thread's `WOW64_CONTEXT` in its CPU area.
+    area: *mut Wow64Context,
+    cpu_area: CpuAreaInfo,
+    /// A data fault recorded by `reset_to_consistent_state`.
+    fault: Option<DataFault>,
+    /// The next `Access` stop is an inline-SMC re-dispatch, not a fault.
+    retry: bool,
+    /// Base of this thread's host stack (above 4 GiB); `gpr[4]` points near its top.
+    host_stack: u64,
+}
+
+/// Per-thread host stack for the runtime glue (`CpuState.gpr[4]` -> SP).
+/// `Mode::X86` code never touches SP; the glue and its helpers do.
+const HOST_STACK_LEN: usize = 256 << 10;
+
+/// # Safety
+/// `teb` is a live TEB64.
+unsafe fn thread_data_of(teb: usize) -> *mut ThreadData {
+    // SAFETY: the caller's TEB; the slot holds our pointer or 0.
+    unsafe { *rt::tls_slot(teb, rt::TLS_ARMOR_THREAD) as *mut ThreadData }
+}
+
+fn this_thread() -> *mut ThreadData {
+    // SAFETY: our own TEB.
+    unsafe { thread_data_of(teb()) }
+}
+
+/// Why Armor can't start. With the proxy it is logged here and the caller proxies to FEX; a
+/// standalone build has no proxy, so the caller logs the reason and ends the process.
+fn log_fail(what: &'static str) -> Result<(), &'static str> {
+    #[cfg(feature = "proxy")]
+    line("armor: ").s(what).s(" -> proxy").err();
+    Err(what)
+}
+
+/// Bring Armor up for this process. `Err(why)`: the caller proxies to FEX (or, standalone, dies).
+pub fn process_init() -> Result<(), &'static str> {
+    // Nothing may allocate until `HEAP.init()`: before it only stack-buffer
+    // environment reads (`rt::env`, `rt::env_raw`) and logging.
+    rt::init_log();
+    let features = host::features();
+    let base = armor_core::Options {
+        features: features.to_core(),
+        ..armor_core::Options::default()
+    };
+    if !features.meets_baseline() {
+        return log_fail("host below Armor's baseline (LSE, LSE2, LRCPC2, FlagM, FRINTTS)");
+    }
+    // Before any of Armor's own memory: the guard must be ours, at 4 GiB.
+    let want_guard = engine::wrap_guard_wanted(&rt::env_raw);
+    let guard = want_guard && host::reserve_wrap_guard();
+    if want_guard && !guard {
+        line("armor: no 4 GiB wrap guard: 32-bit addresses keep the wrap").out();
+    }
+    match HEAP.init() {
+        Ok(h) => line("armor: heap ").x(h).s(" (above 4 GiB)").out(),
+        Err(_) => return log_fail("no heap above 4 GiB"),
+    }
+    // ARMOR_* switches, then FEX-compatible settings (`armor_runtime::knobs`):
+    // `rt::env_string` allocates, so only now.
+    let knobs = engine::Knobs::from_env(&rt::env_string);
+    const _: () = assert!(
+        armor_runtime::sampler::SUPPORTED,
+        "ARMOR_SAMPLE_RIP needs CNTVCT_EL0"
+    );
+    if knobs.sample_rip && !armor_runtime::sampler::enable() {
+        line("armor: ARMOR_SAMPLE_RIP=1 ignored: no CNTFRQ_EL0").out();
+    }
+    if knobs.x87_full {
+        line("armor: full x87 precision requested (ARMOR_X87=full or FEX_X87REDUCEDPRECISION=0): not implemented, x87 stays f64 with exact fild/fistp m64").out();
+    }
+    let Some(mut opts) = engine::x86_options(base, knobs) else {
+        return log_fail("no 32-bit translator options");
+    };
+    opts.wrap_guard &= guard;
+    let cache_dir = diskio::resolve_cache_dir();
+    let disk_cache = cache_dir.is_some();
+    let host = Wow64Host {
+        features,
+        barrier: host::barrier_probe(),
+        cache_dir,
+    };
+    // 2 x 128 MiB arenas (as armor-arm64ec): fewer arena reuses and their
+    // flush rounds in big 32-bit games; reserved above 4 GiB, so the guest's
+    // address space is untouched, and pages commit only as code is written.
+    let cfg = Config {
+        arena_size: 128 << 20,
+        arenas: 2,
+        l2_log2: 17,
+        max_threads: 512,
+        opts,
+        smc: true,
+        // Guest MXCSR flags stay in hardware FPSR across exits (§5b); every
+        // host return and reload clears FPSR (`bridge::settle_fpsr`).
+        live_fpsr: true,
+        check_fuel: false,
+        disk_cache,
+        pdata_hints: knobs.pdata(),
+        pdata_whole: knobs.pdata_whole,
+        x87_pin: knobs.x87_pin,
+        stats_log: knobs.stats,
+        patch_smc: knobs.patch_smc,
+        checked_inline: knobs.checked_inline,
+        ..Config::default()
+    };
+    let Ok(c) = Cache::new(host, cfg) else {
+        return log_fail("code cache");
+    };
+    let (lo, hi) = c.code_range();
+    if !mem::is_high(lo, hi - lo) {
+        return log_fail("code cache below 4 GiB");
+    }
+    pdata_init(knobs.pdata(), knobs.pdata_whole);
+    CACHE.store(Box::into_raw(Box::new(c)), Release);
+    let Ok(b) = host::alloc_bridge(&bridge::BRIDGE_CODE) else {
+        return log_fail("bridge page");
+    };
+    BRIDGE_BASE.store(b, Release);
+    // `__wine_unix_call_dispatcher` is a data export holding the function.
+    let nt = ustr_of(rt::w!("ntdll.dll"));
+    let mut h: HANDLE = core::ptr::null_mut();
+    let mut p: PVOID = core::ptr::null_mut();
+    const DISP: &[u8] = b"__wine_unix_call_dispatcher\0";
+    const DISP_LENS: (u16, u16) = crate::ntstr::ansi_lens(DISP);
+    let name = AnsiString {
+        len: DISP_LENS.0,
+        max: DISP_LENS.1,
+        buf: DISP.as_ptr(),
+    };
+    // SAFETY: plain loader calls on live buffers; the export is a pointer-sized variable.
+    let dispatch = unsafe {
+        if LdrGetDllHandle(core::ptr::null(), 0, &nt, &mut h) < 0
+            || LdrGetProcedureAddress(h, &name, 0, &mut p) < 0
+        {
+            0
+        } else {
+            *(p as *const usize)
+        }
+    };
+    if dispatch == 0 {
+        return log_fail("no __wine_unix_call_dispatcher");
+    }
+    UNIX_DISPATCH.store(dispatch, Release);
+    // wow64.dll creates the cross-process work list only for software CPUs.
+    // SAFETY: TlsSlots[WOW64_TLS_WOW64INFO] is WOW64INFO, set by wow64 before loading us.
+    unsafe {
+        let info = *rt::tls_slot(teb(), rt::TLS_WOW64INFO);
+        if info != 0 {
+            *((info + 4) as *mut u32) |= 2; // CpuFlags |= WOW64_CPUFLAGS_SOFTWARE
+        }
+    }
+    ACTIVE.store(true, Release);
+    scan_loaded_modules();
+    line("armor: running 32-bit code on Armor, bridge=")
+        .x(b as u64)
+        .s(" cache=")
+        .x(lo)
+        .out();
+    Ok(())
+}
+
+/// Bounds- and protection-checked read of guest PE32 header bytes (low 4 GiB only).
+fn read_pe_bytes(addr: u64, dst: &mut [u8]) -> bool {
+    let mut off = 0usize;
+    while off < dst.len() {
+        let cur = match addr.checked_add(off as u64) {
+            Some(a) if a < mem::LIMIT_4G => a,
+            _ => return false,
+        };
+        let Some(mbi) = query_cached(cur) else {
+            return false;
+        };
+        if mbi.state != mem::MEM_COMMIT || mbi.protect & mem::PAGE_GUARD != 0 {
+            return false;
+        }
+        let readable = matches!(
+            mbi.protect & 0xff,
+            mem::PAGE_READONLY
+                | mem::PAGE_READWRITE
+                | mem::PAGE_WRITECOPY
+                | mem::PAGE_EXECUTE_READ
+                | mem::PAGE_EXECUTE_READWRITE
+                | mem::PAGE_EXECUTE_WRITECOPY
+        );
+        if !readable {
+            return false;
+        }
+        let end = mbi.base.saturating_add(mbi.size).min(mem::LIMIT_4G);
+        let avail = end.saturating_sub(cur) as usize;
+        if avail == 0 {
+            return false;
+        }
+        let chunk = (dst.len() - off).min(avail);
+        // SAFETY: `[cur, cur + chunk)` is committed, readable, non-guard memory below 4 GiB.
+        unsafe { core::ptr::copy_nonoverlapping(cur as *const u8, dst[off..].as_mut_ptr(), chunk) };
+        off += chunk;
+    }
+    true
+}
+
+/// Parse and register PE32 `.rdata` hints and `.armorcache` identity for a mapped 32-bit module.
+pub fn register_module_hints(base: u64) {
+    if base == 0 || base >= mem::LIMIT_4G || CACHE.load(Acquire).is_null() {
+        return;
+    }
+    if let Some(m) = armor_runtime::hints::parse_pe_hints(base, read_pe_bytes) {
+        cache().add_pe_hints(m);
+    }
+    pdata_register(base);
+}
+
+/// Scan `PEB32->ImageBaseAddress` and `PEB32->Ldr->InLoadOrderModuleList` at `ProcessInit`.
+fn scan_loaded_modules() {
+    // SAFETY: our own TEB64; `wow_teb` returns TEB32 in the low 4 GiB.
+    let teb32 = unsafe { rt::wow_teb(teb()) };
+    if teb32 == 0 || teb32 >= mem::LIMIT_4G {
+        return;
+    }
+    let mut w = [0u8; 4];
+    if !read_pe_bytes(teb32 + 0x30, &mut w) {
+        return;
+    }
+    let peb32 = u32::from_le_bytes(w) as u64;
+    if peb32 == 0 || peb32 >= mem::LIMIT_4G {
+        return;
+    }
+    if read_pe_bytes(peb32 + 0x08, &mut w) {
+        register_module_hints(u32::from_le_bytes(w) as u64);
+    }
+    if !read_pe_bytes(peb32 + 0x0c, &mut w) {
+        return;
+    }
+    let ldr32 = u32::from_le_bytes(w) as u64;
+    if ldr32 == 0 || ldr32 >= mem::LIMIT_4G {
+        return;
+    }
+    let head = ldr32.saturating_add(0x0c);
+    if !read_pe_bytes(head, &mut w) {
+        return;
+    }
+    let mut cur = u32::from_le_bytes(w) as u64;
+    for _ in 0..256 {
+        if cur == 0 || cur == head || cur >= mem::LIMIT_4G {
+            break;
+        }
+        let mut entry = [0u8; 0x1c];
+        if !read_pe_bytes(cur, &mut entry) {
+            break;
+        }
+        let next = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]) as u64;
+        let dll_base =
+            u32::from_le_bytes([entry[0x18], entry[0x19], entry[0x1a], entry[0x1b]]) as u64;
+        if dll_base != 0 {
+            register_module_hints(dll_base);
+        }
+        cur = next;
+    }
+}
+
+/// Drop PE32 hints (and cached translations if present) for an unmapped view.
+pub fn unregister_module_hints_at(addr: u64) {
+    if addr == 0 || addr >= mem::LIMIT_4G || CACHE.load(Acquire).is_null() {
+        return;
+    }
+    pdata_drop(addr, addr + 1);
+    if let Some((base, end)) = cache().remove_pe_hints_at(addr) {
+        cache().invalidate(None, base, end);
+    }
+}
+
+/// Drop PE32 hints overlapping a freed memory range.
+pub fn unregister_module_hints_free(addr: u64, len: u64) {
+    if addr == 0 || addr >= mem::LIMIT_4G || CACHE.load(Acquire).is_null() {
+        return;
+    }
+    if len == 0 {
+        pdata_drop(addr, addr + 1);
+        let _ = cache().remove_pe_hints_at(addr);
+    } else {
+        let hi = addr.saturating_add(len).min(mem::LIMIT_4G);
+        pdata_drop(addr, hi);
+        let _ = cache().remove_pe_hints_range(addr, hi);
+    }
+}
+
+/// `ARMOR_SAMPLE_RIP=1`: the guest modules sampled so far, one log line.
+pub fn print_samples() {
+    if !armor_runtime::sampler::on() {
+        return;
+    }
+    let s = armor_runtime::sampler::summary(host::sample_region, host::mapped_name);
+    let (pid, name) = rt::process();
+    rt::log_bytes(armor_runtime::sampler::line(&s, Some((pid, &name))).as_bytes());
+}
+
+/// Persist all dirty `.armorcache` modules on `BTCpuProcessTerm`.
+pub fn save_disk_caches() {
+    if !CACHE.load(Acquire).is_null() {
+        cache().save_disk_caches();
+    }
+}
+
+/// Print runtime stats when `ARMOR_WOW64_DUMP=1`.
+pub fn dump_stats() {
+    let mut v = [0u16; 64];
+    if !matches!(rt::env(rt::w!("ARMOR_WOW64_DUMP"), &mut v), Some(n) if v[..n].iter().copied().eq("1".encode_utf16()))
+    {
+        return;
+    }
+    if CACHE.load(Acquire).is_null() {
+        return;
+    }
+    let c = cache();
+    let s = &c.stats;
+    let (pe_mods, ro_rng, _) = c.hints_counts();
+    let pd = pdata_stats();
+    let r = |a: &core::sync::atomic::AtomicU64| a.load(Relaxed);
+    line("armor stats: comp=")
+        .d(r(&s.compiles))
+        .s(" lnk=")
+        .d(r(&s.links))
+        .s(" ic=")
+        .d(r(&s.ic_patched))
+        .s(" lp=")
+        .d(r(&s.loops_compiled))
+        .s(" dl=")
+        .d(r(&s.disk_loaded))
+        .s(" ds=")
+        .d(r(&s.disk_saved))
+        .s(" pe=")
+        .d(pe_mods as u64)
+        .s(" ro=")
+        .d(ro_rng as u64)
+        .s(" pdh=")
+        .d(r(&s.pdata_hits))
+        .s(" pdq=")
+        .d(pd[0])
+        .s(" pdc=")
+        .d(pd[1])
+        .s(" pdf=")
+        .d(pd[2])
+        .s(" pdi=")
+        .d(pd[3])
+        .s(" pdx=")
+        .d(pd[4])
+        .err();
+}
+
+fn ustr_of(w: &[u16]) -> UnicodeString {
+    rt::ustr(w)
+}
+
+pub fn thread_init() {
+    // Wine allocates (and later frees) 32-bit thread stacks itself, with no
+    // notification: a new stack may sit where a cached region was.
+    host::vm_invalidate_all();
+    let Ok(mut thread) = cache().attach() else {
+        rt::fatal("armor: thread attach", STATUS_NOT_IMPLEMENTED);
+    };
+    let host_stack = match host::virt_alloc_high(
+        HOST_STACK_LEN,
+        mem::MEM_COMMIT | mem::MEM_RESERVE,
+        mem::PAGE_READWRITE,
+    ) {
+        Ok(a) => a,
+        Err(st) => rt::fatal("armor: no host stack above 4 GiB", st),
+    };
+    // 16-byte aligned with a little headroom, like F4a's dev-host tests.
+    thread.state.gpr[gpr::HOST_SP] = (host_stack + HOST_STACK_LEN as u64 - 64) & !15;
+    let mut area: PVOID = core::ptr::null_mut();
+    let mut machine = 0u16;
+    // SAFETY: out-pointers to locals.
+    let st = unsafe { RtlWow64GetCurrentCpuArea(&mut machine, &mut area, core::ptr::null_mut()) };
+    if st < 0 || area.is_null() {
+        rt::fatal("armor: no WoW64 CPU area", st);
+    }
+    let mut td = Box::new(ThreadData {
+        thread,
+        extra: X86Extra::WOW64,
+        sync: AreaSync::default(),
+        area: area as *mut Wow64Context,
+        cpu_area: CpuAreaInfo {
+            in_simulation: AtomicU8::new(0),
+            in_syscall_callback: AtomicU8::new(0),
+            _pad: [0; 6],
+            emulator_stack_base: 0,
+            emulator_stack_limit: 0,
+            context_amd64: 0,
+            suspend_doorbell: core::ptr::null_mut(),
+            loading_module_modflag: 0,
+            emulator_data: [0; 4],
+            emulator_data_inline: 0,
+        },
+        fault: None,
+        retry: false,
+        host_stack,
+    });
+    // The doorbell is the low half of the runtime's poll word (rt.rs `DOORBELL`).
+    td.cpu_area.suspend_doorbell = core::ptr::addr_of_mut!(td.thread.state.rt[W_POLL]).cast();
+    let p = Box::into_raw(td);
+    // SAFETY: our own TEB; the box lives until `thread_term`.
+    unsafe {
+        *rt::tls_slot(teb(), rt::TLS_ARMOR_THREAD) = p as usize;
+        *((teb() + rt::TEB_CHPE_CPU_AREA) as *mut usize) =
+            core::ptr::addr_of_mut!((*p).cpu_area) as usize;
+    }
+}
+
+/// `BTCpuThreadTerm`: retire the calling thread's state. Another thread's
+/// is left alone (it may still be running; FEX suspends it first).
+pub fn thread_term(handle: HANDLE) {
+    if !is_self(handle) {
+        return;
+    }
+    let p = this_thread();
+    if p.is_null() {
+        return;
+    }
+    // SAFETY: our own TEB slots; nothing runs on this state any more.
+    unsafe {
+        *rt::tls_slot(teb(), rt::TLS_ARMOR_THREAD) = 0;
+        *((teb() + rt::TEB_CHPE_CPU_AREA) as *mut usize) = 0;
+        let td = Box::from_raw(p);
+        let stack = td.host_stack;
+        cache().detach(td.thread);
+        host::free(stack);
+    }
+    host::vm_invalidate_all();
+}
+
+fn thread_info(h: HANDLE) -> Option<ThreadBasicInformation> {
+    let mut i = ThreadBasicInformation::default();
+    // SAFETY: out-buffer is a local of the right size (ThreadBasicInformation = 0).
+    let st = unsafe {
+        NtQueryInformationThread(
+            h,
+            0,
+            (&mut i as *mut ThreadBasicInformation).cast(),
+            core::mem::size_of::<ThreadBasicInformation>() as u32,
+            core::ptr::null_mut(),
+        )
+    };
+    (st >= 0).then_some(i)
+}
+
+fn is_self(h: HANDLE) -> bool {
+    if h.is_null() || h == current_thread() {
+        return true;
+    }
+    // SAFETY: our own TEB.
+    let tid = unsafe { *((teb() + rt::TEB_CLIENT_TID) as *const u64) };
+    thread_info(h).is_some_and(|i| i.tid == tid)
+}
+
+/// The Armor state of the thread behind `h` (null if it has none).
+fn thread_data_for(h: HANDLE) -> *mut ThreadData {
+    if h.is_null() || h == current_thread() {
+        return this_thread();
+    }
+    match thread_info(h) {
+        // SAFETY: a live thread's TEB64 (it can't exit while we hold its handle).
+        Some(i) if i.teb != 0 => unsafe { thread_data_of(i.teb as usize) },
+        _ => core::ptr::null_mut(),
+    }
+}
+
+/// `BTCpuGetContext`: finish a fast store, then let ntdll copy the area.
+pub fn get_context(h: HANDLE, ctx: *mut Wow64Context) -> NTSTATUS {
+    let td = thread_data_for(h);
+    if !td.is_null() {
+        // SAFETY: the target is the caller or suspended (Wine's contract for
+        // reading another thread's context); its area is live.
+        unsafe {
+            (*td)
+                .sync
+                .complete(&(*td).thread.state, &(*td).extra, &mut *(*td).area)
+        };
+    }
+    // SAFETY: Wine's arguments.
+    unsafe { RtlWow64GetThreadContext(h, ctx) }
+}
+
+/// `BTCpuSetContext`: complete first (a partial set merges into exact
+/// state), write, then make the thread reload at its next boundary.
+pub fn set_context(h: HANDLE, ctx: *const Wow64Context) -> NTSTATUS {
+    let td = thread_data_for(h);
+    if !td.is_null() {
+        // SAFETY: as in `get_context`.
+        unsafe {
+            (*td)
+                .sync
+                .complete(&(*td).thread.state, &(*td).extra, &mut *(*td).area)
+        };
+    }
+    // SAFETY: Wine's arguments.
+    let st = unsafe { RtlWow64SetThreadContext(h, ctx) };
+    if !td.is_null() {
+        // SAFETY: as above.
+        unsafe { (*td).sync.note_set() };
+    }
+    st
+}
+
+fn read_u32(a: u32) -> u32 {
+    // SAFETY: a guest stack read at a bridge call; a bad ESP faults like it would on x86.
+    unsafe { (a as usize as *const u32).read_unaligned() }
+}
+
+/// Guest code bytes for the translator: loops across adjacent readable/executable
+/// committed regions below 4 GiB so instructions straddling a protection boundary
+/// (e.g., an SMC-protected RX page followed by an RWX JIT page) never truncate.
+fn fetch(pc: u64, buf: &mut [u8]) -> usize {
+    let dep_off = mem::dep_off(EXEC_FLAGS.load(Relaxed));
+    let mut n = 0usize;
+    while n < buf.len() {
+        let Some(at) = pc.checked_add(n as u64) else {
+            break;
+        };
+        if at >= mem::LIMIT_4G {
+            break;
+        }
+        let Some(m) = query_cached(at) else { break };
+        if m.state != mem::MEM_COMMIT || !mem::fetchable(m.protect, dep_off) {
+            break;
+        }
+        let k = mem::fetch_len(at, m.base.saturating_add(m.size), buf.len() - n);
+        if k == 0 {
+            break;
+        }
+        // SAFETY: `[at, at + k)` is committed, fetchable, and below 4 GiB.
+        unsafe { core::ptr::copy_nonoverlapping(at as *const u8, buf[n..].as_mut_ptr(), k) };
+        n += k;
+    }
+    n
+}
+
+/// The simulate loop (`BTCpuSimulate` in armor mode). Wine calls it again
+/// whenever the guest context was replaced (NtContinue, APCs, callbacks),
+/// so every entry reloads from the CPU area.
+pub extern "C" fn simulate() {
+    let p = this_thread();
+    if p.is_null() {
+        rt::fatal(
+            "armor: BTCpuSimulate without BTCpuThreadInit",
+            STATUS_NOT_IMPLEMENTED,
+        );
+    }
+    // SAFETY: this thread's own data, live until thread_term.
+    let td = unsafe { &mut *p };
+    // SAFETY: this thread's CPU area context.
+    let area = unsafe { &mut *td.area };
+    td.sync.reload(&mut td.thread.state, &mut td.extra, area);
+    bridge::settle_fpsr();
+    if !NTDLL_HINTED.swap(true, AcqRel)
+        && let Some(mbi) = query_raw(td.thread.state.rip)
+    {
+        register_module_hints(mbi.allocation_base);
+    }
+    // SAFETY: our own TEB.
+    td.thread.state.seg_base = [unsafe { rt::wow_teb(teb()) }, 0];
+    td.cpu_area.in_simulation.store(1, Release);
+    let c = cache();
+    loop {
+        if armor_runtime::sampler::on() {
+            let st: *mut CpuState = &mut *td.thread.state;
+            // SAFETY: this thread's registered state, back from a stop.
+            if unsafe { armor_runtime::sampler::at_stop(c, st) } {
+                print_samples();
+            }
+        }
+        let stop = c.run(&mut td.thread, &fetch, None);
+        match stop {
+            // A `call` to the bridge page: never compiled (Host::is_native).
+            Stop::Native { rip } => match bridge().kind(rip) {
+                Some(Kind::Syscall) => syscall(td, area, true),
+                Some(Kind::UnixCall) => unixcall(td, area),
+                None => raise(td, area, bridge::stray_native(rip)),
+            },
+            // A translated `int 0x2e` / `int 0x2f` (F4a), rip = the next instruction.
+            Stop::Fault {
+                reason: Reason::Wow64Syscall,
+                ..
+            } => syscall(td, area, false),
+            Stop::Fault {
+                reason: Reason::Wow64UnixCall,
+                ..
+            } => unixcall(td, area),
+            Stop::Fault {
+                reason: Reason::Access,
+                ..
+            } if core::mem::take(&mut td.retry) => {}
+            Stop::Fault { reason, rip } => {
+                if reason == Reason::SingleStep {
+                    td.thread.state.eflags_sys &= !armor_runtime::cache::EFLAGS_TF;
+                }
+                let fault = td.fault.take();
+                let mut b = [0u8; 2];
+                let insn = (fetch(rip, &mut b) == 2).then_some(b);
+                raise(td, area, bridge::raise_for(reason, rip, fault, insn));
+            }
+            Stop::Translate { pc, .. } => {
+                let mut b = [0u8; 1];
+                let ok = fetch(pc, &mut b) != 0;
+                raise(td, area, bridge::translate_failure(pc, ok));
+            }
+            Stop::Done => {}
+        }
+    }
+}
+
+/// Publish `InSimulation = 0` visibly to Wine's `SIGUSR1` handler before a
+/// host call, then park immediately if a suspend doorbell arrived just before
+/// we cleared the flag (FEX `UnlockJITContext` protocol).
+fn leave_simulation(cpu_area: &CpuAreaInfo) {
+    cpu_area.in_simulation.store(0, SeqCst);
+    // SAFETY: `suspend_doorbell` points to the low 32 bits of `rt[W_POLL]`.
+    let bell = unsafe { &*(cpu_area.suspend_doorbell as *const AtomicU32) };
+    // Check with a read-only SeqCst load (`ldar`, ordered after `stlrb` above)
+    // before doing an atomic `swpal` RMW on every unixcall/syscall.
+    while bell.load(SeqCst) != 0 {
+        if bell.swap(0, AcqRel) == 0 {
+            break;
+        }
+        // SAFETY: `InSimulation == 0` and guest state is published in `area`.
+        unsafe {
+            armor_wow64_suspend_point(
+                RtlCaptureContext as *const () as usize,
+                NtContinue as *const () as usize,
+            );
+        }
+    }
+}
+
+/// Full tier: the whole context goes to the CPU area, `Wow64SystemServiceEx`
+/// runs (it may read or replace the context), the whole context comes back.
+fn syscall(td: &mut ThreadData, area: &mut Wow64Context, native: bool) {
+    let st = &mut *td.thread.state;
+    let f = bridge::syscall_entry(st, read_u32, native);
+    td.sync.flush_full(st, &td.extra, area);
+    leave_simulation(&td.cpu_area);
+    // Pop only when the work-list head is set (a plain load, as the
+    // runtime's back-edge poll does): skips a call into wow64 per syscall.
+    // SAFETY: `xpwl_word` points at the live work-list header.
+    if xpwl_word().is_none_or(|p| unsafe { (*p).load(Acquire) } != 0) {
+        // SAFETY: wow64's own drain; returns at once when the list is empty.
+        unsafe { Wow64ProcessPendingCrossProcessItems() };
+        host::vm_invalidate_all();
+    }
+    // SAFETY: wow64's syscall entry with the guest's argument array.
+    let r = unsafe { Wow64SystemServiceEx(f.num, f.args as usize as *mut u32) };
+    td.cpu_area.in_simulation.store(1, Release);
+    td.sync.reload(st, &mut td.extra, area);
+    bridge::settle_fpsr();
+    // Context-replacing services (NtContinue) return the new EAX themselves.
+    st.gpr[gpr::EAX] = u64::from(r as u32);
+}
+
+/// Fast tier: EIP + the 8 GPRs only, reload only if someone changed them.
+fn unixcall(td: &mut ThreadData, area: &mut Wow64Context) {
+    let st = &mut *td.thread.state;
+    let f = bridge::unixcall_entry(st, read_u32);
+    let tok = td.sync.enter_fast(st, area);
+    leave_simulation(&td.cpu_area);
+    // SAFETY: ntdll's `__wine_unix_call_dispatcher` value, read in process_init.
+    let d =
+        unsafe { core::mem::transmute::<usize, UnixCallDispatcher>(UNIX_DISPATCH.load(Relaxed)) };
+    // SAFETY: Wine's unix call with the guest's own arguments.
+    let r = unsafe { d(f.handle, f.code, f.args as usize as PVOID) };
+    td.cpu_area.in_simulation.store(1, Release);
+    td.sync.leave_fast(tok, st, &mut td.extra, area);
+    bridge::settle_fpsr();
+    st.gpr[gpr::EAX] = u64::from(r as u32);
+}
+
+/// Deliver a guest exception through wow64 (it builds the 32-bit frame and
+/// sets the context to `KiUserExceptionDispatcher`), then continue from
+/// whatever context it left.
+fn raise(td: &mut ThreadData, area: &mut Wow64Context, r: Raise) {
+    let mut rec = match r {
+        Raise::Resume => return,
+        Raise::Vector(_) => bridge::ExceptionRecord::new(0, 0, &[]),
+        Raise::Record(rec) => rec,
+    };
+    let code = if let Raise::Vector(n) = r { n } else { -1 };
+    td.sync.flush_full(&td.thread.state, &td.extra, area);
+    leave_simulation(&td.cpu_area);
+    // SAFETY: wow64's raise with a live record; it returns after redirecting the context.
+    unsafe { Wow64RaiseException(code, &mut rec) };
+    td.cpu_area.in_simulation.store(1, Release);
+    td.sync.reload(&mut td.thread.state, &mut td.extra, area);
+    bridge::settle_fpsr();
+    if !NTDLL_HINTED.swap(true, AcqRel)
+        && let Some(mbi) = query_raw(td.thread.state.rip)
+    {
+        register_module_hints(mbi.allocation_base);
+    }
+}
+
+// The suspend point: capture, then `NtContinue` to the capture once, so
+// the thread makes a syscall with `InSimulation = 0` and Wine can park it
+// there (FEX's `UnlockJITContext`, `Source/Windows/WOW64/Module.cpp:415-425`,
+// does the same while the doorbell rings; the runtime has already cleared
+// ours, so go once unconditionally). The "done" flag lives on the stack,
+// which `NtContinue` doesn't restore.
+core::arch::global_asm!(
+    ".text",
+    ".p2align 2",
+    ".globl armor_wow64_suspend_point",
+    "armor_wow64_suspend_point:",
+    "  sub sp, sp, #0x3c0", // [sp, 0x30): saves + flag; ARM64 CONTEXT (0x390) at sp+0x30
+    "  stp x29, x30, [sp]",
+    "  stp x19, x20, [sp, #16]",
+    "  mov x19, x0", // RtlCaptureContext
+    "  mov x20, x1", // NtContinue
+    "  str xzr, [sp, #32]",
+    "  add x0, sp, #0x30",
+    "  blr x19",
+    "  ldr x8, [sp, #32]",
+    "  cbnz x8, 1f",
+    "  mov x8, #1",
+    "  str x8, [sp, #32]",
+    "  add x0, sp, #0x30",
+    "  mov x1, #0",
+    "  blr x20",
+    "1:",
+    "  ldp x19, x20, [sp, #16]",
+    "  ldp x29, x30, [sp]",
+    "  add sp, sp, #0x3c0",
+    "  ret",
+);
+
+unsafe extern "C" {
+    fn armor_wow64_suspend_point(capture: usize, cont: usize);
+}
+
+/// `Host::doorbell`: a suspend request reached a guest boundary with exact
+/// `state`. Publish it, let Wine suspend us, take back whatever it set.
+pub fn doorbell(state: &mut CpuState) {
+    let p = this_thread();
+    if p.is_null() {
+        return;
+    }
+    // SAFETY: this thread's data; `state` is its CpuState (the runtime passes it).
+    unsafe {
+        let area = &mut *(*p).area;
+        (*p).sync.flush_full(state, &(*p).extra, area);
+        (*p).cpu_area.in_simulation.store(0, SeqCst);
+        let bell = &*((*p).cpu_area.suspend_doorbell as *const AtomicU32);
+        bell.store(0, Release);
+        armor_wow64_suspend_point(
+            RtlCaptureContext as *const () as usize,
+            NtContinue as *const () as usize,
+        );
+        (*p).cpu_area.in_simulation.store(1, Release);
+        (*p).sync.reload(state, &mut (*p).extra, area);
+    }
+    bridge::settle_fpsr();
+}
+
+/// `xpwl->work_list` (`WOW64INFO.CrossProcessWorkList` + 8), polled by
+/// the runtime at back-edges.
+pub fn xpwl_word() -> Option<*const AtomicU32> {
+    // SAFETY: WOW64INFO from wow64's TLS slot; read-only metadata.
+    unsafe {
+        let info = *rt::tls_slot(teb(), rt::TLS_WOW64INFO);
+        if info == 0 {
+            return None;
+        }
+        let list = *((info + 0x18) as *const u64);
+        (list != 0).then_some((list + 8) as *const AtomicU32)
+    }
+}
+
+pub fn bop_code() -> PVOID {
+    bridge().syscall() as usize as PVOID
+}
+
+pub fn unix_opcode() -> PVOID {
+    bridge().unixcall() as usize as PVOID
+}
+
+// ---- faults ----
+
+const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
+const STATUS_GUARD_PAGE_VIOLATION: u32 = 0x8000_0001;
+const ARM_X0: usize = 0x8;
+
+enum Unaligned {
+    Done,
+    AccessFault {
+        fault_code: u32,
+        fault_kind: u64,
+        fault_addr: u64,
+    },
+    NotOurs,
+}
+
+/// Check every page of `[lo, hi)` is committed, non-guard, readable and (if
+/// `write`) writable. Clears one-shot `PAGE_GUARD` if encountered.
+fn check_access(lo: u64, hi: u64, write: bool) -> Result<(), (u32, u64)> {
+    let mut at = lo;
+    while at < hi {
+        let Some(mbi) = host::query_raw(at) else {
+            return Err((bridge::STATUS_ACCESS_VIOLATION, at));
+        };
+        if mbi.state != mem::MEM_COMMIT {
+            return Err((bridge::STATUS_ACCESS_VIOLATION, at));
+        }
+        if mbi.protect & mem::PAGE_GUARD != 0 {
+            let _ = host::protect_raw(at & !0xfff, 0x1000, mbi.protect & !mem::PAGE_GUARD);
+            return Err((STATUS_GUARD_PAGE_VIOLATION, at));
+        }
+        let p = mbi.protect & 0xff;
+        let ok = if write {
+            matches!(
+                p,
+                mem::PAGE_READWRITE
+                    | mem::PAGE_WRITECOPY
+                    | mem::PAGE_EXECUTE_READWRITE
+                    | mem::PAGE_EXECUTE_WRITECOPY
+            )
+        } else {
+            matches!(
+                p,
+                mem::PAGE_READONLY
+                    | mem::PAGE_READWRITE
+                    | mem::PAGE_WRITECOPY
+                    | mem::PAGE_EXECUTE_READ
+                    | mem::PAGE_EXECUTE_READWRITE
+                    | mem::PAGE_EXECUTE_WRITECOPY
+            )
+        };
+        if !ok {
+            return Err((bridge::STATUS_ACCESS_VIOLATION, at));
+        }
+        let Some(next) = mbi.base.checked_add(mbi.region_size) else {
+            break;
+        };
+        if next <= at {
+            return Err((bridge::STATUS_ACCESS_VIOLATION, at));
+        }
+        at = next;
+    }
+    Ok(())
+}
+
+/// Finish a misaligned acquire/release access at `pc` between full barriers
+/// and step over it (§5.4).
+///
+/// # Safety
+/// `arm` is the faulting native `ARM64_NT_CONTEXT` at `pc` inside the code cache.
+unsafe fn handle_unaligned(arm: *mut u8, pc: u64) -> Unaligned {
+    use armor_runtime::unaligned::{Kind, decode, emulate};
+    // SAFETY: `pc` is inside our code cache.
+    let Some(acc) = decode(unsafe { *(pc as *const u32) }) else {
+        return Unaligned::NotOurs;
+    };
+    let regs = arm.wrapping_add(ARM_X0) as *mut [u64; 32];
+    // SAFETY: x0..x30 and Sp are 32 consecutive words of ARM64_NT_CONTEXT.
+    let mut r = unsafe { regs.read_unaligned() };
+    let at = r[acc.rn].wrapping_add(acc.offset as u64);
+    let write = acc.kind != Kind::Load;
+    let Some(end) = at.checked_add(1 << acc.size) else {
+        return Unaligned::AccessFault {
+            fault_code: bridge::STATUS_ACCESS_VIOLATION,
+            fault_kind: write as u64,
+            fault_addr: at,
+        };
+    };
+    let c = cache();
+    if write {
+        let p0 = at & !0xfff;
+        let p1 = (end - 1) & !0xfff;
+        let smc0 = c.on_write_fault(p0);
+        let smc1 = p1 != p0 && c.on_write_fault(p1);
+        let td = this_thread();
+        if (smc0 || smc1)
+            && !td.is_null()
+            && let Some(reg) = c.index().region_at(pc)
+            && reg.inst_count() > 1
+            && reg.guest < end
+            && reg.guest + reg.guest_len > at
+            && let (Some(stub), Some(rip)) = (reg.fault_stub(pc), reg.guest_pc_at(pc))
+        {
+            c.mark_single(rip);
+            // SAFETY: this thread's data and native context.
+            unsafe {
+                (*td).retry = true;
+                (arm.add(ARM_PC) as *mut u64).write_unaligned(stub);
+                NtContinue(arm, 0);
+            }
+            return Unaligned::Done;
+        }
+    }
+    if let Err((fault_code, fault_addr)) = check_access(at, end, write) {
+        return Unaligned::AccessFault {
+            fault_code,
+            fault_kind: write as u64,
+            fault_addr,
+        };
+    }
+    // SAFETY: `[at, end)` is committed with the required access.
+    unsafe {
+        emulate(acc, &mut r);
+        regs.write_unaligned(r);
+        (arm.add(ARM_PC) as *mut u64).write_unaligned(pc + 4);
+    }
+    if matches!(acc.kind, Kind::Load | Kind::Store)
+        && let Some(rip) = c.index().guest_pc_at(pc)
+    {
+        c.mark_unaligned(rip);
+    }
+    // SAFETY: resuming the updated native context at `pc + 4`.
+    unsafe { NtContinue(arm, 0) };
+    Unaligned::Done
+}
+
+/// `BTCpuResetToConsistentState`: a native fault while this thread
+/// simulates. Handled cases resume with `NtContinue`; the rest return to
+/// Wine's dispatch.
+pub fn reset_to_consistent_state(ptrs: *mut ExceptionPointers) -> NTSTATUS {
+    // SAFETY: Wine's EXCEPTION_POINTERS with the native ARM64 context.
+    let (code, kind, addr, arm) = unsafe {
+        let rec = &*(*ptrs).record;
+        (rec.code, rec.info[0], rec.info[1], (*ptrs).context)
+    };
+    // SAFETY: ARM64_NT_CONTEXT.Pc.
+    let pc = unsafe { (arm.add(ARM_PC) as *const u64).read_unaligned() };
+    // A fault proves the page's cached answer wrong or about to change (the
+    // kernel clears a guard page as it faults).
+    if matches!(
+        code,
+        bridge::STATUS_ACCESS_VIOLATION
+            | STATUS_GUARD_PAGE_VIOLATION
+            | STATUS_DATATYPE_MISALIGNMENT
+    ) {
+        host::vm_invalidate(addr, 1);
+    }
+    let c = cache();
+    let (lo, hi) = c.code_range();
+    // A small patch store from translated code into a page the SMC tracker
+    // holds read-only (JIT call-site patching, §4.2a): finish it here and
+    // step over it; the page stays protected and only the regions over the
+    // written bytes drop.
+    if code == bridge::STATUS_ACCESS_VIOLATION
+        && kind == bridge::ACCESS_WRITE
+        && (lo..hi).contains(&pc)
+    {
+        let regs = arm.wrapping_add(ARM_X0) as *mut [u64; 32];
+        // SAFETY: x0..x30 and Sp are 32 consecutive words of ARM64_NT_CONTEXT.
+        let mut r = unsafe { regs.read_unaligned() };
+        // SAFETY: `r` is the faulting thread's register file at `pc`.
+        if unsafe { c.on_patch_fault(addr, pc, &mut r) }.is_some() {
+            // SAFETY: the native context; resume after the emulated store.
+            unsafe {
+                regs.write_unaligned(r);
+                (arm.add(ARM_PC) as *mut u64).write_unaligned(pc + 4);
+                NtContinue(arm, 0);
+            }
+            rt::fatal("NtContinue (patch)", STATUS_NOT_IMPLEMENTED);
+        }
+    }
+    // A write to a page the SMC tracker holds read-only, from any PC (§4.2):
+    // the tracker gives it back and drops its translations; the write retries.
+    if code == bridge::STATUS_ACCESS_VIOLATION
+        && kind == bridge::ACCESS_WRITE
+        && c.on_write_fault(addr)
+    {
+        // Inline SMC: the store rewrote its own region. Resume at its
+        // recovery stub (exact state before the store); the dispatcher reruns
+        // it as a one-instruction region.
+        let td = this_thread();
+        if (lo..hi).contains(&pc)
+            && !td.is_null()
+            && let Some(r) = c.index().region_at(pc)
+            && r.inst_count() > 1
+            && r.guest < addr.saturating_add(16)
+            && r.guest + r.guest_len > addr
+            && let (Some(stub), Some(rip)) = (r.fault_stub(pc), r.guest_pc_at(pc))
+        {
+            c.mark_single(rip);
+            // SAFETY: this thread's data; the native context's PC.
+            unsafe {
+                (*td).retry = true;
+                (arm.add(ARM_PC) as *mut u64).write_unaligned(stub);
+            }
+        }
+        // SAFETY: resuming the (possibly redirected) native context.
+        unsafe { NtContinue(arm, 0) };
+        rt::fatal("NtContinue (smc)", STATUS_NOT_IMPLEMENTED);
+    }
+    if !(lo..hi).contains(&pc) {
+        return STATUS_SUCCESS;
+    }
+    if code == STATUS_DATATYPE_MISALIGNMENT {
+        // SAFETY: `arm` is the faulting native context at `pc` inside the code cache.
+        match unsafe { handle_unaligned(arm, pc) } {
+            Unaligned::Done => rt::fatal("NtContinue (unaligned)", STATUS_NOT_IMPLEMENTED),
+            Unaligned::AccessFault {
+                fault_code,
+                fault_kind,
+                fault_addr,
+            } => {
+                if let Some(stub) = c.index().fault_stub(pc) {
+                    let td = this_thread();
+                    if !td.is_null() {
+                        // SAFETY: this thread's data and state; continue at recovery stub.
+                        unsafe {
+                            (*td).thread.state.rt[W_FAULT_ADDR] = fault_addr;
+                            (*td).fault = Some(DataFault {
+                                code: fault_code,
+                                kind: fault_kind,
+                                addr: fault_addr,
+                            });
+                            (arm.add(ARM_PC) as *mut u64).write_unaligned(stub);
+                            NtContinue(arm, 0);
+                        }
+                        rt::fatal("NtContinue (unaligned fault)", STATUS_NOT_IMPLEMENTED);
+                    }
+                }
+            }
+            Unaligned::NotOurs => {}
+        }
+    }
+    // A guest data access faulted in translated code: its recovery stub
+    // writes exact guest state and exits to the dispatcher, which raises
+    // the 32-bit exception (§5.2, §5.3).
+    if (code == bridge::STATUS_ACCESS_VIOLATION || code == STATUS_GUARD_PAGE_VIOLATION)
+        && let Some(stub) = c.index().fault_stub(pc)
+    {
+        let td = this_thread();
+        if !td.is_null() {
+            // SAFETY: this thread's data and state; the native context's PC.
+            unsafe {
+                (*td).thread.state.rt[W_FAULT_ADDR] = addr;
+                (*td).fault = Some(DataFault { code, kind, addr });
+                (arm.add(ARM_PC) as *mut u64).write_unaligned(stub);
+                NtContinue(arm, 0);
+            }
+            rt::fatal("NtContinue (fault)", STATUS_NOT_IMPLEMENTED);
+        }
+    }
+    // Not recoverable yet: misaligned atomics need `armor_runtime::unaligned`
+    // wired like armor-arm64ec's `handle_unaligned`.
+    let rip = c.index().guest_pc_at(pc).unwrap_or(0);
+    line("armor: native fault ")
+        .x(code as u64)
+        .s(" addr=")
+        .x(addr)
+        .s(" pc=")
+        .x(pc)
+        .s(" eip=")
+        .x(rip)
+        .s(if code == STATUS_DATATYPE_MISALIGNMENT {
+            " (misaligned atomic: not handled yet)"
+        } else {
+            ""
+        })
+        .err();
+    STATUS_SUCCESS
+}
+
+// ---- memory notifications (§4.3); only the guest's low 4 GiB matter ----
+
+fn own(lo: u64, hi: u64) -> bool {
+    let (a, b) = cache().code_range();
+    lo < b && hi > a
+}
+
+pub fn release(addr: u64, len: u64) {
+    if let Some((lo, hi)) = mem::guest_range(addr, len) {
+        // A write Armor didn't see: no frame proof outlives its code bytes.
+        pdata_writable(lo, hi);
+        cache().release_pages(lo, hi);
+    }
+}
+
+pub fn invalidate(addr: u64, len: u64) {
+    if let Some((lo, hi)) = mem::guest_range(addr, len)
+        && !own(lo, hi)
+    {
+        cache().invalidate(None, lo, hi);
+    }
+}
+
+fn writable(prot: u32) -> bool {
+    matches!(prot & 0xff, 0x04 | 0x08 | 0x40 | 0x80)
+}
+
+pub fn begin_protect(addr: u64, len: u64, prot: u32) {
+    if let Some((lo, hi)) = mem::guest_range(addr, len) {
+        let c = cache();
+        if writable(prot) {
+            // Code about to become writable: drop its frame proofs (re-indexed once read-only again).
+            pdata_writable(lo, hi);
+            c.invalidate_readonly_hints(lo, hi);
+        }
+        c.begin_protect(lo, hi, false);
+    }
+}
+
+pub fn end_protect(addr: u64, len: u64, ok: bool, prot: u32) {
+    if let Some((lo, hi)) = mem::guest_range(addr, len) {
+        let c = cache();
+        if ok && writable(prot) {
+            c.invalidate_readonly_hints(lo, hi);
+        }
+        c.end_protect(lo, hi, ok, writable(prot), false);
+    }
+}
+
+/// `MEM_COMMIT` sets the pages' protection; `MEM_RESET` / `MEM_RESET_UNDO`
+/// ignore the protection argument.
+pub fn commit_sets_protection(ty: u32) -> bool {
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESET: u32 = 0x8_0000;
+    const MEM_RESET_UNDO: u32 = 0x100_0000;
+    ty & MEM_COMMIT != 0 && ty & (MEM_RESET | MEM_RESET_UNDO) == 0
+}
+
+/// `BTCpuNotifyMemoryAlloc(after = 0)` for a commit at a given address: a
+/// protect Wine reports only there (a commit over committed code pages).
+pub fn begin_commit(addr: u64, len: u64) {
+    if let Some((lo, hi)) = mem::guest_range(addr, len) {
+        cache().begin_commit(lo, hi);
+    }
+}
+
+/// `BTCpuNotifyMemoryAlloc(after = 1)` for that commit (also on failure).
+pub fn end_commit(addr: u64, len: u64, ok: bool, prot: u32) {
+    if let Some((lo, hi)) = mem::guest_range(addr, len) {
+        let c = cache();
+        if ok && writable(prot) {
+            pdata_writable(lo, hi);
+            c.invalidate_readonly_hints(lo, hi);
+        }
+        c.end_commit(lo, hi, ok, writable(prot), false);
+    }
+}
+
+pub fn flush_icache(addr: u64, len: u64) {
+    if addr == 0 && len == 0 {
+        flush_all();
+    } else if let Some((lo, hi)) = mem::guest_range(addr, len) {
+        // Another process may have written these bytes (no protect, no
+        // fault): stale frame proofs go here, `.rdata` ones in the cache.
+        pdata_writable(lo, hi);
+        cache().flush_icache_range(lo, hi);
+    }
+}
+
+pub fn flush_all() {
+    let p = this_thread();
+    let st = if p.is_null() {
+        None
+    } else {
+        // SAFETY: this thread's registered state.
+        Some(unsafe { &mut *(*p).thread.state as *mut CpuState })
+    };
+    // SAFETY: `st` is the calling thread's registered state, or None.
+    unsafe { cache().flush_state(st) };
+}
+
+/// The extent of the view mapped at `base` (every region of its allocation).
+pub fn view_extent(base: u64) -> u64 {
+    let Some(first) = query_raw(base) else {
+        return 0;
+    };
+    let mut end = first.base + first.region_size;
+    while let Some(m) = query_raw(end) {
+        if m.allocation_base != first.allocation_base || m.region_size == 0 {
+            break;
+        }
+        end = m.base + m.region_size;
+    }
+    end - base
+}
+
+pub fn set_exec_flags(f: u32) {
+    EXEC_FLAGS.store(f, Relaxed);
+}
+
+// ---- i386 frame-escape proofs (`armor_pdata::i386`) ----
+//
+// Lock discipline: `PDATA32` is a leaf spinlock. Nothing under it calls a
+// syscall, allocates, frees, or analyses: vectors are sized outside the lock
+// (and grown by swapping in a bigger one built outside), evicted state is
+// moved out and dropped after unlocking. Wine runs the memory notifications
+// that touch it while holding its own `virtual_mutex`.
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use armor_core::policy::AddrRange;
+use armor_pdata::i386 as fp32;
+use armor_runtime::sync::SpinLock;
+use core::sync::atomic::AtomicU64;
+
+/// `ARMOR_PDATA=0` (or `ARMOR_TSO=strict`) turns the proofs off.
+static PDATA_ON: AtomicBool = AtomicBool::new(false);
+/// `ARMOR_PDATA=whole`: the whole-frame escape model.
+static PDATA_WHOLE: AtomicBool = AtomicBool::new(false);
+/// queries, cache hits, functions analysed, indexes built, index rejects.
+static PD_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const PD_MODS: usize = 1024;
+/// Indexed lazily on first use; 32-bit images rarely come close.
+const PD_MAX_IMAGE: u64 = 256 << 20;
+/// Analysed functions kept per module (armor-arm64ec's cap); past it new
+/// results are still returned, just not remembered.
+const PD_MAX_ANALYZED: usize = 32_768;
+/// Resets (exec made writable) before a module is given up.
+const PD_MAX_RESETS: u8 = 8;
+
+/// Exact-fit `(frame_ranges, frame_derived_ranges)` of one proven function.
+type PdRanges = Arc<(Box<[AddrRange]>, Box<[AddrRange]>)>;
+/// `(entry_rva, end_rva, ranges)`; `None` = analysed, nothing proven (most
+/// functions): no heap allocation, no `Arc` traffic on a hit.
+type PdAnalyzed = (u32, u32, Option<PdRanges>);
+/// State moved out of a reset module, dropped after unlocking.
+type PdEvicted = (
+    Vec<PdAnalyzed>,
+    Vec<u32>,
+    Vec<u32>,
+    Option<Arc<fp32::Index>>,
+);
+
+enum PdState {
+    /// Mapped; the index is built on the first query (after relocation).
+    Pending,
+    Built(Arc<fp32::Index>),
+    Dead,
+}
+
+struct PdMod {
+    base: u64,
+    end: u64,
+    stamp: u32,
+    entry: u32,
+    /// Bumped on every reset: in-flight builds/analyses of an older epoch are discarded.
+    epoch: u32,
+    resets: u8,
+    state: PdState,
+    /// Completed analyses, sorted by entry.
+    analyzed: Vec<PdAnalyzed>,
+    /// Anchors whose `analyze_fn` bailed (sorted RVAs), so we never re-analyze them.
+    failed: Vec<u32>,
+    /// Verified anchors from analysed functions' direct calls (sorted RVAs).
+    verified: Vec<u32>,
+}
+
+static PDATA32: SpinLock<Vec<PdMod>> = SpinLock::new(Vec::new());
+
+fn pd_stat(k: usize) {
+    PD_STATS[k].fetch_add(1, Relaxed);
+}
+
+/// Called once from `process_init` (before any module registers).
+fn pdata_init(on: bool, whole: bool) {
+    let v = Vec::with_capacity(PD_MODS);
+    let old = core::mem::replace(&mut *PDATA32.lock_with(|| {}), v);
+    drop(old);
+    PDATA_WHOLE.store(whole, Release);
+    PDATA_ON.store(on, Release);
+}
+
+/// `(SizeOfImage, TimeDateStamp, AddressOfEntryPoint)` of a mapped i386 PE32 at `base`.
+fn pe32_meta(base: u64) -> Option<(u64, u32, u32)> {
+    let mut h = [0u8; 0x40];
+    if !read_pe_bytes(base, &mut h) || &h[..2] != b"MZ" {
+        return None;
+    }
+    let pe = u32::from_le_bytes([h[0x3c], h[0x3d], h[0x3e], h[0x3f]]) as u64;
+    let mut nt = [0u8; 24 + 60];
+    if pe > 0x1000 || !read_pe_bytes(base + pe, &mut nt) {
+        return None;
+    }
+    let ok = &nt[..4] == b"PE\0\0"
+        && u16::from_le_bytes([nt[4], nt[5]]) == 0x014c
+        && u16::from_le_bytes([nt[24], nt[25]]) == 0x010b;
+    let stamp = u32::from_le_bytes([nt[8], nt[9], nt[10], nt[11]]);
+    let entry = u32::from_le_bytes([nt[24 + 16], nt[24 + 17], nt[24 + 18], nt[24 + 19]]);
+    let size = u32::from_le_bytes([nt[24 + 56], nt[24 + 57], nt[24 + 58], nt[24 + 59]]) as u64;
+    (ok && size > 0 && size <= PD_MAX_IMAGE && base + size <= mem::LIMIT_4G)
+        .then_some((size, stamp, entry))
+}
+
+/// Track a mapped i386 module (index built lazily). Re-registering the same
+/// image at the same address is a no-op so its built index and cache survive.
+fn pdata_register(base: u64) {
+    if !PDATA_ON.load(Acquire) {
+        return;
+    }
+    let Some((size, stamp, entry)) = pe32_meta(base) else {
+        return;
+    };
+    let end = base + size;
+    let mut evicted: Vec<PdMod> = Vec::with_capacity(4);
+    {
+        let mut reg = PDATA32.lock_with(|| {});
+        if reg
+            .iter()
+            .any(|m| m.base == base && m.end == end && m.stamp == stamp && m.entry == entry)
+        {
+            return;
+        }
+        let mut i = 0;
+        while i < reg.len() {
+            if reg[i].end > base && reg[i].base < end && evicted.len() < evicted.capacity() {
+                evicted.push(reg.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if reg.len() < reg.capacity() && !reg.iter().any(|m| m.end > base && m.base < end) {
+            reg.push(PdMod {
+                base,
+                end,
+                stamp,
+                entry,
+                epoch: 0,
+                resets: 0,
+                state: PdState::Pending,
+                analyzed: Vec::new(),
+                failed: Vec::new(),
+                verified: Vec::new(),
+            });
+        }
+    }
+    drop(evicted);
+}
+
+/// Drop every module overlapping `[lo, hi)`.
+fn pdata_drop(lo: u64, hi: u64) {
+    let mut evicted: Vec<PdMod> = Vec::with_capacity(8);
+    loop {
+        let more = {
+            let mut reg = PDATA32.lock_with(|| {});
+            let mut i = 0;
+            while i < reg.len() && evicted.len() < evicted.capacity() {
+                if reg[i].end > lo && reg[i].base < hi {
+                    evicted.push(reg.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            reg.iter().any(|m| m.end > lo && m.base < hi)
+        };
+        evicted.clear();
+        if !more {
+            break;
+        }
+    }
+}
+
+/// `[lo, hi)` is about to become writable: reset modules whose code it touches.
+fn pdata_writable(lo: u64, hi: u64) {
+    let mut old: Vec<PdEvicted> = Vec::with_capacity(8);
+    loop {
+        let more = {
+            let mut reg = PDATA32.lock_with(|| {});
+            let mut more = false;
+            for m in reg.iter_mut() {
+                if m.end <= lo || m.base >= hi {
+                    continue;
+                }
+                let hits_code = match &m.state {
+                    PdState::Built(ix) => ix
+                        .exec
+                        .iter()
+                        .any(|&(a, b)| lo < m.base + b as u64 && hi > m.base + a as u64),
+                    PdState::Pending => true,
+                    PdState::Dead => false,
+                };
+                if !hits_code {
+                    continue;
+                }
+                if old.len() == old.capacity() {
+                    more = true;
+                    break;
+                }
+                m.epoch = m.epoch.wrapping_add(1);
+                let prev = core::mem::replace(&mut m.state, PdState::Pending);
+                if let PdState::Built(ix) = prev {
+                    m.resets = m.resets.saturating_add(1);
+                    if m.resets >= PD_MAX_RESETS {
+                        m.state = PdState::Dead;
+                    }
+                    old.push((
+                        core::mem::take(&mut m.analyzed),
+                        core::mem::take(&mut m.failed),
+                        core::mem::take(&mut m.verified),
+                        Some(ix),
+                    ));
+                }
+            }
+            more
+        };
+        old.clear();
+        if !more {
+            break;
+        }
+    }
+}
+
+/// Every page of `[a, b)` committed, non-guard and in `ok` protections.
+fn pages_ok(a: u64, b: u64, ok: &[u32]) -> bool {
+    let mut cur = a;
+    while cur < b {
+        let Some(m) = query_cached(cur) else {
+            return false;
+        };
+        if m.state != mem::MEM_COMMIT
+            || m.protect & mem::PAGE_GUARD != 0
+            || !ok.contains(&(m.protect & 0xff))
+        {
+            return false;
+        }
+        let next = m.base.saturating_add(m.size);
+        if next <= cur {
+            return false;
+        }
+        cur = next;
+    }
+    true
+}
+
+const READABLE: &[u32] = &[
+    mem::PAGE_READONLY,
+    mem::PAGE_READWRITE,
+    mem::PAGE_WRITECOPY,
+    mem::PAGE_EXECUTE_READ,
+    mem::PAGE_EXECUTE_READWRITE,
+    mem::PAGE_EXECUTE_WRITECOPY,
+];
+const IMMUTABLE_CODE: &[u32] = &[mem::PAGE_READONLY, mem::PAGE_EXECUTE_READ];
+
+/// Build a module's index outside the lock: the whole image must be
+/// readable and every executable section read-only. `Err(true)`: retry
+/// later (protections), `Err(false)`: never indexable.
+fn pdata_build(base: u64, end: u64) -> Result<fp32::Index, bool> {
+    if !pages_ok(base, end, READABLE) {
+        return Err(true);
+    }
+    // SAFETY: every page of `[base, end)` was just checked committed, readable
+    // and non-guard; unmap/free/make-writable notifications evict the module.
+    let img = unsafe { core::slice::from_raw_parts(base as *const u8, (end - base) as usize) };
+    let ix = fp32::Index::parse(base, img).ok_or(false)?;
+    if ix
+        .exec
+        .iter()
+        .all(|&(a, b)| pages_ok(base + a as u64, base + b as u64, IMMUTABLE_CODE))
+    {
+        Ok(ix)
+    } else {
+        Err(true)
+    }
+}
+
+fn pick_cands(
+    roots: &[u32],
+    verified: &[u32],
+    analyzed: &[PdAnalyzed],
+    failed: &[u32],
+    rva: u32,
+) -> ([u32; 4], usize) {
+    engine::pick_pdata_cands(roots, verified, analyzed, |a| a.0, failed, rva)
+}
+
+/// [`armor_runtime::Host::pdata_hints`] for 32-bit guests.
+pub fn pdata_hints(pc: u64) -> Option<(Vec<AddrRange>, Vec<AddrRange>)> {
+    if !PDATA_ON.load(Acquire) || pc >= mem::LIMIT_4G {
+        return None;
+    }
+    pd_stat(0);
+    // 1. Look up the module, the per-function cache and unanalyzed candidate anchors.
+    let mut cands = [0u32; 4];
+    let mut n_cands = 0usize;
+    let (base, end, epoch, rva, ix) = {
+        let reg = PDATA32.lock_with(|| {});
+        let m = reg.iter().find(|m| pc >= m.base && pc < m.end)?;
+        let rva = (pc - m.base) as u32;
+        let ix = match &m.state {
+            PdState::Dead => return None,
+            PdState::Pending => None,
+            PdState::Built(ix) => {
+                let k = m.analyzed.partition_point(|e| e.0 <= rva);
+                if k > 0 && rva < m.analyzed[k - 1].1 {
+                    let hit = m.analyzed[k - 1].2.as_ref().map(Arc::clone);
+                    drop(reg);
+                    pd_stat(1);
+                    return hit.map(|h| (h.0.to_vec(), h.1.to_vec()));
+                }
+                let (c, n) = pick_cands(&ix.roots, &m.verified, &m.analyzed, &m.failed, rva);
+                if n == 0 {
+                    // Every nearby anchor was already analyzed (or bailed) and did not cover `rva`.
+                    return None;
+                }
+                cands = c;
+                n_cands = n;
+                Some(Arc::clone(ix))
+            }
+        };
+        (m.base, m.end, m.epoch, rva, ix)
+    };
+    // 2. Build the index on first use.
+    let ix = match ix {
+        Some(ix) => ix,
+        None => {
+            let built = pdata_build(base, end).map(Arc::new);
+            pd_stat(if built.is_ok() { 3 } else { 4 });
+            let mut keep = None;
+            {
+                let mut reg = PDATA32.lock_with(|| {});
+                if let Some(m) = reg.iter_mut().find(|m| m.base == base && m.epoch == epoch)
+                    && matches!(m.state, PdState::Pending)
+                {
+                    match &built {
+                        Ok(ix) => {
+                            m.state = PdState::Built(Arc::clone(ix));
+                            keep = Some(Arc::clone(ix));
+                        }
+                        // Protections not final yet (relocation): retry a few times.
+                        Err(true) => {
+                            m.resets = m.resets.saturating_add(1);
+                            if m.resets >= PD_MAX_RESETS {
+                                m.state = PdState::Dead;
+                            }
+                        }
+                        Err(false) => m.state = PdState::Dead,
+                    }
+                }
+            }
+            drop(built);
+            let ix = keep?;
+            let (c, n) = pick_cands(&ix.roots, &[], &[], &[], rva);
+            if n == 0 {
+                return None;
+            }
+            cands = c;
+            n_cands = n;
+            ix
+        }
+    };
+    // 3. Analyse unanalyzed candidate anchors (no lock). `pdata_build` checked
+    // readability; unmap, free and make-writable bump the epoch.
+    if !query_cached(pc)
+        .is_some_and(|m| m.state == mem::MEM_COMMIT && m.protect & mem::PAGE_GUARD == 0)
+    {
+        return None;
+    }
+    // SAFETY: as in `pdata_build`; the module was readable when indexed and
+    // every unmap/free/protect that could change that evicts or resets it.
+    let img = unsafe { core::slice::from_raw_parts(base as *const u8, (end - base) as usize) };
+    let cfg = armor_pdata::Config {
+        max_insts: 8_192,
+        ..if PDATA_WHOLE.load(Acquire) {
+            armor_pdata::Config::WHOLE_FRAME
+        } else {
+            armor_pdata::Config::default()
+        }
+    };
+    let mut new_analyzed: Vec<PdAnalyzed> = Vec::new();
+    let mut new_failed: Vec<u32> = Vec::new();
+    let mut calls: Vec<u32> = Vec::new();
+    let mut out = None;
+    for &e in &cands[..n_cands] {
+        let r = fp32::analyze_fn(&ix, img, e, Some(rva), &cfg);
+        pd_stat(2);
+        if matches!(r.status, fp32::Status::Bailed(_)) {
+            new_failed.push(e);
+            continue;
+        }
+        let (fr, fd) = r.ranges(base);
+        let proven = !fr.is_empty() || !fd.is_empty();
+        if r.has_pc && proven {
+            out = Some((fr.clone(), fd.clone()));
+        }
+        let ranges = proven.then(|| Arc::new((fr.into_boxed_slice(), fd.into_boxed_slice())));
+        new_analyzed.push((r.entry, r.end, ranges));
+        calls.extend_from_slice(&r.calls);
+        // Stop once we either covered `rva` or proved a valid non-overlapping
+        // function ending strictly before `rva` (no earlier function can span over it).
+        if r.has_pc || r.end <= rva {
+            break;
+        }
+    }
+    if new_analyzed.is_empty() && new_failed.is_empty() {
+        return None;
+    }
+    calls.sort_unstable();
+    calls.dedup();
+    // 4. Publish all analyzed and failed anchors so none are ever re-analyzed.
+    enum Need {
+        Done,
+        Swapped,
+        Grow(usize, usize, usize),
+    }
+    let mut spare_a: Vec<PdAnalyzed> = Vec::new();
+    let mut spare_f: Vec<u32> = Vec::new();
+    let mut spare_v: Vec<u32> = Vec::new();
+    for _ in 0..3 {
+        let need = {
+            let mut reg = PDATA32.lock_with(|| {});
+            let m = reg
+                .iter_mut()
+                .find(|m| m.base == base && m.epoch == epoch)?;
+            if !matches!(m.state, PdState::Built(_)) {
+                return None;
+            }
+            // A full module keeps what it has; the results still go back.
+            let fresh_a = if m.analyzed.len() >= PD_MAX_ANALYZED {
+                0
+            } else {
+                new_analyzed
+                    .iter()
+                    .filter(|(e, _, _)| m.analyzed.binary_search_by_key(e, |a| a.0).is_err())
+                    .count()
+            };
+            let fresh_f = new_failed
+                .iter()
+                .filter(|e| m.failed.binary_search(e).is_err())
+                .count();
+            let fresh_v = calls
+                .iter()
+                .filter(|c| m.verified.binary_search(c).is_err())
+                .count();
+            if m.analyzed.len() + fresh_a <= m.analyzed.capacity()
+                && m.failed.len() + fresh_f <= m.failed.capacity()
+                && m.verified.len() + fresh_v <= m.verified.capacity()
+            {
+                for (entry, end, ranges) in new_analyzed.iter_mut() {
+                    if fresh_a == 0 {
+                        break;
+                    }
+                    let k = m.analyzed.partition_point(|e| e.0 < *entry);
+                    if m.analyzed.get(k).is_none_or(|e| e.0 != *entry) {
+                        // Moved, not cloned: `new_analyzed` drops after unlocking.
+                        m.analyzed.insert(k, (*entry, *end, ranges.take()));
+                    }
+                }
+                for &e in &new_failed {
+                    if let Err(k) = m.failed.binary_search(&e) {
+                        m.failed.insert(k, e);
+                    }
+                }
+                for &c in &calls {
+                    if let Err(k) = m.verified.binary_search(&c) {
+                        m.verified.insert(k, c);
+                    }
+                }
+                Need::Done
+            } else if spare_a.capacity() >= m.analyzed.len() + fresh_a
+                && spare_f.capacity() >= m.failed.len() + fresh_f
+                && spare_v.capacity() >= m.verified.len() + fresh_v
+            {
+                // Swap in the bigger vectors built outside the lock.
+                spare_a.append(&mut m.analyzed);
+                spare_f.append(&mut m.failed);
+                spare_v.append(&mut m.verified);
+                core::mem::swap(&mut m.analyzed, &mut spare_a);
+                core::mem::swap(&mut m.failed, &mut spare_f);
+                core::mem::swap(&mut m.verified, &mut spare_v);
+                Need::Swapped
+            } else {
+                Need::Grow(
+                    m.analyzed.len() + fresh_a,
+                    m.failed.len() + fresh_f,
+                    m.verified.len() + fresh_v,
+                )
+            }
+        };
+        match need {
+            Need::Done => return out,
+            Need::Swapped => {
+                spare_a = Vec::new();
+                spare_f = Vec::new();
+                spare_v = Vec::new();
+            }
+            Need::Grow(ca, cf, cv) => {
+                spare_a = Vec::with_capacity((ca * 2).max(64));
+                spare_f = Vec::with_capacity((cf * 2).max(64));
+                spare_v = Vec::with_capacity((cv * 2).max(64));
+            }
+        }
+    }
+    out
+}
+
+fn pdata_stats() -> [u64; 5] {
+    core::array::from_fn(|k| PD_STATS[k].load(Relaxed))
+}

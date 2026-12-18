@@ -1,0 +1,9 @@
+[build]
+target = "arm64ec-pc-windows-msvc"
+
+[target.arm64ec-pc-windows-msvc]
+# rust-lld (link flavor) through a wrapper that drops the explicit softintrin.lib
+linker = "tools/link.sh"
+# ARMv8.4 host code (Armor's baseline requires LSE, LSE2, LRCPC2, FlagM): LSE atomics, LDAPR, CRC32.
+# tools/build-armor-dll.sh sets CARGO_ENCODED_RUSTFLAGS (which replaces this) with the same features.
+rustflags = ["-Ctarget-feature=+lse,+rcpc,+rcpc2,+crc,+flagm"]

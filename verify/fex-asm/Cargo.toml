@@ -1,0 +1,23 @@
+[package]
+name = "fex-asm"
+version = "0.0.0"
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "Runner for FEX-Emu's public .asm unit-test corpus on Armor"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "fex-asm"
+path = "src/main.rs"
+
+[dependencies]
+armor-core = { path = "../../crates/armor-core" }
+armor-runtime = { path = "../../crates/armor-runtime" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+libc = "0.2"

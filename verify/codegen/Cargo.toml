@@ -1,0 +1,14 @@
+[package]
+name = "armor-codegen"
+version = "0.0.0"
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "Code-size snapshots: host instructions per guest instruction"
+
+[lints]
+workspace = true
+
+[dependencies]
+armor-core = { path = "../../crates/armor-core" }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel"] }

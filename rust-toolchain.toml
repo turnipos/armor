@@ -1,0 +1,4 @@
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]
+targets = ["arm64ec-pc-windows-msvc", "aarch64-pc-windows-msvc"]

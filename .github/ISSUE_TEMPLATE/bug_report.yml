@@ -1,0 +1,53 @@
+name: Bug report
+description: A crash, hang, wrong result or build failure that isn't a single-instruction ISA bug or one game.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. cargo test -p armor-runtime ...
+        2. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: frontend
+    attributes:
+      label: Component
+      options:
+        - armor-core (translation)
+        - armor-runtime (cache, SMC, faults, .armorcache)
+        - libarm64ecarmor.dll (Wine ARM64EC)
+        - libwow64armor.dll (Wine WoW64)
+        - armor-linux
+        - verify/ tools or tests
+        - build / CI
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: ARMOR version or commit
+    validations:
+      required: true
+  - type: textarea
+    id: host
+    attributes:
+      label: Host
+      description: SoC or CPU, OS and kernel, Wine/Proton version if relevant, Rust version for build issues.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant output, e.g. with ARMOR_STATS=1. Trim to what matters.
+      render: text

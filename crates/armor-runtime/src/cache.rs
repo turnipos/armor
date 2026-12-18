@@ -1,0 +1,7462 @@
+//! The shared code cache and the dispatcher (spec §3).
+//!
+//! - Code lives in arenas, bump-allocated; one is active. A full flush
+//!   retires it, switches to a free one and reuses it only after every
+//!   thread in simulation has acked (§3.6).
+//! - Each region is a hot block `[header 16 B][prologue 40 B][hot code]` and
+//!   a cold part (stubs, traps, fault recovery, IC literals and miss stubs,
+//!   the prologue's slow path; see [`armor_core::backend::Compiled`]).
+//!   docs/ARCHITECTURE.md. An arena is cut into 1 MiB windows:
+//!   hot blocks pack up from a window's start, cold parts down from its end,
+//!   so hot code stays dense and every branch between a region's two parts
+//!   stays in `b.cond`/`cbz`/`adr` range. The header holds
+//!   `pub_seq | reused << 63` and a pointer to the region's immutable
+//!   [`RegionInfo`], so a fault handler can map a host pc lock-free.
+//! - Lookups: per-thread L1 (glue probes it inline for indirect exits),
+//!   shared L2 ([`crate::l2`]), then compile. Writers hold `CodeLock`.
+//! - Lock order: `ThreadLock → CodeLock` (I11). Every spin is an ack-only
+//!   wait (§5.5).
+
+use crate::glue::{self, FP_ENTRY, Glue, POLL_BACK, PROLOGUE, prologue_len, prologue_uses_fp};
+use crate::host::{BarrierMode, CodeMem, Host, HostError, MemInfo, Prot};
+use crate::l2::{EMPTY, Table};
+use crate::rt::{
+    DEV_TIMEOUT, DOORBELL, FLUSH, FP_ARMED_BIT, FP_ARMED_LIVE, INEXACT_BIT, ISB_REQ, RAS_RESET,
+    W_ACK_EPOCH, W_ENTERED_EPOCH, W_GLUE_CALL, W_GLUE_POLL, W_GLUE_RAS_PUSH, W_GLUE_RET, W_IN_SIM,
+    W_INEXACT, W_ISB_SEQ, W_POLL, W_RAS_EPOCH, W_XPWL, ZERO_XPWL, isb, word,
+};
+use crate::sync::SpinLock;
+use crate::thread::{Thread, l1_index, l1_of, pop_ras_if, reset_ras};
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
+use armor_core::state::{CpuState, Reason};
+use armor_core::{Error, MXCSR_ALL_MASKED, Mode, Options, mxcsr_masks_of};
+use core::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
+};
+
+/// Bytes before a region's prologue.
+pub const HEADER: usize = 16;
+/// `entry - block` of a region with or without FP ([`glue::prologue_len`]).
+pub const fn entry_off(uses_fp: bool) -> u64 {
+    (HEADER + prologue_len(uses_fp)) as u64
+}
+
+/// Block (header) of the published region entered at `entry`: its
+/// prologue's last word tells which prologue it has
+/// ([`glue::prologue_uses_fp`]).
+///
+/// # Safety
+/// `entry` is the entry of a region published in a live arena.
+unsafe fn block_of(entry: u64) -> u64 {
+    // SAFETY: the caller's contract; a published prologue never changes.
+    let last = unsafe { *((entry - 4) as *const u32) };
+    entry - entry_off(prologue_uses_fp(last))
+}
+
+/// The [`RegionInfo`] of the published region entered at `entry`.
+///
+/// # Safety
+/// As [`block_of`], and the region's arena slab outlives `'a`.
+unsafe fn info_at<'a>(entry: u64) -> &'a RegionInfo {
+    // SAFETY: word 1 of a published block's header points at its immutable RegionInfo.
+    unsafe { &*(*((block_of(entry) + 8) as *const u64) as *const RegionInfo) }
+}
+/// Most guest bytes one region covers (64 instructions × 15 bytes).
+pub const MAX_GUEST: u64 = 1024;
+
+/// EFLAGS.TF in `CpuState::eflags_sys`.
+pub const EFLAGS_TF: u32 = 1 << 8;
+
+/// Region-key bit above the six MXCSR mask bits: a one-instruction region
+/// compiled while TF is set. Any key other than `MXCSR_ALL_MASKED` lives in
+/// the `unmasked` side map, never links, fills L1 or pushes RAS, and leaves
+/// through the dispatcher on every exit, which is what single-step needs.
+const STEP_KEY: u8 = 0x40;
+const GLUE_AREA: usize = 4096;
+/// Hot/cold window: a region's hot block and cold part lie in one window
+/// (counted from the arena base), so the branches between them (`b.cond`,
+/// `cbz`, `adr`, `ldr` literal: ±1 MiB) always reach.
+pub const WINDOW: usize = 1 << 20;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub arena_size: usize,
+    pub arenas: usize,
+    pub l2_log2: u32,
+    pub max_threads: usize,
+    pub opts: Options,
+    /// Detect self-modifying code by holding guest-writable source pages
+    /// read-only (spec §4). Off for hosts whose guest code doesn't live in
+    /// guest memory (the oracle harness).
+    pub smc: bool,
+    /// Keep hardware FPSR live across translated-code entries/exits in masked
+    /// mode and arm FPCR in-register via `glue.arm_fp` (Wine ARM64EC, §5b).
+    pub live_fpsr: bool,
+    /// Enforce guest fuel limits in `glue::exit`, `glue::ret`, and `dispatch`.
+    /// On for oracle/tests/tracing; off on production Wine where fuel is infinite.
+    pub check_fuel: bool,
+    /// Enable persistent per-PE-module `.armorcache` disk code caching via
+    /// [`Host::cache_read`] / [`Host::cache_write_atomic`].
+    pub disk_cache: bool,
+    /// Enable lazy whole-function PE `.pdata` stack-escape proofs via
+    /// [`Host::pdata_hints`] under `Policy::Proven`. Mixed into `.armorcache`
+    /// validation keys so caches with/without `.pdata` proofs never mix.
+    pub pdata_hints: bool,
+    /// The host's `.pdata` proofs use the whole-frame escape model
+    /// (`ARMOR_PDATA=whole`); only keys `.armorcache` files apart.
+    pub pdata_whole: bool,
+    /// Build/ABI tag mixed into `.armorcache` validation keys.
+    pub build_tag: u64,
+    /// Relax the unlisted accesses inside PE `/volatileMetadata` ranges under
+    /// `Policy::Proven`, fencing the listed ones (FEX patch 0002 semantics).
+    /// Off by default (`ARMOR_VMETA=1` or the FEX-compatible
+    /// `FEX_VOLATILEMETADATAFULL=1` turn it on): with it off
+    /// [`Cache::add_pe_hints`] drops the metadata. Mixed into `.armorcache`
+    /// validation keys.
+    pub volatile_metadata: bool,
+    /// `Mode::X86`: compile each region for the x87 `TOP` it is entered with
+    /// (`Options::x87_top`, slots in `d8..d15`). Off (`ARMOR_X87_PIN=0`):
+    /// every region keeps a dynamic `TOP` and goes through `CpuState.x87_st`.
+    pub x87_pin: bool,
+    /// Finish small (<= 8 byte) stores into code pages Armor holds read-only
+    /// in the fault handler ([`Cache::on_patch_fault`]): the page stays
+    /// protected, only the regions over the written bytes drop, and the
+    /// write never scores toward `Checked` (JIT call-site patching, §4.2a).
+    /// Off (`ARMOR_PATCH_SMC=0`): every such write takes `on_write_fault`.
+    pub patch_smc: bool,
+    /// Patch stores one page may take per `CHECKED_WINDOW_NS` (250 ms);
+    /// past that it is hot SMC, not call-site patching, and its writes take
+    /// the page path again (which promotes it to `Checked`). Default 64.
+    pub patch_burst: u32,
+    /// Give each Checked region without a CALL an inline byte check in its
+    /// cold part (`checked_stub`) and let links, L1 and in-region loops
+    /// enter it there instead of returning to the dispatcher on every entry
+    /// (§4.1). Off (`ARMOR_CHECKED_INLINE=0`): every entry of a Checked
+    /// region verifies its bytes in the dispatcher.
+    pub checked_inline: bool,
+    /// `ARMOR_STATS=1`: log [`Stats::line`] at most every 5 s while
+    /// compiling and on `ProcessTerm` ([`Cache::log_stats`]).
+    pub stats_log: bool,
+}
+
+impl Default for Config {
+    /// Spec §3.1: 4 × 32 MiB arenas, 2¹⁶-slot L2.
+    fn default() -> Self {
+        Config {
+            arena_size: 32 << 20,
+            arenas: 4,
+            l2_log2: 16,
+            max_threads: 4096,
+            opts: Options::default(),
+            smc: true,
+            live_fpsr: false,
+            check_fuel: true,
+            disk_cache: false,
+            pdata_hints: false,
+            pdata_whole: false,
+            build_tag: crate::diskcache::DEFAULT_BUILD_TAG,
+            volatile_metadata: false,
+            x87_pin: true,
+            patch_smc: true,
+            patch_burst: 64,
+            checked_inline: true,
+            stats_log: false,
+        }
+    }
+}
+
+/// Why [`Cache::run`] returned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// RIP reached the stop address.
+    Done,
+    /// Guest exception (or timeout) at `rip`; the thread's state is exact.
+    Fault { reason: Reason, rip: u64 },
+    /// The code at `pc` could not be translated (not a guest result).
+    Translate { pc: u64, error: Error },
+    /// RIP is host-native code ([`Host::is_native`], ARM64EC's EC code).
+    Native { rip: u64 },
+}
+
+const RI_CHECKED: u8 = 1 << 0;
+const RI_HAS_CALL: u8 = 1 << 1;
+const RI_USES_FP: u8 = 1 << 2;
+const RI_SETS_MXCSR: u8 = 1 << 3;
+const RI_WIDE_TABLES: u8 = 1 << 4;
+const RI_INLINE_CHECK: u8 = 1 << 5;
+
+/// What a published region looks like; immutable until its arena is reused.
+///
+/// Allocated inline inside its arena's `MetaSlab` immediately followed by
+/// `[pcs][faults][guest_bytes]` (addressed via `tail`, which retains full
+/// provenance of the backing slab chunk).
+#[repr(C)]
+#[derive(Debug)]
+pub struct RegionInfo {
+    pub guest: u64,
+    pub entry: u64,
+    /// End of the hot code (`entry` + [`armor_core::backend::Compiled::hot`]).
+    pub end: u64,
+    pub guest_len: u64,
+    /// Pointer to the inline `[pcs][faults][guest_bytes]` tail in [`MetaSlab`].
+    tail: *const u8,
+    /// [`Self::cold`] `- entry` (the cold part always lies above the entry).
+    cold_off: u32,
+    /// Bytes of the cold part (cold code, IC-miss stubs, the prologue's slow stub).
+    cold_len: u32,
+    pcs_len: u16,
+    faults_len: u16,
+    guest_bytes_len: u16,
+    flags: u8,
+    /// MXCSR exception-mask bits `[12:7]` this region was compiled for (`0x3f` = all masked).
+    pub mxcsr_masks: u8,
+}
+
+// SAFETY: `RegionInfo` and the slab tail addressed by `tail` are immutable once
+// published until the owning `MetaSlab` is dropped after an ack round.
+unsafe impl Send for RegionInfo {}
+// SAFETY: as above.
+unsafe impl Sync for RegionInfo {}
+
+impl RegionInfo {
+    /// Start address of this region's block header (`entry - entry_off`).
+    pub fn block(&self) -> u64 {
+        self.entry - entry_off(self.uses_fp())
+    }
+
+    /// Host address of the cold part: offset `end - entry` of the region's
+    /// code (`end` itself when the region is laid out in one piece).
+    pub fn cold(&self) -> u64 {
+        self.entry + self.cold_off as u64
+    }
+
+    /// End of the cold part.
+    pub fn cold_end(&self) -> u64 {
+        self.cold() + self.cold_len as u64
+    }
+
+    /// True if host address `pc` lies in this region's hot block or cold part.
+    pub fn contains(&self, pc: u64) -> bool {
+        (self.block()..self.end).contains(&pc) || (self.cold()..self.cold_end()).contains(&pc)
+    }
+
+    /// Offset in the region's code (as in `Compiled`) of the `len` bytes at
+    /// host address `pc`, if they lie in its hot or its cold code.
+    pub fn offset_of(&self, pc: u64, len: u64) -> Option<u32> {
+        let hot = self.end - self.entry;
+        let off = if pc >= self.entry && pc.checked_add(len)? <= self.end {
+            pc - self.entry
+        } else if pc >= self.cold() && pc.checked_add(len)? <= self.cold_end() {
+            hot + (pc - self.cold())
+        } else {
+            return None;
+        };
+        u32::try_from(off).ok()
+    }
+
+    /// Host address of offset `off` in the region's code.
+    pub fn addr_of(&self, off: u32) -> u64 {
+        let hot = self.end - self.entry;
+        if (off as u64) < hot {
+            self.entry + off as u64
+        } else {
+            self.cold() + (off as u64 - hot)
+        }
+    }
+
+    /// Covers at least one Checked (hot-written) page (§4.1): never linked or
+    /// cached in L1; verified against [`Self::guest_bytes`] on each dispatch.
+    pub fn checked(&self) -> bool {
+        self.flags & RI_CHECKED != 0
+    }
+
+    /// A Checked region's inline byte check ([`glue::checked_stub`], the
+    /// end of its cold part): links, L1 and loop yields enter it there.
+    /// `None` for other regions and for Checked ones without one (a CALL,
+    /// too many bytes, `ARMOR_CHECKED_INLINE=0`): those verify only in the
+    /// dispatcher.
+    pub fn check_entry(&self) -> Option<u64> {
+        (self.flags & RI_INLINE_CHECK != 0).then(|| {
+            self.cold_end() - glue::checked_stub_code_len(self.guest_bytes_len as usize) as u64
+        })
+    }
+
+    /// Where L1 maps this region's guest address: the poll entry, or a
+    /// Checked region's [`Self::check_entry`]. `None`: never in L1.
+    pub fn l1_host(&self) -> Option<u64> {
+        if self.checked() {
+            self.check_entry()
+        } else {
+            Some(self.poll_entry())
+        }
+    }
+
+    /// Contains a guest CALL (used to suppress RAS pushes for Checked regions).
+    pub fn has_call(&self) -> bool {
+        self.flags & RI_HAS_CALL != 0
+    }
+
+    /// Uses ARM64 SIMD/FP or FPCR/FPSR instructions (needs guest FPCR armed, §5b).
+    pub fn uses_fp(&self) -> bool {
+        self.flags & RI_USES_FP != 0
+    }
+
+    /// Writes FPCR (`LDMXCSR` / `FXRSTOR`): never direct-linked out so the
+    /// dispatcher re-checks `mxcsr_masks` after a mask change.
+    pub fn sets_mxcsr(&self) -> bool {
+        self.flags & RI_SETS_MXCSR != 0
+    }
+
+    fn wide_tables(&self) -> bool {
+        self.flags & RI_WIDE_TABLES != 0
+    }
+
+    /// Number of guest instructions mapped in this region's `pcs` table.
+    pub fn inst_count(&self) -> usize {
+        self.pcs_len as usize
+    }
+
+    /// Snapshot of source guest bytes when [`Self::checked`] is true (empty otherwise).
+    pub fn guest_bytes(&self) -> &[u8] {
+        if self.guest_bytes_len == 0 {
+            return &[];
+        }
+        let elem = if self.wide_tables() { 8usize } else { 4usize };
+        let off = (self.pcs_len as usize + self.faults_len as usize) * elem;
+        // SAFETY: `tail + off` holds `guest_bytes_len` initialized bytes in the owning `MetaSlab`.
+        unsafe { core::slice::from_raw_parts(self.tail.add(off), self.guest_bytes_len as usize) }
+    }
+
+    fn pcs_compact(&self) -> &[(u16, u16)] {
+        debug_assert!(!self.wide_tables());
+        if self.pcs_len == 0 {
+            return &[];
+        }
+        // SAFETY: `tail` is 8-byte aligned and holds `pcs_len` initialized `(u16, u16)` pairs.
+        unsafe {
+            core::slice::from_raw_parts(self.tail as *const (u16, u16), self.pcs_len as usize)
+        }
+    }
+
+    fn pcs_wide(&self) -> &[(u32, u32)] {
+        debug_assert!(self.wide_tables());
+        if self.pcs_len == 0 {
+            return &[];
+        }
+        // SAFETY: `tail` is 8-byte aligned and holds `pcs_len` initialized `(u32, u32)` pairs.
+        unsafe {
+            core::slice::from_raw_parts(self.tail as *const (u32, u32), self.pcs_len as usize)
+        }
+    }
+
+    fn faults_compact(&self) -> &[(u16, u16)] {
+        debug_assert!(!self.wide_tables());
+        if self.faults_len == 0 {
+            return &[];
+        }
+        let off = self.pcs_len as usize * 4;
+        // SAFETY: `tail + off` is 4-byte aligned and holds `faults_len` initialized `(u16, u16)` pairs.
+        unsafe {
+            core::slice::from_raw_parts(
+                self.tail.add(off) as *const (u16, u16),
+                self.faults_len as usize,
+            )
+        }
+    }
+
+    fn faults_wide(&self) -> &[(u32, u32)] {
+        debug_assert!(self.wide_tables());
+        if self.faults_len == 0 {
+            return &[];
+        }
+        let off = self.pcs_len as usize * 8;
+        // SAFETY: `tail + off` is 8-byte aligned and holds `faults_len` initialized `(u32, u32)` pairs.
+        unsafe {
+            core::slice::from_raw_parts(
+                self.tail.add(off) as *const (u32, u32),
+                self.faults_len as usize,
+            )
+        }
+    }
+
+    /// Read `(pub_seq, reused)` from word 0 of this block's header.
+    fn pub_seq_reused(&self) -> (u64, bool) {
+        // SAFETY: word 0 of a published block's header holds `pub_seq | reused << 63`.
+        let hdr = unsafe { *(self.block() as *const u64) };
+        (hdr & !(1 << 63), hdr >> 63 != 0)
+    }
+
+    pub fn poll_entry(&self) -> u64 {
+        self.entry - POLL_BACK[usize::from(self.uses_fp())] as u64
+    }
+
+    /// Prologue entry that checks `OFF_FP_ARMED` before entering `entry`
+    /// (§5b); `entry` itself for a region without FP (nothing to arm).
+    pub fn fp_entry(&self) -> u64 {
+        if self.uses_fp() {
+            self.entry - (PROLOGUE - FP_ENTRY) as u64
+        } else {
+            self.entry
+        }
+    }
+
+    /// Guest pc of the instruction containing host address `pc`.
+    pub fn guest_pc_at(&self, pc: u64) -> Option<u64> {
+        let off = self.offset_of(pc, 1)?;
+        if self.wide_tables() {
+            let pcs = self.pcs_wide();
+            let i = pcs.partition_point(|&(o, _)| o <= off);
+            Some(self.guest + pcs.get(i.checked_sub(1)?)?.1 as u64)
+        } else {
+            let pcs = self.pcs_compact();
+            let off16 = u16::try_from(off).unwrap_or(u16::MAX);
+            let i = pcs.partition_point(|&(o, _)| o <= off16);
+            Some(self.guest + pcs.get(i.checked_sub(1)?)?.1 as u64)
+        }
+    }
+
+    /// The recovery stub for a fault at host address `pc`, if `pc` is a fault point.
+    pub fn fault_stub(&self, pc: u64) -> Option<u64> {
+        let off = self.offset_of(pc, 4)?;
+        if self.wide_tables() {
+            let faults = self.faults_wide();
+            let i = faults.binary_search_by_key(&off, |f| f.0).ok()?;
+            Some(self.addr_of(faults[i].1))
+        } else {
+            let off16 = u16::try_from(off).ok()?;
+            let faults = self.faults_compact();
+            let i = faults.binary_search_by_key(&off16, |f| f.0).ok()?;
+            Some(self.addr_of(faults[i].1 as u32))
+        }
+    }
+}
+
+/// One 8-byte-aligned owned chunk inside a [`MetaSlab`].
+///
+/// Stored as raw `(ptr, len)` instead of `Box<[u64]>` so growing `MetaSlab::chunks`
+/// never retags the chunk pointer under Stacked Borrows while lock-free readers
+/// hold `*const RegionInfo` pointers into it.
+#[derive(Debug)]
+struct SlabChunk {
+    ptr: *mut u64,
+    len: usize,
+}
+
+// SAFETY: `SlabChunk` exclusively owns its heap allocation; only mutated under
+// `CodeLock` and dropped after all readers ack or on `Cache::drop`.
+unsafe impl Send for SlabChunk {}
+
+impl Drop for SlabChunk {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` and `len` came from `Box::into_raw(vec![0u64; len].into_boxed_slice())`.
+        unsafe {
+            drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(
+                self.ptr, self.len,
+            )));
+        }
+    }
+}
+
+/// Chunked per-arena bump allocator for immutable [`RegionInfo`] + inline
+/// `pcs`, `faults`, and `guest_bytes`. Freed in bulk when its arena is reclaimed.
+#[derive(Debug, Default)]
+struct MetaSlab {
+    chunks: Vec<SlabChunk>,
+    used_words: usize,
+}
+
+struct RegionSpec<'a> {
+    guest: u64,
+    guest_len: u64,
+    entry: u64,
+    end: u64,
+    cold: u64,
+    cold_len: u32,
+    checked: bool,
+    /// The cold part ends with a [`glue::checked_stub`].
+    inline_check: bool,
+    has_call: bool,
+    uses_fp: bool,
+    sets_mxcsr: bool,
+    mxcsr_masks: u8,
+    guest_bytes: &'a [u8],
+    pcs: &'a [(u32, u64)],
+    faults: &'a [(u32, u32)],
+}
+
+impl MetaSlab {
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    /// Allocate and initialize one [`RegionInfo`] plus its compact `(u16, u16)`
+    /// (or fallback `(u32, u32)` for >64 KiB regions) `pcs`, `faults`, and
+    /// `guest_bytes` contiguously inside this slab.
+    fn alloc_region(&mut self, spec: &RegionSpec<'_>) -> *const RegionInfo {
+        let pcs_len = spec.pcs.len();
+        let faults_len = spec.faults.len();
+        let guest_bytes_len = spec.guest_bytes.len();
+        assert!(
+            spec.cold >= spec.entry && spec.cold - spec.entry <= u32::MAX as u64,
+            "region cold part below its entry"
+        );
+        assert!(pcs_len <= u16::MAX as usize, "region pcs overflow");
+        assert!(faults_len <= u16::MAX as usize, "region faults overflow");
+        assert!(
+            guest_bytes_len <= u16::MAX as usize,
+            "region guest_bytes overflow"
+        );
+        let fits_u16 = spec.pcs.iter().all(|&(off, pc)| {
+            off <= u16::MAX as u32 && pc.wrapping_sub(spec.guest) <= u16::MAX as u64
+        }) && spec
+            .faults
+            .iter()
+            .all(|&(a, b)| a <= u16::MAX as u32 && b <= u16::MAX as u32);
+        let wide = !fits_u16;
+        let elem_bytes = if wide { 8usize } else { 4usize };
+        let pcs_bytes = pcs_len * elem_bytes;
+        let faults_bytes = faults_len * elem_bytes;
+        let total_bytes =
+            core::mem::size_of::<RegionInfo>() + pcs_bytes + faults_bytes + guest_bytes_len;
+        let need_words = total_bytes.div_ceil(8);
+
+        let cap = self.chunks.last().map_or(0, |c| c.len);
+        if self.used_words + need_words > cap {
+            // Start small for tiny test caches, ramp quickly to 256 KiB chunks for real workloads.
+            let next_cap = match self.chunks.len() {
+                0 => 2048,      // 16 KiB
+                1 => 8192,      // 64 KiB
+                _ => 32 * 1024, // 256 KiB
+            };
+            let words = next_cap.max(need_words);
+            let boxed = alloc::vec![0u64; words].into_boxed_slice();
+            let ptr = Box::into_raw(boxed) as *mut u64;
+            self.chunks.push(SlabChunk { ptr, len: words });
+            self.used_words = 0;
+        }
+        let chunk = self.chunks.last().expect("chunk allocated");
+        let base_words = self.used_words;
+        self.used_words += need_words;
+
+        let flags = (u8::from(spec.checked) * RI_CHECKED)
+            | (u8::from(spec.has_call) * RI_HAS_CALL)
+            | (u8::from(spec.uses_fp) * RI_USES_FP)
+            | (u8::from(spec.sets_mxcsr) * RI_SETS_MXCSR)
+            | (u8::from(wide) * RI_WIDE_TABLES)
+            | (u8::from(spec.inline_check) * RI_INLINE_CHECK);
+
+        // SAFETY: `base_words..base_words + need_words` is an exclusive,
+        // 8-byte-aligned range inside `chunk`. `tail_ptr` is derived from
+        // `chunk.ptr` so it retains provenance over the trailing arrays.
+        unsafe {
+            let base_u8 = chunk.ptr.add(base_words) as *mut u8;
+            let info_ptr = base_u8 as *mut RegionInfo;
+            let tail_ptr = base_u8.add(core::mem::size_of::<RegionInfo>());
+            let mut cursor = tail_ptr;
+            if wide {
+                let p = cursor as *mut (u32, u32);
+                for (i, &(off, pc)) in spec.pcs.iter().enumerate() {
+                    p.add(i).write((off, pc.wrapping_sub(spec.guest) as u32));
+                }
+                cursor = cursor.add(pcs_bytes);
+                let f = cursor as *mut (u32, u32);
+                for (i, &(a, b)) in spec.faults.iter().enumerate() {
+                    f.add(i).write((a, b));
+                }
+                cursor = cursor.add(faults_bytes);
+            } else {
+                let p = cursor as *mut (u16, u16);
+                for (i, &(off, pc)) in spec.pcs.iter().enumerate() {
+                    p.add(i)
+                        .write((off as u16, pc.wrapping_sub(spec.guest) as u16));
+                }
+                cursor = cursor.add(pcs_bytes);
+                let f = cursor as *mut (u16, u16);
+                for (i, &(a, b)) in spec.faults.iter().enumerate() {
+                    f.add(i).write((a as u16, b as u16));
+                }
+                cursor = cursor.add(faults_bytes);
+            }
+            if guest_bytes_len != 0 {
+                core::ptr::copy_nonoverlapping(spec.guest_bytes.as_ptr(), cursor, guest_bytes_len);
+            }
+            info_ptr.write(RegionInfo {
+                guest: spec.guest,
+                entry: spec.entry,
+                end: spec.end,
+                guest_len: spec.guest_len,
+                tail: tail_ptr as *const u8,
+                cold_off: (spec.cold - spec.entry) as u32,
+                cold_len: spec.cold_len,
+                pcs_len: pcs_len as u16,
+                faults_len: faults_len as u16,
+                guest_bytes_len: guest_bytes_len as u16,
+                flags,
+                mxcsr_masks: spec.mxcsr_masks,
+            });
+            info_ptr as *const RegionInfo
+        }
+    }
+}
+
+/// Sentinel stored in an `IcSite` 8-byte literal when a site targets an
+/// unpatchable destination (e.g. out of ±128 MiB range or redirected syscall):
+/// never equals any canonical user x64 RIP, and makes `ic_miss_stub` take the
+/// fast inline L1 probe with zero dispatcher round-trips.
+const IC_DISABLED: u64 = u64::MAX;
+
+#[derive(Clone, Copy, Debug)]
+struct Site {
+    /// Code offset of the patchable `b` (hot or cold, see [`RegionInfo::addr_of`]).
+    off: u32,
+    orig: u32,
+}
+
+#[derive(Debug)]
+struct IcSlot {
+    /// Code offset of the patchable `b` (`branch_offset`).
+    branch_off: u32,
+    /// Code offset of the 8-byte aligned cached guest RIP literal (`literal_offset`).
+    lit_off: u32,
+    /// Code offset of the patchable `b` at `slow_offset + 4`.
+    slow_site_off: u32,
+    /// Original `b slow_offset` instruction at `branch_off`.
+    orig_branch: u32,
+    /// `b ic_miss_stub` instruction placed at `slow_site_off` while unpatched.
+    b_miss_stub: u32,
+    /// 0 = unpatched, `IC_DISABLED` = L1-only, else cached target guest RIP.
+    patched_rip: u64,
+    /// Minimum `W_ISB_SEQ` required before re-patching after an SMC unpatch (0 on first patch).
+    repatch_isb_seq: u64,
+    /// Times this slot was unpatched by SMC/invalidation (at >=2, lock into L1-only to stop thrash).
+    unpatches: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Incoming {
+    /// Slot index of the source region in the active arena's `metas`.
+    src_slot: u32,
+    /// Code offset of the patched branch instruction in the source region.
+    site_off: u32,
+    /// Original branch instruction restored on unlink.
+    orig: u32,
+    /// `0` for direct branches (`None`); non-zero `v` encodes an `IcSite`
+    /// literal at code offset `v - 1` of the source region.
+    ic_lit_off: u32,
+}
+
+impl Incoming {
+    fn direct(src_slot: u32, site_off: u32, orig: u32) -> Self {
+        Self {
+            src_slot,
+            site_off,
+            orig,
+            ic_lit_off: 0,
+        }
+    }
+
+    fn ic(src_slot: u32, site_off: u32, orig: u32, lit_off: u32) -> Self {
+        Self {
+            src_slot,
+            site_off,
+            orig,
+            ic_lit_off: lit_off + 1,
+        }
+    }
+
+    fn ic_lit_offset(self) -> Option<u32> {
+        self.ic_lit_off.checked_sub(1)
+    }
+}
+
+const NO_INCOMING: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug)]
+struct IncomingNode {
+    inc: Incoming,
+    next: u32,
+}
+
+const SITE_DEAD: u16 = 1 << 15;
+const SITE_LEN_MASK: u16 = !SITE_DEAD;
+
+#[derive(Debug)]
+struct Meta {
+    info: *const RegionInfo,
+    sites_start: u32,
+    ic_start: u32,
+    incoming_head: u32,
+    /// Low 15 bits = count in `Arena::sites_pool`; bit 15 = `dead`.
+    sites_len_and_dead: u16,
+    /// Count in `Arena::ic_pool` (`0` once dead).
+    ic_len: u16,
+}
+
+impl Meta {
+    fn new(
+        info: *const RegionInfo,
+        sites_start: u32,
+        sites_len: usize,
+        ic_start: u32,
+        ic_len: usize,
+    ) -> Self {
+        debug_assert!(sites_len <= SITE_LEN_MASK as usize);
+        debug_assert!(ic_len <= u16::MAX as usize);
+        Self {
+            info,
+            sites_start,
+            ic_start,
+            incoming_head: NO_INCOMING,
+            sites_len_and_dead: (sites_len as u16) & SITE_LEN_MASK,
+            ic_len: ic_len as u16,
+        }
+    }
+
+    fn info(&self) -> &RegionInfo {
+        // SAFETY: `info` points into this arena's `MetaSlab`, valid for the
+        // entire lifetime of `Meta`.
+        unsafe { &*self.info }
+    }
+
+    fn is_dead(&self) -> bool {
+        self.sites_len_and_dead & SITE_DEAD != 0
+    }
+
+    fn mark_dead(&mut self) {
+        self.sites_len_and_dead = SITE_DEAD;
+        self.ic_len = 0;
+    }
+
+    fn sites_range(&self) -> core::ops::Range<usize> {
+        let s = self.sites_start as usize;
+        s..s + (self.sites_len_and_dead & SITE_LEN_MASK) as usize
+    }
+
+    fn ic_range(&self) -> core::ops::Range<usize> {
+        let s = self.ic_start as usize;
+        s..s + self.ic_len as usize
+    }
+}
+
+#[derive(Debug)]
+struct Arena {
+    /// Hot bump offset: hot blocks (and native stubs) go up from here.
+    used: usize,
+    /// Cold bump offset: cold parts go down from here, never below `used`;
+    /// the end of `used`'s window while that window takes more regions.
+    cold_top: usize,
+    /// Held code before: links into it wait for every thread's `isb` (§3.6 step 7).
+    reused: bool,
+    ever_used: bool,
+    /// Dense per-region control metadata, indexed identically to `CodeIndex::arenas[k]`.
+    metas: Vec<Meta>,
+    /// Flat per-arena pools backing `Meta` slices and incoming link lists.
+    sites_pool: Vec<Site>,
+    ic_pool: Vec<IcSlot>,
+    incoming_pool: Vec<IncomingNode>,
+    incoming_free: u32,
+    /// Bump slab owning immutable `RegionInfo` + compact `pcs`/`faults`/`guest_bytes`.
+    slab: MetaSlab,
+}
+
+impl Default for Arena {
+    fn default() -> Self {
+        Self {
+            used: 0,
+            cold_top: 0,
+            reused: false,
+            ever_used: false,
+            metas: Vec::new(),
+            sites_pool: Vec::new(),
+            ic_pool: Vec::new(),
+            incoming_pool: Vec::new(),
+            incoming_free: NO_INCOMING,
+            slab: MetaSlab::default(),
+        }
+    }
+}
+
+/// Where one region goes: its hot block, and its cold part (`block +
+/// HEADER + prologue + hot code` when the region is laid out in one piece).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Place {
+    block: u64,
+    cold: u64,
+}
+
+impl Arena {
+    /// Empty, taking regions from window 0 of an arena of `size` bytes.
+    fn restart(&mut self, size: usize) {
+        self.used = 0;
+        self.cold_top = WINDOW.min(size);
+    }
+
+    /// Reserve `hot` bytes (header, prologue, hot code; 16-aligned start) and
+    /// `cold` bytes, as offsets `(block, cold)` in an arena of `size` bytes.
+    /// The cold part goes in the hot block's window, below the window's other
+    /// cold parts, at an offset congruent to `block + hot` mod 16 so cold
+    /// code keeps its alignment. A region too big for a window is laid out in
+    /// one piece (`cold == block + hot`). `ix` records which slots each window
+    /// opened with.
+    fn take(
+        &mut self,
+        hot: usize,
+        cold: usize,
+        size: usize,
+        ix: &ArenaIndex,
+    ) -> Option<(usize, usize)> {
+        let hot16 = (hot + 15) & !15;
+        let phase = hot % 16;
+        let slot = self.metas.len();
+        loop {
+            if let Some(c) = self
+                .cold_top
+                .checked_sub(cold + phase)
+                .map(|t| (t & !15) + phase)
+                .filter(|&c| c >= self.used + hot16)
+            {
+                let block = self.used;
+                self.used += hot16;
+                self.cold_top = c;
+                return Some((block, c));
+            }
+            if !self.used.is_multiple_of(WINDOW) {
+                // This window is full: the next.
+                let next = (self.used / WINDOW + 1) * WINDOW;
+                if next >= size {
+                    return None;
+                }
+                self.used = next;
+                self.cold_top = (next + WINDOW).min(size);
+                ix.open_window(next / WINDOW, slot);
+                continue;
+            }
+            // Bigger than a whole window: one piece, then a fresh window.
+            let total = (hot + cold + 15) & !15;
+            if self.used + total > size {
+                return None;
+            }
+            let block = self.used;
+            self.used += total;
+            self.cold_top = ((self.used / WINDOW + 1) * WINDOW).min(size);
+            for w in block / WINDOW + 1..=self.used / WINDOW {
+                ix.open_window(w, slot + 1);
+            }
+            return Some((block, block + hot));
+        }
+    }
+
+    fn clear_control(&mut self) {
+        self.metas = Vec::new();
+        self.sites_pool = Vec::new();
+        self.ic_pool = Vec::new();
+        self.incoming_pool = Vec::new();
+        self.incoming_free = NO_INCOMING;
+    }
+
+    fn push_incoming(&mut self, slot: usize, inc: Incoming) {
+        let next = self.metas[slot].incoming_head;
+        let idx = if self.incoming_free != NO_INCOMING {
+            let i = self.incoming_free;
+            self.incoming_free = self.incoming_pool[i as usize].next;
+            self.incoming_pool[i as usize] = IncomingNode { inc, next };
+            i
+        } else {
+            let i = self.incoming_pool.len() as u32;
+            self.incoming_pool.push(IncomingNode { inc, next });
+            i
+        };
+        self.metas[slot].incoming_head = idx;
+    }
+}
+
+#[derive(Debug)]
+struct Inner {
+    arenas: Vec<Arena>,
+    active: usize,
+    free: Vec<usize>,
+    retired: Vec<usize>,
+    /// Live regions as `(guest start, slot)` in `arenas[active].metas`.
+    by_guest: BTreeSet<(u64, u32)>,
+    /// Active-arena slots whose translation relied on `PROOF_READONLY_PAGE`
+    /// (both freshly compiled and loaded from `.armorcache`); selectively
+    /// unlinked when `invalidate_readonly_hints` splits `.rdata`, avoiding a
+    /// full cache flush. Dead entries are skipped on drain.
+    ro_blocks: Vec<u32>,
+    /// Live regions compiled with unmasked `#XM` exception masks (`masks != 0x3f`),
+    /// kept out of L2/L1/RAS so the all-masked (`0x3f`) fast path stays untouched.
+    unmasked: BTreeMap<(u64, u8), u64>,
+    /// Native-exit trampolines in the active arena, keyed by `(ec_rip, handler)`:
+    /// maps to `(stub_addr, pub_seq)` so direct exits (`JMP`/`CALL` into ARM64EC
+    /// fast-forward sequences) bypass the Rust dispatcher.
+    native_stubs: BTreeMap<(u64, u64), (u64, u64)>,
+    limbo_l2: Vec<*mut Table>,
+    limbo_slabs: Vec<MetaSlab>,
+    limbo_threads: Vec<Thread>,
+}
+
+// SAFETY: raw L2 table and `RegionInfo` pointers are owned by `Inner` / its slabs
+// and only freed after an ack round.
+unsafe impl Send for Inner {}
+
+/// Region lookup by host address without locks (fault handlers). Per arena,
+/// an append-only, demand-allocated array of block offsets.
+#[derive(Debug)]
+pub struct CodeIndex {
+    lo: u64,
+    arena_size: u64,
+    arenas: Box<[ArenaIndex]>,
+}
+
+/// Slots per demand-allocated chunk of an [`ArenaIndex`] (64 KiB of `AtomicU32`).
+const CHUNK_SLOTS: usize = 1 << 14;
+
+/// Append-only offsets of published blocks in one arena, relative to the
+/// arena base (`u32`: arenas are at most 4 GiB). Slots live in fixed-size
+/// chunks allocated on first use, so an untouched arena costs only its
+/// pointer spine and a small process one 64 KiB chunk.
+///
+/// Writers hold the code lock. Readers (fault handlers) take no lock and
+/// allocate nothing. Chunks are never freed before drop (a flush only resets
+/// `len`), so a reader that straddles a flush cannot touch freed memory.
+#[derive(Debug)]
+struct ArenaIndex {
+    /// Host address of the arena start.
+    base: u64,
+    /// Most blocks the arena may hold.
+    max_slots: usize,
+    /// One pointer per chunk, null until first needed. A non-null entry owns
+    /// a leaked `Box<[AtomicU32; CHUNK_SLOTS]>`.
+    chunks: Box<[AtomicPtr<AtomicU32>]>,
+    /// Published blocks. Slots `< len` have a non-null chunk and a value.
+    len: AtomicUsize,
+    /// Per [`WINDOW`]: the first slot placed in it, `u32::MAX` until the
+    /// arena's bump pointer reaches it. A window's split regions are the
+    /// slots up to the next window's first, with cold parts in descending
+    /// address order.
+    windows: Box<[AtomicU32]>,
+}
+
+impl ArenaIndex {
+    fn new(base: u64, max_slots: usize, size: usize) -> ArenaIndex {
+        let ix = ArenaIndex {
+            base,
+            max_slots,
+            chunks: (0..max_slots.div_ceil(CHUNK_SLOTS))
+                .map(|_| AtomicPtr::new(core::ptr::null_mut()))
+                .collect(),
+            len: AtomicUsize::new(0),
+            windows: (0..size.div_ceil(WINDOW).max(1))
+                .map(|_| AtomicU32::new(u32::MAX))
+                .collect(),
+        };
+        ix.restart_windows();
+        ix
+    }
+
+    /// Only window 0 open, from slot 0 (writers, on (re)activating the arena;
+    /// readers see an empty index then).
+    fn restart_windows(&self) {
+        for (w, x) in self.windows.iter().enumerate() {
+            x.store(if w == 0 { 0 } else { u32::MAX }, Ordering::Release);
+        }
+    }
+
+    /// Window `w`'s regions start at `slot` (writers, before publishing any).
+    fn open_window(&self, w: usize, slot: usize) {
+        if let Some(x) = self.windows.get(w) {
+            x.store(slot as u32, Ordering::Release);
+        }
+    }
+
+    /// The [`RegionInfo`] of published `slot`.
+    fn info(&self, slot: usize) -> &RegionInfo {
+        // SAFETY: word 1 of a published block's header points at its
+        // RegionInfo, freed only after an ack round (see `CodeIndex::region_at`).
+        unsafe { &*(*((self.start(slot) + 8) as *const u64) as *const RegionInfo) }
+    }
+
+    /// The slot in `..n` whose hot block or cold part contains `addr`.
+    /// Lock-free and allocation-free.
+    fn slot_of(&self, n: usize, addr: u64) -> Option<usize> {
+        // A hot block, or a region laid out in one piece.
+        if let Some(s) = self.find(n, addr)
+            && self.info(s).contains(addr)
+        {
+            return Some(s);
+        }
+        // A cold part: among its window's slots, cold parts descend.
+        let w = (addr.checked_sub(self.base)? / WINDOW as u64) as usize;
+        let lo = self.windows.get(w)?.load(Ordering::Acquire) as usize;
+        if lo >= n {
+            return None;
+        }
+        let hi = self
+            .windows
+            .get(w + 1)
+            .map_or(n, |x| x.load(Ordering::Acquire) as usize)
+            .min(n);
+        let (mut l, mut h) = (lo, hi);
+        while l < h {
+            let mid = (l + h) / 2;
+            if self.info(mid).cold() > addr {
+                l = mid + 1;
+            } else {
+                h = mid;
+            }
+        }
+        (l < hi && self.info(l).contains(addr)).then_some(l)
+    }
+
+    fn capacity(&self) -> usize {
+        self.max_slots
+    }
+
+    /// Chunks allocated so far.
+    #[cfg(test)]
+    fn allocated_chunks(&self) -> usize {
+        self.chunks
+            .iter()
+            .filter(|c| !c.load(Ordering::Relaxed).is_null())
+            .count()
+    }
+
+    /// Record `block` in `slot` without publishing it. Callers hold the code
+    /// lock; `slot < capacity()`. Readers see it once `publish` covers it.
+    fn store(&self, slot: usize, block: u64) {
+        debug_assert!(slot < self.max_slots);
+        debug_assert!(block >= self.base && block - self.base <= u32::MAX as u64);
+        let c = &self.chunks[slot / CHUNK_SLOTS];
+        let mut p = c.load(Ordering::Relaxed);
+        if p.is_null() {
+            let chunk: Box<[AtomicU32]> = (0..CHUNK_SLOTS).map(|_| AtomicU32::new(0)).collect();
+            p = Box::into_raw(chunk) as *mut AtomicU32;
+            c.store(p, Ordering::Release);
+        }
+        // SAFETY: `p` points at a live chunk of CHUNK_SLOTS entries and
+        // `slot % CHUNK_SLOTS` is in range.
+        unsafe { &*p.add(slot % CHUNK_SLOTS) }.store((block - self.base) as u32, Ordering::Relaxed);
+    }
+
+    /// Make slots `..n` visible to lock-free readers.
+    fn publish(&self, n: usize) {
+        self.len.store(n, Ordering::Release);
+    }
+
+    /// Host address stored in `slot`, which must have been `store`d.
+    fn start(&self, slot: usize) -> u64 {
+        let p = self.chunks[slot / CHUNK_SLOTS].load(Ordering::Acquire);
+        debug_assert!(!p.is_null());
+        if p.is_null() {
+            return u64::MAX; // unreachable: callers pass stored slots
+        }
+        // SAFETY: as in `store`; chunks are never freed while `self` lives.
+        self.base + unsafe { &*p.add(slot % CHUNK_SLOTS) }.load(Ordering::Relaxed) as u64
+    }
+
+    /// Last slot in `..n` whose block starts at or below `addr`. Lock-free
+    /// and allocation-free.
+    fn find(&self, n: usize, addr: u64) -> Option<usize> {
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.start(mid) <= addr {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo.checked_sub(1)
+    }
+}
+
+impl Drop for ArenaIndex {
+    fn drop(&mut self) {
+        for c in self.chunks.iter_mut() {
+            let p = *c.get_mut();
+            if !p.is_null() {
+                // SAFETY: allocated in `store` from a `Box<[AtomicU32]>` of
+                // CHUNK_SLOTS entries; `&mut self` means no readers remain.
+                drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(p, CHUNK_SLOTS)) });
+            }
+        }
+    }
+}
+
+impl CodeIndex {
+    /// The region containing host address `pc`, if any.
+    ///
+    /// The reference stays valid while the calling thread is in simulation
+    /// and has not acked a flush since it entered that code.
+    pub fn region_at(&self, pc: u64) -> Option<&RegionInfo> {
+        let k = (pc.checked_sub(self.lo)? / self.arena_size) as usize;
+        let a = self.arenas.get(k)?;
+        // Binary searches without locking or allocating: fault handlers call this.
+        let slot = a.slot_of(a.len.load(Ordering::Acquire), pc)?;
+        Some(a.info(slot))
+    }
+
+    pub fn fault_stub(&self, pc: u64) -> Option<u64> {
+        self.region_at(pc)?.fault_stub(pc)
+    }
+
+    pub fn guest_pc_at(&self, pc: u64) -> Option<u64> {
+        self.region_at(pc)?.guest_pc_at(pc)
+    }
+
+    /// Host range of all arenas.
+    pub fn range(&self) -> (u64, u64) {
+        (
+            self.lo,
+            self.lo + self.arena_size * self.arenas.len() as u64,
+        )
+    }
+}
+
+/// Counters for tests and logs.
+#[derive(Debug, Default)]
+pub struct Stats {
+    pub compiles: AtomicU64,
+    pub discarded: AtomicU64,
+    pub links: AtomicU64,
+    pub links_refused: AtomicU64,
+    pub unlinks: AtomicU64,
+    pub flushes: AtomicU64,
+    pub acks: AtomicU64,
+    pub doorbells: AtomicU64,
+    pub isb_reqs: AtomicU64,
+    pub l2_grows: AtomicU64,
+    /// Guest instructions retranslated with split accesses (§5.4) after
+    /// faulting in this process.
+    pub unaligned: AtomicU64,
+    /// Unaligned sites seeded from `.armorcache` files at load: they compile
+    /// split from the start instead of faulting first.
+    pub unaligned_loaded: AtomicU64,
+    /// Unaligned plain loads/stores the host couldn't vouch for (a native
+    /// mapping its memory map doesn't track) that reran split from their
+    /// recovery stub instead of being emulated (§5.4).
+    pub unaligned_retried: AtomicU64,
+    /// `Mode::X86` region entries whose x87 `TOP` differed from the one
+    /// the region was compiled for (`Reason::X87TopMiss`).
+    pub x87_top_misses: AtomicU64,
+    /// Writes to pages Armor held read-only (§4.2).
+    pub smc_faults: AtomicU64,
+    /// Pages promoted to Checked (T2) after hot writes (§4.1).
+    pub checked_pages: AtomicU64,
+    /// Checked pages demoted back to Protected after a quiet cooldown.
+    pub checked_demotes: AtomicU64,
+    /// Dispatches that verified a Checked region's guest bytes (`memcmp` path).
+    pub checked_dispatches: AtomicU64,
+    /// Checked dispatches that found the guest bytes changed.
+    pub checked_mismatches: AtomicU64,
+    /// Checked regions published with an inline byte check
+    /// ([`glue::checked_stub`]): links, L1 and loops enter them.
+    pub checked_inline: AtomicU64,
+    /// Write faults that overwrote live translated code (`on_write_fault`).
+    pub smc_overwrite_faults: AtomicU64,
+    /// Small stores into protected code pages finished in software, page kept
+    /// protected and only overlapping regions dropped (`on_patch_fault`).
+    pub smc_patches: AtomicU64,
+    /// Patch stores whose page another thread changed during the writable
+    /// window (the whole page's regions dropped).
+    pub smc_patch_races: AtomicU64,
+    /// Indirect-branch/call inline cache (`IcSite`) sites patched.
+    pub ic_patched: AtomicU64,
+    /// Regions compiled with an in-region inner loop (`Options.in_region_loops`).
+    pub loops_compiled: AtomicU64,
+    /// Regions loaded from persistent `.armorcache` files (bypassing JIT).
+    pub disk_loaded: AtomicU64,
+    /// Regions persisted to `.armorcache` files on `save_disk_caches` / `ProcessTerm`.
+    pub disk_saved: AtomicU64,
+    /// `.armorcache` files loaded.
+    pub disk_files_loaded: AtomicU64,
+    /// Segments in the files loaded (more than `disk_files_loaded`: some
+    /// held mid-run appends not yet merged), and the time spent reading,
+    /// decoding and publishing them (ns, inside `compile_ns`).
+    pub disk_segments_loaded: AtomicU64,
+    pub disk_load_ns: AtomicU64,
+    /// Verified records (code outside a module's immutable sections) in the
+    /// files loaded, misses that used one in place of a translation (its
+    /// bytes and hints matched), and misses that found one not matching.
+    pub disk_verified_loaded: AtomicU64,
+    pub disk_verified: AtomicU64,
+    pub disk_verify_misses: AtomicU64,
+    /// `.armorcache` files written.
+    pub disk_files_saved: AtomicU64,
+    /// Cold regions compiled with non-empty `.pdata` frame proofs.
+    pub pdata_hits: AtomicU64,
+    /// `translate` passes run by compiles, retranslations included.
+    pub translations: AtomicU64,
+    /// Compiles that skipped re-reading guest bytes (fetch #2, §3.6) because
+    /// Armor held every source page read-only since before fetch #1.
+    pub refetch_skipped: AtomicU64,
+    /// Bytes of published hot blocks (header, prologue, hot code).
+    pub hot_bytes: AtomicU64,
+    /// Bytes of published cold parts (stubs, traps, fault recovery, IC
+    /// literals and miss stubs).
+    pub cold_bytes: AtomicU64,
+    /// Segments appended by mid-run checkpoints (one per module written).
+    pub disk_appends: AtomicU64,
+    /// Tombstone ranges those segments carried (invalidated on-disk records).
+    pub disk_tombstones: AtomicU64,
+    /// Mid-run checkpoints' fresh files: modules with nothing on disk to keep.
+    pub disk_ckpt_fresh: AtomicU64,
+    /// Modules a mid-run checkpoint left for `ProcessTerm` because only a
+    /// read-merge-rewrite could save them (torn or replaced file, segment
+    /// or size limit).
+    pub disk_ckpt_deferred: AtomicU64,
+    /// Full writes (`ProcessTerm` only): the delta merged with the existing
+    /// file, if any, into one segment.
+    pub disk_rewrites: AtomicU64,
+    /// Checkpoint ticks that wrote anything, and their total and longest
+    /// time on the compiling thread (ns).
+    pub disk_ckpts: AtomicU64,
+    pub disk_ckpt_ns: AtomicU64,
+    pub disk_ckpt_max_ns: AtomicU64,
+    /// Time in `compile` (cache loads, translation, publish), total and
+    /// longest (ns): what a game thread waits for on a miss.
+    pub compile_ns: AtomicU64,
+    pub compile_max_ns: AtomicU64,
+}
+
+impl Stats {
+    /// One line for `ARMOR_STATS=1`: the process (`proc=… pid=…`, when the
+    /// host knows it), then compiles, cache, SMC and stall counters.
+    pub fn line(&self, process: Option<(u64, &str)>) -> alloc::string::String {
+        let r = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let ms = |a: &AtomicU64| r(a) / 1_000_000;
+        let who = match process {
+            Some((pid, name)) => alloc::format!("proc={name} pid={pid} "),
+            None => alloc::string::String::new(),
+        };
+        alloc::format!(
+            "armor: stats {who}compiles={} translations={} discarded={} compile_ms={} compile_max_ms={} \
+             links={} unlinks={} flushes={} x87_top_misses={} unaligned={} unaligned_loaded={} unaligned_retried={} smc_faults={} \
+             smc_patches={} checked_pages={} checked_demotes={} checked_dispatches={} checked_inline={} disk_loaded={} \
+             disk_files_loaded={} disk_segments_loaded={} disk_load_ms={} disk_saved={} disk_files_saved={} \
+             ckpts={} ckpt_ms={} ckpt_max_ms={} disk_appends={} disk_tombstones={} ckpt_fresh={} \
+             ckpt_deferred={} disk_rewrites={} disk_verified_loaded={} disk_verified={} disk_verify_miss={} \
+             hot_kb={} cold_kb={}\n",
+            r(&self.compiles),
+            r(&self.translations),
+            r(&self.discarded),
+            ms(&self.compile_ns),
+            ms(&self.compile_max_ns),
+            r(&self.links),
+            r(&self.unlinks),
+            r(&self.flushes),
+            r(&self.x87_top_misses),
+            r(&self.unaligned),
+            r(&self.unaligned_loaded),
+            r(&self.unaligned_retried),
+            r(&self.smc_faults),
+            r(&self.smc_patches),
+            r(&self.checked_pages),
+            r(&self.checked_demotes),
+            r(&self.checked_dispatches),
+            r(&self.checked_inline),
+            r(&self.disk_loaded),
+            r(&self.disk_files_loaded),
+            r(&self.disk_segments_loaded),
+            ms(&self.disk_load_ns),
+            r(&self.disk_saved),
+            r(&self.disk_files_saved),
+            r(&self.disk_ckpts),
+            ms(&self.disk_ckpt_ns),
+            ms(&self.disk_ckpt_max_ns),
+            r(&self.disk_appends),
+            r(&self.disk_tombstones),
+            r(&self.disk_ckpt_fresh),
+            r(&self.disk_ckpt_deferred),
+            r(&self.disk_rewrites),
+            r(&self.disk_verified_loaded),
+            r(&self.disk_verified),
+            r(&self.disk_verify_misses),
+            r(&self.hot_bytes) >> 10,
+            r(&self.cold_bytes) >> 10,
+        )
+    }
+}
+
+pub struct Cache<H: Host> {
+    pub host: H,
+    mem: CodeMem,
+    glue: Glue,
+    cfg: Config,
+    index: Box<CodeIndex>,
+    code: SpinLock<Inner>,
+    thread_lock: SpinLock<()>,
+    threads: Box<[AtomicPtr<CpuState>]>,
+    /// One past the highest occupied index in `threads`, so `each_thread` only
+    /// scans active slots instead of all `max_threads` entries.
+    threads_hi: AtomicUsize,
+    epoch: AtomicU64,
+    pub_seq: AtomicU64,
+    inval_seq: AtomicU64,
+    ras_epoch: AtomicU64,
+    has_reused: AtomicBool,
+    flush_owner: AtomicBool,
+    l2: AtomicPtr<Table>,
+    barrier: BarrierMode,
+    /// Guest instructions whose access crossed 16 bytes (`unaligned_rips`,
+    /// §5.4). A leaf lock, outside region metadata, so it outlives unlinks
+    /// and flushes.
+    unaligned: SpinLock<BTreeSet<u64>>,
+    has_unaligned: AtomicBool,
+    /// Some module holds `.armorcache` verified records waiting for a miss
+    /// (`DiskCacheTable::verified_candidate`): set at load, cleared when the
+    /// last store is released.
+    has_verified: AtomicBool,
+    /// `Mode::X86` region starts entered with another x87 `TOP` than their
+    /// code assumed, and how often (`Reason::X87TopMiss`). From the second
+    /// miss on a start compiles with a dynamic `TOP` (`Options::x87_top =
+    /// None`). A leaf lock, like `unaligned`.
+    x87_top_misses: SpinLock<BTreeMap<u64, u8>>,
+    has_x87_top_misses: AtomicBool,
+    /// The SMC page tracker (`PageLock`, §4.1), by page address. Order:
+    /// CodeLock before PageLock.
+    pages: SpinLock<BTreeMap<u64, PageRec>>,
+    /// Guest stores that rewrote their own region (inline SMC, §4.2 step
+    /// 4): each runs as a one-instruction region, and no region runs past it.
+    single: SpinLock<BTreeSet<u64>>,
+    has_single: AtomicBool,
+    /// Per-module PE64 `.rdata` and `/volatileMetadata` hints for `Policy::Proven`.
+    hints: SpinLock<crate::hints::PolicyHintTable>,
+    hints_gen: AtomicU64,
+    /// Per-PE-module persistent `.armorcache` staging and load state (leaf lock).
+    disk: SpinLock<crate::diskcache::DiskCacheTable>,
+    /// Serializes `.armorcache` merges/writes (held across file I/O, never
+    /// with another lock taken inside except the `disk` leaf).
+    disk_io: SpinLock<()>,
+    /// Timestamp (`host.now_ns()`) of the last quiescent `.armorcache` checkpoint.
+    disk_checkpoint_ns: AtomicU64,
+    /// Bumped under the `disk` lock whenever an invalidation touches a
+    /// registered module. A compile reads it before fetching guest bytes and
+    /// stages its region only if it is unchanged at `record_compiled` (same
+    /// lock), so every staged region is newer than every invalidation still
+    /// queued for the module's file (tombstones in the same segment, and the
+    /// full merge, keep it).
+    disk_inval_seq: AtomicU64,
+    /// Small pool of reusable `armor_core::Scratch` + fetch buffers so compiles
+    /// avoid heap churn and keep `Cache::compile`'s stack frame tiny (`0 __chkstk`).
+    #[allow(clippy::vec_box)]
+    scratch_pool: SpinLock<Vec<Box<CompileSlot>>>,
+    pub stats: Stats,
+}
+
+const MAX_SCRATCH_POOL: usize = 4;
+
+struct CompileSlot {
+    scratch: armor_core::Scratch,
+    buf: [u8; MAX_GUEST as usize],
+    again: [u8; MAX_GUEST as usize],
+}
+
+struct ScratchGuard<'a, H: Host> {
+    cache: &'a Cache<H>,
+    slot: Option<Box<CompileSlot>>,
+}
+
+impl<H: Host> core::ops::Deref for ScratchGuard<'_, H> {
+    type Target = CompileSlot;
+    fn deref(&self) -> &Self::Target {
+        self.slot.as_ref().expect("compile slot present")
+    }
+}
+
+impl<H: Host> core::ops::DerefMut for ScratchGuard<'_, H> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.slot.as_mut().expect("compile slot present")
+    }
+}
+
+impl<H: Host> Drop for ScratchGuard<'_, H> {
+    fn drop(&mut self) {
+        if let Some(s) = self.slot.take() {
+            let mut overflow = None;
+            {
+                let mut pool = self.cache.scratch_pool.lock_with(|| {});
+                if pool.len() < MAX_SCRATCH_POOL {
+                    pool.push(s);
+                } else {
+                    overflow = Some(s);
+                }
+            }
+            drop(overflow);
+        }
+    }
+}
+
+#[inline(never)]
+fn alloc_compile_slot() -> Box<CompileSlot> {
+    Box::new(CompileSlot {
+        scratch: armor_core::Scratch::new(),
+        buf: [0u8; MAX_GUEST as usize],
+        again: [0u8; MAX_GUEST as usize],
+    })
+}
+
+/// Write-fault score that promotes a page to Checked within
+/// `CHECKED_WINDOW_NS` (spec §4.1). A fault that overwrites live translated
+/// code scores `CHECKED_OVERWRITE_WEIGHT`, any other fault 1: an in-place SMC
+/// loop promotes after 4 faults, while a CoreCLR/Mono JIT bump-allocating new
+/// methods into fresh bytes needs 16 faults in 250 ms. A Checked page loses
+/// direct links, L1, RAS, loops and IC, so a few ~14 µs faults are far cheaper
+/// than promoting a JIT code page. Quiet pages demote after `CHECKED_COOLDOWN_NS`.
+const CHECKED_FAULTS: u32 = 16;
+const CHECKED_OVERWRITE_WEIGHT: u32 = 4;
+const CHECKED_WINDOW_NS: u64 = 250_000_000;
+/// Base quiet period after which a hot-executed Checked page (e.g. a
+/// CoreCLR/Mono JIT code page that finished being filled) demotes back to
+/// Protected so its regions can direct-link, fill L1, and use RAS again.
+/// Doubles per prior demotion of the page (see [`PageRec::cooldown_ns`]).
+const CHECKED_COOLDOWN_NS: u64 = 100_000_000;
+const CHECKED_DEMOTE_HITS: u32 = 64;
+/// A demoted page that then stays clean in `Protected` this long forgets its
+/// demotion history at its next write fault (see [`PageRec::demotions`]).
+const DEMOTION_DECAY_NS: u64 = 10_000_000_000;
+
+/// A guest page the SMC tracker has seen (spec §4.1).
+#[derive(Clone, Copy, Debug, Default)]
+struct PageRec {
+    /// The guest's own protection while Armor holds the page read-only.
+    guest: Option<Prot>,
+    /// Bumped whenever the page may have changed under a translation.
+    generation: u64,
+    /// In-flight `NotifyMemoryProtect` calls on this page (§4.1, §4.3).
+    protect_pending: u32,
+    /// Host timestamp (`now_ns`) until which Armor leaves this page writable
+    /// after a cross-process protect-to-writable, so a remote `WriteProcessMemory`
+    /// write immediately after its `PreProtect`/`PostProtect(RWX)` does not race
+    /// with `track_pages` re-protecting the page RX.
+    xproc_write_until: u64,
+    /// Checked (T2) state (§4.1): page stays writable and regions verify their
+    /// source bytes on entry instead of faulting on every write.
+    checked: bool,
+    /// Window start and write-fault score toward Checked promotion.
+    fault_window_ns: u64,
+    fault_count: u32,
+    /// Last `now_ns` when this Checked page promoted, observed a byte change
+    /// or demoted (so after a demotion it times the clean `Protected` spell).
+    checked_last_change_ns: u64,
+    /// Matched Checked dispatches since last byte change or cooldown check.
+    checked_hits: u32,
+    /// Times this page demoted from Checked (saturating); reset when the page
+    /// is freed or reused, or when its next write fault comes after
+    /// `DEMOTION_DECAY_NS` clean in `Protected`. Backs off the cooldown so pages with periodic
+    /// lazy-trampoline / tier-up patches stop thrashing promote <-> demote.
+    demotions: u8,
+    /// Window start and count of patch stores (`on_patch_fault`), against
+    /// `Config::patch_burst`.
+    patch_window_ns: u64,
+    patch_count: u32,
+    /// An Armor `protect` of this page runs outside `PageLock` (`track_pages`
+    /// holding it read-only, `on_write_fault` giving it back). The claimant
+    /// owns `guest` until it clears this under `PageLock`: every path that
+    /// takes or replaces `guest` waits ([`Cache::lock_pages_quiet`]), compiles
+    /// treat the page as busy, and `prescan` does not count it as held.
+    busy: bool,
+}
+
+impl PageRec {
+    /// Quiet period before this Checked page may demote:
+    /// 100 ms, 200 ms, 400 ms, 800 ms, then 1.6 s.
+    fn cooldown_ns(&self) -> u64 {
+        CHECKED_COOLDOWN_NS << self.demotions.min(4)
+    }
+
+    /// Add `weight` to this page's write-fault score, restarting the window
+    /// when it has lapsed. True once the score reaches `CHECKED_FAULTS`.
+    fn score_fault(&mut self, now: u64, weight: u32) -> bool {
+        if self.fault_count == 0 || now.saturating_sub(self.fault_window_ns) >= CHECKED_WINDOW_NS {
+            self.fault_window_ns = now;
+            self.fault_count = weight;
+        } else {
+            self.fault_count = self.fault_count.saturating_add(weight);
+        }
+        self.fault_count >= CHECKED_FAULTS
+    }
+
+    /// Enter Checked (T2) at `now`.
+    fn promote(&mut self, now: u64) {
+        self.checked = true;
+        self.checked_last_change_ns = now;
+        self.checked_hits = 0;
+    }
+}
+
+/// Snapshot returned by `track_pages`: up to 2 covered source pages (`MAX_GUEST <= page_size`).
+struct TrackedPages {
+    pages: [(u64, u64); 2],
+    len: usize,
+    checked: bool,
+}
+
+/// Page state sampled by `prescan` before fetch #1 of a compile.
+struct PreScan {
+    /// Bytes read directly from Checked page(s), if all of them were Checked.
+    fetched: Option<usize>,
+    /// The page at `rip` is Checked or under a cross-process write hold, so
+    /// `track_pages` will very likely report Checked: compile for that.
+    checked: bool,
+    /// `(page, generation)` of each page (from `rip`'s) that Armor already
+    /// held read-only, with no protect, Checked state or cross-process hold.
+    held: [Option<(u64, u64)>; 2],
+}
+
+/// True for pure ARM64 loads `armor-core` emits at fault points; anything else
+/// (stores, atomics) is treated conservatively as a write.
+fn is_pure_load(w: u32) -> bool {
+    // ldapur (LRCPC2, opc = 01)
+    w & 0x3fe0_0c00 == 0x1940_0000
+        // ldur (unscaled)
+        || w & 0x3fe0_0c00 == 0x3840_0000
+        // ldr (unsigned immediate)
+        || w & 0x3fc0_0000 == 0x3940_0000
+        // ldapr / ldar
+        || w & 0x3fff_fc00 == 0x38bf_c000
+        || w & 0x3fff_fc00 == 0x08df_fc00
+        // ldur q / ldr q
+        || w & 0x3fe0_0c00 == 0x3cc0_0000
+        || w & 0x3fc0_0000 == 0x3dc0_0000
+        // ldaxp
+        || w & 0xffff_8000 == 0xc87f_8000
+}
+
+/// If a multi-instruction region executes a guest store before its last
+/// instruction, return the `max_insts` cutoff that ends the region right after
+/// that store (preserves inline-SMC semantics on writable Checked pages).
+fn first_write_before_end(c: &armor_core::backend::Compiled) -> Option<usize> {
+    if c.pcs.len() <= 1 {
+        return None;
+    }
+    let last_off = c.pcs.last()?.0;
+    for &(host_off, _) in &c.faults {
+        if host_off >= last_off {
+            break;
+        }
+        let i = host_off as usize;
+        if i + 4 > c.code.len() {
+            continue;
+        }
+        let w = u32::from_le_bytes([c.code[i], c.code[i + 1], c.code[i + 2], c.code[i + 3]]);
+        if !is_pure_load(w) {
+            let idx = c
+                .pcs
+                .partition_point(|&(o, _)| o <= host_off)
+                .saturating_sub(1);
+            return Some(idx + 1);
+        }
+    }
+    None
+}
+
+/// Whether `info`'s exits may be linked: not a Checked region the
+/// dispatcher alone verifies (its CALLs rely on the dispatcher's glue
+/// swap), nor one that sets or was compiled for an unmasked MXCSR.
+fn links_out(info: &RegionInfo) -> bool {
+    (!info.checked() || info.check_entry().is_some())
+        && !info.sets_mxcsr()
+        && info.mxcsr_masks == MXCSR_ALL_MASKED
+}
+
+/// True if any guest access in `c` (a fault point) is not a pure load: a
+/// store or an atomic, conservatively.
+fn has_guest_store(c: &armor_core::backend::Compiled) -> bool {
+    c.faults.iter().any(|&(off, _)| {
+        let i = off as usize;
+        c.code
+            .get(i..i + 4)
+            .is_none_or(|b| !is_pure_load(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+    })
+}
+
+/// True when `code` loads `W_GLUE_RAS_PUSH` or `W_GLUE_CALL` from `[x28, #off]`.
+fn has_call_glue(code: &[u8]) -> bool {
+    use crate::rt::off;
+    const LDR_X28_BASE: u32 = 0xf940_0000 | (28 << 5);
+    let w_push = LDR_X28_BASE | ((off(W_GLUE_RAS_PUSH) / 8) << 10);
+    let w_call = LDR_X28_BASE | ((off(W_GLUE_CALL) / 8) << 10);
+    code.as_chunks::<4>().0.iter().any(|&b| {
+        let w = u32::from_le_bytes(b) & !0x1f;
+        w == w_push || w == w_call
+    })
+}
+
+/// True when `c` contains an in-region inner loop (`Options.in_region_loops`):
+/// a self-targeting yield exit back to `rip` plus a backward `cbnz` or `b` back-edge.
+fn is_in_region_loop(rip: u64, c: &armor_core::backend::Compiled) -> bool {
+    if !c.exits.iter().any(|x| x.target == rip) {
+        return false;
+    }
+    c.code.as_chunks::<4>().0.iter().any(|&b| {
+        let w = u32::from_le_bytes(b);
+        // 32/64-bit `cbnz` (`bits[30:24] = 0b0110101`) with negative imm19 (`bit 23 = 1`),
+        // or unconditional `b` (`bits[31:26] = 0b000101`) with negative imm26 (`bit 25 = 1`).
+        (w & 0x7f80_0000) == 0x3580_0000 || (w & 0xfe00_0000) == 0x1600_0000
+    })
+}
+
+/// True when an ARM64 instruction reads `FPCR` (including `FEAT_AFP`'s
+/// `AH`/`NEP`) or reads/writes `FPSR`, so `glue::enter`/`save` must arm
+/// the guest FP environment (§5b). Pure-integer NEON instructions and
+/// GPR↔FP / 64-bit register `fmov` bit transfers return `false`.
+fn is_fp_insn(w: u32) -> bool {
+    // `mrs`/`msr` `fpcr` (`0xd51b_4400`/`0xd53b_4400`) or `fpsr` (`0xd51b_4420`/`0xd53b_4420`).
+    let sys = w & 0xffdf_ffe0;
+    if sys == 0xd51b_4400 || sys == 0xd51b_4420 {
+        return true;
+    }
+    // Not Data Processing — SIMD and Floating Point (bits 27:25 != 111).
+    if w & 0x0e00_0000 != 0x0e00_0000 {
+        return false;
+    }
+    // Bit 28 == 1: Scalar FP (`0x1e`/`0x9e`/`0x1f`/`0x9f`) and Scalar AdvSIMD
+    // (`0x5e`/`0x7e`/`0x5f`/`0x7f`, e.g. `fcmeq`/`fcmge`/`fcmgt s/d`).
+    // All are FP-sensitive except GPR↔FP bit-moves and `fmov d, d`.
+    if w & 0x1000_0000 != 0 {
+        return !matches!(
+            w & 0xffff_fc00,
+            0x1e26_0000 | 0x1e27_0000 | 0x9e66_0000 | 0x9e67_0000 | 0x1e60_4000
+        );
+    }
+    // Bit 28 == 0: Vector AdvSIMD.
+    // 1. AdvSIMD three-same (`bits[28:24]=01110`, bit 21=1, bit 10=1):
+    //    FP ops have `bits[15:14] == 11` (`fadd`/`fsub`/`fmul`/`fdiv`/`fmax`/`fmin`/`fcm*`/`fmla`/...).
+    if w & 0x1f20_0400 == 0x0e20_0400 {
+        return w & 0x0000_c000 == 0x0000_c000;
+    }
+    // 2. AdvSIMD two-register misc (`bits[28:24]=01110`, `bits[21:17]=10000`, `bits[11:10]=10`):
+    //    FP ops have `opcode` (`bits[16:12]`) in `0b01100..=0b01111` (`fcm* #0`, `fabs`, `fneg`)
+    //    or `>= 0b10110` (`fcvtn`, `fcvtl`, `frint*`, `fcvtzs`, `scvtf`, `fsqrt`, `frecpe`, `frsqrte`).
+    if w & 0x1f3e_0c00 == 0x0e20_0800 {
+        let opc = (w >> 12) & 0x1f;
+        return (0b01100..=0b01111).contains(&opc) || opc >= 0b10110;
+    }
+    // 3. AdvSIMD across-lanes (`bits[28:24]=01110`, `bits[21:17]=11000`, `bits[11:10]=10`):
+    //    FP reductions (`fmaxnmv`/`fminnmv`/`fmaxv`/`fminv`) have `opc` in `0b01100..=0b01111`.
+    if w & 0x1f3e_0c00 == 0x0e30_0800 {
+        let opc = (w >> 12) & 0x1f;
+        return (0b01100..=0b01111).contains(&opc);
+    }
+    // 4. AdvSIMD shift-by-immediate (`bits[28:24]=01111`, bit 10=1, `immh != 0`):
+    //    FP fixed-point `scvtf`/`ucvtf`/`fcvtzs`/`fcvtzu` have `bits[15:11] >= 0b11100`.
+    if w & 0x1f00_0400 == 0x0f00_0400 {
+        let immh = (w >> 19) & 0xf;
+        if immh != 0 {
+            return ((w >> 11) & 0x1f) >= 0b11100;
+        }
+        return false;
+    }
+    // 5. AdvSIMD vector indexed element (`bits[28:24]=01111`, bit 10=0):
+    //    FP `fmla`/`fmls`/`fmul`/`fmulx` by element have `bits[15:12]` in `{0001, 0101, 1001}`.
+    if w & 0x1f00_0400 == 0x0f00_0000 {
+        let opc = (w >> 12) & 0xf;
+        return matches!(opc, 0b0001 | 0b0101 | 0b1001);
+    }
+    false
+}
+
+/// True when `code` executes any FP-sensitive ARM64 instruction or accesses
+/// `FPCR`/`FPSR`. Pure-integer and integer-NEON regions return `false` so
+/// `glue::enter`/`save` can skip `msr fpcr`/`fpsr` (§5b) and the region gets
+/// the compact prologue ([`glue::prologue_len`]).
+pub fn uses_fp_code(code: &[u8]) -> bool {
+    code.as_chunks::<4>()
+        .0
+        .iter()
+        .any(|&b| is_fp_insn(u32::from_le_bytes(b)))
+}
+
+/// Hot bytes (header, prologue, hot code) and cold bytes (cold code, IC-miss
+/// stubs when `ic`, the prologue's slow stub) region `c` takes in an arena;
+/// `uses_fp` picks the prologue ([`uses_fp_code`]).
+fn region_bytes(c: &armor_core::backend::Compiled, ic: bool, uses_fp: bool) -> (usize, usize) {
+    let hot = c.hot();
+    let stubs = if ic && !c.ic_sites.is_empty() {
+        ((c.code.len() + 7) & !7) - c.code.len() + c.ic_sites.len() * glue::IC_MISS_STUB
+    } else {
+        0
+    };
+    (
+        HEADER + prologue_len(uses_fp) + hot,
+        c.code.len() - hot + stubs + glue::SLOW_STUB,
+    )
+}
+
+/// Lay region `c` (guest `rip`) out at `place`: patch its branches between
+/// hot and cold code; when `ic`, append an IC-miss stub per patchable IC site
+/// to the cold part (recorded in `ic_pool`); last, append the prologue's slow
+/// stub. Returns the number of IC slots and the slow stub's address, or
+/// `None` if a branch can't reach (only a corrupt `.armorcache` record:
+/// `alloc` keeps a region's parts in one window).
+fn lay_out(
+    c: &mut armor_core::backend::Compiled,
+    rip: u64,
+    place: Place,
+    ic: bool,
+    uses_fp: bool,
+    ic_pool: &mut Vec<IcSlot>,
+) -> Option<(usize, u64)> {
+    const ORR_X16_XZR_X17: u32 = 0xaa11_03f0;
+    const MOVZ_X17_0: u32 = 0xd280_0011;
+    let entry = place.block + entry_off(uses_fp);
+    let hot = c.hot();
+    c.relocate(place.cold.wrapping_sub(entry + hot as u64) as i64)
+        .ok()?;
+    // Pin the split before stubs grow `code` (`0` means "all of `code`").
+    c.hot_len = hot as u32;
+    let at = |off: usize| {
+        if off < hot {
+            entry + off as u64
+        } else {
+            place.cold + (off - hot) as u64
+        }
+    };
+    let word =
+        |code: &[u8], o: usize| u32::from_le_bytes(code[o..o + 4].try_into().unwrap_or([0; 4]));
+    let mut n = 0;
+    if ic && !c.ic_sites.is_empty() {
+        let stubs_off = (c.code.len() + 7) & !7;
+        let mut stubs = Vec::with_capacity(c.ic_sites.len() * glue::IC_MISS_STUB);
+        for s in &c.ic_sites {
+            let slow = s.slow_offset as usize;
+            let branch = s.branch_offset as usize;
+            let lit = s.literal_offset as usize;
+            if slow + 8 > c.code.len()
+                || branch + 4 > c.code.len()
+                || lit + 8 > c.code.len()
+                || !at(lit).is_multiple_of(8)
+            {
+                continue;
+            }
+            let orig_branch = word(&c.code, branch);
+            if word(&c.code, slow) != ORR_X16_XZR_X17
+                || word(&c.code, slow + 4) != MOVZ_X17_0
+                || (orig_branch & 0xfc00_0000) != 0x1400_0000
+            {
+                continue;
+            }
+            let stub_off = stubs_off + stubs.len();
+            let Some(stub) = glue::ic_miss_stub(at(stub_off), at(lit), at(branch)) else {
+                continue;
+            };
+            let Some(b_stub) = glue::branch(at(slow + 4), at(stub_off)) else {
+                continue;
+            };
+            // Single-threaded pre-publish patch: route cold/polymorphic IC misses through
+            // `ic_miss_stub` (which sends cold `[lit]==0` sites to the dispatcher and
+            // polymorphic `[lit]!=0` sites straight to L1).
+            c.code[slow + 4..slow + 8].copy_from_slice(&b_stub.to_le_bytes());
+            stubs.extend_from_slice(&stub);
+            ic_pool.push(IcSlot {
+                branch_off: s.branch_offset,
+                lit_off: s.literal_offset,
+                slow_site_off: s.slow_offset + 4,
+                orig_branch,
+                b_miss_stub: b_stub,
+                patched_rip: 0,
+                repatch_isb_seq: 0,
+                unpatches: 0,
+            });
+            n += 1;
+        }
+        if !stubs.is_empty() {
+            c.code.resize(stubs_off, 0);
+            c.code.extend_from_slice(&stubs);
+        }
+    }
+    let slow = at(c.code.len());
+    c.code.extend_from_slice(&glue::slow_stub(rip));
+    Some((n, slow))
+}
+
+/// Metadata returned from dispatch lookup / compile.
+#[derive(Clone, Copy)]
+struct Target {
+    entry: u64,
+    checked: bool,
+    has_call: bool,
+    uses_fp: bool,
+    /// Where links and L1 enter the region ([`RegionInfo::l1_host`]):
+    /// `None` for a Checked region the dispatcher alone verifies.
+    l1_host: Option<u64>,
+}
+
+fn writable(p: Prot) -> bool {
+    matches!(p, Prot::ReadWrite | Prot::ReadWriteExec)
+}
+
+impl<H: Host> core::fmt::Debug for Cache<H> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Cache")
+            .field("epoch", &self.epoch.load(Ordering::Relaxed))
+            .field("stats", &self.stats)
+            .finish()
+    }
+}
+
+// SAFETY: shared state is atomics or behind SpinLocks; raw pointers point
+// at memory the cache owns (threads, tables) or the host's code memory.
+unsafe impl<H: Host> Sync for Cache<H> {}
+// SAFETY: as above.
+unsafe impl<H: Host + Send> Send for Cache<H> {}
+
+fn take(x: &mut u64) -> u64 {
+    core::mem::replace(x, 0)
+}
+
+impl<H: Host> Cache<H> {
+    pub fn new(host: H, cfg: Config) -> Result<Cache<H>, Error> {
+        if cfg.arena_size > u32::MAX as usize {
+            return Err(Error::Internal("arena_size exceeds 4 GiB".into()));
+        }
+        let total = GLUE_AREA + cfg.arenas * cfg.arena_size;
+        let mem = host
+            .code_mem(total)
+            .map_err(|HostError(e)| Error::Internal(alloc::format!("code_mem: {e}")))?;
+        let afp = cfg.opts.features.afp && host.features().afp;
+        // `.armorcache` files are named per configuration (`CacheKey::config`).
+        let disk_config = crate::diskcache::CacheKey::for_module(
+            cfg.build_tag,
+            &cfg,
+            host.features(),
+            crate::hints::PeIdentity::default(),
+        )
+        .config();
+        let g = glue::build_full(afp, cfg.check_fuel, cfg.opts.mode == Mode::X86)?;
+        if g.code.len() > GLUE_AREA {
+            return Err(Error::Internal("glue too big".into()));
+        }
+        // SAFETY: fresh code memory, nothing runs from it yet.
+        unsafe {
+            host.write_code(mem.exec, &g.code);
+            host.flush_icache(mem.exec, g.code.len());
+        }
+        let lo = mem.exec as u64 + GLUE_AREA as u64;
+        // One index slot per 256 arena bytes (393,216 per 96 MiB arena): regions
+        // average far more than 256 B, and a full index just ends the arena early.
+        let per = (cfg.arena_size / 256).max(16);
+        let index = Box::new(CodeIndex {
+            lo,
+            arena_size: cfg.arena_size as u64,
+            arenas: (0..cfg.arenas)
+                .map(|k| ArenaIndex::new(lo + (k * cfg.arena_size) as u64, per, cfg.arena_size))
+                .collect(),
+        });
+        let mut arenas: Vec<Arena> = (0..cfg.arenas).map(|_| Arena::default()).collect();
+        for a in &mut arenas {
+            a.restart(cfg.arena_size);
+        }
+        arenas[0].ever_used = true;
+        let inner = Inner {
+            arenas,
+            active: 0,
+            free: (1..cfg.arenas).rev().collect(),
+            retired: Vec::new(),
+            by_guest: BTreeSet::new(),
+            ro_blocks: Vec::new(),
+            unmasked: BTreeMap::new(),
+            native_stubs: BTreeMap::new(),
+            limbo_l2: Vec::new(),
+            limbo_slabs: Vec::new(),
+            limbo_threads: Vec::new(),
+        };
+        Ok(Cache {
+            barrier: host.barrier_mode(),
+            host,
+            mem,
+            glue: g.at(mem.exec as u64),
+            cfg,
+            index,
+            code: SpinLock::new(inner),
+            thread_lock: SpinLock::new(()),
+            threads: (0..cfg.max_threads)
+                .map(|_| AtomicPtr::new(core::ptr::null_mut()))
+                .collect(),
+            threads_hi: AtomicUsize::new(0),
+            epoch: AtomicU64::new(1),
+            pub_seq: AtomicU64::new(0),
+            inval_seq: AtomicU64::new(0),
+            ras_epoch: AtomicU64::new(1),
+            has_reused: AtomicBool::new(false),
+            flush_owner: AtomicBool::new(false),
+            l2: AtomicPtr::new(Box::into_raw(Box::new(Table::new(cfg.l2_log2)))),
+            unaligned: SpinLock::new(BTreeSet::new()),
+            has_unaligned: AtomicBool::new(false),
+            has_verified: AtomicBool::new(false),
+            x87_top_misses: SpinLock::new(BTreeMap::new()),
+            has_x87_top_misses: AtomicBool::new(false),
+            pages: SpinLock::new(BTreeMap::new()),
+            single: SpinLock::new(BTreeSet::new()),
+            has_single: AtomicBool::new(false),
+            hints: SpinLock::new(crate::hints::PolicyHintTable::new()),
+            hints_gen: AtomicU64::new(0),
+            disk: SpinLock::new(crate::diskcache::DiskCacheTable::new(disk_config)),
+            disk_io: SpinLock::new(()),
+            disk_checkpoint_ns: AtomicU64::new(0),
+            disk_inval_seq: AtomicU64::new(0),
+            scratch_pool: SpinLock::new(Vec::new()),
+            stats: Stats::default(),
+        })
+    }
+
+    #[inline(never)]
+    fn take_scratch(&self) -> ScratchGuard<'_, H> {
+        let pooled = self.scratch_pool.lock_with(|| {}).pop();
+        let slot = pooled.unwrap_or_else(alloc_compile_slot);
+        ScratchGuard {
+            cache: self,
+            slot: Some(slot),
+        }
+    }
+
+    /// Register parsed PE64 hints (`.rdata` + `/volatileMetadata`) and immutable
+    /// executable ranges for a mapped module so `Policy::Proven` and `.armorcache`
+    /// can optimize and persist translations for it.
+    pub fn add_pe_hints(&self, mut module: crate::hints::ModuleHints) {
+        if !self.cfg.volatile_metadata {
+            // Nothing relaxes on metadata, so nothing needs its fences.
+            module.metadata_ranges.clear();
+            module.volatile_ranges.clear();
+        }
+        crate::hints::fold_frame_hints(&mut module);
+        if self.cfg.disk_cache && !(module.exec_ranges.is_empty() && module.code_ranges.is_empty())
+        {
+            self.disk.lock_with(|| {}).register_module_code(
+                module.identity,
+                module.end,
+                module.exec_ranges.clone(),
+                module.code_ranges.clone(),
+            );
+        }
+        self.hints.lock_with(|| {}).add_module(module);
+    }
+
+    /// The `.armorcache` file name this process uses for `identity`
+    /// ([`crate::diskcache::cache_filename`] under this configuration).
+    pub fn disk_file_name(&self, identity: &crate::hints::PeIdentity) -> alloc::string::String {
+        let key = crate::diskcache::CacheKey::for_module(
+            self.cfg.build_tag,
+            &self.cfg,
+            self.host.features(),
+            *identity,
+        );
+        crate::diskcache::cache_filename(identity, key.config())
+    }
+
+    /// Remove hints for the module containing `addr` (`NotifyUnmapViewOfSection`
+    /// or `MEM_RELEASE`). Returns the removed module's `(base, end)` if present.
+    pub fn remove_pe_hints_at(&self, addr: u64) -> Option<(u64, u64)> {
+        if self.cfg.disk_cache {
+            self.disk.lock_with(|| {}).remove_containing(addr);
+        }
+        let removed = self.hints.lock_with(|| {}).remove_containing(addr);
+        if removed.is_some() {
+            self.hints_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        removed
+    }
+
+    /// Remove hints for any module overlapping `[lo, hi)` (`NotifyMemoryFree`).
+    pub fn remove_pe_hints_range(&self, lo: u64, hi: u64) -> bool {
+        if self.cfg.disk_cache {
+            self.disk.lock_with(|| {}).remove_overlap(lo, hi);
+        }
+        let removed = self.hints.lock_with(|| {}).remove_overlap(lo, hi);
+        if removed {
+            self.hints_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        removed
+    }
+
+    /// Remove or split any `readonly_ranges` overlapping `[lo, hi)` when pages
+    /// become writable (`NotifyMemoryProtect`), and selectively unlink any live
+    /// translations that relied on `PROOF_READONLY_PAGE` (no full cache flush).
+    /// Returns the number of live regions unlinked.
+    pub fn invalidate_readonly_hints(&self, lo: u64, hi: u64) -> usize {
+        if self.cfg.disk_cache {
+            self.disk_invalidate(lo, hi, |d| d.taint_writable_range(lo, hi));
+        }
+        let needs_unlink = {
+            let mut h = self.hints.lock_with(|| {});
+            let (changed, needs_flush) = h.make_writable(lo, hi);
+            if changed {
+                self.hints_gen.fetch_add(1, Ordering::AcqRel);
+            }
+            needs_flush
+        };
+        if !needs_unlink {
+            return 0;
+        }
+        let mut g = self.lock_code(None);
+        if g.ro_blocks.is_empty() {
+            return 0;
+        }
+        let ro_blocks = core::mem::take(&mut g.ro_blocks);
+        self.unlink_batch(&mut g, &ro_blocks)
+    }
+
+    /// Persist all dirty per-module `.armorcache` staging tables atomically via
+    /// [`Host::cache_write_atomic`] (`ProcessTerm` or explicit test save).
+    /// Returns the total number of regions written across all saved files.
+    pub fn save_disk_caches(&self) -> usize {
+        self.log_stats();
+        if !self.cfg.disk_cache {
+            return 0;
+        }
+        let _io = self.disk_io.lock_with(|| {});
+        let snapshots = self.disk.lock_with(|| {}).take_dirty_snapshots();
+        self.write_disk_snapshots(None, snapshots)
+    }
+
+    /// A mid-run checkpoint now (tests and tools): every dirty module, any
+    /// quiet time and delta, appending where it can. Returns regions written.
+    pub fn checkpoint_disk_caches_now(&self) -> usize {
+        if !self.cfg.disk_cache {
+            return 0;
+        }
+        let _io = self.disk_io.lock_with(|| {});
+        let now = self.host.now_ns();
+        let snapshots = {
+            let mut d = self.disk.lock_with(|| {});
+            let s = d.take_checkpoint_snapshots(now, 0, usize::MAX, 0);
+            self.stats
+                .disk_ckpt_deferred
+                .fetch_add(d.take_deferred(), Ordering::Relaxed);
+            s
+        };
+        self.write_disk_snapshots(None, snapshots)
+    }
+
+    /// `ARMOR_STATS=1`: one [`Stats::line`] to the host log (at most every
+    /// 5 s while compiling, and on `ProcessTerm`).
+    pub fn log_stats(&self) {
+        if self.cfg.stats_log {
+            let process = self.host.process();
+            let process = process.as_ref().map(|(pid, name)| (*pid, name.as_str()));
+            self.host.log(self.stats.line(process).as_bytes());
+        }
+    }
+
+    /// Write each module's moved-out delta. A mid-run snapshot appends one
+    /// segment (regions, tombstones, unaligned RVAs) or writes a fresh file
+    /// when nothing on disk needs keeping; it never reads or rewrites an
+    /// existing file (an append that finds the file changed puts the delta
+    /// back for `ProcessTerm`). Otherwise (`ProcessTerm`) the delta is merged
+    /// with the existing `.armorcache` (raw record copy, no decode) and
+    /// written atomically. Caller holds `disk_io` so writes for one module
+    /// never interleave.
+    fn write_disk_snapshots(
+        &self,
+        st: Option<*mut CpuState>,
+        snapshots: Vec<crate::diskcache::DiskSnapshot>,
+    ) -> usize {
+        use crate::diskcache::{CacheKey, MAX_MODULE_CACHE_BYTES, encode_segment, merge_encode};
+        let mut total_saved = 0usize;
+        let host_features = self.host.features();
+        for snap in snapshots {
+            if let Some(st) = st {
+                // SAFETY: `st` is the calling thread's registered state; ack any
+                // pending flush between lock-free disk writes so flushers never stall.
+                unsafe { self.ack_if_flush(st) };
+            }
+            let key =
+                CacheKey::for_module(self.cfg.build_tag, &self.cfg, host_features, snap.identity);
+            // Mid-run checkpoint: one new segment on the end of the file, if it
+            // is still the file this process last read or wrote.
+            if let Some(at) = snap.append_at {
+                let Some((seg, n)) = encode_segment(
+                    &key,
+                    &snap.exec_ranges,
+                    &snap.pending,
+                    &snap.invalidated,
+                    &snap.unaligned,
+                ) else {
+                    // Nothing writable, or a format limit: leave it to `ProcessTerm`.
+                    if !(snap.pending.is_empty() && snap.unaligned.is_empty()) {
+                        self.stats
+                            .disk_ckpt_deferred
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.disk.lock_with(|| {}).restore_failed(
+                            snap.base,
+                            &snap.identity,
+                            snap.pending,
+                            snap.unaligned,
+                            true,
+                        );
+                    }
+                    continue;
+                };
+                if self.host.cache_append(&snap.filename, at, &seg) {
+                    total_saved += n;
+                    self.stats.disk_saved.fetch_add(n as u64, Ordering::Relaxed);
+                    self.stats.disk_files_saved.fetch_add(1, Ordering::Relaxed);
+                    self.stats.disk_appends.fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .disk_tombstones
+                        .fetch_add(snap.invalidated.len() as u64, Ordering::Relaxed);
+                    self.disk.lock_with(|| {}).commit_appended(
+                        snap.base,
+                        &snap.identity,
+                        at + seg.len(),
+                        snap.invalidated.len(),
+                    );
+                } else {
+                    // Replaced, removed or cut short: only `ProcessTerm` merges it.
+                    self.stats
+                        .disk_ckpt_deferred
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.disk.lock_with(|| {}).restore_failed(
+                        snap.base,
+                        &snap.identity,
+                        snap.pending,
+                        snap.unaligned,
+                        true,
+                    );
+                }
+                continue;
+            }
+            // A mid-run snapshot without `append_at` has nothing on disk to keep.
+            debug_assert!(!(snap.mid_run && snap.read_existing));
+            let existing = if snap.read_existing && !snap.mid_run {
+                self.host.cache_read(&snap.filename, MAX_MODULE_CACHE_BYTES)
+            } else {
+                None
+            };
+            let merged = merge_encode(
+                &key,
+                existing.as_deref(),
+                &snap.exec_ranges,
+                &snap.invalidated,
+                &snap.pending,
+                &snap.unaligned,
+            );
+            drop(existing);
+            // Nothing survived and no file can exist: skip the empty write.
+            let empty = merged.rvas.is_empty() && merged.unaligned.is_empty();
+            let skip = empty && !snap.read_existing;
+            let ok = skip || self.host.cache_write_atomic(&snap.filename, &merged.blob);
+            if !ok {
+                self.disk.lock_with(|| {}).restore_failed(
+                    snap.base,
+                    &snap.identity,
+                    snap.pending,
+                    snap.unaligned,
+                    false,
+                );
+                continue;
+            }
+            drop(snap.pending);
+            let n = merged.rvas.len();
+            total_saved += n;
+            self.stats.disk_saved.fetch_add(n as u64, Ordering::Relaxed);
+            if !empty {
+                self.stats.disk_files_saved.fetch_add(1, Ordering::Relaxed);
+            }
+            if !skip {
+                let fresh = if snap.mid_run {
+                    &self.stats.disk_ckpt_fresh
+                } else {
+                    &self.stats.disk_rewrites
+                };
+                fresh.fetch_add(1, Ordering::Relaxed);
+            }
+            let saved = merged.into_saved();
+            self.disk.lock_with(|| {}).commit_saved(
+                snap.base,
+                &snap.identity,
+                saved,
+                snap.invalidated.len(),
+            );
+        }
+        total_saved
+    }
+
+    /// Periodically (every 5 s, checked only on cold `compile()` misses) persist
+    /// up to 8 dirty PE modules that have been quiet for >= 3 s. Guarantees games
+    /// that hard-exit via `TerminateProcess(self)` (bypassing Wine `ProcessTerm`,
+    /// e.g. `.NET` `Process.Kill()`) or overlay/power-off still persist `.armorcache`
+    /// without slowing short CLI processes or active boot bursts.
+    ///
+    /// It runs on whichever game thread missed, so it must stay short: a
+    /// module whose file this process last read or wrote byte for byte gets
+    /// one appended segment with its new regions (O(new regions));
+    /// `ProcessTerm` merges the segments back into one. Before 2026-12-12
+    /// every checkpoint re-read, re-hashed and rewrote the module's whole file.
+    fn maybe_checkpoint_disk_caches(&self, st: *mut CpuState) {
+        /// A module's verified records no miss has used for this long are
+        /// freed (its boot is over; later misses compile).
+        const LAZY_IDLE_NS: u64 = 60_000_000_000;
+        const CHECKPOINT_INTERVAL_NS: u64 = 5_000_000_000;
+        const QUIET_NS: u64 = 3_000_000_000;
+        const MAX_MODULES_PER_TICK: usize = 8;
+        if !self.cfg.disk_cache && !self.cfg.stats_log {
+            return;
+        }
+        let now = self.host.now_ns();
+        let last = self.disk_checkpoint_ns.load(Ordering::Relaxed);
+        if last == 0 {
+            let _ = self.disk_checkpoint_ns.compare_exchange(
+                0,
+                now.max(1),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            return;
+        }
+        if now.saturating_sub(last) < CHECKPOINT_INTERVAL_NS {
+            return;
+        }
+        if self
+            .disk_checkpoint_ns
+            .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        self.log_stats();
+        if !self.cfg.disk_cache {
+            return;
+        }
+        if self.has_verified.load(Ordering::Acquire) {
+            let mut d = self.disk.lock_with(|| {});
+            d.release_idle_lazy(now, LAZY_IDLE_NS);
+            if !d.has_lazy() {
+                self.has_verified.store(false, Ordering::Release);
+            }
+        }
+        // Another thread is writing: skip this tick instead of waiting.
+        let Some(_io) = self.disk_io.try_lock() else {
+            return;
+        };
+        let snapshots = {
+            let mut d = self.disk.lock_with(|| {});
+            let s = d.take_quiescent_dirty_snapshots(now, QUIET_NS, MAX_MODULES_PER_TICK);
+            self.stats
+                .disk_ckpt_deferred
+                .fetch_add(d.take_deferred(), Ordering::Relaxed);
+            s
+        };
+        if !snapshots.is_empty() {
+            self.write_disk_snapshots(Some(st), snapshots);
+            let dt = self.host.now_ns().saturating_sub(now);
+            self.stats.disk_ckpts.fetch_add(1, Ordering::Relaxed);
+            self.stats.disk_ckpt_ns.fetch_add(dt, Ordering::Relaxed);
+            self.stats.disk_ckpt_max_ns.fetch_max(dt, Ordering::Relaxed);
+        }
+    }
+
+    /// Run an invalidation `f` of `[lo, hi)` on the disk table; when it
+    /// touched a registered module, bump `disk_inval_seq` and log the range
+    /// under the same lock hold.
+    fn disk_invalidate(
+        &self,
+        lo: u64,
+        hi: u64,
+        f: impl FnOnce(&mut crate::diskcache::DiskCacheTable) -> bool,
+    ) {
+        let mut d = self.disk.lock_with(|| {});
+        if f(&mut d) {
+            let seq = self.disk_inval_seq.fetch_add(1, Ordering::Release) + 1;
+            d.note_invalidation(seq, lo, hi);
+        }
+    }
+
+    /// Counts `(modules, readonly_ranges, metadata_ranges)` currently registered.
+    pub fn hints_counts(&self) -> (usize, usize, usize) {
+        self.hints.lock_with(|| {}).counts()
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    pub fn glue(&self) -> Glue {
+        self.glue
+    }
+
+    /// The lock-free host-pc index (fault handlers keep a pointer to it).
+    pub fn index(&self) -> &CodeIndex {
+        &self.index
+    }
+
+    /// Host range of the code memory (glue + arenas).
+    pub fn code_range(&self) -> (u64, u64) {
+        let lo = self.mem.exec as u64;
+        (lo, lo + self.mem.len as u64)
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Pointer to the cache's sticky "any arena was ever reused" flag (for
+    /// fast host entry glue to skip `isb` before the first arena recycle).
+    pub fn has_reused_ptr(&self) -> *const AtomicBool {
+        &self.has_reused
+    }
+
+    /// Pointer to the cache's `pub_seq` counter (for fast host entry glue).
+    pub fn pub_seq_ptr(&self) -> *const AtomicU64 {
+        &self.pub_seq
+    }
+
+    /// Allocate or reuse a 32-byte native-exit trampoline in the active arena.
+    /// Returns `(stub_addr, pub_seq, arena_reused)`.
+    fn alloc_native_stub(
+        &self,
+        g: &mut Inner,
+        ec_rip: u64,
+        handler: u64,
+    ) -> Option<(u64, u64, bool)> {
+        let k = g.active;
+        let reused = g.arenas[k].reused;
+        if let Some(&(addr, seq)) = g.native_stubs.get(&(ec_rip, handler)) {
+            return Some((addr, seq, reused));
+        }
+        let (off, _) = g.arenas[k].take(32, 0, self.cfg.arena_size, &self.index.arenas[k])?;
+        let addr = self.arena_base(k) + off as u64;
+        let seq = self.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut buf = [0u8; 32];
+        // +0:  ldr x16, .+16  (PC+16 = ec_rip)
+        // +4:  ldr x30, .+20  (PC+24 = handler)
+        // +8:  br  x30
+        // +12: nop
+        // +16: ec_rip; +24: handler
+        buf[0..4].copy_from_slice(&0x5800_0090u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0x5800_00beu32.to_le_bytes());
+        buf[8..12].copy_from_slice(&0xd61f_03c0u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&0xd503_201fu32.to_le_bytes());
+        buf[16..24].copy_from_slice(&ec_rip.to_le_bytes());
+        buf[24..32].copy_from_slice(&handler.to_le_bytes());
+        // SAFETY: freshly allocated 32-byte range in the active arena.
+        unsafe {
+            self.host.write_code(addr as *const u8, &buf);
+            self.host.flush_icache(addr as *const u8, 32);
+        }
+        g.native_stubs.insert((ec_rip, handler), (addr, seq));
+        Some((addr, seq, reused))
+    }
+
+    /// If any in-simulation thread's `W_ISB_SEQ` is below `need`, set `ISB_REQ`
+    /// on lagging threads and return `true` (caller defers the patch). Updates
+    /// the calling thread's own `W_ISB_SEQ` via `isb()` first so single-threaded
+    /// SMC re-patches succeed immediately without an extra round-trip.
+    fn request_isb_if_behind(&self, st: *mut CpuState, need: u64) -> bool {
+        if need == 0 {
+            return false;
+        }
+        // SAFETY: `st` is the calling thread's registered state.
+        let mine = unsafe { word(st, W_ISB_SEQ) };
+        if mine.load(Ordering::Relaxed) < need {
+            isb();
+            mine.store(self.pub_seq.load(Ordering::Acquire), Ordering::Release);
+        }
+        if self.min_isb_seq() >= need {
+            return false;
+        }
+        // SAFETY: registered states stay valid until a flush after detach.
+        self.each_thread(|p| unsafe {
+            if word(p, W_IN_SIM).load(Ordering::Acquire) != 0
+                && word(p, W_ISB_SEQ).load(Ordering::Acquire) < need
+            {
+                word(p, W_POLL).fetch_or(ISB_REQ, Ordering::AcqRel);
+            }
+        });
+        self.stats.isb_reqs.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Map a host address `addr` inside the active arena to the index in
+    /// `g.arenas[g.active].metas` of the published region whose hot block or
+    /// cold part contains it.
+    fn active_slot_at(&self, g: &Inner, addr: u64) -> Option<usize> {
+        let k = g.active;
+        let base = self.arena_base(k);
+        let off = addr.checked_sub(base)?;
+        if off >= self.cfg.arena_size as u64 {
+            return None;
+        }
+        let len = g.arenas[k].metas.len();
+        self.index.arenas[k].slot_of(len, addr)
+    }
+
+    /// Map an exact block start `block` in the active arena to its `metas` index.
+    fn active_slot_exact(&self, g: &Inner, block: u64) -> Option<usize> {
+        let slot = self.active_slot_at(g, block)?;
+        (self.index.arenas[g.active].start(slot) == block).then_some(slot)
+    }
+
+    /// Link a direct exit `site` targeting host-native code `ec_rip` (e.g. an
+    /// ARM64EC fast-forward sequence's `jmp rel32`) to a small arena trampoline
+    /// that loads `x16 = ec_rip` and jumps straight to `handler`.
+    ///
+    /// # Safety
+    /// `st` is the calling thread's registered state (not currently in simulation).
+    pub unsafe fn link_native(&self, st: *mut CpuState, site: u64, ec_rip: u64, handler: u64) {
+        let mut g = self.lock_code(None);
+        // SAFETY: the calling thread's own state; epochs change only under CodeLock.
+        if unsafe { (*st).rt[W_ENTERED_EPOCH] } != self.epoch() {
+            self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let Some(src_slot) = self.active_slot_at(&g, site) else {
+            return;
+        };
+        let k = g.active;
+        let src = &g.arenas[k].metas[src_slot];
+        let src_info = src.info();
+        let off = src_info.offset_of(site, 4);
+        if src.is_dead() || !links_out(src_info) || off.is_none() {
+            self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let off = off.unwrap_or(0);
+        let Some(orig) = g.arenas[k].sites_pool[src.sites_range()]
+            .iter()
+            .find(|s| s.off == off)
+            .map(|s| s.orig)
+        else {
+            return;
+        };
+        let Some((stub, stub_seq, reused)) = self.alloc_native_stub(&mut g, ec_rip, handler) else {
+            return;
+        };
+        if reused && self.request_isb_if_behind(st, stub_seq) {
+            return;
+        }
+        let Some(patched) = glue::branch_like(orig, site, stub) else {
+            return;
+        };
+        // SAFETY: `site` is a patchable `b` or `bl` inside a live region of this epoch.
+        unsafe {
+            self.host
+                .write_code(site as *const u8, &patched.to_le_bytes());
+            self.host.flush_icache(site as *const u8, 4);
+        }
+        self.stats.links.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Once an `IcSite` has a non-zero literal (patched or `IC_DISABLED`),
+    /// retarget `slow_offset + 4` from `b ic_miss_stub` straight to
+    /// `b glue.indirect_exit` (`B → B`, CMODX-safe) so polymorphic misses skip
+    /// `ic_miss_stub`, `mov x17, #0`, `ldr GLUE_EXIT`, `br`, and `cbnz x17`.
+    fn route_ic_slow_to_l1(&self, slow_site: u64) {
+        if let Some(b_l1) = glue::branch(slow_site, self.glue.indirect_exit) {
+            // SAFETY: `slow_site` is a 4-byte `b` instruction in a live region; B→B is CMODX-safe.
+            unsafe {
+                self.host
+                    .write_code(slow_site as *const u8, &b_l1.to_le_bytes());
+                self.host.flush_icache(slow_site as *const u8, 4);
+            }
+        }
+    }
+
+    /// Patch an indirect-branch/call [`armor_core::backend::IcSite`] (`branch` = `branch_offset`)
+    /// targeting host-native code `ec_rip` (e.g. a Windows IAT call into an
+    /// ARM64EC DLL) directly to a 32-byte native-exit trampoline.
+    ///
+    /// # Safety
+    /// `st` is the calling thread's registered state (not currently in simulation).
+    pub unsafe fn patch_ic_native(
+        &self,
+        st: *mut CpuState,
+        branch: u64,
+        ec_rip: u64,
+        handler: u64,
+    ) {
+        let mut g = self.lock_code(None);
+        // SAFETY: the calling thread's own state; epochs change only under CodeLock.
+        if unsafe { (*st).rt[W_ENTERED_EPOCH] } != self.epoch() {
+            self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let Some(src_slot) = self.active_slot_at(&g, branch) else {
+            return;
+        };
+        let k = g.active;
+        let src = &g.arenas[k].metas[src_slot];
+        let src_info = src.info();
+        let Some(off) = src_info.offset_of(branch, 4).filter(|_| {
+            !(src.is_dead()
+                || src_info.checked()
+                || src_info.sets_mxcsr()
+                || src_info.mxcsr_masks != MXCSR_ALL_MASKED)
+        }) else {
+            self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let ic_range = src.ic_range();
+        let Some((ic_idx, lit_addr, slow_site, orig_branch, patched_rip, repatch_seq)) =
+            g.arenas[k].ic_pool[ic_range.clone()]
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.branch_off == off)
+                .map(|(i, s)| {
+                    (
+                        ic_range.start + i,
+                        src_info.addr_of(s.lit_off),
+                        src_info.addr_of(s.slow_site_off),
+                        s.orig_branch,
+                        s.patched_rip,
+                        s.repatch_isb_seq,
+                    )
+                })
+        else {
+            return;
+        };
+        if patched_rip != 0 {
+            return;
+        }
+        let Some((stub, stub_seq, reused)) = self.alloc_native_stub(&mut g, ec_rip, handler) else {
+            return;
+        };
+        let need_isb = repatch_seq.max(if reused { stub_seq } else { 0 });
+        if self.request_isb_if_behind(st, need_isb) {
+            return;
+        }
+        let Some(b_word) = glue::branch_like(orig_branch, branch, stub) else {
+            // Out of ±128 MiB range: permanently fall back to fast L1.
+            // SAFETY: 8-byte aligned literal in a live region of this epoch.
+            unsafe {
+                self.host
+                    .write_code(lit_addr as *const u8, &IC_DISABLED.to_le_bytes());
+            }
+            self.route_ic_slow_to_l1(slow_site);
+            g.arenas[k].ic_pool[ic_idx].patched_rip = IC_DISABLED;
+            return;
+        };
+        // Lock-free IC publish order:
+        // 1. Patch `b stub` at `branch` + flush I-cache.
+        // 2. Release fence, then publish `ec_rip` (8-byte Release store) into `lit_addr`.
+        // 3. Retarget `slow_site` straight to `b glue.indirect_exit` for fast polymorphic misses.
+        // SAFETY: `branch` and 8-byte aligned `lit_addr` lie inside live region `src_slot`.
+        unsafe {
+            self.host
+                .write_code(branch as *const u8, &b_word.to_le_bytes());
+            self.host.flush_icache(branch as *const u8, 4);
+            fence(Ordering::Release);
+            self.host
+                .write_code(lit_addr as *const u8, &ec_rip.to_le_bytes());
+        }
+        self.route_ic_slow_to_l1(slow_site);
+        g.arenas[k].ic_pool[ic_idx].patched_rip = ec_rip;
+        self.stats.ic_patched.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Permanently mark an `IcSite` as L1-only (`literal = IC_DISABLED`) so
+    /// unpatchable targets (e.g. redirected syscalls) do not re-enter the dispatcher.
+    ///
+    /// # Safety
+    /// `st` is the calling thread's registered state (not currently in simulation).
+    pub unsafe fn disable_ic(&self, st: *mut CpuState, branch: u64) {
+        let mut g = self.lock_code(None);
+        // SAFETY: the calling thread's own state; epochs change only under CodeLock.
+        if unsafe { (*st).rt[W_ENTERED_EPOCH] } != self.epoch() {
+            return;
+        }
+        let Some(src_slot) = self.active_slot_at(&g, branch) else {
+            return;
+        };
+        let k = g.active;
+        let (info, off, ic_range) = {
+            let src = &g.arenas[k].metas[src_slot];
+            let src_info = src.info();
+            let Some(off) = src_info.offset_of(branch, 4).filter(|_| !src.is_dead()) else {
+                return;
+            };
+            (src.info, off, src.ic_range())
+        };
+        // SAFETY: `info` lives in the active arena's slab while `g` is held.
+        let info = unsafe { &*info };
+        if let Some(slot) = g.arenas[k].ic_pool[ic_range]
+            .iter_mut()
+            .find(|s| s.branch_off == off)
+            && slot.patched_rip == 0
+        {
+            let lit_addr = info.addr_of(slot.lit_off);
+            let slow_site = info.addr_of(slot.slow_site_off);
+            // SAFETY: 8-byte aligned literal in a live region of this epoch.
+            unsafe {
+                self.host
+                    .write_code(lit_addr as *const u8, &IC_DISABLED.to_le_bytes());
+            }
+            self.route_ic_slow_to_l1(slow_site);
+            slot.patched_rip = IC_DISABLED;
+        }
+    }
+
+    /// Cache a host-native target (`host`, e.g. `armor_ec_fast_exit`) in `st`'s
+    /// L1 for guest address `rip`.
+    ///
+    /// # Safety
+    /// `st` is the calling thread's registered state.
+    pub unsafe fn fill_l1_native(&self, st: *mut CpuState, rip: u64, host: u64) {
+        // SAFETY: the calling thread's own L1 table.
+        let e = &unsafe { l1_of(st) }[l1_index(rip)];
+        if e.guest.load(Ordering::Relaxed) == rip && e.host.load(Ordering::Relaxed) == host {
+            return;
+        }
+        e.host.store(host, Ordering::Relaxed);
+        e.guest.store(rip, Ordering::Release);
+    }
+
+    // ---- threads ----
+
+    /// Register a new thread (§5.7). Detach it with [`Cache::detach`].
+    pub fn attach(&self) -> Result<Thread, Error> {
+        let mut t = Thread::new();
+        let st: *mut CpuState = &mut *t.state;
+        {
+            let _g = self.thread_lock.lock_with(|| {});
+            let (idx, slot) = self
+                .threads
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.load(Ordering::Relaxed).is_null())
+                .ok_or_else(|| Error::Internal("too many threads".into()))?;
+            slot.store(st, Ordering::Release);
+            self.threads_hi.fetch_max(idx + 1, Ordering::SeqCst);
+        }
+        // SAFETY: `st` is the new thread's state.
+        unsafe {
+            (*st).glue_exit = self.glue.exit;
+            (*st).glue_trap = self.glue.trap;
+            (*st).rt[W_GLUE_POLL] = self.glue.poll;
+            (*st).rt[W_GLUE_RAS_PUSH] = self.glue.ras_push;
+            (*st).rt[W_GLUE_CALL] = self.glue.call;
+            (*st).rt[W_GLUE_RET] = self.glue.ret;
+            (*st).rt[W_ACK_EPOCH] = self.epoch();
+            (*st).rt[W_RAS_EPOCH] = self.ras_epoch.load(Ordering::Acquire);
+            (*st).rt[W_XPWL] = self
+                .host
+                .xpwl_word()
+                .unwrap_or(&ZERO_XPWL as *const AtomicU32) as u64;
+        }
+        Ok(t)
+    }
+
+    /// Clear `t`'s return stack (`BeginSimulation`, `NtContinue`, fiber switch, §3.4).
+    pub fn reset_ras(&self, t: &mut Thread) {
+        // SAFETY: `t` is the calling thread's state.
+        unsafe { reset_ras(&mut *t.state) };
+    }
+
+    /// Pop the top RAS frame if it matches `rip` (`RetToEntryThunk`, §3.4).
+    pub fn pop_ras_if(&self, t: &mut Thread, rip: u64) {
+        // SAFETY: `t` is the calling thread's state.
+        unsafe { pop_ras_if(&mut *t.state, rip) };
+    }
+
+    /// Deregister; the memory waits for the next flush (readers may hold it).
+    pub fn detach(&self, mut t: Thread) {
+        let st: *mut CpuState = &mut *t.state;
+        {
+            let _g = self.thread_lock.lock_with(|| {});
+            let hi = self.threads_hi.load(Ordering::Relaxed);
+            for s in &self.threads[..hi] {
+                if s.load(Ordering::Relaxed) == st {
+                    s.store(core::ptr::null_mut(), Ordering::Release);
+                }
+            }
+            let mut new_hi = hi;
+            while new_hi > 0 && self.threads[new_hi - 1].load(Ordering::Relaxed).is_null() {
+                new_hi -= 1;
+            }
+            if new_hi != hi {
+                self.threads_hi.store(new_hi, Ordering::Release);
+            }
+        }
+        self.code.lock_with(|| {}).limbo_threads.push(t);
+    }
+
+    fn each_thread(&self, mut f: impl FnMut(*mut CpuState)) {
+        let hi = self.threads_hi.load(Ordering::Acquire);
+        for s in &self.threads[..hi] {
+            let p = s.load(Ordering::Acquire);
+            if !p.is_null() {
+                f(p);
+            }
+        }
+    }
+
+    // ---- polls and acks (§3.6 step 4, §5.5) ----
+
+    /// Ack a pending flush on `st`. True if it acked.
+    ///
+    /// # Safety
+    /// `st` is the calling thread's registered state.
+    pub unsafe fn ack_if_flush(&self, st: *mut CpuState) -> bool {
+        // SAFETY: `st` is the calling thread's registered state.
+        let poll = unsafe { word(st, W_POLL) };
+        if poll.load(Ordering::Acquire) & FLUSH == 0 {
+            return false;
+        }
+        poll.fetch_and(!FLUSH, Ordering::AcqRel);
+        // SAFETY: as above.
+        for e in unsafe { l1_of(st) } {
+            e.guest.store(EMPTY, Ordering::Relaxed);
+        }
+        // SAFETY: as above; clear continuations into retired arenas (§3.4).
+        unsafe { reset_ras(st) };
+        isb();
+        // SAFETY: as above.
+        unsafe {
+            word(st, W_RAS_EPOCH)
+                .fetch_max(self.ras_epoch.load(Ordering::Acquire), Ordering::AcqRel);
+            word(st, W_ISB_SEQ).store(self.pub_seq.load(Ordering::Acquire), Ordering::Relaxed);
+            word(st, W_ACK_EPOCH).store(self.epoch.load(Ordering::Acquire), Ordering::Release);
+        }
+        self.stats.acks.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Serve the poll word at a guest boundary (`st` holds exact guest state).
+    /// Returns a stop for `DEV_TIMEOUT`.
+    fn serve_poll(&self, st: *mut CpuState) -> Option<Stop> {
+        // Drain Wine's cross-process work list when its header is non-zero (§4.4).
+        // SAFETY: `st` is the calling thread's state; W_XPWL points at a valid
+        // AtomicU32 (either &ZERO_XPWL or the host's work-list header).
+        let xpwl = unsafe { &*((*st).rt[W_XPWL] as *const AtomicU32) };
+        if xpwl.load(Ordering::Acquire) != 0 {
+            self.host.drain();
+        }
+        // SAFETY: the calling thread's registered state.
+        let poll = unsafe { word(st, W_POLL) };
+        let p = poll.load(Ordering::Acquire);
+        if p == 0 {
+            return None;
+        }
+        if p & FLUSH != 0 {
+            // SAFETY: as above.
+            unsafe { self.ack_if_flush(st) };
+        }
+        if p & ISB_REQ != 0 {
+            poll.fetch_and(!ISB_REQ, Ordering::AcqRel);
+            isb();
+            // SAFETY: as above.
+            unsafe {
+                word(st, W_ISB_SEQ).store(self.pub_seq.load(Ordering::Acquire), Ordering::Release)
+            };
+        }
+        if p & RAS_RESET != 0 {
+            poll.fetch_and(!RAS_RESET, Ordering::AcqRel);
+            // SAFETY: the calling thread's registered state (§3.4 epoch wrap).
+            unsafe { reset_ras(st) };
+        }
+        // Don't suspend at a native (EC) target: Wine resumes an EC PC
+        // natively instead of through BeginSimulation, skipping the EC exit
+        // thunk setup (entry thunk lookup, LR pop, SP alignment). Leave the
+        // doorbell set so the EC exit's late check serves it once the native
+        // state is ready.
+        // SAFETY: `st` is the calling thread's registered state.
+        let rip = unsafe { (*st).rip };
+        if p & crate::rt::SAMPLE != 0 {
+            poll.fetch_and(!crate::rt::SAMPLE, Ordering::AcqRel);
+            crate::sampler::record(rip);
+        }
+        if p & DOORBELL != 0 && !self.host.is_native(rip) {
+            poll.fetch_and(!DOORBELL, Ordering::AcqRel);
+            self.stats.doorbells.fetch_add(1, Ordering::Relaxed);
+            // Out of simulation while parked: a host that never returns here
+            // (Wine resumes through BeginSimulation) must not hold up flushes.
+            self.leave_sim(st);
+            // SAFETY: exact guest state at a boundary; no lock held (I5).
+            self.host.doorbell(unsafe { &mut *st });
+            self.enter_sim(st);
+        }
+        if p & DEV_TIMEOUT != 0 {
+            poll.fetch_and(!DEV_TIMEOUT, Ordering::AcqRel);
+            // SAFETY: as above.
+            let rip = unsafe { (*st).rip };
+            return Some(Stop::Fault {
+                reason: Reason::Timeout,
+                rip,
+            });
+        }
+        None
+    }
+
+    /// Set `bits` in every registered thread's poll word.
+    pub fn signal_all(&self, bits: u64) {
+        // SAFETY: registered states stay valid until a flush after detach.
+        self.each_thread(|p| unsafe {
+            word(p, W_POLL).fetch_or(bits, Ordering::AcqRel);
+        });
+    }
+
+    /// Set `bits` in the poll word of every registered thread currently inside
+    /// guest simulation (`W_IN_SIM != 0`), returning how many threads were
+    /// in simulation. Holds the leaf `thread_lock` so detached states cannot
+    /// be retired while iterating.
+    pub fn signal_in_sim(&self, bits: u64) -> usize {
+        let _g = self.thread_lock.lock_with(|| {});
+        let mut count = 0;
+        // SAFETY: holding `thread_lock` keeps every non-null slot registered.
+        self.each_thread(|p| unsafe {
+            if word(p, W_IN_SIM).load(Ordering::Acquire) != 0 {
+                word(p, W_POLL).fetch_or(bits, Ordering::AcqRel);
+                count += 1;
+            }
+        });
+        count
+    }
+
+    /// Ring one thread's doorbell (what Wine's suspend does, §5.5).
+    pub fn ring_doorbell(&self, t: &Thread) {
+        let st = &*t.state as *const CpuState as *mut CpuState;
+        // SAFETY: a registered thread's state.
+        unsafe { word(st, W_POLL).fetch_or(DOORBELL, Ordering::AcqRel) };
+    }
+
+    fn enter_sim(&self, st: *mut CpuState) {
+        // SAFETY: the calling thread's registered state.
+        unsafe {
+            word(st, W_IN_SIM).store(1, Ordering::Relaxed);
+        }
+        match self.barrier {
+            BarrierMode::Fence => fence(Ordering::SeqCst),
+            BarrierMode::Membarrier => core::sync::atomic::compiler_fence(Ordering::SeqCst),
+        }
+        // Code linked while we were out of simulation only needs an isb once
+        // an arena has been reused (§3.6 step 7).
+        if self.has_reused.load(Ordering::Acquire) {
+            let cur = self.pub_seq.load(Ordering::Acquire);
+            // SAFETY: as above.
+            let mine = unsafe { word(st, W_ISB_SEQ) };
+            if mine.load(Ordering::Relaxed) < cur {
+                isb();
+                mine.store(cur, Ordering::Release);
+            }
+        }
+    }
+
+    fn leave_sim(&self, st: *mut CpuState) {
+        // SAFETY: as above.
+        unsafe { word(st, W_IN_SIM).store(0, Ordering::Release) };
+    }
+
+    // ---- lookups ----
+
+    fn l2(&self) -> &Table {
+        // SAFETY: tables are freed only after an ack round; callers are in
+        // simulation (or hold CodeLock).
+        unsafe { &*self.l2.load(Ordering::Acquire) }
+    }
+
+    fn lock_code(&self, st: Option<*mut CpuState>) -> crate::sync::Guard<'_, Inner> {
+        self.code.lock_with(|| {
+            if let Some(st) = st {
+                // SAFETY: lock callers pass their own registered state.
+                unsafe { self.ack_if_flush(st) };
+            }
+        })
+    }
+
+    /// Entry of the live region at `guest`, if any.
+    pub fn lookup(&self, guest: u64) -> Option<u64> {
+        self.l2().get(guest)
+    }
+
+    fn lookup_unmasked(&self, st: *mut CpuState, guest: u64, masks: u8) -> Option<u64> {
+        let g = self.lock_code(Some(st));
+        g.unmasked.get(&(guest, masks)).copied()
+    }
+
+    // ---- dispatch ----
+
+    /// Run `t` from `t.state.rip` until RIP equals `stop`, a guest fault, or
+    /// a translation error. `fetch(pc, buf)` copies guest code bytes and
+    /// returns how many it could read (0: `pc` is not executable).
+    pub fn run(
+        &self,
+        t: &mut Thread,
+        fetch: &dyn Fn(u64, &mut [u8]) -> usize,
+        stop: Option<u64>,
+    ) -> Stop {
+        let st: *mut CpuState = &mut *t.state;
+        // SAFETY: `st` is this thread's registered state; only this thread
+        // writes its guest fields.
+        unsafe {
+            (*st).exit_site = 0;
+            (*st).rt[W_INEXACT] = 0;
+            if (*st).rt[W_XPWL] == &ZERO_XPWL as *const AtomicU32 as u64
+                && let Some(p) = self.host.xpwl_word()
+            {
+                (*st).rt[W_XPWL] = p as u64;
+            }
+        }
+        // A host write of `ymm_hi` that kept `ymm_clean` would let translated
+        // code skip zeroing halves that aren't zero (`CpuState::ymm_dirty`).
+        #[cfg(debug_assertions)]
+        {
+            // SAFETY: the caller's thread state, not running.
+            let holds = unsafe { (*st).ymm_clean_holds() };
+            assert!(holds, "ymm_clean set over nonzero ymm_hi");
+        }
+        self.enter_sim(st);
+        let r = self.dispatch(st, fetch, stop);
+        self.leave_sim(st);
+        r
+    }
+
+    /// Continue dispatching after a host fast-entry path jumped directly into
+    /// translated code (with `W_IN_SIM` already set to `1`) and exited through
+    /// `glue::save`. Processes `t.state.reason` first, then loops in `dispatch`
+    /// and leaves simulation before returning.
+    pub fn run_after_exit(
+        &self,
+        t: &mut Thread,
+        fetch: &dyn Fn(u64, &mut [u8]) -> usize,
+        stop: Option<u64>,
+    ) -> Stop {
+        let st: *mut CpuState = &mut *t.state;
+        // SAFETY: the calling thread's own registered state.
+        let s = unsafe { &mut *st };
+        self.host.trace("exit", s.rip, s.reason);
+        let r = match self.handle_exit(s) {
+            Some(stop) => stop,
+            None => self.dispatch(st, fetch, stop),
+        };
+        self.leave_sim(st);
+        r
+    }
+
+    fn run_x87_assist(&self, s: &mut CpuState) {
+        // `arm64ec` too: the 64-bit DLL keeps guest MXCSR flags in FPSR.
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
+        let saved_fpsr = if self.cfg.live_fpsr {
+            let v: u64;
+            // SAFETY: FPSR is readable at EL0.
+            unsafe {
+                core::arch::asm!("mrs {}, fpsr", out(reg) v, options(nomem, nostack, preserves_flags));
+            }
+            Some(v)
+        } else {
+            None
+        };
+        armor_core::x87::assist(s);
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
+        if let Some(prev) = saved_fpsr {
+            let cur: u64;
+            // SAFETY: FPSR is readable/writable at EL0.
+            unsafe {
+                core::arch::asm!("mrs {}, fpsr", out(reg) cur, options(nomem, nostack, preserves_flags));
+                if cur != prev {
+                    core::arch::asm!("msr fpsr, {}", in(reg) prev, options(nomem, nostack, preserves_flags));
+                }
+            }
+        }
+    }
+
+    fn handle_exit(&self, s: &mut CpuState) -> Option<Stop> {
+        match Reason::from_u64(s.reason) {
+            Some(Reason::Exit) => None,
+            Some(Reason::X87Assist) => {
+                self.run_x87_assist(s);
+                None
+            }
+            Some(Reason::X87TopMiss) => {
+                self.x87_top_miss(s.rip);
+                None
+            }
+            Some(Reason::Access) => {
+                // A recovery stub put the exact guest pc in `rip`. Without
+                // one (W_INEXACT, an Armor bug) `rip` is the host pc and
+                // the state is not exact; callers can check the word.
+                if (s.rt[W_INEXACT] & INEXACT_BIT) != 0 {
+                    s.rip = self.index.guest_pc_at(s.rip).unwrap_or(s.rip);
+                }
+                Some(Stop::Fault {
+                    reason: Reason::Access,
+                    rip: s.rip,
+                })
+            }
+            Some(reason) => Some(Stop::Fault { reason, rip: s.rip }),
+            None => Some(Stop::Translate {
+                pc: s.rip,
+                error: Error::Internal(alloc::format!("bad exit reason {}", s.reason)),
+            }),
+        }
+    }
+
+    fn dispatch(
+        &self,
+        st: *mut CpuState,
+        fetch: &dyn Fn(u64, &mut [u8]) -> usize,
+        stop: Option<u64>,
+    ) -> Stop {
+        loop {
+            if let Some(s) = self.serve_poll(st) {
+                return s;
+            }
+            // SAFETY: the calling thread's own state (see `run`).
+            let s = unsafe { &mut *st };
+            if Some(s.rip) == stop {
+                return Stop::Done;
+            }
+            if self.host.is_native(s.rip) {
+                return Stop::Native { rip: s.rip };
+            }
+            // Every dispatch costs fuel when fuel checking is enabled.
+            if self.cfg.check_fuel {
+                if s.fuel == 0 {
+                    return Stop::Fault {
+                        reason: Reason::Timeout,
+                        rip: s.rip,
+                    };
+                }
+                s.fuel -= 1;
+            }
+            let rip = s.rip;
+            // TF set: run one instruction as its own region, keyed apart
+            // (`STEP_KEY`) so it never links, fills L1 or pushes RAS, then
+            // raise #DB after it (§ single-step below).
+            let step = s.eflags_sys & EFLAGS_TF != 0;
+            let masks = mxcsr_masks_of(s.mxcsr) & self.cfg.opts.mxcsr_masks
+                | if step { STEP_KEY } else { 0 };
+            let unmasked = masks != MXCSR_ALL_MASKED;
+            let site = take(&mut s.exit_site);
+            // SAFETY: the calling thread's state.
+            let acked = unsafe { word(st, W_ACK_EPOCH) };
+            let ack0 = acked.load(Ordering::Relaxed);
+            // The epoch before the lookup: links from the code we enter are
+            // refused once it changes (§3.3).
+            let e_top = self.epoch();
+            let seq = self.inval_seq.load(Ordering::Acquire);
+            let found = if !unmasked {
+                self.lookup(rip)
+            } else {
+                self.lookup_unmasked(st, rip, masks)
+            };
+            let tgt = match found {
+                Some(e) => {
+                    // SAFETY: `e` is a published region's entry, valid while in simulation.
+                    let info = unsafe { info_at(e) };
+                    if !info.checked() {
+                        Target {
+                            entry: e,
+                            checked: false,
+                            has_call: false,
+                            uses_fp: info.uses_fp(),
+                            l1_host: info.l1_host(),
+                        }
+                    } else {
+                        let guest_bytes = info.guest_bytes();
+                        let len = guest_bytes.len();
+                        let mut live = [0u8; MAX_GUEST as usize];
+                        self.stats
+                            .checked_dispatches
+                            .fetch_add(1, Ordering::Relaxed);
+                        // An inline-checked region reaches Rust only once per
+                        // `CHECK_BUDGET` entries (or cold): check its cooldown
+                        // on every visit.
+                        let weight = if info.check_entry().is_some() {
+                            CHECKED_DEMOTE_HITS
+                        } else {
+                            1
+                        };
+                        let (fast_ok, demote) =
+                            self.read_checked_pages(rip, &mut live[..len], weight);
+                        let ok = if fast_ok {
+                            live[..len] == *guest_bytes
+                        } else {
+                            fetch(rip, &mut live[..len]) == len && live[..len] == *guest_bytes
+                        };
+                        if ok {
+                            if demote {
+                                self.demote_checked(st, rip, rip + len as u64);
+                                match self.compile(st, rip, masks, fetch) {
+                                    Ok(v) => v,
+                                    Err(stop) => return stop,
+                                }
+                            } else {
+                                Target {
+                                    entry: e,
+                                    checked: true,
+                                    has_call: info.has_call(),
+                                    uses_fp: info.uses_fp(),
+                                    l1_host: info.l1_host(),
+                                }
+                            }
+                        } else {
+                            let blk = info.block();
+                            self.stats
+                                .checked_mismatches
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.note_checked_change(rip, rip + len as u64);
+                            self.unlink_block(Some(st), e_top, blk);
+                            match self.compile(st, rip, masks, fetch) {
+                                Ok(v) => v,
+                                Err(stop) => return stop,
+                            }
+                        }
+                    }
+                }
+                None => match self.compile(st, rip, masks, fetch) {
+                    Ok(v) => v,
+                    Err(stop) => return stop,
+                },
+            };
+            let entry = tgt.entry;
+            // Checked regions take links and L1 only at their inline check.
+            let linkable = !unmasked && tgt.l1_host.is_some();
+            if site != 0 && linkable {
+                if site & 1 != 0 {
+                    self.patch_ic(st, site & !1, rip, entry);
+                } else {
+                    self.link(st, site, entry);
+                }
+            }
+            // Continue rule: an ack (in a lock wait or our own flush) may have
+            // retired `entry`; look it up again.
+            if acked.load(Ordering::Relaxed) != ack0 {
+                continue;
+            }
+            self.isb_rule(st, entry);
+            if let Some(host) = tgt.l1_host.filter(|_| linkable) {
+                self.l1_fill(st, rip, host, seq);
+            }
+            s.entry = entry;
+            s.rt[W_ENTERED_EPOCH] = e_top;
+            s.rt[W_INEXACT] &= !(FP_ARMED_BIT | FP_ARMED_LIVE);
+            if tgt.uses_fp {
+                s.rt[W_INEXACT] |= if self.cfg.live_fpsr && !unmasked {
+                    FP_ARMED_LIVE
+                } else {
+                    FP_ARMED_BIT
+                };
+            }
+            self.host.trace("enter", rip, entry);
+            // Unmasked `#XM` regions must return to `dispatch` on every exit so
+            // they never jump into an all-masked (`0x3f`) region through L1 or
+            // RAS; Checked regions with a CALL suppress RAS pushes (§4.1, §3.4).
+            let saved_glue = if unmasked {
+                let prev = (
+                    s.glue_exit,
+                    s.rt[W_GLUE_RAS_PUSH],
+                    s.rt[W_GLUE_CALL],
+                    s.rt[W_GLUE_RET],
+                );
+                s.glue_exit = self.glue.poll;
+                s.rt[W_GLUE_RAS_PUSH] = self.glue.noop_ret;
+                s.rt[W_GLUE_CALL] = self.glue.poll;
+                s.rt[W_GLUE_RET] = self.glue.poll;
+                Some(prev)
+            } else if tgt.checked && tgt.has_call {
+                let prev = (
+                    s.glue_exit,
+                    s.rt[W_GLUE_RAS_PUSH],
+                    s.rt[W_GLUE_CALL],
+                    s.rt[W_GLUE_RET],
+                );
+                s.rt[W_GLUE_RAS_PUSH] = self.glue.noop_ret;
+                s.rt[W_GLUE_CALL] = self.glue.poll;
+                Some(prev)
+            } else {
+                None
+            };
+            // SAFETY: `entry` is a published region; the state holds the glue
+            // addresses its exits use.
+            unsafe { self.host.enter(self.glue.enter, st) };
+            if let Some((ge, rp, cg, rt)) = saved_glue {
+                s.glue_exit = ge;
+                s.rt[W_GLUE_RAS_PUSH] = rp;
+                s.rt[W_GLUE_CALL] = cg;
+                s.rt[W_GLUE_RET] = rt;
+            }
+            self.host.trace("exit", s.rip, s.reason);
+            let reason = Reason::from_u64(s.reason);
+            if let Some(stop) = self.handle_exit(s) {
+                return stop;
+            }
+            // Single-step: the instruction ran with TF set, so #DB follows
+            // it (a trap: `rip` is the next instruction; a fault or other
+            // trap above wins). TF stays set; the host decides what the
+            // handler sees. An x87 TOP miss ran nothing: go again.
+            if step && matches!(reason, Some(Reason::Exit | Reason::X87Assist)) {
+                return Stop::Fault {
+                    reason: Reason::SingleStep,
+                    rip: s.rip,
+                };
+            }
+        }
+    }
+
+    /// §3.6 step 6: before running a reused-arena region this thread may
+    /// have stale instructions for, `isb`.
+    fn isb_rule(&self, st: *mut CpuState, entry: u64) {
+        // SAFETY: word 0 of a published block's header.
+        let hdr = unsafe { *(block_of(entry) as *const u64) };
+        let (seq, reused) = (hdr & !(1 << 63), hdr >> 63 != 0);
+        // SAFETY: the calling thread's state.
+        let mine = unsafe { word(st, W_ISB_SEQ) };
+        if reused && seq > mine.load(Ordering::Relaxed) {
+            isb();
+            mine.store(self.pub_seq.load(Ordering::Acquire), Ordering::Release);
+        }
+    }
+
+    /// L1 fill (`rip` → the region's `poll` entry) with the invalidation re-check (§3.2).
+    fn l1_fill(&self, st: *mut CpuState, rip: u64, poll: u64, seq: u64) {
+        // SAFETY: the calling thread's state.
+        let e = &unsafe { l1_of(st) }[l1_index(rip)];
+        if e.guest.load(Ordering::Relaxed) == rip && e.host.load(Ordering::Relaxed) == poll {
+            return;
+        }
+        e.host.store(poll, Ordering::Relaxed);
+        e.guest.store(rip, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if self.inval_seq.load(Ordering::Acquire) != seq {
+            e.guest.store(EMPTY, Ordering::Relaxed);
+        }
+    }
+
+    /// Attempt to warm-load the `.armorcache` for the PE module containing `rip`
+    /// on the first `compile()` miss in that module. Runs file I/O lock-free,
+    /// validates the full `CacheKey` + checksum + bounds, publishes the batch
+    /// with pre-linked intra-module exits and one `flush_icache`, and returns
+    /// `Some(Target)` if `rip` is now live in L2 (`compiles` untouched).
+    fn try_load_module_cache(&self, st: *mut CpuState, rip: u64) -> Option<Target> {
+        use crate::diskcache::LoadState;
+        if !self.cfg.disk_cache {
+            return None;
+        }
+        let (base, identity, filename, exec_ranges, code_ranges) = loop {
+            let state = self.disk.lock_with(|| {}).begin_load_for_pc(rip);
+            match state {
+                None => return None,
+                Some((_, LoadState::Loaded, _)) => return None,
+                Some((_, LoadState::Loading, _)) => {
+                    // Another thread is loading this module's `.armorcache`; ack
+                    // any flush and wait briefly so we hit L2 instead of JITting.
+                    // SAFETY: `st` is this thread's registered state.
+                    unsafe { self.ack_if_flush(st) };
+                    self.host.yield_now();
+                    if let Some(e) = self.lookup(rip) {
+                        // SAFETY: `e` is live in L2 while this thread is in simulation.
+                        let info = unsafe { info_at(e) };
+                        if !info.checked() {
+                            return Some(Target {
+                                entry: e,
+                                checked: false,
+                                has_call: false,
+                                uses_fp: info.uses_fp(),
+                                l1_host: info.l1_host(),
+                            });
+                        }
+                    }
+                }
+                Some((base, LoadState::Unloaded, Some((id, fname, exec, code)))) => {
+                    break (base, id, fname, exec, code);
+                }
+                Some((_, LoadState::Unloaded, None)) => return None,
+            }
+        };
+        let t0 = self.host.now_ns();
+        let hit = self.load_claimed_module(
+            st,
+            rip,
+            base,
+            identity,
+            &filename,
+            [&exec_ranges, &code_ranges],
+        );
+        let dt = self.host.now_ns().saturating_sub(t0);
+        self.stats.disk_load_ns.fetch_add(dt, Ordering::Relaxed);
+        hit
+    }
+
+    /// [`Cache::try_load_module_cache`] once this thread holds the module's
+    /// load claim: read, decode, publish, `finish_load`.
+    fn load_claimed_module(
+        &self,
+        st: *mut CpuState,
+        rip: u64,
+        base: u64,
+        identity: crate::hints::PeIdentity,
+        filename: &str,
+        [exec_ranges, code_ranges]: [&[armor_core::policy::AddrRange]; 2],
+    ) -> Option<Target> {
+        use crate::diskcache::{CacheKey, MAX_MODULE_CACHE_BYTES};
+        let expected = CacheKey::for_module(
+            self.cfg.build_tag,
+            &self.cfg,
+            self.host.features(),
+            identity,
+        );
+        let decoded = self
+            .host
+            .cache_read(filename, MAX_MODULE_CACHE_BYTES)
+            .and_then(|blob| {
+                crate::diskcache::decode_module(&blob, &expected, exec_ranges, code_ranges)
+            });
+        let Some(crate::diskcache::Decoded {
+            regions: all,
+            layout,
+            unaligned,
+            outside,
+        }) = decoded
+        else {
+            self.disk
+                .lock_with(|| {})
+                .finish_load(base, Vec::new(), Vec::new(), None, Vec::new());
+            return None;
+        };
+
+        // Verified records are never published here: `compile` checks each
+        // against the live bytes on a miss at its RIP (the module's lazy
+        // store, `finish_load`).
+        let (verified, mut regions): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|r| r.verify.is_some());
+
+        // Sites earlier processes saw fault (§5.4): compile them split from
+        // the start instead of faulting, unlinking and retranslating again.
+        if !unaligned.is_empty() {
+            let mut added = 0u64;
+            {
+                let mut u = self.unaligned.lock_with(|| {});
+                for &rva in &unaligned {
+                    added += u64::from(u.insert(base + rva as u64));
+                }
+            }
+            self.has_unaligned.store(true, Ordering::Release);
+            self.stats
+                .unaligned_loaded
+                .fetch_add(added, Ordering::Relaxed);
+        }
+
+        // Filter out any region overlapping a single-step RIP, or an
+        // unaligned one unless it was compiled split.
+        let end = base.saturating_add(identity.size_of_image as u64);
+        let skip_unaligned: Vec<u64> = if self.has_unaligned.load(Ordering::Acquire) {
+            self.unaligned
+                .lock_with(|| {})
+                .range(base..end)
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let skip_single: Vec<u64> = if self.has_single.load(Ordering::Acquire) {
+            self.single
+                .lock_with(|| {})
+                .range(base..end)
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // `[lo, hi)` RVA spans of on-disk records not published: the next
+        // write drops them from the file (starting with those whose pages
+        // left `exec_ranges` before this load).
+        let mut rejected: Vec<(u32, u32)> = outside;
+        let mut reject = |r: &crate::diskcache::DiskRegion| {
+            rejected.push((r.rip_rva, r.rip_rva + r.guest_len as u32));
+        };
+        if !skip_unaligned.is_empty() || !skip_single.is_empty() {
+            regions.retain(|r| {
+                let lo = base + r.rip_rva as u64;
+                let hi = lo + r.guest_len as u64;
+                let has_u = !r.split
+                    && skip_unaligned
+                        .partition_point(|&p| p < lo)
+                        .lt(&skip_unaligned.partition_point(|&p| p < hi));
+                let has_s = skip_single
+                    .partition_point(|&p| p < lo)
+                    .lt(&skip_single.partition_point(|&p| p < hi));
+                let keep = !has_u && !has_s;
+                if !keep {
+                    reject(r);
+                }
+                keep
+            });
+        }
+
+        // Under SMC mode, verify covered pages are still immutable ReadExec
+        // (skipping any page a runtime patcher already turned writable).
+        if self.cfg.smc && !regions.is_empty() {
+            let ps = self.host.page_size() as u64;
+            let mask = !(ps - 1);
+            let mut pages = Vec::with_capacity(regions.len().min(2048));
+            for r in &regions {
+                let lo = base + r.rip_rva as u64;
+                let hi = lo + r.guest_len as u64;
+                let p0 = lo & mask;
+                let p1 = (hi - 1) & mask;
+                pages.push(p0);
+                if p1 != p0 {
+                    pages.push(p1);
+                }
+            }
+            pages.sort_unstable();
+            pages.dedup();
+            let mut bad_pages = Vec::new();
+            for p in pages {
+                let ok = self
+                    .host
+                    .query(p)
+                    .is_some_and(|m| m.committed && m.prot == Prot::ReadExec);
+                if !ok {
+                    bad_pages.push(p);
+                }
+            }
+            if !bad_pages.is_empty() {
+                regions.retain(|r| {
+                    let lo = base + r.rip_rva as u64;
+                    let hi = lo + r.guest_len as u64;
+                    let p0 = lo & mask;
+                    let p1 = (hi - 1) & mask;
+                    let keep = bad_pages.binary_search(&p0).is_err()
+                        && (p1 == p0 || bad_pages.binary_search(&p1).is_err());
+                    if !keep {
+                        reject(r);
+                    }
+                    keep
+                });
+            }
+        }
+
+        let ro_hints_gen = if regions.iter().any(|r| r.used_ro_hint) {
+            let mut h = self.hints.lock_with(|| {});
+            h.mark_all_ro_cached();
+            Some(self.hints_gen.load(Ordering::Acquire))
+        } else {
+            None
+        };
+        if !regions.is_empty() {
+            self.publish_cached_batch(st, base, &regions, ro_hints_gen);
+        }
+        // Payloads are in the arena now: keep only their RVAs.
+        self.stats
+            .disk_segments_loaded
+            .fetch_add(u64::from(layout.segments), Ordering::Relaxed);
+        self.stats
+            .disk_verified_loaded
+            .fetch_add(verified.len() as u64, Ordering::Relaxed);
+        let any_verified = !verified.is_empty();
+        regions.extend(verified);
+        self.disk
+            .lock_with(|| {})
+            .finish_load(base, regions, rejected, Some(layout), unaligned);
+        if any_verified {
+            self.has_verified.store(true, Ordering::Release);
+        }
+
+        let e = self.lookup(rip)?;
+        // SAFETY: `e` is live in L2 while this thread is in simulation.
+        let info = unsafe { info_at(e) };
+        (!info.checked()).then_some(Target {
+            entry: e,
+            checked: false,
+            has_call: false,
+            uses_fp: info.uses_fp(),
+            l1_host: info.l1_host(),
+        })
+    }
+
+    /// Publish a validated batch of `.armorcache` regions into the active arena
+    /// with one shared `pub_seq`, intra-module direct pre-linking, and one
+    /// batched `flush_icache`. Never increments `stats.compiles`.
+    fn publish_cached_batch(
+        &self,
+        st: *mut CpuState,
+        base: u64,
+        regions: &[crate::diskcache::DiskRegion],
+        ro_hints_gen: Option<u64>,
+    ) {
+        let mut g = self.lock_code(Some(st));
+        let ro_stale =
+            ro_hints_gen.is_some_and(|hgen| self.hints_gen.load(Ordering::Acquire) != hgen);
+        let k = g.active;
+        let reused = g.arenas[k].reused;
+        let seq = self.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let ix = &self.index.arenas[k];
+        let mut ix_n = ix.len.load(Ordering::Relaxed);
+        debug_assert_eq!(g.arenas[k].metas.len(), ix_n);
+        // Range the batch wrote (hot blocks and cold parts), flushed once.
+        let mut first_block = u64::MAX;
+        let mut last_end = 0u64;
+        let mut loaded_count = 0u64;
+        let mut loop_count = 0u64;
+        let mut prelinked_count = 0u64;
+        type PendingLink = (u32, u64, bool, Vec<(u32, u64, u32, u64)>);
+        let mut batch_entries: Vec<(u64, u64)> = Vec::with_capacity(regions.len());
+        // guest_rip -> (slot, entry, uses_fp, fp_entry, poll_entry)
+        let mut batch_targets: BTreeMap<u64, (u32, u64, bool, u64, u64)> = BTreeMap::new();
+        // (src_slot, src_guest, src_uses_fp, [(off, site, orig, target_rip)])
+        let mut pending_links: Vec<PendingLink> = Vec::new();
+
+        for dr in regions {
+            if dr.used_ro_hint && ro_stale {
+                continue;
+            }
+            let r_rip = base + dr.rip_rva as u64;
+            if self.lookup(r_rip).is_some() || batch_targets.contains_key(&r_rip) {
+                continue;
+            }
+            let mut c = dr.to_compiled(base);
+            let sets_mxcsr = c.sets_mxcsr;
+            let uses_fp = uses_fp_code(&c.code);
+            let need = region_bytes(&c, !sets_mxcsr, uses_fp);
+            if (need.0 + need.1 + 15) & !15 > self.cfg.arena_size || ix_n >= ix.capacity() {
+                continue;
+            }
+            if !disk_load_fits(g.arenas[k].used, need.0 + need.1, self.cfg.arena_size) {
+                break;
+            }
+            let Some(place) = self.alloc(&mut g, need) else {
+                // Active arena full: stop publishing gracefully without flushing.
+                break;
+            };
+            let block = place.block;
+            let entry = block + entry_off(uses_fp);
+            let ic_start = g.arenas[k].ic_pool.len() as u32;
+            let ic_pool_len = g.arenas[k].ic_pool.len();
+            let Some((ic_len, slow)) = lay_out(
+                &mut c,
+                r_rip,
+                place,
+                !sets_mxcsr,
+                uses_fp,
+                &mut g.arenas[k].ic_pool,
+            ) else {
+                continue;
+            };
+            let arm_fp = self.cfg.live_fpsr.then_some(self.glue.arm_fp);
+            let Some(pro) = glue::prologue_for(block + HEADER as u64, slow, uses_fp, arm_fp) else {
+                g.arenas[k].ic_pool.truncate(ic_pool_len);
+                continue;
+            };
+            let hot = c.hot();
+            let len = HEADER + pro.bytes().len() + hot;
+            let sites_start = g.arenas[k].sites_pool.len() as u32;
+            let mut sites_len = 0usize;
+            let mut link_exits = Vec::new();
+            for x in &c.exits {
+                let orig = u32::from_le_bytes(
+                    c.code[x.offset as usize..x.offset as usize + 4]
+                        .try_into()
+                        .unwrap_or([0; 4]),
+                );
+                g.arenas[k].sites_pool.push(Site {
+                    off: x.offset,
+                    orig,
+                });
+                sites_len += 1;
+                if !sets_mxcsr {
+                    let site = if (x.offset as usize) < hot {
+                        entry + x.offset as u64
+                    } else {
+                        place.cold + (x.offset as usize - hot) as u64
+                    };
+                    link_exits.push((x.offset, site, orig, x.target));
+                }
+            }
+            let cold_len = c.code.len() - hot;
+            let info_ptr = g.arenas[k].slab.alloc_region(&RegionSpec {
+                guest: r_rip,
+                guest_len: c.guest_len,
+                entry,
+                end: block + len as u64,
+                cold: place.cold,
+                cold_len: cold_len as u32,
+                checked: false,
+                inline_check: false,
+                has_call: false,
+                uses_fp,
+                sets_mxcsr,
+                mxcsr_masks: MXCSR_ALL_MASKED,
+                guest_bytes: &[],
+                pcs: &c.pcs,
+                faults: &c.faults,
+            });
+            // SAFETY: freshly allocated in `g.arenas[k].slab` under `CodeLock`.
+            let info_ref = unsafe { &*info_ptr };
+            let fp_entry = info_ref.fp_entry();
+            let poll_entry = info_ref.poll_entry();
+            let mut hdr = [0u8; HEADER];
+            hdr[..8].copy_from_slice(&(seq | (reused as u64) << 63).to_le_bytes());
+            hdr[8..16].copy_from_slice(&(info_ptr as u64).to_le_bytes());
+            // SAFETY: freshly allocated arena space not yet visible in L2 or CodeIndex.
+            unsafe { self.write_region(block, &hdr, pro.bytes(), &c.code, hot, place.cold) };
+            self.note_bytes(len, cold_len);
+            let slot = g.arenas[k].metas.len() as u32;
+            debug_assert_eq!(slot as usize, ix_n);
+            g.arenas[k].metas.push(Meta::new(
+                info_ptr,
+                sites_start,
+                sites_len,
+                ic_start,
+                ic_len,
+            ));
+            g.by_guest.insert((r_rip, slot));
+            if dr.used_ro_hint {
+                g.ro_blocks.push(slot);
+            }
+            ix.store(ix_n, block);
+            ix_n += 1;
+            first_block = first_block.min(block).min(place.cold);
+            last_end = last_end
+                .max(block + len as u64)
+                .max(place.cold + cold_len as u64);
+            batch_entries.push((r_rip, entry));
+            batch_targets.insert(r_rip, (slot, entry, uses_fp, fp_entry, poll_entry));
+            if !link_exits.is_empty() {
+                pending_links.push((slot, r_rip, uses_fp, link_exits));
+            }
+            loaded_count += 1;
+            if dr.compiled_loop {
+                loop_count += 1;
+            }
+        }
+
+        // Intra-module direct pre-linking before the single batched `flush_icache`
+        // and before any region in this batch is published to L2.
+        for (src_slot, src_guest, src_uses_fp, exits) in pending_links {
+            for (off, site, orig, target_rip) in exits {
+                let Some(&(dst_slot, dst_entry, dst_uses_fp, dst_fp_entry, dst_poll_entry)) =
+                    batch_targets.get(&target_rip)
+                else {
+                    continue;
+                };
+                let target_host = if target_rip > src_guest {
+                    if dst_uses_fp && !src_uses_fp {
+                        dst_fp_entry
+                    } else {
+                        dst_entry
+                    }
+                } else {
+                    dst_poll_entry
+                };
+                let Some(word) = glue::branch_like(orig, site, target_host) else {
+                    continue;
+                };
+                // SAFETY: `site` is inside freshly written arena code not yet visible in L2.
+                unsafe {
+                    self.host.write_code(site as *const u8, &word.to_le_bytes());
+                }
+                g.arenas[k].push_incoming(dst_slot as usize, Incoming::direct(src_slot, off, orig));
+                prelinked_count += 1;
+            }
+        }
+
+        if loaded_count > 0 {
+            // SAFETY: `[first_block, last_end)` lies inside the active arena.
+            unsafe {
+                self.host
+                    .flush_icache(first_block as *const u8, (last_end - first_block) as usize);
+            }
+            ix.publish(ix_n);
+            for (r_rip, entry) in batch_entries {
+                if !self.l2().insert(r_rip, entry) {
+                    let bigger = Box::into_raw(Box::new(self.l2().grown()));
+                    // SAFETY: fresh table we own.
+                    unsafe { (*bigger).insert(r_rip, entry) };
+                    let old = self.l2.swap(bigger, Ordering::AcqRel);
+                    g.limbo_l2.push(old);
+                    self.stats.l2_grows.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            self.stats
+                .disk_loaded
+                .fetch_add(loaded_count, Ordering::Relaxed);
+            self.stats.disk_files_loaded.fetch_add(1, Ordering::Relaxed);
+            if loop_count > 0 {
+                self.stats
+                    .loops_compiled
+                    .fetch_add(loop_count, Ordering::Relaxed);
+            }
+            if prelinked_count > 0 {
+                self.stats
+                    .links
+                    .fetch_add(prelinked_count, Ordering::Relaxed);
+            }
+        }
+    }
+
+    // ---- compile and publish (§3.6) ----
+
+    /// [`Cache::compile_untimed`], timed: how long the missing thread waits.
+    fn compile(
+        &self,
+        st: *mut CpuState,
+        rip: u64,
+        masks: u8,
+        fetch: &dyn Fn(u64, &mut [u8]) -> usize,
+    ) -> Result<Target, Stop> {
+        let t0 = self.host.now_ns();
+        let r = self.compile_untimed(st, rip, masks, fetch);
+        let dt = self.host.now_ns().saturating_sub(t0);
+        self.stats.compile_ns.fetch_add(dt, Ordering::Relaxed);
+        self.stats.compile_max_ns.fetch_max(dt, Ordering::Relaxed);
+        r
+    }
+
+    fn compile_untimed(
+        &self,
+        st: *mut CpuState,
+        rip: u64,
+        masks: u8,
+        fetch: &dyn Fn(u64, &mut [u8]) -> usize,
+    ) -> Result<Target, Stop> {
+        if self.cfg.disk_cache
+            && masks == MXCSR_ALL_MASKED
+            && let Some(hit) = self.try_load_module_cache(st, rip)
+        {
+            return Ok(hit);
+        }
+        self.maybe_checkpoint_disk_caches(st);
+        let mut slot = self.take_scratch();
+        let mut tries = 0u32;
+        loop {
+            tries = tries.saturating_add(1);
+            if tries >= 8 {
+                self.host.yield_now();
+            }
+            let epoch = self.epoch();
+            let hints_gen = self.hints_gen.load(Ordering::Acquire);
+            let disk_seq = self.disk_inval_seq.load(Ordering::Acquire);
+            // SAFETY: `st` is this thread's state; W_XPWL points at an AtomicU32.
+            let xpwl = unsafe { &*((*st).rt[W_XPWL] as *const AtomicU32) };
+            if xpwl.load(Ordering::Acquire) != 0 {
+                self.host.drain();
+            }
+            let pre = if self.cfg.smc {
+                self.prescan(rip, &mut slot.buf)
+            } else {
+                PreScan {
+                    fetched: None,
+                    checked: false,
+                    held: [None; 2],
+                }
+            };
+            // Compile for Checked from the start when the page already is,
+            // instead of translating with loops/ICs/frame proofs and then
+            // retranslating once `track_pages` reports Checked.
+            let pre_checked = pre.checked;
+            let checked_inline = self.cfg.checked_inline && self.cfg.opts.guest_base == 0;
+            let mut n = match pre.fetched {
+                Some(n) => n,
+                None => fetch(rip, &mut slot.buf),
+            };
+            let mut opts = self.cfg.opts;
+            opts.mxcsr_masks = masks & MXCSR_ALL_MASKED;
+            if masks & STEP_KEY != 0 {
+                opts.max_insts = 1;
+            }
+            opts.x87_top = self.x87_top_for(st, rip);
+            if self.has_single.load(Ordering::Acquire) {
+                let single = self.single.lock_with(|| {});
+                if single.contains(&rip) {
+                    opts.max_insts = 1;
+                } else if let Some(&s) = single.range(rip + 1..rip + n as u64).next() {
+                    n = (s - rip) as usize;
+                }
+            }
+            if masks != MXCSR_ALL_MASKED || pre_checked || opts.max_insts == 1 {
+                // A Checked region keeps its in-region loop when it can get
+                // an inline check: each yield re-enters that check.
+                if !(pre_checked
+                    && checked_inline
+                    && masks == MXCSR_ALL_MASKED
+                    && opts.max_insts != 1)
+                {
+                    opts.in_region_loops = false;
+                }
+                opts.indirect_ic = false;
+                opts.inline_l1_indirect = false;
+                // Checked CALLs must not push (`GLUE_RAS_PUSH` → `noop_ret`)
+                // and unmasked RETs leave through `glue.poll`: both need the glue.
+                opts.inline_ras = false;
+            }
+            if n == 0 {
+                return Err(Stop::Fault {
+                    reason: Reason::Access,
+                    rip,
+                });
+            }
+            let split: Vec<u64> = if self.has_unaligned.load(Ordering::Acquire) {
+                let u = self.unaligned.lock_with(|| {});
+                u.range(rip..rip.saturating_add(n as u64))
+                    .copied()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let hint_snap = if opts.policy == armor_core::policy::Policy::Proven {
+                Some(self.hints.lock_with(|| {}).snapshot())
+            } else {
+                None
+            };
+            let hi = rip.saturating_add(n as u64);
+            let lazy_pdata = if opts.policy == armor_core::policy::Policy::Proven
+                && self.cfg.pdata_hints
+                && !pre_checked
+                && hint_snap.as_ref().is_none_or(|s| {
+                    crate::hints::slice_overlapping(&s.frame_ranges, rip, hi).is_empty()
+                        && crate::hints::slice_overlapping(&s.frame_derived_ranges, rip, hi)
+                            .is_empty()
+                }) {
+                self.host.pdata_hints(rip)
+            } else {
+                None
+            };
+            let mut policy_hints = match &hint_snap {
+                Some(s) => {
+                    let mut fr = crate::hints::slice_overlapping(&s.frame_ranges, rip, hi);
+                    let mut fd = crate::hints::slice_overlapping(&s.frame_derived_ranges, rip, hi);
+                    if fr.is_empty()
+                        && fd.is_empty()
+                        && let Some((lfr, lfd)) = &lazy_pdata
+                    {
+                        fr = crate::hints::slice_overlapping(lfr, rip, hi);
+                        fd = crate::hints::slice_overlapping(lfd, rip, hi);
+                    }
+                    armor_core::policy::PolicyHints {
+                        readonly_ranges: &s.readonly_ranges,
+                        metadata_ranges: crate::hints::slice_overlapping(
+                            &s.metadata_ranges,
+                            rip,
+                            hi,
+                        ),
+                        volatile_ranges: crate::hints::slice_overlapping(
+                            &s.volatile_ranges,
+                            rip,
+                            hi,
+                        ),
+                        user_ranges: &[],
+                        frame_ranges: fr,
+                        frame_derived_ranges: fd,
+                        no_unwind_ranges: &[],
+                    }
+                }
+                None => armor_core::policy::PolicyHints::EMPTY,
+            };
+            // Under every policy: code outside the x64 ABI gets fault-free TSO.
+            let no_unwind = hint_snap
+                .clone()
+                .unwrap_or_else(|| self.hints.lock_with(|| {}).snapshot())
+                .no_unwind_ranges(rip, hi);
+            policy_hints.no_unwind_ranges = &no_unwind;
+            if pre_checked {
+                // Checked regions never use stack-escape frame proofs (below).
+                policy_hints.frame_ranges = &[];
+                policy_hints.frame_derived_ranges = &[];
+            }
+            if !policy_hints.frame_ranges.is_empty()
+                || !policy_hints.frame_derived_ranges.is_empty()
+            {
+                self.stats.pdata_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            // What decides this translation besides the bytes, for verified
+            // `.armorcache` records (`diskcache::hints_fingerprint`).
+            let fingerprint = |p: &armor_core::policy::PolicyHints<'_>, len: u64| {
+                crate::diskcache::hints_fingerprint(
+                    rip,
+                    len,
+                    [
+                        p.frame_ranges,
+                        p.frame_derived_ranges,
+                        p.metadata_ranges,
+                        p.volatile_ranges,
+                        p.no_unwind_ranges,
+                    ],
+                    &split,
+                    opts.x87_top,
+                )
+            };
+            // The options a staged region was compiled with (below).
+            let stageable = self.cfg.disk_cache
+                && !pre_checked
+                && masks == MXCSR_ALL_MASKED
+                && opts.max_insts == self.cfg.opts.max_insts;
+            // A verified record (code a packed image may still rewrite) stands
+            // in for the translation when the bytes just fetched and the
+            // hints are what it was compiled from: the same input gives the
+            // same code. Pages are tracked and re-read below as for any compile.
+            let from_disk = if stageable && self.has_verified.load(Ordering::Acquire) {
+                let cand = self
+                    .disk
+                    .lock_with(|| {})
+                    .verified_candidate(rip, self.host.now_ns());
+                match cand {
+                    Some((base, r)) => {
+                        let len = r.guest_len as usize;
+                        let ok = len <= n
+                            && r.verify.as_ref().is_some_and(|v| {
+                                v.matches(&slot.buf[..n], fingerprint(&policy_hints, len as u64))
+                            });
+                        if !ok {
+                            self.stats
+                                .disk_verify_misses
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.disk.lock_with(|| {}).verify_failed(rip);
+                        }
+                        ok.then(|| r.to_compiled(base))
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let from_disk_hit = from_disk.is_some();
+            let mut c = match from_disk {
+                Some(c) => c,
+                None => {
+                    let c = {
+                        let s = &mut *slot;
+                        armor_core::translate_with_scratch(
+                            &mut s.scratch,
+                            &s.buf[..n],
+                            rip,
+                            &opts,
+                            &|pc| split.binary_search(&pc).is_ok(),
+                            &policy_hints,
+                        )
+                    }
+                    .map_err(|error| Stop::Translate { pc: rip, error })?;
+                    self.stats.translations.fetch_add(1, Ordering::Relaxed);
+                    c
+                }
+            };
+            self.host.trace("compiled", rip, c.code.len() as u64);
+            // §3.6 step 1: hold the source pages read-only, then re-read the
+            // bytes, which may have changed before the pages were protected.
+            // Checked pages stay writable (§4.1) and verify bytes at dispatch.
+            let mut len = c.guest_len.clamp(1, n as u64) as usize;
+            let tracked = if self.cfg.smc {
+                let Some(t) = self.track_pages(st, rip, rip + len as u64) else {
+                    self.stats.discarded.fetch_add(1, Ordering::Relaxed);
+                    self.host.yield_now();
+                    continue;
+                };
+                if t.checked {
+                    // Inline SMC on a writable Checked page does not fault:
+                    // disable indirect ICs (and in-region loops unless the
+                    // region gets an inline check), and cut the region right
+                    // after its first guest store if another instruction
+                    // follows, so the next bytes are verified before they run.
+                    let loops = opts.in_region_loops && checked_inline;
+                    let mut retranslate = opts.in_region_loops != loops
+                        || opts.indirect_ic
+                        || opts.inline_l1_indirect
+                        || opts.inline_ras;
+                    opts.in_region_loops = loops;
+                    opts.indirect_ic = false;
+                    opts.inline_l1_indirect = false;
+                    opts.inline_ras = false;
+                    if !policy_hints.frame_ranges.is_empty()
+                        || !policy_hints.frame_derived_ranges.is_empty()
+                    {
+                        policy_hints.frame_ranges = &[];
+                        policy_hints.frame_derived_ranges = &[];
+                        retranslate = true;
+                    }
+                    // Ends: loops go off at most once; then `cut` < the
+                    // region's instruction count <= `max_insts`, so
+                    // `max_insts` strictly shrinks.
+                    loop {
+                        if retranslate {
+                            c = {
+                                let s = &mut *slot;
+                                armor_core::translate_with_scratch(
+                                    &mut s.scratch,
+                                    &s.buf[..n],
+                                    rip,
+                                    &opts,
+                                    &|pc| split.binary_search(&pc).is_ok(),
+                                    &policy_hints,
+                                )
+                            }
+                            .map_err(|error| Stop::Translate { pc: rip, error })?;
+                            self.stats.translations.fetch_add(1, Ordering::Relaxed);
+                            len = c.guest_len.clamp(1, n as u64) as usize;
+                        }
+                        retranslate = true;
+                        // A loop runs up to 64 passes between checks: only
+                        // one that stores nothing (so never into its own
+                        // bytes) may loop on a Checked page.
+                        if opts.in_region_loops && has_guest_store(&c) {
+                            opts.in_region_loops = false;
+                            // Not a loop after all: cut in the same pass.
+                            if !is_in_region_loop(rip, &c)
+                                && let Some(cut) = first_write_before_end(&c)
+                            {
+                                opts.max_insts = cut;
+                            }
+                        } else if let Some(cut) = first_write_before_end(&c) {
+                            opts.max_insts = cut;
+                        } else {
+                            break;
+                        }
+                    }
+                } else if Self::held_since_fetch(
+                    &pre,
+                    &t,
+                    rip,
+                    rip + len as u64,
+                    self.page_of(rip).1,
+                ) && xpwl.load(Ordering::Acquire) == 0
+                {
+                    // Fetch #2 would re-read bytes no one could have changed:
+                    // the pages were read-only before fetch #1 and their
+                    // generations held, and no cross-process entry is queued.
+                    self.stats.refetch_skipped.fetch_add(1, Ordering::Relaxed);
+                } else if fetch(rip, &mut slot.again[..len]) < len
+                    || slot.again[..len] != slot.buf[..len]
+                {
+                    self.stats.discarded.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                t
+            } else {
+                TrackedPages {
+                    pages: [(0, 0); 2],
+                    len: 0,
+                    checked: false,
+                }
+            };
+            let checked = tracked.checked;
+            let sets_mxcsr = c.sets_mxcsr;
+            let ic_eligible =
+                !checked && !sets_mxcsr && masks == MXCSR_ALL_MASKED && !c.ic_sites.is_empty();
+            let uses_fp = uses_fp_code(&c.code);
+            let has_call = checked && has_call_glue(&c.code);
+            // Checked CALL regions keep the dispatcher's glue swap (no RAS
+            // pushes): links, L1 and RAS never reach them.
+            let inline_check = checked
+                && checked_inline
+                && !has_call
+                && !sets_mxcsr
+                && masks == MXCSR_ALL_MASKED
+                && len <= glue::CHECK_MAX_BYTES;
+            let mut need = region_bytes(&c, ic_eligible, uses_fp);
+            if inline_check {
+                need.1 += glue::checked_stub_max_len(len);
+            }
+            if (need.0 + need.1 + 15) & !15 > self.cfg.arena_size {
+                return Err(Stop::Translate {
+                    pc: rip,
+                    error: Error::Internal("region larger than an arena".into()),
+                });
+            }
+            let used_ro_hint = c.relaxed.iter().any(|r| {
+                r.why
+                    == armor_core::policy::Provenance::Proof(
+                        armor_core::policy::PROOF_READONLY_PAGE,
+                    )
+            });
+            if let Some(snap) = &hint_snap
+                && !snap.ro_used.load(Ordering::Relaxed)
+                && used_ro_hint
+            {
+                let mut h = self.hints.lock_with(|| {});
+                snap.ro_used.store(true, Ordering::Release);
+                h.mark_all_ro_cached();
+            }
+            let mut g = self.lock_code(Some(st));
+            // Step 3: discard if a flush ran, PE hints changed, or any source
+            // page's generation moved (write fault, protect, or icache flush)
+            // since step 1.
+            if self.epoch() != epoch
+                || self.hints_gen.load(Ordering::Acquire) != hints_gen
+                || !self.pages_unchanged(&tracked.pages[..tracked.len])
+            {
+                self.stats.discarded.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let existing = if masks == MXCSR_ALL_MASKED {
+                self.lookup(rip)
+            } else {
+                g.unmasked.get(&(rip, masks)).copied()
+            };
+            if let Some(e) = existing {
+                // SAFETY: `e` is live under CodeLock.
+                let other = unsafe { info_at(e) };
+                if !other.checked() {
+                    self.stats.discarded.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Target {
+                        entry: e,
+                        checked: false,
+                        has_call: false,
+                        uses_fp: other.uses_fp(),
+                        l1_host: other.l1_host(),
+                    });
+                }
+                if checked && other.guest_bytes() == &slot.buf[..len] {
+                    self.stats.discarded.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Target {
+                        entry: e,
+                        checked: true,
+                        has_call: other.has_call(),
+                        uses_fp: other.uses_fp(),
+                        l1_host: other.l1_host(),
+                    });
+                }
+                let blk = other.block();
+                if let Some(other_slot) = self.active_slot_exact(&g, blk) {
+                    self.unlink_batch(&mut g, &[other_slot as u32]);
+                }
+            }
+            let Some(place) = self.alloc(&mut g, need) else {
+                drop(g);
+                self.flush_st(Some(st), epoch);
+                continue;
+            };
+            let compiled_loop = opts.in_region_loops && is_in_region_loop(rip, &c);
+            if from_disk_hit {
+                // Already in the file.
+                self.stats.disk_verified.fetch_add(1, Ordering::Relaxed);
+            } else if stageable && !checked {
+                let mut d = self.disk.lock_with(|| {});
+                // An invalidation reached this region's pages since this
+                // compile fetched its bytes: don't stage (the region may
+                // predate it). Invalidations elsewhere in the module (an
+                // unpacker rewriting another page) don't cost the record.
+                if self.disk_inval_seq.load(Ordering::Acquire) == disk_seq
+                    || !d.invalidated_since(disk_seq, rip, rip.saturating_add(len as u64))
+                {
+                    let glen = c.guest_len;
+                    let bytes = &slot.buf[..len];
+                    d.record_compiled_with(
+                        rip,
+                        &c,
+                        used_ro_hint,
+                        compiled_loop,
+                        !split.is_empty(),
+                        self.host.now_ns(),
+                        || {
+                            Some(crate::diskcache::Verify {
+                                hints: fingerprint(&policy_hints, glen),
+                                bytes: bytes.to_vec(),
+                            })
+                        },
+                    );
+                }
+            }
+            let Some(entry) = self.publish(
+                &mut g,
+                place,
+                rip,
+                c,
+                checked,
+                has_call,
+                uses_fp,
+                sets_mxcsr,
+                masks,
+                used_ro_hint,
+                &slot.buf[..len],
+                inline_check,
+            ) else {
+                return Err(Stop::Translate {
+                    pc: rip,
+                    error: Error::Internal("cold part out of branch range".into()),
+                });
+            };
+            if compiled_loop {
+                self.stats.loops_compiled.fetch_add(1, Ordering::Relaxed);
+            }
+            // SAFETY: just published under `CodeLock`, which `g` still holds.
+            let l1_host = unsafe { info_at(entry) }.l1_host();
+            return Ok(Target {
+                entry,
+                checked,
+                has_call,
+                uses_fp,
+                l1_host,
+            });
+        }
+    }
+
+    fn arena_base(&self, k: usize) -> u64 {
+        self.index.lo + (k * self.cfg.arena_size) as u64
+    }
+
+    /// Room in the active arena for a region of `hot` bytes (header,
+    /// prologue, hot code) and `cold` bytes ([`region_bytes`]).
+    fn alloc(&self, g: &mut Inner, (hot, cold): (usize, usize)) -> Option<Place> {
+        let k = g.active;
+        let ix = &self.index.arenas[k];
+        let a = &mut g.arenas[k];
+        if a.metas.len() >= ix.capacity() {
+            return None;
+        }
+        let (block, c) = a.take(hot, cold, self.cfg.arena_size, ix)?;
+        let base = self.arena_base(k);
+        Some(Place {
+            block: base + block as u64,
+            cold: base + c as u64,
+        })
+    }
+
+    /// Write and publish region `c` at `place` (from [`Cache::alloc`] with
+    /// [`region_bytes`]). `None` (nothing published) if its parts can't reach
+    /// each other.
+    #[allow(clippy::too_many_arguments)]
+    fn publish(
+        &self,
+        g: &mut Inner,
+        place: Place,
+        rip: u64,
+        mut c: armor_core::backend::Compiled,
+        checked: bool,
+        has_call: bool,
+        uses_fp: bool,
+        sets_mxcsr: bool,
+        mxcsr_masks: u8,
+        used_ro_hint: bool,
+        guest_src: &[u8],
+        inline_check: bool,
+    ) -> Option<u64> {
+        let k = g.active;
+        let reused = g.arenas[k].reused;
+        let block = place.block;
+        let entry = block + entry_off(uses_fp);
+        let ic_start = g.arenas[k].ic_pool.len() as u32;
+        let ic = !checked && !sets_mxcsr && mxcsr_masks == MXCSR_ALL_MASKED;
+        let ic_pool_len = g.arenas[k].ic_pool.len();
+        let (ic_len, slow) = lay_out(&mut c, rip, place, ic, uses_fp, &mut g.arenas[k].ic_pool)?;
+        if inline_check {
+            // The inline byte check goes last (`RegionInfo::check_entry`),
+            // in the room `checked_stub_max_len` reserved.
+            let at = place.cold + (c.code.len() - c.hot()) as u64;
+            let poll = entry - POLL_BACK[usize::from(uses_fp)] as u64;
+            let Some(stub) = glue::checked_stub(at, rip, guest_src, slow, poll) else {
+                g.arenas[k].ic_pool.truncate(ic_pool_len);
+                return None;
+            };
+            let base = c.code.len() as u32;
+            c.faults
+                .extend(stub.loads.iter().map(|&l| (base + l, base + stub.trap)));
+            c.code.extend_from_slice(&stub.bytes);
+            self.stats.checked_inline.fetch_add(1, Ordering::Relaxed);
+        }
+        let arm_fp = (self.cfg.live_fpsr && mxcsr_masks == MXCSR_ALL_MASKED && !checked)
+            .then_some(self.glue.arm_fp);
+        let Some(pro) = glue::prologue_for(block + HEADER as u64, slow, uses_fp, arm_fp) else {
+            g.arenas[k].ic_pool.truncate(ic_pool_len);
+            return None;
+        };
+        let hot = c.hot();
+        let len = HEADER + pro.bytes().len() + hot;
+        let guest_bytes = if checked { guest_src } else { &[] };
+        let sites_start = g.arenas[k].sites_pool.len() as u32;
+        let sites_len = c.exits.len();
+        for x in &c.exits {
+            g.arenas[k].sites_pool.push(Site {
+                off: x.offset,
+                orig: u32::from_le_bytes(
+                    c.code[x.offset as usize..x.offset as usize + 4]
+                        .try_into()
+                        .unwrap_or([0; 4]),
+                ),
+            });
+        }
+        let info_ptr = g.arenas[k].slab.alloc_region(&RegionSpec {
+            guest: rip,
+            guest_len: c.guest_len,
+            entry,
+            end: block + len as u64,
+            cold: place.cold,
+            cold_len: (c.code.len() - hot) as u32,
+            checked,
+            inline_check,
+            has_call,
+            uses_fp,
+            sets_mxcsr,
+            mxcsr_masks,
+            guest_bytes,
+            pcs: &c.pcs,
+            faults: &c.faults,
+        });
+        let seq = self.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut hdr = [0u8; HEADER];
+        hdr[..8].copy_from_slice(&(seq | (reused as u64) << 63).to_le_bytes());
+        hdr[8..16].copy_from_slice(&(info_ptr as u64).to_le_bytes());
+        // SAFETY: `block..block+len` and the cold part were just allocated in
+        // the active arena; nothing executes them before they are published below.
+        unsafe {
+            self.write_region(block, &hdr, pro.bytes(), &c.code, hot, place.cold);
+            self.host.flush_icache(block as *const u8, len);
+            if c.code.len() > hot {
+                self.host
+                    .flush_icache(place.cold as *const u8, c.code.len() - hot);
+            }
+        }
+        self.note_bytes(len, c.code.len() - hot);
+        let slot = g.arenas[k].metas.len() as u32;
+        g.arenas[k].metas.push(Meta::new(
+            info_ptr,
+            sites_start,
+            sites_len,
+            ic_start,
+            ic_len,
+        ));
+        g.by_guest.insert((rip, slot));
+        if used_ro_hint {
+            g.ro_blocks.push(slot);
+        }
+        let ix = &self.index.arenas[k];
+        let n = ix.len.load(Ordering::Relaxed);
+        debug_assert_eq!(n, slot as usize);
+        ix.store(n, block);
+        ix.publish(n + 1);
+        if mxcsr_masks == MXCSR_ALL_MASKED {
+            if !self.l2().insert(rip, entry) {
+                let bigger = Box::into_raw(Box::new(self.l2().grown()));
+                // SAFETY: fresh table we own.
+                unsafe { (*bigger).insert(rip, entry) };
+                let old = self.l2.swap(bigger, Ordering::AcqRel);
+                g.limbo_l2.push(old);
+                self.stats.l2_grows.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            g.unmasked.insert((rip, mxcsr_masks), entry);
+        }
+        self.stats.compiles.fetch_add(1, Ordering::Relaxed);
+        Some(entry)
+    }
+
+    /// Write a region's header, prologue, hot code `code[..hot]` (after the
+    /// prologue) and cold code `code[hot..]` (at `cold`).
+    ///
+    /// # Safety
+    /// The block and cold ranges are freshly allocated and not yet published.
+    unsafe fn write_region(
+        &self,
+        block: u64,
+        hdr: &[u8; HEADER],
+        pro: &[u8],
+        code: &[u8],
+        hot: usize,
+        cold: u64,
+    ) {
+        let entry = block + (HEADER + pro.len()) as u64;
+        // SAFETY: the caller's contract.
+        unsafe {
+            self.host.write_code(block as *const u8, hdr);
+            self.host
+                .write_code((block + HEADER as u64) as *const u8, pro);
+            self.host.write_code(entry as *const u8, &code[..hot]);
+            if code.len() > hot {
+                self.host.write_code(cold as *const u8, &code[hot..]);
+            }
+        }
+    }
+
+    /// Count a published region's hot (`hot`: header, prologue, hot code) and
+    /// `cold` bytes.
+    fn note_bytes(&self, hot: usize, cold: usize) {
+        self.stats
+            .hot_bytes
+            .fetch_add(hot as u64, Ordering::Relaxed);
+        self.stats
+            .cold_bytes
+            .fetch_add(cold as u64, Ordering::Relaxed);
+    }
+
+    // ---- links (§3.3) ----
+
+    fn min_isb_seq(&self) -> u64 {
+        let mut m = u64::MAX;
+        // SAFETY: registered states stay valid until a flush after detach.
+        self.each_thread(|p| unsafe {
+            if word(p, W_IN_SIM).load(Ordering::Acquire) != 0 {
+                m = m.min(word(p, W_ISB_SEQ).load(Ordering::Acquire));
+            }
+        });
+        m
+    }
+
+    fn link(&self, st: *mut CpuState, site: u64, entry: u64) {
+        let mut g = self.lock_code(Some(st));
+        // SAFETY: the calling thread's state. Epochs change only under CodeLock.
+        if unsafe { (*st).rt[W_ENTERED_EPOCH] } != self.epoch() {
+            self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let Some(src_slot) = self.active_slot_at(&g, site) else {
+            return;
+        };
+        let k = g.active;
+        let src = &g.arenas[k].metas[src_slot];
+        let src_info = src.info();
+        let Some(off) = src_info
+            .offset_of(site, 4)
+            .filter(|_| !src.is_dead() && links_out(src_info))
+        else {
+            self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let src_guest = src_info.guest;
+        let src_has_call = src_info.has_call();
+        let src_uses_fp = src_info.uses_fp();
+        let Some(orig) = g.arenas[k].sites_pool[src.sites_range()]
+            .iter()
+            .find(|s| s.off == off)
+            .map(|s| s.orig)
+        else {
+            return;
+        };
+        // SAFETY: `entry` came from L2 in this epoch: a published region's entry.
+        let Some(dst_slot) = self.active_slot_exact(&g, unsafe { block_of(entry) }) else {
+            self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let dst = &g.arenas[k].metas[dst_slot];
+        let dst_info = dst.info();
+        let Some(dst_l1) = dst_info
+            .l1_host()
+            .filter(|_| !dst.is_dead() && dst_info.mxcsr_masks == MXCSR_ALL_MASKED)
+        else {
+            self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let (dst_seq, dst_reused) = dst_info.pub_seq_reused();
+        if dst_reused && self.request_isb_if_behind(st, dst_seq) {
+            return;
+        }
+        // A Checked region is entered only through its inline check.
+        let target = if dst_info.checked() {
+            dst_l1
+        } else if dst_info.guest > src_guest {
+            if dst_info.uses_fp() && (src_has_call || !src_uses_fp) {
+                dst_info.fp_entry()
+            } else {
+                entry
+            }
+        } else {
+            dst_info.poll_entry()
+        };
+        let Some(word) = glue::branch_like(orig, site, target) else {
+            return;
+        };
+        // SAFETY: `site` is a patchable `b` or `bl` inside a live region of
+        // this epoch; B→B and BL→BL are CMODX-safe single-word patches.
+        unsafe {
+            self.host.write_code(site as *const u8, &word.to_le_bytes());
+            self.host.flush_icache(site as *const u8, 4);
+        }
+        g.arenas[k].push_incoming(dst_slot, Incoming::direct(src_slot as u32, off, orig));
+        self.stats.links.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Lock-free runtime patching of a monomorphic indirect-branch [`IcSite`]:
+    /// patches `b target_entry` at `branch`, flushes I-cache, fences `Release`,
+    /// then publishes `rip` into the 8-byte aligned literal (`AtomicU64::Release`).
+    fn patch_ic(&self, st: *mut CpuState, branch: u64, rip: u64, entry: u64) {
+        let mut g = self.lock_code(Some(st));
+        // SAFETY: the calling thread's state. Epochs change only under CodeLock.
+        if unsafe { (*st).rt[W_ENTERED_EPOCH] } != self.epoch() {
+            self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let Some(src_slot) = self.active_slot_at(&g, branch) else {
+            return;
+        };
+        let k = g.active;
+        let src = &g.arenas[k].metas[src_slot];
+        let src_info = src.info();
+        let Some(off) = src_info.offset_of(branch, 4).filter(|_| {
+            !(src.is_dead()
+                || src_info.checked()
+                || src_info.sets_mxcsr()
+                || src_info.mxcsr_masks != MXCSR_ALL_MASKED)
+        }) else {
+            self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let src_guest = src_info.guest;
+        let src_has_call = src_info.has_call();
+        let src_uses_fp = src_info.uses_fp();
+        let ic_range = src.ic_range();
+        let Some((ic_idx, lit_off, lit_addr, slow_site, orig_branch, patched_rip, repatch_seq)) =
+            g.arenas[k].ic_pool[ic_range.clone()]
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.branch_off == off)
+                .map(|(i, s)| {
+                    (
+                        ic_range.start + i,
+                        s.lit_off,
+                        src_info.addr_of(s.lit_off),
+                        src_info.addr_of(s.slow_site_off),
+                        s.orig_branch,
+                        s.patched_rip,
+                        s.repatch_isb_seq,
+                    )
+                })
+        else {
+            return;
+        };
+        if patched_rip != 0 {
+            return;
+        }
+        // SAFETY: `entry` came from L2 in this epoch: a published region's entry.
+        let Some(dst_slot) = self.active_slot_exact(&g, unsafe { block_of(entry) }) else {
+            self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let dst = &g.arenas[k].metas[dst_slot];
+        let dst_info = dst.info();
+        let Some(dst_l1) = dst_info
+            .l1_host()
+            .filter(|_| !dst.is_dead() && dst_info.mxcsr_masks == MXCSR_ALL_MASKED)
+        else {
+            self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let (dst_seq, dst_reused) = dst_info.pub_seq_reused();
+        let need_isb = repatch_seq.max(if dst_reused { dst_seq } else { 0 });
+        if self.request_isb_if_behind(st, need_isb) {
+            return;
+        }
+        // A Checked region is entered only through its inline check.
+        let target = if dst_info.checked() {
+            dst_l1
+        } else if dst_info.guest > src_guest {
+            if dst_info.uses_fp() && (src_has_call || !src_uses_fp) {
+                dst_info.fp_entry()
+            } else {
+                entry
+            }
+        } else {
+            dst_info.poll_entry()
+        };
+        let Some(b_word) = glue::branch_like(orig_branch, branch, target) else {
+            // Out of ±128 MiB range: permanently fall back to fast L1.
+            // SAFETY: 8-byte aligned literal in a live region of this epoch.
+            unsafe {
+                self.host
+                    .write_code(lit_addr as *const u8, &IC_DISABLED.to_le_bytes());
+            }
+            self.route_ic_slow_to_l1(slow_site);
+            g.arenas[k].ic_pool[ic_idx].patched_rip = IC_DISABLED;
+            return;
+        };
+        // Lock-free IC publish order:
+        // 1. Patch `b target` at `branch` + flush I-cache.
+        // 2. Release fence, then publish `rip` (8-byte Release store) into `lit_addr`.
+        // 3. Retarget `slow_site` straight to `b glue.indirect_exit` for fast polymorphic misses.
+        // SAFETY: `branch` and 8-byte aligned `lit_addr` lie inside live region `src_slot`.
+        unsafe {
+            self.host
+                .write_code(branch as *const u8, &b_word.to_le_bytes());
+            self.host.flush_icache(branch as *const u8, 4);
+            fence(Ordering::Release);
+            self.host
+                .write_code(lit_addr as *const u8, &rip.to_le_bytes());
+        }
+        self.route_ic_slow_to_l1(slow_site);
+        g.arenas[k].ic_pool[ic_idx].patched_rip = rip;
+        g.arenas[k].push_incoming(
+            dst_slot,
+            Incoming::ic(src_slot as u32, off, orig_branch, lit_off),
+        );
+        self.stats.ic_patched.fetch_add(1, Ordering::Relaxed);
+    }
+
+    // ---- SMC page tracker (§4) ----
+
+    fn page_of(&self, addr: u64) -> (u64, u64) {
+        let ps = self.host.page_size() as u64;
+        (addr & !(ps - 1), ps)
+    }
+
+    /// Read `dst` directly under `PageLock` when every page covering
+    /// `[addr, addr + dst.len())` is Checked with no protect in flight (§4.1).
+    /// Also returns `true` in the second element once the covered Checked
+    /// page(s) have run quietly past `CHECKED_COOLDOWN_NS` and should demote
+    /// back to `Protected` for full-speed linking/L1/RAS. Each call counts
+    /// `weight` hits toward the next cooldown check.
+    fn read_checked_pages(&self, addr: u64, dst: &mut [u8], weight: u32) -> (bool, bool) {
+        if dst.is_empty() {
+            return (true, false);
+        }
+        let Some(end) = addr.checked_add(dst.len() as u64) else {
+            return (false, false);
+        };
+        let (first, ps) = self.page_of(addr);
+        let mut g = self.pages.lock_with(|| {});
+        let mut p = first;
+        let mut check_cool = false;
+        while p < end {
+            let Some(r) = g.get_mut(&p) else {
+                return (false, false);
+            };
+            if !r.checked || r.protect_pending != 0 {
+                return (false, false);
+            }
+            r.checked_hits = r.checked_hits.saturating_add(weight);
+            if r.checked_hits >= CHECKED_DEMOTE_HITS {
+                r.checked_hits = 0;
+                check_cool = true;
+            }
+            p += ps;
+        }
+        // SAFETY: `PageLock` is held and every page in `[addr, end)` is Checked
+        // (committed, executable, non-guard) with no pending protect/free.
+        let ok = unsafe { self.host.read_checked(addr, dst) };
+        if !check_cool {
+            return (ok, false);
+        }
+        let now = self.host.now_ns();
+        let mut ready = true;
+        let mut q = first;
+        while q < end {
+            if !g.get(&q).is_some_and(|r| {
+                r.checked
+                    && r.protect_pending == 0
+                    && now >= r.xproc_write_until
+                    && now.saturating_sub(r.checked_last_change_ns) >= r.cooldown_ns()
+            }) {
+                ready = false;
+                break;
+            }
+            q += ps;
+        }
+        (ok, ready)
+    }
+
+    /// Record a byte change observed on Checked page(s) covering `[lo, hi)` so
+    /// actively-mutated SMC pages stay Checked until mutations stop.
+    fn note_checked_change(&self, lo: u64, hi: u64) {
+        let (first, ps) = self.page_of(lo);
+        let now = self.host.now_ns();
+        let mut g = self.pages.lock_with(|| {});
+        let mut p = first;
+        while p < hi {
+            if let Some(rec) = g.get_mut(&p) {
+                rec.checked_last_change_ns = now;
+                rec.checked_hits = 0;
+            }
+            p += ps;
+        }
+    }
+
+    /// Demote quiet Checked page(s) covering `[lo, hi)` back to Untracked and
+    /// unlink their Checked regions so the next compile re-protects them and
+    /// restores direct links, L1, and RAS (e.g. CoreCLR/Mono JIT code pages
+    /// after code emission finishes).
+    fn demote_checked(&self, st: *mut CpuState, lo: u64, hi: u64) {
+        let (first, ps) = self.page_of(lo);
+        let now = self.host.now_ns();
+        let mut demoted = [0u64; 2];
+        let mut len = 0usize;
+        {
+            let mut g = self.pages.lock_with(|| {});
+            let mut p = first;
+            while p < hi {
+                if let Some(rec) = g.get_mut(&p)
+                    && rec.checked
+                    && rec.protect_pending == 0
+                    && now >= rec.xproc_write_until
+                    && now.saturating_sub(rec.checked_last_change_ns) >= rec.cooldown_ns()
+                {
+                    rec.checked = false;
+                    rec.fault_count = 0;
+                    rec.checked_hits = 0;
+                    rec.demotions = rec.demotions.saturating_add(1);
+                    rec.checked_last_change_ns = now;
+                    rec.generation += 1;
+                    self.stats.checked_demotes.fetch_add(1, Ordering::Relaxed);
+                    if len < demoted.len() {
+                        demoted[len] = p;
+                        len += 1;
+                    }
+                }
+                p += ps;
+            }
+        }
+        for &p in &demoted[..len] {
+            self.invalidate_st(Some(st), p, p + ps);
+        }
+    }
+
+    /// Compile step 0, under one `PageLock` before fetch #1: sample the state
+    /// of the (at most 2) pages under `[rip, rip + buf.len())`, and read the
+    /// bytes directly when they all lie on Checked page(s), avoiding a
+    /// `VirtualQuery` syscall on hot SMC pages (`fetched`).
+    fn prescan(&self, rip: u64, buf: &mut [u8]) -> PreScan {
+        let mut s = PreScan {
+            fetched: None,
+            checked: false,
+            held: [None; 2],
+        };
+        let end = rip.saturating_add(buf.len() as u64);
+        let (first, ps) = self.page_of(rip);
+        let g = self.pages.lock_with(|| {});
+        let mut all_checked = true;
+        let mut p = first;
+        let mut i = 0usize;
+        while p < end && i < s.held.len() {
+            let rec = g.get(&p);
+            all_checked &= rec.is_some_and(|r| r.checked && r.protect_pending == 0);
+            if let Some(r) = rec {
+                if i == 0 {
+                    // `track_pages` will report Checked for this page unless it
+                    // demotes or its cross-process hold ends first.
+                    s.checked = r.protect_pending == 0
+                        && (r.checked
+                            || (r.xproc_write_until != 0
+                                && self.host.now_ns() < r.xproc_write_until));
+                }
+                // Armor holds the page read-only: from here on, every in-process
+                // write faults into `on_write_fault`, and every protect, free,
+                // flush or drained cross-process entry bumps `generation`.
+                if r.guest.is_some()
+                    && !r.busy
+                    && !r.checked
+                    && r.protect_pending == 0
+                    && r.xproc_write_until == 0
+                {
+                    s.held[i] = Some((p, r.generation));
+                }
+            }
+            p += ps;
+            i += 1;
+        }
+        if all_checked && p >= end {
+            // SAFETY: as in `read_checked_pages`.
+            s.fetched = unsafe { self.host.read_checked(rip, buf) }.then_some(buf.len());
+        }
+        s
+    }
+
+    /// True when fetch #2 can be skipped (§3.6): every page under `[lo, hi)`
+    /// was already held read-only by Armor at `pre` (before fetch #1) and
+    /// `track_pages` saw the same generation, so no write, protect, free,
+    /// flush or drained cross-process entry touched it since fetch #1.
+    fn held_since_fetch(pre: &PreScan, t: &TrackedPages, lo: u64, hi: u64, ps: u64) -> bool {
+        let first = lo & !(ps - 1);
+        let pages = (hi.saturating_sub(1) & !(ps - 1)).saturating_sub(first) / ps + 1;
+        pages as usize <= pre.held.len()
+            && t.len == pages as usize
+            && (0..t.len)
+                .all(|i| pre.held[i] == Some(t.pages[i]) && t.pages[i].0 == first + i as u64 * ps)
+    }
+
+    /// Compile step 1 (§3.6, §4.1): hold the guest-writable pages of
+    /// `[lo, hi)` read-only and return `(generations, count, any_checked)`.
+    /// Pages in Checked (T2) state or under a cross-process write hold stay
+    /// writable and return `any_checked = true`. Returns `None` when an
+    /// in-process `VirtualProtect` (or another Armor protect) is in flight on
+    /// a source page.
+    ///
+    /// No syscall runs under `PageLock` (it sits under `CodeLock` holders'
+    /// `pages_unchanged` and every Checked dispatch):
+    ///
+    /// 1. `PageLock`: note each non-Checked page's generation.
+    /// 2. Unlocked: `query` them.
+    /// 3. `PageLock`: if any generation moved, the answers may be stale:
+    ///    start over (a few times, then `None`). Else decide as before; a
+    ///    writable page to hold read-only gets `guest` and `busy` (the claim).
+    /// 4. Unlocked: `protect` the claimed pages read-only.
+    /// 5. `PageLock`: drop the claims (and `guest` where `protect` failed).
+    ///
+    /// Every path that takes or replaces `guest` (write faults, protect,
+    /// free, remote changes) waits for `busy` to clear, so a claim's
+    /// read-only protect can never land after the guest's own protection
+    /// was restored. Generations bump exactly as before.
+    fn track_pages(&self, st: *mut CpuState, lo: u64, hi: u64) -> Option<TrackedPages> {
+        const ATTEMPTS: u32 = 4;
+        let (first, ps) = self.page_of(lo);
+        let now = self.host.now_ns();
+        for _ in 0..ATTEMPTS {
+            // Step 1: at most 2 pages (`MAX_GUEST` < a page).
+            let mut ask = [(0u64, None::<u64>); 2];
+            let mut ask_len = 0usize;
+            let mut snap = [(0u64, 0u64); 2];
+            let mut snap_len = 0usize;
+            let mut any_checked = false;
+            {
+                let g = self.pages.lock_with(|| {});
+                let mut p = first;
+                while p < hi {
+                    let rec = g.get(&p);
+                    if let Some(rec) = rec
+                        && rec.checked
+                        && rec.protect_pending == 0
+                    {
+                        // Compiling a new region here does not restart the quiet
+                        // period: only observed byte changes (`note_checked_change`)
+                        // do, so a JIT page that keeps gaining methods still demotes.
+                        any_checked = true;
+                        if snap_len < snap.len() {
+                            snap[snap_len] = (p, rec.generation);
+                            snap_len += 1;
+                        }
+                    } else {
+                        if rec.is_some_and(|r| r.busy || r.protect_pending != 0) {
+                            return None;
+                        }
+                        if ask_len < ask.len() {
+                            ask[ask_len] = (p, rec.map(|r| r.generation));
+                            ask_len += 1;
+                        }
+                    }
+                    p += ps;
+                }
+            }
+            // Step 2.
+            let mut info = [None::<MemInfo>; 2];
+            for (i, &(p, _)) in ask[..ask_len].iter().enumerate() {
+                info[i] = self.host.query(p);
+            }
+            // Step 3.
+            let mut arm = [(0u64, Prot::None); 2];
+            let mut arm_len = 0usize;
+            let mut dirty = [0u64; 2];
+            let mut dirty_len = 0usize;
+            let mut bail = false;
+            {
+                let mut g = self.pages.lock_with(|| {});
+                if ask[..ask_len]
+                    .iter()
+                    .any(|&(p, gen0)| g.get(&p).map(|r| r.generation) != gen0)
+                {
+                    drop(g);
+                    self.host.yield_now();
+                    continue;
+                }
+                for (i, &(p, _)) in ask[..ask_len].iter().enumerate() {
+                    let Some(info) = info[i] else {
+                        continue;
+                    };
+                    let rec = g.entry(p).or_default();
+                    if rec.busy || rec.protect_pending != 0 {
+                        // Raised since step 1 without a generation bump: no
+                        // compile may hold this page now.
+                        bail = true;
+                        break;
+                    }
+                    if rec.checked {
+                        any_checked = true;
+                    } else if writable(info.prot) {
+                        if rec.guest.take().is_some() {
+                            rec.generation += 1;
+                            if dirty_len < dirty.len() {
+                                dirty[dirty_len] = p;
+                                dirty_len += 1;
+                            }
+                        }
+                        if now >= rec.xproc_write_until {
+                            let ro = if info.prot == Prot::ReadWrite {
+                                Prot::Read
+                            } else {
+                                Prot::ReadExec
+                            };
+                            rec.guest = Some(info.prot);
+                            rec.busy = true;
+                            arm[arm_len] = (p, ro);
+                            arm_len += 1;
+                        } else {
+                            any_checked = true;
+                        }
+                    }
+                    if snap_len < snap.len() {
+                        snap[snap_len] = (p, rec.generation);
+                        snap_len += 1;
+                    }
+                }
+                if bail {
+                    // Undo this attempt's claims: nothing was protected yet.
+                    for &(q, _) in &arm[..arm_len] {
+                        if let Some(r) = g.get_mut(&q) {
+                            r.busy = false;
+                            r.guest = None;
+                        }
+                    }
+                    arm_len = 0;
+                }
+            }
+            // Step 4.
+            let mut ok = [false; 2];
+            for (i, &(p, ro)) in arm[..arm_len].iter().enumerate() {
+                ok[i] = self.host.protect(p, ps as usize, ro).is_ok();
+            }
+            // Step 5.
+            if arm_len > 0 {
+                let mut g = self.pages.lock_with(|| {});
+                for (i, &(p, _)) in arm[..arm_len].iter().enumerate() {
+                    if let Some(rec) = g.get_mut(&p) {
+                        rec.busy = false;
+                        if !ok[i] {
+                            rec.guest = None;
+                        }
+                    }
+                }
+            }
+            for &p in &dirty[..dirty_len] {
+                self.invalidate_st(Some(st), p, p + ps);
+            }
+            return (!bail).then_some(TrackedPages {
+                pages: snap,
+                len: snap_len,
+                checked: any_checked,
+            });
+        }
+        None
+    }
+
+    /// `PageLock` once no page in `[lo, hi)` has an Armor protect in flight
+    /// ([`PageRec::busy`]): the caller may then take or replace `guest`
+    /// there. Spins, then yields to the claimant (its `protect` syscall).
+    fn lock_pages_quiet(&self, lo: u64, hi: u64) -> crate::sync::Guard<'_, BTreeMap<u64, PageRec>> {
+        let mut spins = 0u32;
+        loop {
+            let g = self.pages.lock_with(|| {});
+            if !g.range(lo..hi).any(|(_, r)| r.busy) {
+                return g;
+            }
+            drop(g);
+            if spins < 64 {
+                spins += 1;
+                core::hint::spin_loop();
+            } else {
+                self.host.yield_now();
+            }
+        }
+    }
+
+    /// Step 3's check, under CodeLock.
+    fn pages_unchanged(&self, snap: &[(u64, u64)]) -> bool {
+        let g = self.pages.lock_with(|| {});
+        snap.iter().all(|(p, n)| {
+            g.get(p)
+                .map_or((0, 0), |r| (r.generation, r.protect_pending))
+                == (*n, 0)
+        })
+    }
+
+    /// A write faulted at `addr`, from any PC (§4.2). If Armor holds that
+    /// page read-only, give the guest its protection back, mark the page
+    /// changed and drop its translations; the caller then retries the write.
+    /// False: the fault is not Armor's.
+    ///
+    /// Promotion to Checked: every fault scores 1 under `PageLock`. If the
+    /// write then turns out (under `CodeLock`, after `PageLock` is dropped) to
+    /// overwrite live translated code, a second short `PageLock` adds the rest
+    /// of `CHECKED_OVERWRITE_WEIGHT` and promotes only if the page is exactly
+    /// as this fault left it (same generation, still writable, no protect in
+    /// flight), then drops any translation published in between.
+    ///
+    /// The restoring `protect` runs outside `PageLock` under a `busy` claim
+    /// (see `Cache::track_pages`); the page's state changes (`guest` taken,
+    /// generation, score) happen under the lock before it, as before.
+    pub fn on_write_fault(&self, addr: u64) -> bool {
+        let (p, ps) = self.page_of(addr);
+        let now = self.host.now_ns();
+        let (generation, prot) = loop {
+            let mut g = self.lock_pages_quiet(p, p + ps);
+            let Some(rec) = g.get_mut(&p) else {
+                return false;
+            };
+            match rec.guest.take() {
+                Some(prot) => {
+                    rec.generation += 1;
+                    // Clean for `DEMOTION_DECAY_NS` since it demoted: forget the backoff.
+                    if !rec.checked
+                        && rec.demotions != 0
+                        && now.saturating_sub(rec.checked_last_change_ns) >= DEMOTION_DECAY_NS
+                    {
+                        rec.demotions = 0;
+                    }
+                    if rec.score_fault(now, 1) && !rec.checked {
+                        rec.promote(now);
+                        self.stats.checked_pages.fetch_add(1, Ordering::Relaxed);
+                    }
+                    rec.busy = true;
+                    break (rec.generation, prot);
+                }
+                // Another thread's fault (or a protect or free) got here first.
+                None => {
+                    drop(g);
+                    if self.host.query(p).is_some_and(|i| writable(i.prot)) {
+                        return true;
+                    }
+                    // Not writable: unless Armor held the page read-only again
+                    // after the check above (retry), the fault is not Armor's.
+                    let g = self.pages.lock_with(|| {});
+                    if !g.get(&p).is_some_and(|r| r.guest.is_some() || r.busy) {
+                        return false;
+                    }
+                }
+            }
+        };
+        let _ = self.host.protect(p, ps as usize, prot);
+        if let Some(rec) = self.pages.lock_with(|| {}).get_mut(&p) {
+            rec.busy = false;
+        }
+        self.stats.smc_faults.fetch_add(1, Ordering::Relaxed);
+        if self.cfg.disk_cache {
+            self.disk_invalidate(p, p + ps, |d| d.taint_writable_range(p, p + ps));
+        }
+        let (_, overwrote) = self.invalidate_hit(None, p, p + ps, Some(addr));
+        if overwrote {
+            self.stats
+                .smc_overwrite_faults
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if overwrote && self.score_overwrite(p, generation, now) {
+            // Promoted after a gap: drop anything compiled in between.
+            self.invalidate_st(None, p, p + ps);
+        }
+        true
+    }
+
+    /// A store at host `pc` (translated code) faulted writing `addr` (§4.2a).
+    /// If it is a guest GPR store of at most 8 bytes ([`crate::patch::decode`]),
+    /// single-copy atomic ([`crate::patch::fits`]), on one page Armor holds
+    /// read-only (not Checked, no protect or cross-process hold in flight),
+    /// and not into the writing region's own bytes, finish it here and keep
+    /// the page protected:
+    ///
+    /// 1. `PageLock`: raise `protect_pending` (compiles on the page wait and
+    ///    in-flight ones fail their `pages_unchanged` check) and bump `generation`.
+    /// 2. Drop only the regions overlapping the written bytes, *before* they
+    ///    change, so no thread enters a stale translation once the store is
+    ///    visible (as the page path, which drops before the retried store).
+    /// 3. `PageLock` again, unless anything touched the page since 1
+    ///    (generation): snapshot the page, make it writable, run the store as
+    ///    one host atomic, protect it read-only again, and compare. Other
+    ///    threads' stores to the page in that window don't fault; once the
+    ///    read-only protect returns they are complete, so any change beyond
+    ///    the store shows in the compare and drops the whole page.
+    ///
+    /// The fault never scores toward `Checked` (weight 0): a JIT patching
+    /// call sites keeps its page Protected with direct links, L1, RAS and
+    /// loops. Past `Config::patch_burst` patches in 250 ms the page's writes
+    /// take the page path again (hot SMC belongs in `Checked`). Returns the written range when the store ran (the caller
+    /// writes `regs` back and resumes at `pc + 4`); `None`: take
+    /// [`Cache::on_write_fault`], which handles every other write.
+    ///
+    /// # Safety
+    /// `regs` holds the faulting thread's x0–x30 and SP (index 31) at `pc`,
+    /// and that thread resumes from them only after this returns.
+    pub unsafe fn on_patch_fault(
+        &self,
+        addr: u64,
+        pc: u64,
+        regs: &mut [u64; 32],
+    ) -> Option<core::ops::Range<u64>> {
+        if !self.cfg.patch_smc || !self.cfg.smc || self.cfg.opts.guest_base != 0 {
+            return None;
+        }
+        let (lo, hi) = self.code_range();
+        if !(lo..hi).contains(&pc) {
+            return None;
+        }
+        let writer = self.index.region_at(pc)?;
+        // SAFETY: `pc` lies in the code cache, which stays mapped readable.
+        let a = crate::patch::decode(unsafe { (pc as *const u32).read() })?;
+        let ea = regs[a.rn].wrapping_add(a.offset as u64);
+        let end = ea.checked_add(crate::patch::len(&a))?;
+        let (p, ps) = self.page_of(ea);
+        if !(ea..end).contains(&addr)
+            || (end - 1) & !(ps - 1) != p
+            || !crate::patch::fits(&a, ea)
+            // The store rewrites its own region: the page path cuts it (§4.2 step 4).
+            || (writer.guest < end && writer.guest + writer.guest_len.max(1) > ea)
+        {
+            return None;
+        }
+        let generation = {
+            let mut g = self.pages.lock_with(|| {});
+            let rec = g.get_mut(&p)?;
+            if rec.guest.is_none()
+                || rec.busy
+                || rec.checked
+                || rec.protect_pending != 0
+                || rec.xproc_write_until != 0
+            {
+                return None;
+            }
+            // Hot SMC (a stub rewritten in a loop), not call-site patching:
+            // the page path scores it toward `Checked`.
+            let now = self.host.now_ns();
+            if now.saturating_sub(rec.patch_window_ns) >= CHECKED_WINDOW_NS {
+                rec.patch_window_ns = now;
+                rec.patch_count = 0;
+            }
+            if rec.patch_count >= self.cfg.patch_burst {
+                return None;
+            }
+            rec.patch_count += 1;
+            rec.protect_pending += 1;
+            rec.generation += 1;
+            rec.generation
+        };
+        if self.cfg.disk_cache {
+            self.disk_invalidate(ea, end, |d| d.taint_writable_range(ea, end));
+        }
+        self.invalidate_st(None, ea, end);
+        // Allocated outside `PageLock`.
+        let mut snap = alloc::vec![0u8; 2 * ps as usize];
+        let (before, after) = snap.split_at_mut(ps as usize);
+        let clean = {
+            let mut g = self.pages.lock_with(|| {});
+            let rec = g.get_mut(&p)?;
+            rec.protect_pending = rec.protect_pending.saturating_sub(1);
+            rec.generation += 1;
+            let guest = rec
+                .guest
+                .filter(|_| rec.generation == generation + 1 && !rec.busy);
+            let ro = match guest {
+                Some(Prot::ReadWrite) => Prot::Read,
+                _ => Prot::ReadExec,
+            };
+            let Some(prot) = guest else {
+                // A protect, free, flush or page-path fault got here first.
+                return None;
+            };
+            // SAFETY: Armor holds `p` read-only and committed (`guest` is
+            // set, no protect or free in flight under `PageLock`).
+            unsafe {
+                core::ptr::copy_nonoverlapping(p as *const u8, before.as_mut_ptr(), ps as usize)
+            };
+            if self.host.protect(p, ps as usize, prot).is_err() {
+                return None;
+            }
+            // SAFETY: the page is writable now, `fits` holds, and `regs` is
+            // the faulting thread's register file (caller).
+            let (old, new) = unsafe { crate::patch::run(&a, ea, regs) };
+            if self.host.protect(p, ps as usize, ro).is_err() {
+                // Leave it writable, as the page path would: the next
+                // compile on the page re-protects it and drops its regions.
+                rec.guest = None;
+                drop(g);
+                self.invalidate_st(None, p, p + ps);
+                return Some(ea..end);
+            }
+            // SAFETY: as for the snapshot.
+            unsafe {
+                core::ptr::copy_nonoverlapping(p as *const u8, after.as_mut_ptr(), ps as usize)
+            };
+            let (o, n) = ((ea - p) as usize, crate::patch::len(&a) as usize);
+            before[..o] == after[..o]
+                && before[o + n..] == after[o + n..]
+                && before[o..o + n] == old.to_le_bytes()[..n]
+                && after[o..o + n] == new.to_le_bytes()[..n]
+        };
+        self.stats.smc_patches.fetch_add(1, Ordering::Relaxed);
+        if !clean {
+            // Another thread wrote the page during the window.
+            self.stats.smc_patch_races.fetch_add(1, Ordering::Relaxed);
+            if self.cfg.disk_cache {
+                self.disk_invalidate(p, p + ps, |d| d.taint_writable_range(p, p + ps));
+            }
+            self.invalidate_st(None, p, p + ps);
+        }
+        Some(ea..end)
+    }
+
+    /// Second half of `on_write_fault` for a write into live translated code:
+    /// add the overwrite bonus to page `p`'s score and promote it when that
+    /// reaches `CHECKED_FAULTS` and nothing touched the page since the fault
+    /// (`generation`). True when it promoted.
+    fn score_overwrite(&self, p: u64, generation: u64, now: u64) -> bool {
+        let mut g = self.pages.lock_with(|| {});
+        // A protect, free, flush or demotion since the fault: its own reset wins.
+        let Some(rec) = g.get_mut(&p).filter(|r| r.generation == generation) else {
+            return false;
+        };
+        if !rec.score_fault(now, CHECKED_OVERWRITE_WEIGHT - 1)
+            || rec.checked
+            || rec.guest.is_some()
+            || rec.busy
+            || rec.protect_pending != 0
+        {
+            return false;
+        }
+        // Discard compiles whose `track_pages` saw the page unChecked.
+        rec.generation += 1;
+        rec.promote(now);
+        self.stats.checked_pages.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// The region at `rip` was entered with another x87 `TOP` than it was
+    /// compiled for: drop it (the next dispatch compiles for the current
+    /// `TOP`, or for a dynamic one from the second miss on).
+    fn x87_top_miss(&self, rip: u64) {
+        self.stats.x87_top_misses.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut m = self.x87_top_misses.lock_with(|| {});
+            let n = m.entry(rip).or_insert(0);
+            *n = n.saturating_add(1);
+        }
+        self.has_x87_top_misses.store(true, Ordering::Release);
+        self.invalidate_st(None, rip, rip.saturating_add(1));
+    }
+
+    /// The x87 `TOP` to compile the region at `rip` for (`Options::x87_top`):
+    /// the current one, unless the region start already missed twice.
+    fn x87_top_for(&self, st: *mut CpuState, rip: u64) -> Option<u8> {
+        if self.cfg.opts.mode != Mode::X86 || !self.cfg.x87_pin {
+            return None;
+        }
+        if self.has_x87_top_misses.load(Ordering::Acquire)
+            && self
+                .x87_top_misses
+                .lock_with(|| {})
+                .get(&rip)
+                .is_some_and(|&n| n >= 2)
+        {
+            return None;
+        }
+        // SAFETY: `st` is this thread's state.
+        Some(((unsafe { (*st).x87_fsw } >> 11) & 7) as u8)
+    }
+
+    /// The guest store at `rip` wrote into its own region: from now on it
+    /// runs alone (§4.2 step 4). Unlinks the regions holding it.
+    pub fn mark_single(&self, rip: u64) {
+        self.single.lock_with(|| {}).insert(rip);
+        self.has_single.store(true, Ordering::Release);
+        if self.cfg.disk_cache {
+            self.disk_invalidate(rip, rip.saturating_add(1), |d| {
+                d.taint_writable_range(rip, rip.saturating_add(1))
+            });
+        }
+        self.invalidate_st(None, rip, rip.saturating_add(1));
+    }
+
+    /// The guest is about to change, free or read a file into `[lo, hi)`
+    /// (§4.3): give back its own protection first, so Wine sees and reports
+    /// it, and drop the translations there.
+    pub fn release_pages(&self, lo: u64, hi: u64) {
+        self.forget_proofs(lo, hi);
+        let (first, ps) = self.page_of(lo);
+        {
+            let mut g = self.lock_pages_quiet(first, hi);
+            for (p, rec) in g.range_mut(first..hi) {
+                if let Some(prot) = rec.guest.take() {
+                    let _ = self.host.protect(*p, ps as usize, prot);
+                }
+                rec.checked = false;
+                rec.fault_count = 0;
+                rec.demotions = 0;
+                rec.generation += 1;
+            }
+        }
+        self.invalidate_st(None, lo, hi);
+    }
+
+    /// `NotifyMemoryProtect(after = 0)` (§4.3): for in-process calls, bump
+    /// `protect_pending` and restore guest protection so Wine reports it; for
+    /// cross-process entries arriving via `drain()`, drop `guest` without
+    /// clobbering the remote protection and hold off re-protecting RX briefly.
+    pub fn begin_protect(&self, lo: u64, hi: u64, from_xproc: bool) {
+        let (first, ps) = self.page_of(lo);
+        let hold = if from_xproc {
+            self.host.now_ns().saturating_add(50_000_000)
+        } else {
+            0
+        };
+        {
+            let mut g = self.lock_pages_quiet(first, hi);
+            if hi.saturating_sub(first) <= 16 << 20 {
+                let mut p = first;
+                while p < hi {
+                    let rec = g.entry(p).or_default();
+                    if let Some(prot) = rec.guest.take()
+                        && !from_xproc
+                    {
+                        let _ = self.host.protect(p, ps as usize, prot);
+                    }
+                    if from_xproc {
+                        rec.xproc_write_until = rec.xproc_write_until.max(hold);
+                        rec.checked = false;
+                        rec.fault_count = 0;
+                    } else {
+                        rec.protect_pending = rec.protect_pending.saturating_add(1);
+                    }
+                    rec.generation += 1;
+                    p += ps;
+                }
+            } else {
+                for (p, rec) in g.range_mut(first..hi) {
+                    if let Some(prot) = rec.guest.take()
+                        && !from_xproc
+                    {
+                        let _ = self.host.protect(*p, ps as usize, prot);
+                    }
+                    if from_xproc {
+                        rec.xproc_write_until = rec.xproc_write_until.max(hold);
+                        rec.checked = false;
+                        rec.fault_count = 0;
+                    } else {
+                        rec.protect_pending = rec.protect_pending.saturating_add(1);
+                    }
+                    rec.generation += 1;
+                }
+            }
+        }
+        self.invalidate_st(None, lo, hi);
+    }
+
+    /// `NotifyMemoryProtect(after = 1)` (§4.3): drop `protect_pending` (for
+    /// in-process calls), hold off re-protecting RX briefly when a remote
+    /// process made the range writable (e.g. `WriteProcessMemory`'s RWX
+    /// protect before its write), and invalidate on success.
+    pub fn end_protect(&self, lo: u64, hi: u64, ok: bool, writable_new: bool, from_xproc: bool) {
+        let (first, ps) = self.page_of(lo);
+        let hold = if ok && from_xproc && writable_new {
+            self.host.now_ns().saturating_add(50_000_000)
+        } else {
+            0
+        };
+        {
+            let mut g = self.pages.lock_with(|| {});
+            if hold != 0 && hi.saturating_sub(first) <= 16 << 20 {
+                let mut p = first;
+                while p < hi {
+                    let rec = g.entry(p).or_default();
+                    rec.xproc_write_until = rec.xproc_write_until.max(hold);
+                    rec.generation += 1;
+                    p += ps;
+                }
+            } else {
+                for (_, rec) in g.range_mut(first..hi) {
+                    if !from_xproc {
+                        rec.protect_pending = rec.protect_pending.saturating_sub(1);
+                    }
+                    if hold != 0 {
+                        rec.xproc_write_until = rec.xproc_write_until.max(hold);
+                    } else if ok && !writable_new {
+                        rec.xproc_write_until = 0;
+                        rec.checked = false;
+                        rec.fault_count = 0;
+                    }
+                    if ok {
+                        rec.generation += 1;
+                    }
+                }
+            }
+        }
+        if ok {
+            self.invalidate_st(None, lo, hi);
+        }
+    }
+
+    /// `NotifyMemoryAlloc(after = 0)` for a `MEM_COMMIT` at a given address
+    /// (§4.3). A commit sets the protection of every page in the range,
+    /// already committed ones included, so it is a protect Wine reports only
+    /// through `NotifyMemoryAlloc`: V8 on Windows flips its code pages W^X
+    /// this way (`VirtualAlloc(MEM_COMMIT, PAGE_READWRITE)`, rewrite, then
+    /// `PAGE_EXECUTE_READ`, no x64 icache flush). As `begin_protect`, but only
+    /// for pages Armor already tracks (fresh memory has no translations, and
+    /// heap commits must not grow the page map): give back Armor's hold,
+    /// raise `protect_pending` so no compile re-takes it during the commit,
+    /// and drop the translations.
+    pub fn begin_commit(&self, lo: u64, hi: u64) {
+        let (first, ps) = self.page_of(lo);
+        let mut tracked = false;
+        {
+            let mut g = self.lock_pages_quiet(first, hi);
+            for (p, rec) in g.range_mut(first..hi) {
+                tracked = true;
+                if let Some(prot) = rec.guest.take() {
+                    let _ = self.host.protect(*p, ps as usize, prot);
+                }
+                rec.protect_pending = rec.protect_pending.saturating_add(1);
+                rec.generation += 1;
+            }
+        }
+        if tracked || !self.cfg.smc {
+            self.invalidate_st(None, lo, hi);
+        }
+    }
+
+    /// `NotifyMemoryAlloc(after = 1)` after [`Cache::begin_commit`] (also on
+    /// failure, to drop `protect_pending`). On success the kernel set the new
+    /// protection: forget any hold (never restore an old protection over
+    /// it), bump the generations and drop the translations, as `end_protect`.
+    pub fn end_commit(&self, lo: u64, hi: u64, ok: bool, writable_new: bool, from_xproc: bool) {
+        let (first, _) = self.page_of(lo);
+        let hold = if ok && from_xproc && writable_new {
+            self.host.now_ns().saturating_add(50_000_000)
+        } else {
+            0
+        };
+        let mut tracked = false;
+        {
+            let mut g = self.lock_pages_quiet(first, hi);
+            for (_, rec) in g.range_mut(first..hi) {
+                tracked = true;
+                rec.protect_pending = rec.protect_pending.saturating_sub(1);
+                if !ok {
+                    continue;
+                }
+                rec.guest = None;
+                if hold != 0 {
+                    rec.xproc_write_until = rec.xproc_write_until.max(hold);
+                } else if !writable_new {
+                    rec.xproc_write_until = 0;
+                    rec.checked = false;
+                    rec.fault_count = 0;
+                }
+                rec.generation += 1;
+            }
+        }
+        // With SMC tracking every translated page has a record: a commit of
+        // untracked (fresh) memory has nothing to drop, so heap growth never
+        // takes the code lock.
+        if ok && (tracked || !self.cfg.smc) {
+            self.invalidate_st(None, lo, hi);
+        }
+    }
+
+    /// `BTCpu64FlushInstructionCache` / `FlushInstructionCacheHeavy` for a range:
+    /// a remote `WriteProcessMemory` finished writing, so clear any cross-process
+    /// hold, bump page generations and drop translations in `[lo, hi)`.
+    pub fn flush_icache_range(&self, lo: u64, hi: u64) {
+        // The bytes changed (often by another process, with no protect or
+        // write fault Armor saw): the static proofs derived from them go too.
+        self.forget_proofs(lo, hi);
+        let (first, _) = self.page_of(lo);
+        {
+            let mut g = self.pages.lock_with(|| {});
+            for (_, rec) in g.range_mut(first..hi) {
+                rec.xproc_write_until = 0;
+                rec.generation += 1;
+            }
+        }
+        self.invalidate_st(None, lo, hi);
+    }
+
+    /// Guest bytes in `[lo, hi)` changed without a protect Armor saw
+    /// (cross-process `WriteProcessMemory` + `FlushInstructionCache`,
+    /// `NotifyMemoryDirty`): drop the static proofs derived from them, the
+    /// `/volatileMetadata` ranges over patched code, `.rdata` read-only
+    /// proofs (unlinking regions that used them) and the `.armorcache`
+    /// immutable-code claim. `.pdata` frame proofs live in the host (its
+    /// `pdata_hints`), which resets them on the same notifications. Returns
+    /// the live regions unlinked for `.rdata`.
+    pub fn forget_proofs(&self, lo: u64, hi: u64) -> usize {
+        if lo >= hi {
+            return 0;
+        }
+        if self.hints.lock_with(|| {}).forget_code(lo, hi) {
+            self.hints_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        // Also taints the disk cache's immutable code ranges.
+        self.invalidate_readonly_hints(lo, hi)
+    }
+
+    /// Drop tracked page state without calling `host.protect` (remote free
+    /// already unmapped the range, or a drained cross-process write changed
+    /// it).
+    pub fn drop_pages(&self, lo: u64, hi: u64) {
+        self.forget_proofs(lo, hi);
+        let (first, _) = self.page_of(lo);
+        {
+            let mut g = self.lock_pages_quiet(first, hi);
+            for (_, rec) in g.range_mut(first..hi) {
+                rec.guest = None;
+                rec.xproc_write_until = 0;
+                rec.checked = false;
+                rec.fault_count = 0;
+                rec.demotions = 0;
+                rec.generation += 1;
+            }
+        }
+        self.invalidate_st(None, lo, hi);
+    }
+
+    /// The access of the guest instruction at `rip` crossed 16 bytes and
+    /// faulted (§5.4): retranslate it with split accesses from now on. Unlinks
+    /// the regions holding it even if it was already marked (a region
+    /// compiled before the mark may have been published after it). Safe from
+    /// a fault handler on a thread in simulation: it doesn't ack flushes, so
+    /// the region it resumes in stays mapped.
+    pub fn mark_unaligned(&self, rip: u64) {
+        if self.unaligned.lock_with(|| {}).insert(rip) {
+            self.has_unaligned.store(true, Ordering::Release);
+            self.stats.unaligned.fetch_add(1, Ordering::Relaxed);
+            if self.cfg.disk_cache {
+                // Persisted with the module's file (`.armorcache` trailer).
+                self.disk.lock_with(|| {}).note_unaligned(rip);
+            }
+        }
+        self.invalidate_st(None, rip, rip.saturating_add(1));
+    }
+
+    /// Unlink every live region whose guest bytes overlap `[lo, hi)` (SMC,
+    /// unmaps, protect changes). `st`: the calling thread, if it is in
+    /// simulation (its lock wait then acks flushes).
+    pub fn invalidate(&self, t: Option<&mut Thread>, lo: u64, hi: u64) -> usize {
+        self.invalidate_st(t.map(|t| &mut *t.state as *mut CpuState), lo, hi)
+    }
+
+    fn invalidate_st(&self, st: Option<*mut CpuState>, lo: u64, hi: u64) -> usize {
+        self.invalidate_hit(st, lo, hi, None).0
+    }
+
+    /// `invalidate_st`, also reporting whether a live region covered byte
+    /// `hit` (a faulting store overwrote translated code, not fresh bytes).
+    fn invalidate_hit(
+        &self,
+        st: Option<*mut CpuState>,
+        lo: u64,
+        hi: u64,
+        hit: Option<u64>,
+    ) -> (usize, bool) {
+        if self.cfg.disk_cache {
+            self.disk_invalidate(lo, hi, |d| d.remove_staged_range(lo, hi));
+        }
+        let mut g = self.lock_code(st);
+        let k = g.active;
+        let mut overwrote = false;
+        let slots: Vec<u32> = g
+            .by_guest
+            .range((lo.saturating_sub(MAX_GUEST), 0)..(hi, 0))
+            .map(|&(_, slot)| slot)
+            .filter(|&slot| {
+                g.arenas[k].metas.get(slot as usize).is_some_and(|m| {
+                    let info = m.info();
+                    let end = info.guest + info.guest_len.max(1);
+                    if let Some(a) = hit
+                        && !m.is_dead()
+                        && info.guest <= a
+                        && a < end
+                    {
+                        overwrote = true;
+                    }
+                    info.guest < hi && end > lo
+                })
+            })
+            .collect();
+        (self.unlink_batch(&mut g, &slots), overwrote)
+    }
+
+    fn unlink_block(&self, st: Option<*mut CpuState>, expected_epoch: u64, block: u64) {
+        let mut g = self.lock_code(st);
+        if self.epoch() != expected_epoch {
+            return;
+        }
+        if let Some(slot) = self.active_slot_exact(&g, block) {
+            self.unlink_batch(&mut g, &[slot as u32]);
+        }
+    }
+
+    /// Batched §3.3 `unlink(R)` under `CodeLock`: restores all incoming sites
+    /// and removes L2 entries first, then broadcasts a single `SeqCst` fence,
+    /// L1 invalidation pass, and `W_RAS_EPOCH` bump across live threads.
+    fn unlink_batch(&self, g: &mut Inner, slots: &[u32]) -> usize {
+        if slots.is_empty() {
+            return 0;
+        }
+        let k = g.active;
+        let mut clear_l1: Vec<(u64, u64)> = Vec::new();
+        let mut bump_ras = false;
+        let mut unlinked = 0usize;
+        for &slot in slots {
+            let Some(m) = g.arenas[k].metas.get_mut(slot as usize) else {
+                continue;
+            };
+            if m.is_dead() {
+                continue;
+            }
+            let (guest, entry, l1_host, checked, mxcsr_masks) = {
+                let info = m.info();
+                (
+                    info.guest,
+                    info.entry,
+                    info.l1_host(),
+                    info.checked(),
+                    info.mxcsr_masks,
+                )
+            };
+            m.mark_dead();
+            let mut cur = core::mem::replace(&mut m.incoming_head, NO_INCOMING);
+            // 1. Restore incoming sites, in dead sources too (their code stays
+            //    mapped until a flush): a thread still running a dead region,
+            //    such as this one looping on its own link, leaves at its next
+            //    exit instead of running stale code until the loop ends.
+            while cur != NO_INCOMING {
+                let node = g.arenas[k].incoming_pool[cur as usize];
+                g.arenas[k].incoming_pool[cur as usize].next = g.arenas[k].incoming_free;
+                g.arenas[k].incoming_free = cur;
+                cur = node.next;
+                let inc = node.inc;
+                let src_slot = inc.src_slot as usize;
+                let Some((src_info, ic_range)) = g.arenas[k]
+                    .metas
+                    .get(src_slot)
+                    .map(|s| (s.info, s.ic_range()))
+                else {
+                    continue;
+                };
+                // SAFETY: `src_info` lives in the active arena's slab while `g` is held.
+                let src_info = unsafe { &*src_info };
+                let site = src_info.addr_of(inc.site_off);
+                if let Some(lit_off) = inc.ic_lit_offset() {
+                    let lit = src_info.addr_of(lit_off);
+                    let off = inc.site_off;
+                    let ic_slice = &mut g.arenas[k].ic_pool[ic_range];
+                    let disable = ic_slice
+                        .iter()
+                        .find(|x| x.branch_off == off)
+                        .is_some_and(|x| x.unpatches >= 1);
+                    let next_lit = if disable { IC_DISABLED } else { 0u64 };
+                    // Lock-free IC unpatch order:
+                    // 1. Update 8-byte literal (`0` for one-time SMC re-patch, or
+                    //    `IC_DISABLED` for repeated SMC/JIT churn) so no new reader takes `branch`.
+                    // 2. Restore `b slow_offset` at `branch` + flush I-cache.
+                    // 3. If re-patchable, restore `b ic_miss_stub` at `slow_site` and record
+                    //    `repatch_isb_seq`; if disabled, keep `slow_site` on direct `b glue.indirect_exit`.
+                    // SAFETY: 8-byte aligned `lit` and 4-byte `site` lie in live `src_slot`.
+                    unsafe {
+                        self.host
+                            .write_code(lit as *const u8, &next_lit.to_le_bytes());
+                        fence(Ordering::Release);
+                        self.host
+                            .write_code(site as *const u8, &inc.orig.to_le_bytes());
+                        self.host.flush_icache(site as *const u8, 4);
+                    }
+                    if let Some(ic_slot) = ic_slice.iter_mut().find(|x| x.branch_off == off) {
+                        ic_slot.unpatches = ic_slot.unpatches.saturating_add(1);
+                        ic_slot.patched_rip = next_lit;
+                        let slow_site = src_info.addr_of(ic_slot.slow_site_off);
+                        let b_miss_stub = ic_slot.b_miss_stub;
+                        if disable {
+                            self.route_ic_slow_to_l1(slow_site);
+                        } else {
+                            // SAFETY: `slow_site` is a 4-byte `b` instruction in live `src_slot`.
+                            unsafe {
+                                self.host
+                                    .write_code(slow_site as *const u8, &b_miss_stub.to_le_bytes());
+                                self.host.flush_icache(slow_site as *const u8, 4);
+                            }
+                            ic_slot.repatch_isb_seq =
+                                self.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                        }
+                    }
+                } else {
+                    // SAFETY: a patchable site in a live region of this epoch.
+                    unsafe {
+                        self.host
+                            .write_code(site as *const u8, &inc.orig.to_le_bytes());
+                        self.host.flush_icache(site as *const u8, 4);
+                    }
+                }
+            }
+            // 2. L2 (or unmasked side map), only while it still maps to this region.
+            if mxcsr_masks == MXCSR_ALL_MASKED {
+                self.l2().remove(guest, entry);
+            } else if g.unmasked.get(&(guest, mxcsr_masks)) == Some(&entry) {
+                g.unmasked.remove(&(guest, mxcsr_masks));
+            }
+            // Unmasked regions are never placed in L1; Checked ones only at
+            // their inline check, and never on the RAS (no CALL: §4.1).
+            if mxcsr_masks == MXCSR_ALL_MASKED
+                && let Some(host) = l1_host
+            {
+                clear_l1.push((guest, host));
+                bump_ras |= !checked;
+            }
+            g.by_guest.remove(&(guest, slot));
+            unlinked += 1;
+        }
+        if !clear_l1.is_empty() {
+            // 3. Single inval_seq bump + fence, then clear all matching L1 entries
+            //    and bump RAS epoch in a single live-thread pass (§3.3, §3.4).
+            fence(Ordering::SeqCst);
+            self.inval_seq.fetch_add(1, Ordering::SeqCst);
+            let ras = if bump_ras {
+                let ras = self.ras_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                if ras & 0xffff == 0 {
+                    self.signal_all(RAS_RESET);
+                }
+                ras
+            } else {
+                0
+            };
+            // SAFETY: registered states (and their L1s) stay valid until a flush after detach.
+            self.each_thread(|p| unsafe {
+                let l1 = l1_of(p);
+                for &(guest, host) in &clear_l1 {
+                    let e = &l1[l1_index(guest)];
+                    if e.guest.load(Ordering::Acquire) == guest
+                        && e.host.load(Ordering::Relaxed) == host
+                    {
+                        e.guest.store(EMPTY, Ordering::Release);
+                    }
+                }
+                if bump_ras {
+                    word(p, W_RAS_EPOCH).fetch_max(ras, Ordering::AcqRel);
+                }
+            });
+        }
+        if unlinked != 0 {
+            self.stats
+                .unlinks
+                .fetch_add(unlinked as u64, Ordering::Relaxed);
+        }
+        unlinked
+    }
+
+    // ---- full flush (§3.6) ----
+
+    /// Drop every translation. One flusher at a time (R2·C): a request is
+    /// covered by any flush whose epoch bump comes after it; meanwhile the
+    /// caller waits, acking its own flushes.
+    pub fn flush(&self, t: Option<&mut Thread>) {
+        let seen = self.epoch();
+        self.flush_st(t.map(|t| &mut *t.state as *mut CpuState), seen)
+    }
+
+    /// Full flush from a callback that may already be in simulation without
+    /// holding `&mut Thread` (e.g. `FlushInstructionCacheHeavy(NULL, 0)` during
+    /// a cross-process work-list drain).
+    ///
+    /// # Safety
+    /// When `Some`, `st` must be the calling thread's registered state.
+    pub unsafe fn flush_state(&self, st: Option<*mut CpuState>) {
+        let seen = self.epoch();
+        self.flush_st(st, seen);
+    }
+
+    /// Flush unless the epoch already moved past `seen` (the epoch the
+    /// caller saw when it found it needed one).
+    fn flush_st(&self, st: Option<*mut CpuState>, seen: u64) {
+        let ack = || {
+            if let Some(st) = st {
+                // SAFETY: callers pass their own registered state.
+                unsafe { self.ack_if_flush(st) };
+            }
+        };
+        loop {
+            if self.epoch() > seen {
+                return;
+            }
+            if self
+                .flush_owner
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if self.epoch() > seen {
+                    self.flush_owner.store(false, Ordering::Release);
+                    return;
+                }
+                break;
+            }
+            while self.flush_owner.load(Ordering::Acquire) && self.epoch() <= seen {
+                ack();
+                self.host.yield_now();
+            }
+        }
+        // Step 1, under CodeLock.
+        let e = {
+            let mut g = self.lock_code(st);
+            let e = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            let old = g.active;
+            g.retired.push(old);
+            g.arenas[old].clear_control();
+            let old_slab = core::mem::take(&mut g.arenas[old].slab);
+            if !old_slab.is_empty() {
+                g.limbo_slabs.push(old_slab);
+            }
+            let next = g.free.pop().unwrap_or(old);
+            g.active = next;
+            let a = &mut g.arenas[next];
+            a.restart(self.cfg.arena_size);
+            self.index.arenas[next].restart_windows();
+            a.reused = a.ever_used;
+            if a.reused {
+                self.has_reused.store(true, Ordering::Release);
+            }
+            a.ever_used = true;
+            g.by_guest.clear();
+            g.ro_blocks.clear();
+            g.unmasked.clear();
+            g.native_stubs.clear();
+            let fresh = Box::into_raw(Box::new(Table::new(self.cfg.l2_log2)));
+            let old_l2 = self.l2.swap(fresh, Ordering::AcqRel);
+            g.limbo_l2.push(old_l2);
+            self.signal_all(FLUSH);
+            e
+        };
+        // Step 2.
+        match self.barrier {
+            BarrierMode::Membarrier => self.host.process_barrier(),
+            BarrierMode::Fence => fence(Ordering::SeqCst),
+        }
+        // Step 3: ack ourselves, then wait for everyone else in simulation.
+        ack();
+        loop {
+            let mut pending = false;
+            // SAFETY: registered states stay valid until a flush after detach.
+            self.each_thread(|p| unsafe {
+                if Some(p) != st
+                    && word(p, W_IN_SIM).load(Ordering::Acquire) != 0
+                    && word(p, W_ACK_EPOCH).load(Ordering::Acquire) < e
+                {
+                    pending = true;
+                }
+            });
+            if !pending {
+                break;
+            }
+            ack();
+            self.host.yield_now();
+        }
+        // Step 5.
+        {
+            let mut g = self.lock_code(st);
+            for t in core::mem::take(&mut g.limbo_l2) {
+                // SAFETY: unreachable since the swap, and every thread in
+                // simulation acked after it.
+                drop(unsafe { Box::from_raw(t) });
+            }
+            g.limbo_slabs.clear();
+            g.limbo_threads.clear();
+            for k in core::mem::take(&mut g.retired) {
+                if k != g.active {
+                    // Chunks stay allocated for the arena's next round; late
+                    // readers see an empty index, never freed memory.
+                    self.index.arenas[k].publish(0);
+                    g.free.push(k);
+                }
+            }
+        }
+        self.stats.flushes.fetch_add(1, Ordering::Relaxed);
+        self.flush_owner.store(false, Ordering::Release);
+    }
+}
+
+/// Disk-cache loads stop once the active arena is half full, so cached code
+/// (up to `MAX_MODULE_CACHE_BYTES` per module) never fills it by itself: the
+/// next compile would flush everything just loaded and recompile it. `used`
+/// is the arena's hot bump offset, which runs ahead of its cold parts.
+fn disk_load_fits(used: usize, need: usize, arena_size: usize) -> bool {
+    used.saturating_add(need) <= arena_size / 2
+}
+
+impl<H: Host> Drop for Cache<H> {
+    fn drop(&mut self) {
+        let g = self.code.lock_with(|| {});
+        for &t in &g.limbo_l2 {
+            // SAFETY: owned tables, no readers left (the cache is going away).
+            drop(unsafe { Box::from_raw(t) });
+        }
+        drop(g);
+        // SAFETY: as above.
+        drop(unsafe { Box::from_raw(self.l2.load(Ordering::Acquire)) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_loads_leave_half_the_arena_for_compiles() {
+        let arena = 128 << 20;
+        assert!(disk_load_fits(0, 4096, arena));
+        assert!(disk_load_fits((64 << 20) - 4096, 4096, arena));
+        assert!(!disk_load_fits((64 << 20) - 4095, 4096, arena));
+        // A 128 MiB module cache loads at most half of a 128 MiB arena.
+        assert!(!disk_load_fits(64 << 20, 1, arena));
+        assert!(!disk_load_fits(usize::MAX, 1, arena));
+    }
+
+    /// 16-aligned fake block addresses `base + 16 * (i + 1)`.
+    fn fake(base: u64, i: usize) -> u64 {
+        base + 16 * (i as u64 + 1)
+    }
+
+    #[test]
+    fn arena_index_allocates_chunks_on_demand() {
+        let base = 0x7000_0000_0000;
+        let ix = ArenaIndex::new(base, 524_288, 32 << 20);
+        assert_eq!(ix.chunks.len(), 32);
+        assert_eq!(ix.allocated_chunks(), 0);
+        assert_eq!(ix.find(0, base + 100), None);
+        ix.store(0, fake(base, 0));
+        ix.publish(1);
+        assert_eq!(ix.allocated_chunks(), 1);
+        ix.store(1, fake(base, 1));
+        ix.publish(2);
+        assert_eq!(ix.allocated_chunks(), 1);
+        // A fresh cache's unused arena stays empty.
+        let c = ArenaIndex::new(base, 16, 32 << 20);
+        assert_eq!((c.chunks.len(), c.allocated_chunks()), (1, 0));
+    }
+
+    #[test]
+    fn arena_index_searches_across_chunk_boundaries() {
+        let base = 0x7000_0000_0000;
+        let n = 3 * CHUNK_SLOTS + 5;
+        let ix = ArenaIndex::new(base, n + 10, 32 << 20);
+        for i in 0..n {
+            ix.store(i, fake(base, i));
+        }
+        ix.publish(n);
+        assert_eq!(ix.allocated_chunks(), 4);
+        let len = ix.len.load(Ordering::Acquire);
+        let edges = [
+            0,
+            1,
+            CHUNK_SLOTS - 1,
+            CHUNK_SLOTS,
+            CHUNK_SLOTS + 1,
+            2 * CHUNK_SLOTS - 1,
+            2 * CHUNK_SLOTS,
+            3 * CHUNK_SLOTS - 1,
+            3 * CHUNK_SLOTS,
+            n - 1,
+        ];
+        for i in edges {
+            assert_eq!(ix.start(i), fake(base, i));
+            assert_eq!(ix.find(len, fake(base, i)), Some(i), "exact {i}");
+            assert_eq!(ix.find(len, fake(base, i) + 15), Some(i), "inside {i}");
+        }
+        assert_eq!(ix.find(len, fake(base, 0) - 1), None);
+        assert_eq!(ix.find(len, u64::MAX), Some(n - 1));
+        // Bounded search (the lock-held path) ignores later slots.
+        assert_eq!(ix.find(CHUNK_SLOTS, u64::MAX), Some(CHUNK_SLOTS - 1));
+    }
+
+    #[test]
+    fn arena_index_flush_reuse_and_drop() {
+        let base = 0x7000_0000_0000;
+        let ix = ArenaIndex::new(base, 2 * CHUNK_SLOTS, 32 << 20);
+        for i in 0..CHUNK_SLOTS + 1 {
+            ix.store(i, fake(base, i));
+        }
+        ix.publish(CHUNK_SLOTS + 1);
+        assert_eq!(ix.allocated_chunks(), 2);
+        // Flush: empty to readers, chunks kept for the next round.
+        ix.publish(0);
+        assert_eq!(ix.find(ix.len.load(Ordering::Acquire), u64::MAX), None);
+        assert_eq!(ix.allocated_chunks(), 2);
+        // Reuse overwrites the old entries.
+        for i in 0..3 {
+            ix.store(i, base + 0x1000 + 32 * i as u64);
+        }
+        ix.publish(3);
+        assert_eq!(ix.find(3, base + 0x1000 + 40), Some(1));
+        assert_eq!(ix.allocated_chunks(), 2);
+        // Drop frees both chunks (checked by Miri/ASan; here: no panic).
+        drop(ix);
+    }
+
+    #[test]
+    fn index_arena_offsets_use_u32() {
+        assert_eq!(core::mem::size_of::<AtomicU32>(), 4);
+        assert_eq!(CHUNK_SLOTS * 4, 64 << 10);
+    }
+
+    /// Per-region metadata stays compact (100k+ live regions in big games).
+    #[test]
+    fn region_metadata_sizes() {
+        use core::mem::size_of;
+        assert_eq!(size_of::<RegionInfo>(), 56);
+        assert_eq!(size_of::<Meta>(), 24);
+        assert_eq!(size_of::<Incoming>(), 16);
+        assert_eq!(size_of::<IncomingNode>(), 20);
+        assert_eq!(size_of::<Site>(), 8);
+        assert_eq!(size_of::<(u16, u16)>(), 4);
+        assert_eq!(size_of::<(u32, u32)>(), 8);
+
+        let mut slab = MetaSlab::default();
+        let ptr = slab.alloc_region(&RegionSpec {
+            guest: 0x1000,
+            guest_len: 8,
+            entry: 0x100,
+            end: 0x200,
+            cold: 0x200,
+            cold_len: 0,
+            checked: false,
+            inline_check: false,
+            has_call: false,
+            uses_fp: false,
+            sets_mxcsr: false,
+            mxcsr_masks: MXCSR_ALL_MASKED,
+            guest_bytes: &[],
+            pcs: &[(0, 0x1000), (8, 0x1003)],
+            faults: &[(8, 16)],
+        });
+        // SAFETY: `ptr` lives in `slab` until `slab` drops at end of test.
+        let info = unsafe { &*ptr };
+        assert!(!info.wide_tables());
+        assert_eq!(info.inst_count(), 2);
+        assert_eq!(info.guest_pc_at(0x100), Some(0x1000));
+        assert_eq!(info.guest_pc_at(0x10c), Some(0x1003));
+        assert_eq!(info.fault_stub(0x108), Some(0x110));
+        assert_eq!(info.fault_stub(0x10c), None);
+    }
+
+    #[test]
+    fn meta_slab_compact_wide_multichunk_and_flush_reclaim() {
+        let mut slab = MetaSlab::default();
+        let mut ptrs = Vec::new();
+        // 1. Compact (u16, u16) region with Checked guest_bytes, including host PC > u16::MAX
+        //    when all instruction start offsets still fit in u16.
+        let src_bytes = [0x90u8, 0x48, 0x89, 0xd8, 0xc3];
+        let p_compact = slab.alloc_region(&RegionSpec {
+            guest: 0x40_0000,
+            guest_len: 5,
+            entry: 0x1_0000,
+            end: 0x2_0100,
+            // Cold code right after the hot code: offsets past `end` map there.
+            cold: 0x2_0100,
+            cold_len: 0x2000,
+            checked: true,
+            inline_check: false,
+            has_call: true,
+            uses_fp: true,
+            sets_mxcsr: false,
+            mxcsr_masks: MXCSR_ALL_MASKED,
+            guest_bytes: &src_bytes,
+            pcs: &[(0, 0x40_0000), (65_532, 0x40_0004)],
+            faults: &[(12, 40), (65_532, 65_535)],
+        });
+        // SAFETY: `p_compact` lives in `slab`.
+        let r_compact = unsafe { &*p_compact };
+        assert!(!r_compact.wide_tables());
+        assert!(r_compact.checked() && r_compact.has_call() && r_compact.uses_fp());
+        assert!(!r_compact.sets_mxcsr());
+        assert_eq!(r_compact.guest_bytes(), &src_bytes);
+        assert_eq!(r_compact.guest_pc_at(0x1_0000), Some(0x40_0000));
+        assert_eq!(r_compact.guest_pc_at(0x1_0000 + 65_532), Some(0x40_0004));
+        assert_eq!(r_compact.guest_pc_at(0x1_0000 + 70_000), Some(0x40_0004));
+        assert_eq!(r_compact.fault_stub(0x1_0000 + 12), Some(0x1_0000 + 40));
+        assert_eq!(
+            r_compact.fault_stub(0x1_0000 + 65_532),
+            Some(0x1_0000 + 65_535)
+        );
+        assert_eq!(r_compact.fault_stub(0x1_0000 + 70_000), None);
+        ptrs.push((p_compact, 0x40_0000u64, false));
+
+        // 2. Wide (u32, u32) fallback region with > 64 KiB host offsets.
+        let wide_bytes = [0xccu8; 16];
+        let p_wide = slab.alloc_region(&RegionSpec {
+            guest: 0x50_0000,
+            guest_len: 16,
+            entry: 0x2_0000,
+            end: 0x3_8000,
+            cold: 0x3_8000,
+            cold_len: 0,
+            checked: true,
+            inline_check: false,
+            has_call: false,
+            uses_fp: false,
+            sets_mxcsr: true,
+            mxcsr_masks: 0x15,
+            guest_bytes: &wide_bytes,
+            pcs: &[(0, 0x50_0000), (70_000, 0x50_0008), (90_000, 0x50_000f)],
+            faults: &[(70_004, 92_000)],
+        });
+        // SAFETY: `p_wide` lives in `slab`.
+        let r_wide = unsafe { &*p_wide };
+        assert!(r_wide.wide_tables());
+        assert!(r_wide.sets_mxcsr());
+        assert_eq!(r_wide.mxcsr_masks, 0x15);
+        assert_eq!(r_wide.guest_bytes(), &wide_bytes);
+        assert_eq!(r_wide.guest_pc_at(0x2_0000 + 70_004), Some(0x50_0008));
+        assert_eq!(r_wide.guest_pc_at(0x2_0000 + 91_000), Some(0x50_000f));
+        assert_eq!(
+            r_wide.fault_stub(0x2_0000 + 70_004),
+            Some(0x2_0000 + 92_000)
+        );
+        ptrs.push((p_wide, 0x50_0000u64, true));
+
+        // 3. Multi-chunk growth across 16 KiB -> 64 KiB -> 256 KiB boundaries:
+        //    all earlier pointers must remain valid and intact.
+        for i in 0..1500u64 {
+            let guest = 0x60_0000 + i * 16;
+            let pcs = [
+                (0, guest),
+                (16, guest + 4),
+                (32, guest + 8),
+                (48, guest + 12),
+            ];
+            let faults = [(16, 64), (32, 80)];
+            let p = slab.alloc_region(&RegionSpec {
+                guest,
+                guest_len: 16,
+                entry: 0x10_0000 + i * 128,
+                end: 0x10_0000 + i * 128 + 128,
+                cold: 0x10_0000 + i * 128 + 128,
+                cold_len: 0,
+                checked: false,
+                inline_check: false,
+                has_call: false,
+                uses_fp: false,
+                sets_mxcsr: false,
+                mxcsr_masks: MXCSR_ALL_MASKED,
+                guest_bytes: &[],
+                pcs: &pcs,
+                faults: &faults,
+            });
+            ptrs.push((p, guest, false));
+        }
+        assert!(
+            slab.chunks.len() >= 3,
+            "expected multi-chunk growth, got {} chunks",
+            slab.chunks.len()
+        );
+        for &(p, guest, expect_wide) in &ptrs {
+            // SAFETY: every chunk stays alive until `slab` drops.
+            let info = unsafe { &*p };
+            assert_eq!(info.guest, guest);
+            assert_eq!(info.wide_tables(), expect_wide);
+            assert_eq!(info.guest_pc_at(info.entry), Some(guest));
+        }
+
+        // 4. Bulk drop across Cache::flush and arena reuse.
+        let c = clock_cache();
+        let code = [0xb8u8, 1, 0, 0, 0, 0xc3];
+        for round in 0..3u64 {
+            {
+                let mut g = c.lock_code(None);
+                let k = g.active;
+                assert!(g.arenas[k].metas.is_empty());
+                assert!(g.arenas[k].slab.is_empty());
+                for off in 0..8u64 {
+                    let pc = 0x2000 + round * 0x100 + off * 16;
+                    let tr = armor_core::translate(&code, pc, &Options::default()).unwrap();
+                    let place = c.alloc(&mut g, region_bytes(&tr, false, false)).unwrap();
+                    c.publish(
+                        &mut g,
+                        place,
+                        pc,
+                        tr,
+                        false,
+                        false,
+                        false,
+                        false,
+                        MXCSR_ALL_MASKED,
+                        false,
+                        &[],
+                        false,
+                    );
+                }
+                assert_eq!(g.arenas[k].metas.len(), 8);
+                assert!(!g.arenas[k].slab.is_empty());
+            }
+            c.flush(None);
+            let g = c.lock_code(None);
+            assert!(g.limbo_slabs.is_empty());
+            assert!(g.arenas[g.active].metas.is_empty());
+            assert!(g.arenas[g.active].slab.is_empty());
+        }
+    }
+    use armor_core::backend::a64::{AtOp, Inst, MSz, PReg};
+
+    #[test]
+    fn classifies_loads_and_writes_for_checked_pages() {
+        let enc = |i: Inst<PReg>| i.encode(0, &|_| 0).unwrap();
+        for sz in [MSz::B, MSz::H, MSz::W, MSz::X] {
+            for acq in [false, true] {
+                assert!(is_pure_load(enc(Inst::Ld {
+                    sz,
+                    rt: PReg::x(1),
+                    rn: PReg::x(2),
+                    off: 0,
+                    acq,
+                })));
+                assert!(!is_pure_load(enc(Inst::St {
+                    sz,
+                    rt: PReg::x(1),
+                    rn: PReg::x(2),
+                    off: 0,
+                    rel: acq,
+                })));
+            }
+            assert!(is_pure_load(enc(Inst::LdAcq {
+                sz,
+                rt: PReg::x(1),
+                rn: PReg::x(2),
+                rcpc: true,
+            })));
+            assert!(is_pure_load(enc(Inst::LdAcq {
+                sz,
+                rt: PReg::x(1),
+                rn: PReg::x(2),
+                rcpc: false,
+            })));
+            assert!(!is_pure_load(enc(Inst::StRel {
+                sz,
+                rt: PReg::x(1),
+                rn: PReg::x(2),
+            })));
+            assert!(!is_pure_load(enc(Inst::Atomic {
+                op: AtOp::Add,
+                sz,
+                rs: PReg::x(1),
+                rt: PReg::x(2),
+                rn: PReg::x(3),
+            })));
+            assert!(!is_pure_load(enc(Inst::Casal {
+                sz,
+                rs: PReg::x(1),
+                rt: PReg::x(2),
+                rn: PReg::x(3),
+            })));
+        }
+        assert!(is_pure_load(enc(Inst::LdQ {
+            rt: PReg::v(0),
+            rn: PReg::x(2),
+            off: 0,
+        })));
+        assert!(!is_pure_load(enc(Inst::StQ {
+            rt: PReg::v(0),
+            rn: PReg::x(2),
+            off: 0,
+        })));
+        assert!(is_pure_load(enc(Inst::Ldaxp {
+            rt: PReg::x(0),
+            rt2: PReg::x(1),
+            rn: PReg::x(2),
+        })));
+        assert!(!is_pure_load(enc(Inst::Stlxp {
+            rs: PReg::x(3),
+            rt: PReg::x(0),
+            rt2: PReg::x(1),
+            rn: PReg::x(2),
+        })));
+    }
+
+    #[test]
+    fn detects_call_glue_in_compiled_regions() {
+        let direct =
+            armor_core::translate(&[0xe8, 0, 0, 0, 0], 0x1000, &Options::default()).unwrap();
+        let indirect = armor_core::translate(&[0xff, 0xd0], 0x1000, &Options::default()).unwrap();
+        let plain =
+            armor_core::translate(&[0xb8, 1, 0, 0, 0, 0xc3], 0x1000, &Options::default()).unwrap();
+        assert!(has_call_glue(&direct.code));
+        assert!(has_call_glue(&indirect.code));
+        assert!(!has_call_glue(&plain.code));
+    }
+
+    #[test]
+    fn classifies_fp_and_integer_regions_for_lazy_fpcr() {
+        let int_only = armor_core::translate(
+            &[0x48, 0x01, 0xd8, 0x48, 0x89, 0x01, 0xc3],
+            0x1000,
+            &Options::default(),
+        )
+        .unwrap();
+        let mem_int = armor_core::translate(
+            &[0x8b, 0x01, 0x01, 0xd0, 0x89, 0x02, 0xc3],
+            0x1000,
+            &Options::default(),
+        )
+        .unwrap();
+        // Pure-integer SSE/NEON: pxor, paddd, pshufb, movdqu load+store, movq GPR<->XMM, movq XMM<-XMM, pslld.
+        let int_simd = armor_core::translate(
+            &[
+                0x66, 0x0f, 0xef, 0xc0, // pxor xmm0, xmm0
+                0xf3, 0x0f, 0x6f, 0x0e, // movdqu xmm1, [rsi]
+                0x66, 0x0f, 0xfe, 0xc1, // paddd xmm0, xmm1
+                0x66, 0x0f, 0x38, 0x00, 0xc1, // pshufb xmm0, xmm1
+                0x66, 0x0f, 0x72, 0xf0, 0x03, // pslld xmm0, 3
+                0x66, 0x48, 0x0f, 0x6e, 0xd0, // movq xmm2, rax
+                0x66, 0x48, 0x0f, 0x7e, 0xc0, // movq rax, xmm0
+                0xf3, 0x0f, 0x7e, 0xd8, // movq xmm3, xmm0
+                0xf3, 0x0f, 0x7f, 0x07, // movdqu [rdi], xmm0
+                0xc3,
+            ],
+            0x1000,
+            &Options::default(),
+        )
+        .unwrap();
+        let addss =
+            armor_core::translate(&[0xf3, 0x0f, 0x58, 0xc1, 0xc3], 0x1000, &Options::default())
+                .unwrap();
+        let addps =
+            armor_core::translate(&[0x0f, 0x58, 0xc1, 0xc3], 0x1000, &Options::default()).unwrap();
+        let sqrtpd =
+            armor_core::translate(&[0x66, 0x0f, 0x51, 0xc1, 0xc3], 0x1000, &Options::default())
+                .unwrap();
+        let cvtps2pd =
+            armor_core::translate(&[0x0f, 0x5a, 0xc1, 0xc3], 0x1000, &Options::default()).unwrap();
+        let cvtpd2ps =
+            armor_core::translate(&[0x66, 0x0f, 0x5a, 0xc1, 0xc3], 0x1000, &Options::default())
+                .unwrap();
+        let ucomiss =
+            armor_core::translate(&[0x0f, 0x2e, 0xc1, 0xc3], 0x1000, &Options::default()).unwrap();
+        let cmpss = armor_core::translate(
+            &[0xf3, 0x0f, 0xc2, 0xc1, 0x00, 0xc3],
+            0x1000,
+            &Options::default(),
+        )
+        .unwrap();
+        let cvtsi2sd = armor_core::translate(
+            &[0xf2, 0x48, 0x0f, 0x2a, 0xc0, 0xc3],
+            0x1000,
+            &Options::default(),
+        )
+        .unwrap();
+        let ldmx =
+            armor_core::translate(&[0x0f, 0xae, 0x11, 0xc3], 0x1000, &Options::default()).unwrap();
+        let stmx =
+            armor_core::translate(&[0x0f, 0xae, 0x19, 0xc3], 0x1000, &Options::default()).unwrap();
+        let fxr =
+            armor_core::translate(&[0x0f, 0xae, 0x09, 0xc3], 0x1000, &Options::default()).unwrap();
+        // Hoisted x87 FPU math writes/restores FPCR internally but does NOT set MXCSR.
+        let x87_add = armor_core::translate(
+            &[0xdd, 0x06, 0xdc, 0x07, 0xdd, 0x1e, 0xc3],
+            0x1000,
+            &Options::default(),
+        )
+        .unwrap();
+        assert!(!uses_fp_code(&int_only.code));
+        assert!(!uses_fp_code(&mem_int.code));
+        assert!(!uses_fp_code(&int_simd.code));
+        assert!(uses_fp_code(&addss.code));
+        assert!(uses_fp_code(&addps.code));
+        assert!(uses_fp_code(&sqrtpd.code));
+        assert!(uses_fp_code(&cvtps2pd.code));
+        assert!(uses_fp_code(&cvtpd2ps.code));
+        assert!(uses_fp_code(&ucomiss.code));
+        assert!(uses_fp_code(&cmpss.code));
+        assert!(uses_fp_code(&cvtsi2sd.code));
+        assert!(uses_fp_code(&ldmx.code));
+        assert!(uses_fp_code(&stmx.code));
+        assert!(uses_fp_code(&fxr.code));
+        assert!(uses_fp_code(&x87_add.code));
+        assert!(!int_only.sets_mxcsr);
+        assert!(!int_simd.sets_mxcsr);
+        assert!(!addss.sets_mxcsr);
+        assert!(!stmx.sets_mxcsr);
+        assert!(!x87_add.sets_mxcsr);
+        assert!(ldmx.sets_mxcsr);
+        assert!(fxr.sets_mxcsr);
+    }
+
+    #[test]
+    fn batched_invalidation_bumps_ras_epoch_once_and_tracks_threads_hi() {
+        use crate::host::{BarrierMode, CodeMem, Host, HostError, HostFeatures};
+        struct DummyHost;
+        impl Host for DummyHost {
+            fn features(&self) -> HostFeatures {
+                HostFeatures::default()
+            }
+            fn code_mem(&self, len: usize) -> Result<CodeMem, HostError> {
+                let mut v = alloc::vec![0u8; len].into_boxed_slice();
+                let p = v.as_mut_ptr();
+                core::mem::forget(v);
+                Ok(CodeMem {
+                    exec: p,
+                    write: p,
+                    len,
+                })
+            }
+            unsafe fn write_code(&self, exec: *const u8, bytes: &[u8]) {
+                // SAFETY: `exec` points to writable memory allocated by `DummyHost::code_mem`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), exec as *mut u8, bytes.len())
+                };
+            }
+            unsafe fn flush_icache(&self, _exec: *const u8, _len: usize) {}
+            fn barrier_mode(&self) -> BarrierMode {
+                BarrierMode::Fence
+            }
+            fn process_barrier(&self) {}
+            fn alloc(&self, _len: usize, _prot: Prot) -> Result<*mut u8, HostError> {
+                Err(HostError(-1))
+            }
+            fn protect(&self, _addr: u64, _len: usize, _prot: Prot) -> Result<Prot, HostError> {
+                Ok(Prot::ReadExec)
+            }
+            fn query(&self, _addr: u64) -> Option<crate::host::MemInfo> {
+                None
+            }
+            fn page_size(&self) -> usize {
+                4096
+            }
+            fn yield_now(&self) {}
+            fn now_ns(&self) -> u64 {
+                0
+            }
+            fn log(&self, _bytes: &[u8]) {}
+            fn env(&self, _name: &str, _buf: &mut [u8]) -> Option<usize> {
+                None
+            }
+        }
+        let cfg = Config {
+            arena_size: 64 << 10,
+            arenas: 2,
+            l2_log2: 8,
+            max_threads: 32,
+            opts: Options::default(),
+            smc: false,
+            live_fpsr: false,
+            ..Config::default()
+        };
+        let cache = Cache::new(DummyHost, cfg).unwrap();
+        // No index chunks exist until a region is published.
+        assert!(cache.index.arenas.iter().all(|a| a.allocated_chunks() == 0));
+        assert_eq!(cache.threads_hi.load(Ordering::Acquire), 0);
+        let t1 = cache.attach().unwrap();
+        let t2 = cache.attach().unwrap();
+        assert_eq!(cache.threads_hi.load(Ordering::Acquire), 2);
+        cache.detach(t2);
+        assert_eq!(cache.threads_hi.load(Ordering::Acquire), 1);
+        // Publish 3 separate regions inside [0x1000, 0x1030) and invalidate them in one batch.
+        let code = [0xb8u8, 1, 0, 0, 0, 0xc3];
+        let mut g = cache.lock_code(None);
+        for off in [0u64, 16, 32] {
+            let c = armor_core::translate(&code, 0x1000 + off, &Options::default()).unwrap();
+            let place = cache.alloc(&mut g, region_bytes(&c, false, false)).unwrap();
+            cache.publish(
+                &mut g,
+                place,
+                0x1000 + off,
+                c,
+                false,
+                false,
+                false,
+                false,
+                MXCSR_ALL_MASKED,
+                false,
+                &[],
+                false,
+            );
+        }
+        drop(g);
+        let ras0 = cache.ras_epoch.load(Ordering::Acquire);
+        let inval0 = cache.inval_seq.load(Ordering::Acquire);
+        let n = cache.invalidate(None, 0x1000, 0x1040);
+        assert_eq!(n, 3);
+        assert_eq!(cache.ras_epoch.load(Ordering::Acquire), ras0 + 1);
+        assert_eq!(cache.inval_seq.load(Ordering::Acquire), inval0 + 1);
+        assert_eq!(t1.state.rt[W_RAS_EPOCH], ras0 + 1);
+        cache.detach(t1);
+        assert_eq!(cache.threads_hi.load(Ordering::Acquire), 0);
+    }
+
+    /// Test host with a settable clock and RWX guest pages whose
+    /// protection `protect` records and `query` reports.
+    struct ClockHost {
+        now: AtomicU64,
+        prots: SpinLock<BTreeMap<u64, Prot>>,
+        /// The cache's `pages` lock, when a test watches for host calls made
+        /// while it is held (`under_lock` counts them).
+        pages: AtomicPtr<()>,
+        under_lock: AtomicU64,
+    }
+    impl ClockHost {
+        fn new() -> Self {
+            ClockHost {
+                now: AtomicU64::new(0),
+                prots: SpinLock::new(BTreeMap::new()),
+                pages: AtomicPtr::new(core::ptr::null_mut()),
+                under_lock: AtomicU64::new(0),
+            }
+        }
+        fn note_call(&self) {
+            let p = self.pages.load(Ordering::Relaxed) as *const SpinLock<BTreeMap<u64, PageRec>>;
+            // SAFETY: the test points it at its cache's `pages`, which outlives every call.
+            if !p.is_null() && unsafe { (*p).is_locked() } {
+                self.under_lock.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    impl crate::host::Host for ClockHost {
+        fn features(&self) -> crate::host::HostFeatures {
+            crate::host::HostFeatures::default()
+        }
+        fn code_mem(&self, len: usize) -> Result<crate::host::CodeMem, crate::host::HostError> {
+            let mut v = alloc::vec![0u8; len].into_boxed_slice();
+            let p = v.as_mut_ptr();
+            core::mem::forget(v);
+            Ok(crate::host::CodeMem {
+                exec: p,
+                write: p,
+                len,
+            })
+        }
+        unsafe fn write_code(&self, exec: *const u8, bytes: &[u8]) {
+            // SAFETY: `exec` points to writable memory allocated by `code_mem`.
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), exec as *mut u8, bytes.len()) };
+        }
+        unsafe fn flush_icache(&self, _exec: *const u8, _len: usize) {}
+        fn barrier_mode(&self) -> crate::host::BarrierMode {
+            crate::host::BarrierMode::Fence
+        }
+        fn process_barrier(&self) {}
+        fn alloc(&self, _len: usize, _prot: Prot) -> Result<*mut u8, crate::host::HostError> {
+            Err(crate::host::HostError(-1))
+        }
+        fn protect(
+            &self,
+            addr: u64,
+            _len: usize,
+            prot: Prot,
+        ) -> Result<Prot, crate::host::HostError> {
+            self.note_call();
+            let old = self.prots.lock_with(|| {}).insert(addr & !0xfff, prot);
+            Ok(old.unwrap_or(Prot::ReadWriteExec))
+        }
+        fn query(&self, addr: u64) -> Option<crate::host::MemInfo> {
+            self.note_call();
+            let prot = self
+                .prots
+                .lock_with(|| {})
+                .get(&(addr & !0xfff))
+                .copied()
+                .unwrap_or(Prot::ReadWriteExec);
+            Some(crate::host::MemInfo {
+                base: addr & !0xfff,
+                len: 0x1000,
+                prot,
+                committed: true,
+            })
+        }
+        fn page_size(&self) -> usize {
+            4096
+        }
+        fn yield_now(&self) {}
+        fn now_ns(&self) -> u64 {
+            self.now.load(Ordering::Relaxed)
+        }
+        fn log(&self, _bytes: &[u8]) {}
+        fn env(&self, _name: &str, _buf: &mut [u8]) -> Option<usize> {
+            None
+        }
+    }
+
+    /// `ARMOR_STATS` names the process when the host knows it (several
+    /// processes share one Wine log), and keeps the old form otherwise.
+    #[test]
+    fn stats_line_names_the_process() {
+        let s = Stats::default();
+        s.compiles.store(7, Ordering::Relaxed);
+        let named = s.line(Some((1234, "t6zm.exe")));
+        assert!(
+            named.starts_with("armor: stats proc=t6zm.exe pid=1234 compiles=7 "),
+            "{named}"
+        );
+        assert!(named.ends_with('\n') && named.matches('\n').count() == 1);
+        let bare = s.line(None);
+        assert!(bare.starts_with("armor: stats compiles=7 "), "{bare}");
+    }
+
+    fn clock_cache() -> Cache<ClockHost> {
+        let cfg = Config {
+            arena_size: 64 << 10,
+            arenas: 2,
+            l2_log2: 8,
+            max_threads: 8,
+            opts: Options::default(),
+            live_fpsr: false,
+            ..Config::default()
+        };
+        Cache::new(ClockHost::new(), cfg).unwrap()
+    }
+
+    const MS: u64 = 1_000_000;
+
+    /// Q7: compiles (`track_pages`) and write faults call `query` and
+    /// `protect` with `PageLock` released, under a `busy` claim that
+    /// compiles back off from and `prescan` never counts as held.
+    #[test]
+    fn page_tracker_calls_the_host_outside_page_lock() {
+        let c = clock_cache();
+        c.host
+            .pages
+            .store(&c.pages as *const _ as *mut (), Ordering::Relaxed);
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        let p = 0x40_0000u64;
+        let prot = |c: &Cache<ClockHost>| c.host.prots.lock_with(|| {}).get(&p).copied();
+        // Writable page: query + read-only protect.
+        let t1 = c.track_pages(st, p, p + 16).expect("tracked");
+        assert_eq!(prot(&c), Some(Prot::ReadExec));
+        assert!(!t1.checked);
+        // Held page: query only, same generation (fetch #2 may be skipped).
+        let t2 = c.track_pages(st, p, p + 16).expect("tracked");
+        assert_eq!(t1.pages[0], t2.pages[0]);
+        // Write fault: protection given back, generation bumped.
+        assert!(c.on_write_fault(p + 8));
+        assert_eq!(prot(&c), Some(Prot::ReadWriteExec));
+        // A second thread's fault on the same page: already writable.
+        assert!(c.on_write_fault(p + 8));
+        // A page Armor never held: not its fault.
+        assert!(!c.on_write_fault(p + 0x10_0008));
+        let t3 = c.track_pages(st, p, p + 16).expect("tracked");
+        assert!(t3.pages[0].1 > t1.pages[0].1);
+        assert_eq!(c.host.under_lock.load(Ordering::Relaxed), 0);
+
+        // A claim in flight: compiles back off, prescan doesn't count the
+        // page as held, and `pages_unchanged` still matches once it clears.
+        c.pages.lock_with(|| {}).get_mut(&p).unwrap().busy = true;
+        assert!(c.track_pages(st, p, p + 16).is_none());
+        let mut buf = [0u8; 16];
+        assert_eq!(c.prescan(p, &mut buf).held, [None, None]);
+        c.pages.lock_with(|| {}).get_mut(&p).unwrap().busy = false;
+        assert!(c.prescan(p, &mut buf).held[0].is_some());
+        assert!(c.pages_unchanged(&t3.pages[..t3.len]));
+        c.detach(t);
+    }
+
+    fn set_now(c: &Cache<ClockHost>, ns: u64) {
+        c.host.now.store(ns, Ordering::Relaxed);
+    }
+
+    fn page_checked(c: &Cache<ClockHost>, p: u64) -> bool {
+        c.pages.lock_with(|| {}).get(&p).is_some_and(|r| r.checked)
+    }
+
+    /// `CHECKED_FAULTS` write faults on fresh bytes, 1 ns apart from `t`,
+    /// promote `p` to Checked. Returns the promotion time.
+    fn promote(c: &Cache<ClockHost>, st: *mut CpuState, p: u64, t: u64) -> u64 {
+        for dt in 0..u64::from(CHECKED_FAULTS) {
+            assert!(!page_checked(c, p), "promoted after {dt} faults");
+            set_now(c, t + dt);
+            assert!(c.track_pages(st, p, p + 16).is_some());
+            assert!(c.on_write_fault(p + 8));
+        }
+        assert!(page_checked(c, p));
+        t + u64::from(CHECKED_FAULTS) - 1
+    }
+
+    #[test]
+    fn compiling_onto_checked_page_keeps_its_cooldown() {
+        let c = clock_cache();
+        let mut t = c.attach().unwrap();
+        let st = &mut *t.state as *mut CpuState;
+        let p = 0x10_0000u64;
+        let since = promote(&c, st, p, 0);
+        assert_eq!(c.stats.checked_pages.load(Ordering::Relaxed), 1);
+
+        // A JIT keeps emitting new methods onto the quiet page.
+        for at in [40 * MS, 80 * MS, 99 * MS] {
+            set_now(&c, at);
+            assert!(c.track_pages(st, p + 0x100, p + 0x110).unwrap().checked);
+        }
+        set_now(&c, since + CHECKED_COOLDOWN_NS - 1);
+        c.demote_checked(st, p, p + 1);
+        assert!(page_checked(&c, p));
+
+        // A full cooldown after promotion, with no byte change seen: demotes.
+        set_now(&c, since + CHECKED_COOLDOWN_NS);
+        c.demote_checked(st, p, p + 1);
+        assert!(!page_checked(&c, p));
+        assert_eq!(c.stats.checked_demotes.load(Ordering::Relaxed), 1);
+
+        // An observed byte change does extend the quiet period.
+        let since = promote(&c, st, p, 2 * CHECKED_WINDOW_NS);
+        set_now(&c, since + 50 * MS);
+        c.note_checked_change(p + 0x100, p + 0x110);
+        set_now(&c, since + 2 * CHECKED_COOLDOWN_NS);
+        c.demote_checked(st, p, p + 1);
+        assert!(page_checked(&c, p), "cooldown 2 runs from the byte change");
+        set_now(&c, since + 50 * MS + 2 * CHECKED_COOLDOWN_NS);
+        c.demote_checked(st, p, p + 1);
+        assert!(!page_checked(&c, p));
+        c.detach(t);
+    }
+
+    /// A JIT bump allocator writes each new method into fresh bytes of a page
+    /// whose earlier methods already ran: fewer than `CHECKED_FAULTS` such
+    /// faults in a window keep the page Protected; a sustained stream promotes.
+    #[test]
+    fn bump_allocator_writes_promote_only_when_sustained() {
+        let c = jit_cache();
+        let mut t = c.attach().unwrap();
+        let st = &mut *t.state as *mut CpuState;
+        let p = 0x70_0000u64;
+        let code = core::cell::RefCell::new(alloc::vec![0xb8, 1, 0, 0, 0, 0xc3]);
+        let calls = core::cell::Cell::new(0);
+        let method = |i: u64| p + i * 0x80;
+        let fault = |i: u64, at: u64| {
+            set_now(&c, at);
+            // Method i-1 runs (its page is held), then method i is written.
+            let fetch = fetch_from(method(i - 1), &code, &calls);
+            let tgt = c
+                .compile(st, method(i - 1), MXCSR_ALL_MASKED, &fetch)
+                .unwrap();
+            assert!(!tgt.checked, "method {i}");
+            // Fresh bytes past method i-1: scores 1 (the page still unlinks).
+            assert!(c.on_write_fault(method(i)));
+            assert!(c.lookup(method(i - 1)).is_none());
+        };
+        // 15 faults in one window: still Protected.
+        for i in 1..u64::from(CHECKED_FAULTS) {
+            fault(i, i * MS);
+        }
+        assert!(!page_checked(&c, p));
+        // The window lapses: the score starts over.
+        let mut at = CHECKED_WINDOW_NS + 15 * MS;
+        for i in 1..u64::from(CHECKED_FAULTS) {
+            assert!(!page_checked(&c, p));
+            fault(i, at);
+            at += 10 * MS;
+        }
+        assert!(!page_checked(&c, p));
+        assert_eq!(c.stats.checked_pages.load(Ordering::Relaxed), 0);
+        // The 16th fault inside the window promotes.
+        fault(CHECKED_FAULTS as u64, at);
+        assert!(page_checked(&c, p));
+        assert_eq!(c.stats.checked_pages.load(Ordering::Relaxed), 1);
+        c.detach(t);
+    }
+
+    /// An in-place SMC loop rewriting its own translated code promotes after
+    /// `CHECKED_FAULTS / CHECKED_OVERWRITE_WEIGHT` = 4 faults.
+    #[test]
+    fn code_overwrites_promote_after_four_faults() {
+        let c = jit_cache();
+        let mut t = c.attach().unwrap();
+        let st = &mut *t.state as *mut CpuState;
+        let p = 0x80_0000u64;
+        let rip = p + 0x40;
+        let code = core::cell::RefCell::new(alloc::vec![0xb8, 1, 0, 0, 0, 0xc3]);
+        let calls = core::cell::Cell::new(0);
+        let fetch = fetch_from(rip, &code, &calls);
+        let rounds = CHECKED_FAULTS / CHECKED_OVERWRITE_WEIGHT;
+        assert_eq!(rounds, 4);
+        for i in 1..=u64::from(rounds) {
+            assert!(!page_checked(&c, p), "promoted after {} overwrites", i - 1);
+            set_now(&c, i * 10 * MS);
+            let tgt = c.compile(st, rip, MXCSR_ALL_MASKED, &fetch).unwrap();
+            assert!(!tgt.checked);
+            // The guest rewrites the `mov eax` immediate of the live region.
+            assert!(c.on_write_fault(rip + 1));
+            assert!(c.lookup(rip).is_none(), "overwritten region unlinked");
+            code.borrow_mut()[1] = i as u8 + 1;
+        }
+        assert!(page_checked(&c, p));
+        assert_eq!(c.stats.checked_pages.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            c.stats.smc_faults.load(Ordering::Relaxed),
+            u64::from(rounds)
+        );
+        // From now on the region verifies its bytes instead of faulting.
+        let tgt = c.compile(st, rip, MXCSR_ALL_MASKED, &fetch).unwrap();
+        assert!(tgt.checked);
+        c.detach(t);
+    }
+
+    /// An overwrite whose page changed again before its bonus was scored (here a
+    /// re-hold by another compile) does not promote; the next fault does.
+    #[test]
+    fn overwrite_bonus_never_promotes_a_reheld_page() {
+        let c = clock_cache();
+        let mut t = c.attach().unwrap();
+        let st = &mut *t.state as *mut CpuState;
+        let p = 0x90_0000u64;
+        assert!(c.track_pages(st, p, p + 16).is_some());
+        assert!(c.on_write_fault(p + 8));
+        let generation = c.pages.lock_with(|| {}).get(&p).unwrap().generation;
+        // Score up to one bonus short of promotion.
+        c.pages.lock_with(|| {}).get_mut(&p).unwrap().fault_count =
+            CHECKED_FAULTS - CHECKED_OVERWRITE_WEIGHT + 1;
+        // Another thread re-holds the page before the bonus lands.
+        assert!(c.track_pages(st, p, p + 16).is_some());
+        assert!(!c.score_overwrite(p, generation, 0));
+        assert!(!page_checked(&c, p));
+        // A stale generation is ignored entirely.
+        assert!(!c.score_overwrite(p, generation - 1, 0));
+        assert_eq!(
+            c.pages.lock_with(|| {}).get(&p).unwrap().fault_count,
+            CHECKED_FAULTS
+        );
+        // The next fault reaches the threshold and promotes under its PageLock.
+        assert!(c.on_write_fault(p + 8));
+        assert!(page_checked(&c, p));
+        c.detach(t);
+    }
+
+    #[test]
+    fn repeated_demotions_back_off_the_cooldown() {
+        let cool = |d| {
+            PageRec {
+                demotions: d,
+                ..PageRec::default()
+            }
+            .cooldown_ns()
+        };
+        assert_eq!(
+            [
+                cool(0),
+                cool(1),
+                cool(2),
+                cool(3),
+                cool(4),
+                cool(9),
+                cool(255)
+            ],
+            [
+                100 * MS,
+                200 * MS,
+                400 * MS,
+                800 * MS,
+                1600 * MS,
+                1600 * MS,
+                1600 * MS
+            ]
+        );
+
+        let c = clock_cache();
+        let mut t = c.attach().unwrap();
+        let st = &mut *t.state as *mut CpuState;
+        let p = 0x20_0000u64;
+        let mut t0 = 0u64;
+        for (i, wait) in [100 * MS, 200 * MS, 400 * MS].into_iter().enumerate() {
+            let since = promote(&c, st, p, t0);
+            // Just short of this round's cooldown: still Checked.
+            set_now(&c, since + wait - 1);
+            c.demote_checked(st, p, p + 1);
+            assert!(page_checked(&c, p), "round {i} demoted early");
+            set_now(&c, since + wait);
+            c.demote_checked(st, p, p + 1);
+            assert!(!page_checked(&c, p), "round {i} did not demote");
+            let rec = *c.pages.lock_with(|| {}).get(&p).unwrap();
+            assert_eq!(rec.demotions as usize, i + 1);
+            assert_eq!(
+                c.stats.checked_demotes.load(Ordering::Relaxed),
+                i as u64 + 1
+            );
+            t0 = since + wait + 2 * CHECKED_WINDOW_NS;
+        }
+        assert_eq!(c.stats.checked_pages.load(Ordering::Relaxed), 3);
+
+        // Freeing the page forgets its history.
+        c.release_pages(p, p + 0x1000);
+        assert_eq!(c.pages.lock_with(|| {}).get(&p).unwrap().demotions, 0);
+        promote(&c, st, p, t0);
+        c.drop_pages(p, p + 0x1000);
+        assert_eq!(c.pages.lock_with(|| {}).get(&p).unwrap().demotions, 0);
+        c.detach(t);
+    }
+
+    #[test]
+    fn demotions_decay_after_ten_clean_seconds_in_protected() {
+        let c = clock_cache();
+        let mut t = c.attach().unwrap();
+        let st = &mut *t.state as *mut CpuState;
+        let p = 0x30_0000u64;
+        let demotions = |c: &Cache<ClockHost>| c.pages.lock_with(|| {}).get(&p).unwrap().demotions;
+        let demote = |c: &Cache<ClockHost>, st, since: u64| -> u64 {
+            let at = since + ((100 * MS) << demotions(c).min(4));
+            set_now(c, at);
+            c.demote_checked(st, p, p + 1);
+            assert!(!page_checked(c, p));
+            at
+        };
+
+        // Round 1: promote, demote.
+        let since = promote(&c, st, p, 0);
+        let d1 = demote(&c, st, since);
+        assert_eq!(demotions(&c), 1);
+
+        // (a) Re-promoted quickly (well under 10 s clean): backoff is kept.
+        let since = promote(&c, st, p, d1 + 2 * CHECKED_WINDOW_NS);
+        assert_eq!(demotions(&c), 1);
+        let d2 = demote(&c, st, since);
+        assert_eq!(demotions(&c), 2);
+        let since = promote(&c, st, p, d2 + 2 * CHECKED_WINDOW_NS);
+        assert_eq!(demotions(&c), 2);
+        let d3 = demote(&c, st, since);
+        assert_eq!(demotions(&c), 3);
+
+        // Just short of 10 s clean in Protected: the next fault keeps it.
+        set_now(&c, d3 + DEMOTION_DECAY_NS - 1);
+        assert!(c.track_pages(st, p, p + 16).is_some());
+        assert!(c.on_write_fault(p + 8));
+        assert_eq!(demotions(&c), 3);
+
+        // (b) >= 10 s clean in Protected: the next fault resets it to 0.
+        let d3 = d3 + DEMOTION_DECAY_NS + 2 * CHECKED_WINDOW_NS;
+        set_now(&c, d3);
+        assert!(c.track_pages(st, p, p + 16).is_some());
+        assert!(!page_checked(&c, p));
+        assert!(c.on_write_fault(p + 8));
+        assert_eq!(demotions(&c), 0);
+        let rec = *c.pages.lock_with(|| {}).get(&p).unwrap();
+        assert_eq!(rec.cooldown_ns(), 100 * MS);
+        c.detach(t);
+    }
+
+    /// `clock_cache` with the optimizations the Wine DLLs turn on, which a
+    /// Checked compile must turn off.
+    fn jit_cache() -> Cache<ClockHost> {
+        let opts = Options {
+            in_region_loops: true,
+            indirect_ic: true,
+            inline_l1_indirect: true,
+            ..Options::default()
+        };
+        Cache::new(
+            ClockHost::new(),
+            Config {
+                arena_size: 64 << 10,
+                arenas: 2,
+                l2_log2: 8,
+                max_threads: 8,
+                opts,
+                live_fpsr: false,
+                ..Config::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// Fetch callback over `bytes` mapped at `base`, counting its calls.
+    fn fetch_from<'a>(
+        base: u64,
+        bytes: &'a core::cell::RefCell<alloc::vec::Vec<u8>>,
+        calls: &'a core::cell::Cell<u32>,
+    ) -> impl Fn(u64, &mut [u8]) -> usize + 'a {
+        move |pc: u64, buf: &mut [u8]| {
+            calls.set(calls.get() + 1);
+            let b = bytes.borrow();
+            let off = pc.saturating_sub(base) as usize;
+            if pc < base || off >= b.len() {
+                return 0;
+            }
+            let n = (b.len() - off).min(buf.len());
+            buf[..n].copy_from_slice(&b[off..off + n]);
+            n
+        }
+    }
+
+    fn translations(c: &Cache<ClockHost>) -> u64 {
+        c.stats.translations.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn checked_page_without_early_store_translates_once() {
+        let c = jit_cache();
+        let mut t = c.attach().unwrap();
+        let st = &mut *t.state as *mut CpuState;
+        let p = 0x30_0000u64;
+        promote(&c, st, p, 0);
+        // mov eax, 1; add eax, ecx; ret
+        let code = core::cell::RefCell::new(alloc::vec![0xb8, 1, 0, 0, 0, 0x01, 0xc8, 0xc3]);
+        let calls = core::cell::Cell::new(0);
+        let fetch = fetch_from(p + 0x40, &code, &calls);
+        let tr0 = translations(&c);
+        let tgt = c.compile(st, p + 0x40, MXCSR_ALL_MASKED, &fetch).unwrap();
+        assert!(tgt.checked);
+        assert_eq!(
+            translations(&c) - tr0,
+            1,
+            "Checked page must not retranslate"
+        );
+        // Checked: no fetch #2, bytes are verified at dispatch instead.
+        assert_eq!(calls.get(), 1);
+        c.detach(t);
+    }
+
+    /// A Checked region without a CALL ends its cold part with an inline
+    /// byte check (`glue::checked_stub`): L1 maps it there, its guest loads
+    /// recover to its trap, and unlinking it clears that L1 entry with one
+    /// `inval_seq` bump and no RAS epoch bump (it pushes nothing). One with
+    /// a CALL, or with `checked_inline` off, has none.
+    #[test]
+    fn checked_region_gets_an_inline_check() {
+        for inline in [true, false] {
+            let c = Cache::new(
+                ClockHost::new(),
+                Config {
+                    checked_inline: inline,
+                    ..jit_cache().cfg
+                },
+            )
+            .unwrap();
+            let mut t = c.attach().unwrap();
+            let st = &mut *t.state as *mut CpuState;
+            let p = 0x30_0000u64;
+            promote(&c, st, p, 0);
+            // mov eax, 1; add eax, ecx; ret  /  call +0; ret
+            let code = core::cell::RefCell::new(alloc::vec![0xb8, 1, 0, 0, 0, 0x01, 0xc8, 0xc3]);
+            let call = core::cell::RefCell::new(alloc::vec![0xe8, 0, 0, 0, 0, 0xc3]);
+            let calls = core::cell::Cell::new(0);
+            let (rip, rip2) = (p + 0x40, p + 0x80);
+            let tgt = c
+                .compile(st, rip, MXCSR_ALL_MASKED, &fetch_from(rip, &code, &calls))
+                .unwrap();
+            let tgt2 = c
+                .compile(st, rip2, MXCSR_ALL_MASKED, &fetch_from(rip2, &call, &calls))
+                .unwrap();
+            assert!(tgt.checked && tgt2.checked && tgt2.has_call);
+            // SAFETY: live entries.
+            let (info, info2) = unsafe { (info_at(tgt.entry), info_at(tgt2.entry)) };
+            assert_eq!((info2.check_entry(), tgt2.l1_host), (None, None), "CALL");
+            if !inline {
+                assert_eq!((info.check_entry(), tgt.l1_host), (None, None));
+                continue;
+            }
+            let s = info.check_entry().expect("inline check");
+            assert_eq!((tgt.l1_host, info.l1_host()), (Some(s), Some(s)));
+            assert!(info.cold() <= s && s < info.cold_end());
+            // SAFETY: inside the region's published cold part.
+            let word = |a: u64| unsafe { *(a as *const u32) };
+            // ldr w16, [x28, #CHK_COUNT] ... b poll_entry
+            let chk = armor_core::state::CHK_COUNT;
+            assert_eq!(word(s), 0xb940_0000 | (chk / 4) << 10 | 28 << 5 | 16);
+            let b = word(info.cold_end() - 4);
+            assert_eq!(b & 0xfc00_0000, 0x1400_0000);
+            let d = (((b & 0x3ff_ffff) << 6) as i32 >> 6) as i64 * 4;
+            assert_eq!(
+                (info.cold_end() - 4).wrapping_add(d as u64),
+                info.poll_entry()
+            );
+            // 8 bytes: one load, after 5 budget words and `ldr x30, =guest`.
+            let load = s + 24;
+            let trap = c.index().fault_stub(load).expect("load recovers");
+            assert!(info.cold() <= trap && trap < s);
+            assert_eq!(c.index().fault_stub(s), None);
+            // L1, then unlink.
+            c.l1_fill(st, rip, s, c.inval_seq.load(Ordering::Acquire));
+            // SAFETY: this thread's L1.
+            let e = &unsafe { l1_of(st) }[l1_index(rip)];
+            assert_eq!(e.host.load(Ordering::Relaxed), s);
+            let (ras0, inval0) = (
+                c.ras_epoch.load(Ordering::Acquire),
+                c.inval_seq.load(Ordering::Acquire),
+            );
+            assert_eq!(c.invalidate_st(Some(st), rip, rip + 1), 1);
+            assert_eq!(e.guest.load(Ordering::Acquire), EMPTY);
+            assert_eq!(c.inval_seq.load(Ordering::Acquire), inval0 + 1);
+            assert_eq!(c.ras_epoch.load(Ordering::Acquire), ras0);
+            c.detach(t);
+        }
+    }
+
+    /// A region without FP gets the 24-byte prologue, one with FP the 40-byte
+    /// one; either way the entry is 8 mod 16, the header is found from the
+    /// bare entry (L2 hits, links, the ISB rule), `poll_entry` starts the
+    /// poll, and `fp_entry` is the FP check (the entry itself without FP).
+    #[test]
+    fn compact_and_fp_prologues_find_their_headers() {
+        let c = jit_cache();
+        let mut t = c.attach().unwrap();
+        let st = &mut *t.state as *mut CpuState;
+        let p = 0x50_0000u64;
+        // mov eax, 1; ret  /  addss xmm0, xmm1; ret
+        let int = core::cell::RefCell::new(alloc::vec![0xb8, 1, 0, 0, 0, 0xc3]);
+        let fp = core::cell::RefCell::new(alloc::vec![0xf3, 0x0f, 0x58, 0xc1, 0xc3]);
+        let calls = core::cell::Cell::new(0);
+        // SAFETY: only called on addresses inside published regions' blocks.
+        let word = |a: u64| unsafe { *(a as *const u32) };
+        let mut blocks = alloc::vec::Vec::new();
+        for (pc, code, uses_fp) in [(p, &int, false), (p + 0x100, &fp, true)] {
+            let fetch = fetch_from(pc, code, &calls);
+            let tgt = c.compile(st, pc, MXCSR_ALL_MASKED, &fetch).unwrap();
+            assert_eq!(tgt.uses_fp, uses_fp);
+            let e = c.lookup(pc).unwrap();
+            assert_eq!(e, tgt.entry);
+            assert_eq!(e % 16, 8);
+            // SAFETY: `e` is a live entry.
+            let (info, block) = unsafe { (info_at(e), block_of(e)) };
+            assert_eq!(info.guest, pc);
+            assert_eq!(info.uses_fp(), uses_fp);
+            assert_eq!(block, info.block());
+            assert_eq!(block % 16, 0);
+            assert_eq!(e - block, entry_off(uses_fp));
+            assert_eq!(e - block, if uses_fp { 56 } else { 40 });
+            assert_eq!(
+                // SAFETY: word 1 of a published block's header.
+                unsafe { *((block + 8) as *const u64) },
+                info as *const _ as u64
+            );
+            // `poll_entry`: `ldr x16, [x28, W_POLL]`; the word before it is
+            // `b slow` (compact) or the `arm_fp_stub` slot.
+            let poll = info.poll_entry();
+            assert_eq!(word(poll) & 0xffc0_03ff, 0xf940_0000 | (28 << 5) | 16);
+            assert_eq!(
+                (word(poll) >> 10) & 0xfff,
+                crate::rt::off(W_POLL) / 8,
+                "poll word"
+            );
+            assert_eq!(e - poll, if uses_fp { 28 } else { 20 });
+            if uses_fp {
+                // `ldr w16, [x28, OFF_FP_ARMED]; cbz w16`
+                assert_eq!(info.fp_entry(), e - 8);
+                assert_eq!(word(e - 8) & 0xffc0_03ff, 0xb940_0000 | (28 << 5) | 16);
+            } else {
+                assert_eq!(info.fp_entry(), e);
+                assert_eq!(
+                    word(block + HEADER as u64) & 0xfc00_0000,
+                    0x1400_0000,
+                    "b slow"
+                );
+            }
+            blocks.push((block, e - block + (info.end - e)));
+        }
+        // The next block starts after the compact one's 16-aligned length.
+        let (b0, len0) = blocks[0];
+        assert!(blocks[1].0 >= b0 + ((len0 + 15) & !15));
+        c.detach(t);
+    }
+
+    #[test]
+    fn checked_page_with_early_store_cuts_in_two_passes() {
+        let c = jit_cache();
+        let mut t = c.attach().unwrap();
+        let st = &mut *t.state as *mut CpuState;
+        let p = 0x40_0000u64;
+        promote(&c, st, p, 0);
+        // mov [rcx], eax; mov eax, 1; ret: the store must end the region.
+        let code = core::cell::RefCell::new(alloc::vec![0x89, 0x01, 0xb8, 1, 0, 0, 0, 0xc3]);
+        let calls = core::cell::Cell::new(0);
+        let fetch = fetch_from(p + 0x80, &code, &calls);
+        let tr0 = translations(&c);
+        let tgt = c.compile(st, p + 0x80, MXCSR_ALL_MASKED, &fetch).unwrap();
+        assert!(tgt.checked);
+        assert_eq!(translations(&c) - tr0, 2, "one pass plus one store cut");
+        let e = c.lookup(p + 0x80).unwrap();
+        // SAFETY: `e` is a live entry.
+        let info = unsafe { info_at(e) };
+        assert!(info.checked());
+        assert_eq!(info.guest_len, 2, "region ends right after the store");
+        c.detach(t);
+    }
+
+    #[test]
+    fn protected_page_skips_refetch_only_while_held() {
+        let c = jit_cache();
+        let mut t = c.attach().unwrap();
+        let st = &mut *t.state as *mut CpuState;
+        let p = 0x50_0000u64;
+        let code = core::cell::RefCell::new(alloc::vec![0xb8, 1, 0, 0, 0, 0xc3]);
+        let calls = core::cell::Cell::new(0);
+        let fetch = fetch_from(p + 0x10, &code, &calls);
+        // First compile: page not yet held, so fetch #2 runs.
+        let tgt = c.compile(st, p + 0x10, MXCSR_ALL_MASKED, &fetch).unwrap();
+        assert!(!tgt.checked);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(c.stats.refetch_skipped.load(Ordering::Relaxed), 0);
+        // Second region on the now-held page: fetch #2 is skipped.
+        let fetch2 = fetch_from(p + 0x20, &code, &calls);
+        c.compile(st, p + 0x20, MXCSR_ALL_MASKED, &fetch2).unwrap();
+        assert_eq!(calls.get(), 3);
+        assert_eq!(c.stats.refetch_skipped.load(Ordering::Relaxed), 1);
+        // Queued cross-process work forces fetch #2.
+        static PENDING: AtomicU32 = AtomicU32::new(1);
+        let saved = t.state.rt[W_XPWL];
+        t.state.rt[W_XPWL] = &PENDING as *const AtomicU32 as u64;
+        let fetch3 = fetch_from(p + 0x30, &code, &calls);
+        c.compile(st, p + 0x30, MXCSR_ALL_MASKED, &fetch3).unwrap();
+        t.state.rt[W_XPWL] = saved;
+        assert_eq!(calls.get(), 5);
+        assert_eq!(c.stats.refetch_skipped.load(Ordering::Relaxed), 1);
+        c.detach(t);
+    }
+
+    /// A write (fault) or in-process protect landing between fetch #1 and
+    /// `track_pages` on a held page must still discard the stale translation.
+    #[test]
+    fn protected_page_race_after_fetch_discards() {
+        for race in 0..2 {
+            let c = jit_cache();
+            let mut t = c.attach().unwrap();
+            let st = &mut *t.state as *mut CpuState;
+            let p = 0x60_0000u64;
+            let rip = p + 0x10;
+            let code = core::cell::RefCell::new(alloc::vec![0xb8, 1, 0, 0, 0, 0xc3]);
+            let calls = core::cell::Cell::new(0);
+            // Hold the page read-only first.
+            assert!(c.track_pages(st, p, p + 16).is_some());
+            assert!(c.pages.lock_with(|| {}).get(&p).unwrap().guest.is_some());
+            let fired = core::cell::Cell::new(false);
+            let inner = fetch_from(rip, &code, &calls);
+            let fetch = |pc: u64, buf: &mut [u8]| {
+                let n = inner(pc, buf);
+                if !fired.replace(true) {
+                    // Another thread rewrites the immediate right after fetch #1.
+                    if race == 0 {
+                        assert!(c.on_write_fault(rip + 1));
+                    } else {
+                        c.begin_protect(p, p + 0x1000, false);
+                        c.end_protect(p, p + 0x1000, true, true, false);
+                    }
+                    code.borrow_mut()[1] = 2;
+                }
+                n
+            };
+            let disc0 = c.stats.discarded.load(Ordering::Relaxed);
+            c.compile(st, rip, MXCSR_ALL_MASKED, &fetch).unwrap();
+            assert!(
+                c.stats.discarded.load(Ordering::Relaxed) > disc0,
+                "race {race}"
+            );
+            // fetch #1 (stale), fetch #2 (sees the write: discard), then the
+            // retry's fetch #1 (fresh) on a page held again: published as is.
+            assert_eq!(calls.get(), 3, "race {race}");
+            assert_eq!(c.stats.refetch_skipped.load(Ordering::Relaxed), 1);
+            assert!(c.lookup(rip).is_some());
+            c.detach(t);
+        }
+    }
+
+    #[test]
+    fn unlinked_region_drops_link_and_ic_sites() {
+        let c = clock_cache();
+        // mov eax, [rcx]; test eax, eax; jz +2; jmp rax; jmp rel32 0
+        let code = [
+            0x8bu8, 0x01, 0x85, 0xc0, 0x74, 0x02, 0xff, 0xe0, 0xe9, 0, 0, 0, 0,
+        ];
+        let tr = armor_core::translate(&code, 0x1000, &Options::default()).unwrap();
+        let mut g = c.lock_code(None);
+        let place = c.alloc(&mut g, region_bytes(&tr, false, false)).unwrap();
+        let block = place.block;
+        c.publish(
+            &mut g,
+            place,
+            0x1000,
+            tr,
+            false,
+            false,
+            false,
+            false,
+            MXCSR_ALL_MASKED,
+            false,
+            &[],
+            false,
+        );
+        let k = g.active;
+        let slot = c.active_slot_exact(&g, block).unwrap();
+        assert!(!g.arenas[k].metas[slot].sites_range().is_empty());
+        // Default options emit no inline caches; give the region one.
+        let ic_start = g.arenas[k].ic_pool.len() as u32;
+        g.arenas[k].ic_pool.push(IcSlot {
+            branch_off: 0,
+            lit_off: 8,
+            slow_site_off: 4,
+            orig_branch: 0x1400_0000,
+            b_miss_stub: 0x1400_0000,
+            patched_rip: 0,
+            repatch_isb_seq: 0,
+            unpatches: 0,
+        });
+        g.arenas[k].metas[slot].ic_start = ic_start;
+        g.arenas[k].metas[slot].ic_len = 1;
+        g.arenas[k].push_incoming(slot, Incoming::direct(slot as u32, 0, 0x1400_0000));
+        let pool_len_before = g.arenas[k].incoming_pool.len();
+        assert_eq!(c.unlink_batch(&mut g, &[slot as u32]), 1);
+        let m = &g.arenas[k].metas[slot];
+        assert!(m.is_dead());
+        assert!(m.sites_range().is_empty() && m.ic_range().is_empty());
+        assert_eq!(m.info().guest, 0x1000);
+        // Unlinking returns the IncomingNode to the arena freelist for reuse.
+        assert_ne!(g.arenas[k].incoming_free, NO_INCOMING);
+        g.arenas[k].push_incoming(slot, Incoming::ic(slot as u32, 4, 0x1400_0000, 0));
+        assert_eq!(g.arenas[k].incoming_pool.len(), pool_len_before);
+        assert_eq!(Incoming::direct(1, 8, 0).ic_lit_offset(), None);
+        assert_eq!(Incoming::ic(1, 8, 0, 0).ic_lit_offset(), Some(0));
+        assert_eq!(Incoming::ic(1, 8, 0, 64).ic_lit_offset(), Some(64));
+    }
+
+    /// Hot blocks pack up from each window's start and cold parts down from
+    /// its end; a region never straddles a window, so every branch between
+    /// its parts reaches; regions bigger than a window go in one piece.
+    #[test]
+    fn arena_windows_pack_hot_up_and_cold_down_in_branch_range() {
+        let size = (5 * WINDOW) / 2; // windows of 1 MiB, 1 MiB, 512 KiB
+        let ix = ArenaIndex::new(0x7000_0000_0000, 1 << 16, size);
+        let mut a = Arena::default();
+        a.restart(size);
+        let (hot, cold) = (HEADER + PROLOGUE + 300, 700); // `hot % 16 == 4`
+        let mut placed: Vec<(usize, usize)> = Vec::new();
+        while let Some((b, c)) = a.take(hot, cold, size, &ix) {
+            a.metas.push(Meta::new(core::ptr::null(), 0, 0, 0, 0));
+            placed.push((b, c));
+        }
+        assert!(placed.len() > 2 * WINDOW / (hot + cold), "{}", placed.len());
+        for (i, &(b, c)) in placed.iter().enumerate() {
+            assert!(b.is_multiple_of(16));
+            // Same window, cold above hot, congruent to `block + hot` mod 16.
+            assert_eq!(b / WINDOW, c / WINDOW, "region {i}");
+            assert!(c >= b + hot.next_multiple_of(16) && c + cold <= size);
+            assert_eq!(c % 16, (b + hot) % 16);
+            // Farthest pair of instructions: block start to cold end, < 1 MiB.
+            assert!(c + cold - b <= WINDOW);
+            if let Some(&(pb, pc)) = placed.get(i.wrapping_sub(1)) {
+                if pb / WINDOW == b / WINDOW {
+                    // Dense hot, descending cold, no gaps or overlap.
+                    assert_eq!(b, pb + hot.next_multiple_of(16));
+                    assert!(c + cold <= pc && pc - (c + cold) < 16);
+                } else {
+                    // A fresh window: the first slot in it is recorded.
+                    assert_eq!(b, (pb / WINDOW + 1) * WINDOW);
+                    let w = b / WINDOW;
+                    assert_eq!(ix.windows[w].load(Ordering::Relaxed) as usize, i);
+                }
+            }
+        }
+        let windows: BTreeSet<usize> = placed.iter().map(|p| p.0 / WINDOW).collect();
+        assert_eq!(windows.len(), 3);
+
+        // Bigger than a window: one piece from a fresh window; the window it
+        // ends in takes the next regions, its first slot the one after.
+        a.restart(size);
+        ix.restart_windows();
+        a.metas.clear();
+        let small = a.take(hot, cold, size, &ix).unwrap();
+        a.metas.push(Meta::new(core::ptr::null(), 0, 0, 0, 0));
+        let big = a.take(hot, WINDOW, size, &ix).unwrap();
+        a.metas.push(Meta::new(core::ptr::null(), 0, 0, 0, 0));
+        assert_eq!(small.0, 0);
+        assert_eq!(big, (WINDOW, WINDOW + hot));
+        let after = a.take(hot, cold, size, &ix).unwrap();
+        assert_eq!(after.0, (WINDOW + hot + WINDOW).next_multiple_of(16));
+        assert_eq!(after.0 / WINDOW, 2);
+        assert_eq!(after.1 / WINDOW, 2);
+        assert_eq!(ix.windows[1].load(Ordering::Relaxed), 1);
+        assert_eq!(ix.windows[2].load(Ordering::Relaxed), 2);
+        // Nothing fits past the arena.
+        assert_eq!(a.take(hot, WINDOW, size, &ix), None);
+    }
+
+    /// Published split regions: every fault point, exit site, IC slot and
+    /// relocated branch maps to the right host address, and every address of
+    /// either part maps back to its region, lock-free and under the lock.
+    #[test]
+    fn published_split_regions_map_every_address_across_parts() {
+        let opts = Options {
+            in_region_loops: true,
+            indirect_ic: true,
+            inline_l1_indirect: true,
+            ..Options::default()
+        };
+        let size = (5 * WINDOW) / 2;
+        let c = Cache::new(
+            ClockHost::new(),
+            Config {
+                arena_size: size,
+                arenas: 2,
+                l2_log2: 12,
+                max_threads: 8,
+                opts,
+                live_fpsr: false,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        // mov rax,[rdi]; add rax,[rdi+8]; jz +3; call rax; mov [rdi],rcx; jmp rax
+        let code = [
+            0x48, 0x8b, 0x07, 0x48, 0x03, 0x47, 0x08, 0x74, 0x02, 0xff, 0xd0, 0x48, 0x89, 0x0f,
+            0xff, 0xe0,
+        ];
+        let word = |a: u64| {
+            // SAFETY: `a` lies in published code inside the cache's code memory.
+            unsafe { (a as *const u32).read_unaligned() }
+        };
+        let disp = |w: u32| -> i64 {
+            let sext = |v: u32, bits: u32| ((v << (32 - bits)) as i32 >> (32 - bits)) as i64;
+            if w & 0x7c00_0000 == 0x1400_0000 {
+                sext(w & 0x03ff_ffff, 26) * 4
+            } else if w & 0x9f00_0000 == 0x1000_0000 {
+                sext((((w >> 5) & 0x7_ffff) << 2) | ((w >> 29) & 3), 21)
+            } else {
+                sext((w >> 5) & 0x7_ffff, 19) * 4
+            }
+        };
+        let mut g = c.lock_code(None);
+        let k = g.active;
+        let mut published = Vec::new();
+        for i in 0..20_000u64 {
+            let pc = 0x10_0000 + i * 0x20;
+            let tr = armor_core::translate(&code, pc, &opts).unwrap();
+            let Some(place) = c.alloc(&mut g, region_bytes(&tr, true, false)) else {
+                break;
+            };
+            let orig = tr.clone();
+            let entry = c
+                .publish(
+                    &mut g,
+                    place,
+                    pc,
+                    tr,
+                    false,
+                    false,
+                    false,
+                    false,
+                    MXCSR_ALL_MASKED,
+                    false,
+                    &[],
+                    false,
+                )
+                .unwrap();
+            published.push((orig, entry));
+        }
+        assert!(published.len() > 1000, "{}", published.len());
+        let base = c.arena_base(k);
+        let mut windows = BTreeSet::new();
+        for (slot, (orig, entry)) in published.iter().enumerate() {
+            let info = c.index().region_at(*entry).unwrap();
+            assert_eq!(info.entry, *entry);
+            let hot = orig.hot() as u64;
+            assert!(orig.hot_len > 0, "region {slot} unsplit");
+            assert_eq!(info.end, entry + hot);
+            // Same window; the cold part above the hot block.
+            assert!(info.cold() >= info.end);
+            assert_eq!(
+                (info.block() - base) / WINDOW as u64,
+                (info.cold_end() - 1 - base) / WINDOW as u64
+            );
+            windows.insert((info.block() - base) / WINDOW as u64);
+            // Every byte of both parts maps back to this region.
+            for a in [
+                info.block(),
+                entry + hot - 1,
+                info.cold(),
+                info.cold_end() - 1,
+            ] {
+                assert_eq!(c.active_slot_at(&g, a), Some(slot), "{a:#x}");
+                assert!(core::ptr::eq(c.index().region_at(a).unwrap(), info));
+            }
+            // Fault points (hot) recover through stubs in the cold part.
+            assert!(!orig.faults.is_empty());
+            for &(at, stub) in &orig.faults {
+                let s = info.fault_stub(entry + at as u64).unwrap();
+                assert_eq!(s, info.addr_of(stub));
+                assert!((info.cold()..info.cold_end()).contains(&s));
+                // Inside the cold part too (a stub maps to the last guest
+                // instruction, as it did placed after the hot code).
+                assert!(info.guest_pc_at(entry + at as u64).is_some());
+                assert_eq!(info.guest_pc_at(s), info.guest_pc_at(info.end - 4));
+            }
+            // Relocated branches reach what they reached in one buffer.
+            for &at in &orig.relocs {
+                let w0 = u32::from_le_bytes(orig.code[at as usize..][..4].try_into().unwrap());
+                let target = (at as i64 + disp(w0)) as u32;
+                let host = info.addr_of(at);
+                assert_eq!(
+                    host.wrapping_add(disp(word(host)) as u64),
+                    info.addr_of(target),
+                    "region {slot} reloc {at:#x}"
+                );
+            }
+            // Unlinked exits: `b`/`bl` into this region's cold part.
+            for x in &orig.exits {
+                let site = info.addr_of(x.offset);
+                let t = site.wrapping_add(disp(word(site)) as u64);
+                assert!((info.cold()..info.cold_end()).contains(&t), "exit {x:?}");
+            }
+            // IC: cold literal, hot branch; `slow + 4` branches to a cold miss stub.
+            let m = &g.arenas[k].metas[slot];
+            assert_eq!(m.ic_range().len(), orig.ic_sites.len());
+            for ic in &g.arenas[k].ic_pool[m.ic_range()] {
+                let lit = info.addr_of(ic.lit_off);
+                assert!(lit.is_multiple_of(8) && lit >= info.cold());
+                assert!(info.addr_of(ic.branch_off) < info.end);
+                let slow = info.addr_of(ic.slow_site_off);
+                assert_eq!(word(slow), ic.b_miss_stub);
+                let stub = slow.wrapping_add(disp(ic.b_miss_stub) as u64);
+                assert!((info.cold()..info.cold_end()).contains(&stub));
+            }
+        }
+        assert!(windows.len() >= 2, "{windows:?}");
+        // Gaps between parts belong to no region.
+        let last = c.index().region_at(published.last().unwrap().1).unwrap();
+        assert!(c.index().region_at(last.end + 16).is_none());
+        assert!(c.index().region_at(last.cold() - 16).is_none());
+    }
+}

@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 184" width="720" height="184" role="img" aria-labelledby="t" aria-describedby="d">
+  <title id="t">Retroid Pocket 6 power and thermals: TurnipOS + ARMOR vs. DroidDeck</title>
+  <desc id="d">Same 8 GB Retroid Pocket 6, 720p, 60 FPS cap, Smart fan. Power: Stardew 2.25 W vs 4.03 W (-44%), BO2 Zombies 4.9 W vs 9.2 W (-46%), Skyrim SE 7.6 W vs 9.7 W (-21%). Temps: BO2 71 C vs 96 C, Skyrim 80 C vs 95 C.</desc>
+  <style>
+    .panel { fill: #161b22; stroke: #30363d; }
+    text { font: 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+    .h { font-weight: 600; font-size: 14px; }
+    .sub { fill: #8b949e; font-size: 11.5px; }
+    .val { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; }
+    .delta { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 700; fill: #3fb950; text-anchor: end; }
+    .a { fill: #4796ff; }
+    .b { fill: #484f58; }
+  </style>
+  <!-- Left: System Power (W) · scale 13.5 px per W, bar starts x=102 -->
+  <g>
+    <rect class="panel" x=".5" y=".5" width="353" height="183" rx="6"/>
+    <text class="h" x="16" y="25">System power · lower is better</text>
+    <text class="sub" x="16" y="42">RP6 8 GB · Blue: TurnipOS + ARMOR · Gray: DroidDeck</text>
+
+    <text x="16" y="73">Stardew</text>
+    <rect class="a" x="102" y="61" width="30.4" height="7" rx="1.5"/><text class="val" x="138" y="69">2.25 W</text><text class="delta" x="337" y="75">−44%</text>
+    <rect class="b" x="102" y="71" width="54.4" height="7" rx="1.5"/><text class="sub" x="162" y="79">4.03 W</text>
+
+    <text x="16" y="115">BO2 Zombies</text>
+    <rect class="a" x="102" y="103" width="66.2" height="7" rx="1.5"/><text class="val" x="174" y="111">4.9 W</text><text class="delta" x="337" y="117">−46%</text>
+    <rect class="b" x="102" y="113" width="124.2" height="7" rx="1.5"/><text class="sub" x="232" y="121">9.2 W</text>
+
+    <text x="16" y="157">Skyrim SE</text>
+    <rect class="a" x="102" y="145" width="102.6" height="7" rx="1.5"/><text class="val" x="211" y="153">7.6 W</text><text class="delta" x="337" y="159">−21%</text>
+    <rect class="b" x="102" y="155" width="131.0" height="7" rx="1.5"/><text class="sub" x="239" y="163">9.7 W</text>
+  </g>
+  <!-- Right: Peak Temperature (C) · scale 1.25 px per C, bar starts x=102 -->
+  <g transform="translate(366 0)">
+    <rect class="panel" x=".5" y=".5" width="353" height="183" rx="6"/>
+    <text class="h" x="16" y="25">Peak SoC temp · lower is better</text>
+    <text class="sub" x="16" y="42">Same RP6 · Smart fan · 60 FPS cap</text>
+
+    <text x="16" y="76">BO2 Zombies</text>
+    <rect class="a" x="102" y="65" width="88.8" height="7" rx="1.5"/><text class="val" x="197" y="73">71 °C</text><text class="delta" x="337" y="79">−25 °C</text>
+    <rect class="b" x="102" y="75" width="120.0" height="7" rx="1.5"/><text class="sub" x="228" y="83">96 °C</text>
+
+    <text x="16" y="120">Skyrim SE</text>
+    <rect class="a" x="102" y="109" width="100.0" height="7" rx="1.5"/><text class="val" x="208" y="117">80 °C</text><text class="delta" x="337" y="123">−15 °C</text>
+    <rect class="b" x="102" y="119" width="118.8" height="7" rx="1.5"/><text class="sub" x="227" y="127">95 °C</text>
+
+    <line x1="16" x2="337" y1="149" y2="149" stroke="#30363d"/>
+    <text class="sub" x="16" y="169">Stardew battery life: <tspan fill="#3fb950" font-weight="700">+4.5 h</tspan> · 48+ games verified on RP6</text>
+  </g>
+</svg>

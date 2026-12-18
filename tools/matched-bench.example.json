@@ -1,0 +1,72 @@
+{
+  "session": null,
+  "track": "defaults",
+  "pairs": 10,
+  "host": {
+    "arch": "aarch64", "machine": null, "os_kernel": null,
+    "cpu_policy": null, "cooling": null, "graphics": null,
+    "wine_sha256": null, "rootfs_sha256": null
+  },
+  "engines": {
+    "armor": {
+      "source": "https://github.com/turnipos/armor",
+      "revision": null,
+      "recipe": "tools/build-armor-dll.sh --standalone && crates/armor-wow64/build.sh --standalone",
+      "mode": "standalone",
+      "dll_sha256": {"i386": null, "x64": null},
+      "effective": {
+        "i386": {"x87": null, "afp": null, "avx": null, "tso": null, "stack": null, "vector": null, "rep": null, "loops": null},
+        "x64":  {"x87": null, "afp": null, "avx": null, "tso": null, "stack": null, "vector": null, "rep": null, "loops": null}
+      }
+    },
+    "fex": {
+      "source": null,
+      "revision": null,
+      "recipe": null,
+      "mode": "direct",
+      "dll_sha256": {"i386": null, "x64": null},
+      "effective": {
+        "i386": {"x87": null, "afp": null, "avx": null, "tso": null, "stack": null, "vector": null, "rep": null, "loops": null},
+        "x64":  {"x87": null, "afp": null, "avx": null, "tso": null, "stack": null, "vector": null, "rep": null, "loops": null}
+      }
+    }
+  },
+  "cases": {
+    "lz4-i386": {
+      "work": {
+        "command": null, "inputs_sha256": null,
+        "images": {"guest": {"exe": "tb.exe", "arch": "i386", "sha256": null}},
+        "cache": {"translator": "warm", "shaders": "none", "os": "warm"},
+        "scene_seconds": 0, "cap_fps": 0
+      },
+      "expected_sha256": null
+    },
+    "interp-i386": {
+      "work": {
+        "command": null, "inputs_sha256": null,
+        "images": {"guest": {"exe": "tb.exe", "arch": "i386", "sha256": null}},
+        "cache": {"translator": "warm", "shaders": "none", "os": "warm"},
+        "scene_seconds": 0, "cap_fps": 0
+      },
+      "expected_sha256": null
+    },
+    "virt-x64": {
+      "work": {
+        "command": null, "inputs_sha256": null,
+        "images": {"guest": {"exe": "tb.exe", "arch": "x64", "sha256": null}},
+        "cache": {"translator": "warm", "shaders": "none", "os": "warm"},
+        "scene_seconds": 0, "cap_fps": 0
+      },
+      "expected_sha256": null
+    },
+    "game-route-i386": {
+      "work": {
+        "command": null, "inputs_sha256": null,
+        "images": {"guest": {"exe": null, "arch": "i386", "sha256": null}},
+        "cache": {"translator": "warm", "shaders": "warm", "os": "warm"},
+        "scene_seconds": 120, "cap_fps": 0
+      },
+      "expected_sha256": null
+    }
+  }
+}

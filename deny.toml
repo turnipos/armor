@@ -1,0 +1,41 @@
+# cargo-deny policy: `cargo deny check licenses` (CI `lint` job).
+#
+# Shipping builds and the default dev graph use permissive licenses only.
+# `unicorn-engine` (GPL-2.0) is an opt-in, dev-only differential oracle behind
+# the `unicorn` features of `armor-oracle`, `armor-exec` and `difffuzz`; it is
+# never linked into a shipping artifact and is not part of the default graph
+# this policy checks (`all-features = false`). See THIRD_PARTY.md.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "Unicode-3.0",
+    "Unlicense",
+]
+confidence-threshold = 0.93
+
+# r-efi is MIT OR Apache-2.0 OR LGPL-2.1-or-later: we take it under MIT / Apache-2.0.
+[[licenses.clarify]]
+crate = "r-efi"
+expression = "MIT OR Apache-2.0"
+license-files = []
+
+[licenses.private]
+# Workspace crates are `publish = false` and use the ARMOR Personal-Use License (LICENSE).
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

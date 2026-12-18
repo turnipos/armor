@@ -1,0 +1,1565 @@
+//! Glue between the dispatcher and translated code, built with the core's
+//! encoder.
+//!
+//! - `enter` saves the host's callee-saved registers, loads the guest state
+//!   into its ARM64EC homes and jumps to `state.entry`.
+//! - `exit` (x16 = next rip, x17 = patchable site or 0): a direct exit goes
+//!   to the dispatcher (which links it); an indirect one pays fuel and
+//!   probes the thread's L1 inline (§3.2), jumping straight to the target's
+//!   poll entry on a hit. Only flag-free instructions run before the save:
+//!   NZCV holds guest flags.
+//! - `trap` (x16 = rip, x17 = reason) and `poll` (x16 = rip) save and return.
+//! - Entry sets FPCR from MXCSR and clears FPSR; the save path folds FPSR
+//!   back into MXCSR and restores the host's FPCR/FPSR.
+//! - [`prologue_for`]: the bytes in front of every region (`poll_entry:
+//!   ldr x16, [x28, poll]; cbnz`, then `fp_entry` when the region uses FP;
+//!   40 bytes, 24 without FP); their slow path, which leaves through `poll`,
+//!   is a [`slow_stub`] in the region's cold part.
+
+use crate::rt::{OFF_FP_ARMED, W_GLUE_POLL, W_L1, W_POLL, W_RAS_EPOCH, W_RAS_SP, W_XPWL, off};
+use crate::thread::{L1_ENTRIES, RAS_BITS};
+use alloc::vec::Vec;
+use armor_core::Error;
+use armor_core::backend::a64::{
+    AddOp, AluOp, Asm, FpReg, Inst, LogOp, MSz, MovOp, PReg, Shift, Sz, mov_imm,
+};
+use armor_core::backend::{HOMES, SCRATCH0, SCRATCH1, STATE, fpenv};
+use armor_core::state;
+
+/// Glue code and entry offsets.
+#[derive(Clone, Debug)]
+pub struct Built {
+    pub code: Vec<u8>,
+    enter: u32,
+    exit: u32,
+    indirect_exit: u32,
+    trap: u32,
+    poll: u32,
+    ras_push: u32,
+    noop_ret: u32,
+    call: u32,
+    ret: u32,
+    arm_fp: u32,
+}
+
+/// Glue placed at a host address.
+#[derive(Clone, Copy, Debug)]
+pub struct Glue {
+    pub enter: u64,
+    pub exit: u64,
+    pub indirect_exit: u64,
+    pub trap: u64,
+    pub poll: u64,
+    pub ras_push: u64,
+    pub noop_ret: u64,
+    pub call: u64,
+    pub ret: u64,
+    pub arm_fp: u64,
+    pub len: usize,
+}
+
+impl Built {
+    pub fn at(&self, base: u64) -> Glue {
+        Glue {
+            enter: base + self.enter as u64,
+            exit: base + self.exit as u64,
+            indirect_exit: base + self.indirect_exit as u64,
+            trap: base + self.trap as u64,
+            poll: base + self.poll as u64,
+            ras_push: base + self.ras_push as u64,
+            noop_ret: base + self.noop_ret as u64,
+            call: base + self.call as u64,
+            ret: base + self.ret as u64,
+            arm_fp: base + self.arm_fp as u64,
+            len: (self.code.len() + 63) & !63,
+        }
+    }
+}
+
+/// Bytes of [`prologue_for`] for a region that uses FP: `b slow` at 0,
+/// `arm_fp_stub` at 8, `poll_entry` at 12, `fp_entry` at 32, `entry` at 40
+/// (8 mod 16 after the 16-byte header).
+pub const PROLOGUE: usize = 40;
+pub const ARM_FP_STUB: usize = 8;
+pub const POLL_ENTRY: usize = 12;
+pub const FP_ENTRY: usize = 32;
+/// Bytes of [`prologue_for`] for a region without FP: `b slow` at 0,
+/// `poll_entry` at 4, `entry` at 24 (still 8 mod 16 after the header). No
+/// `arm_fp_stub` or `fp_entry`: nothing enters it to arm FPCR.
+pub const COMPACT_PROLOGUE: usize = 24;
+/// `entry - poll_entry` in either prologue.
+pub const POLL_BACK: [usize; 2] = [COMPACT_PROLOGUE - 4, PROLOGUE - POLL_ENTRY];
+
+/// Prologue bytes in front of a region's entry (see [`prologue_for`]).
+pub const fn prologue_len(uses_fp: bool) -> usize {
+    if uses_fp { PROLOGUE } else { COMPACT_PROLOGUE }
+}
+
+/// Whether the prologue whose last word (at `entry - 4`) is `last` is the
+/// FP one: it ends `cbz w16` (`fp_entry`), the compact one `cbnz x16`
+/// (`poll_entry`). Only the 64-bit `sf` bit is needed to tell them apart.
+pub const fn prologue_uses_fp(last: u32) -> bool {
+    last >> 31 == 0
+}
+
+/// A region's prologue, [`prologue_len`] bytes of [`Prologue::bytes`].
+#[derive(Clone, Copy, Debug)]
+pub struct Prologue {
+    buf: [u8; PROLOGUE],
+    len: usize,
+}
+
+impl Prologue {
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+/// Bytes of a region's [`slow_stub`].
+pub const SLOW_STUB: usize = 24;
+
+pub const FRAME_BYTES: usize = 176;
+const FRAME: i16 = FRAME_BYTES as i16;
+/// Host FPCR and FPSR, restored on exit.
+const HOST_FP: i16 = 160;
+
+fn x(n: u8) -> PReg {
+    PReg::x(n)
+}
+
+fn ldr(rt: PReg, rn: PReg, off: u32) -> Inst<PReg> {
+    Inst::Ld {
+        sz: MSz::X,
+        rt,
+        rn,
+        off: off as i32,
+        acq: false,
+    }
+}
+
+fn ldr32(rt: PReg, rn: PReg, off: u32) -> Inst<PReg> {
+    Inst::Ld {
+        sz: MSz::W,
+        rt,
+        rn,
+        off: off as i32,
+        acq: false,
+    }
+}
+
+fn str(rt: PReg, rn: PReg, off: u32) -> Inst<PReg> {
+    Inst::St {
+        sz: MSz::X,
+        rt,
+        rn,
+        off: off as i32,
+        rel: false,
+    }
+}
+
+fn str32(rt: PReg, rn: PReg, off: u32) -> Inst<PReg> {
+    Inst::St {
+        sz: MSz::W,
+        rt,
+        rn,
+        off: off as i32,
+        rel: false,
+    }
+}
+
+fn mov_sp(rd: PReg, rn: PReg) -> Inst<PReg> {
+    Inst::AddImm {
+        op: AddOp::Add,
+        sz: Sz::X,
+        rd,
+        rn,
+        imm12: 0,
+        lsl12: false,
+    }
+}
+
+/// `d8..d15` to (`store`) or from `CpuState.x87_st[0..8]`, through `x9`.
+fn x87_homes_io(a: &mut Asm, store: bool) {
+    a.push(Inst::AddImm {
+        op: AddOp::Add,
+        sz: Sz::X,
+        rd: x(9),
+        rn: STATE,
+        imm12: state::X87_ST as u16,
+        lsl12: false,
+    });
+    for k in 0..4u8 {
+        let (d1, d2, rn, off) = (8 + 2 * k, 9 + 2 * k, x(9), 16 * k as i16);
+        a.push(if store {
+            Inst::StpD { d1, d2, rn, off }
+        } else {
+            Inst::LdpD { d1, d2, rn, off }
+        });
+    }
+}
+
+/// `bfxil sp, new, #0, #RAS_BITS`: `sp` keeps the ring base (its high
+/// bits), takes `new`'s offset in the ring (the ring is aligned to its size).
+pub(crate) fn ras_wrap(sp: PReg, new: PReg) -> Inst<PReg> {
+    Inst::Bitfield {
+        op: armor_core::backend::a64::BfOp::Bfm,
+        sz: Sz::X,
+        rd: sp,
+        rn: new,
+        immr: 0,
+        imms: RAS_BITS - 1,
+    }
+}
+
+/// Push `{x15 ^ (ras_epoch << 48), host}` at `W_RAS_SP` and advance it
+/// (x9, x11, x12 scratch). Flag-free, never faults.
+fn ras_push_entry(a: &mut Asm, host: PReg) {
+    a.push(ldr(x(9), STATE, off(W_RAS_EPOCH)));
+    a.push(ldr(x(12), STATE, off(W_RAS_SP)));
+    a.push(Inst::Alu {
+        op: AluOp::Eor,
+        sz: Sz::X,
+        rd: x(9),
+        rn: x(15),
+        rm: x(9),
+        shift: Shift::Lsl,
+        amt: 48,
+    });
+    a.push(Inst::StpX {
+        rt: x(9),
+        rt2: host,
+        rn: x(12),
+        off: 0,
+    });
+    a.push(Inst::AddImm {
+        op: AddOp::Add,
+        sz: Sz::X,
+        rd: x(11),
+        rn: x(12),
+        imm12: 16,
+        lsl12: false,
+    });
+    a.push(ras_wrap(x(12), x(11)));
+    a.push(str(x(12), STATE, off(W_RAS_SP)));
+}
+
+fn movz0(rd: PReg) -> Inst<PReg> {
+    Inst::MovWide {
+        op: MovOp::Z,
+        sz: Sz::X,
+        rd,
+        imm16: 0,
+        hw: 0,
+    }
+}
+
+pub fn build() -> Result<Built, Error> {
+    build_opts(true, true)
+}
+
+pub fn build_for(afp: bool) -> Result<Built, Error> {
+    build_opts(afp, true)
+}
+
+pub fn build_opts(afp: bool, check_fuel: bool) -> Result<Built, Error> {
+    build_full(afp, check_fuel, false)
+}
+
+/// [`build_opts`] for a [`armor_core::Mode`]: `x87_homes` ([`armor_core::Mode::X86`])
+/// keeps x87 slot `p` (`CpuState.x87_st[p]`) in `d(8 + p)` while translated
+/// code runs, instead of XMM8–15 (which that mode lacks).
+pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built, Error> {
+    let mut a = Asm::new();
+    // XMM homes the glue loads and saves.
+    let xmms: u8 = if x87_homes { 8 } else { 16 };
+    let sp = PReg::SP;
+    let lr = PReg::LR;
+    let gpr = |i: usize| state::GPR + 8 * i as u32;
+    // enter(state: x0)
+    let enter = a.offset();
+    a.push(Inst::AddImm {
+        op: AddOp::Sub,
+        sz: Sz::X,
+        rd: sp,
+        rn: sp,
+        imm12: FRAME as u16,
+        lsl12: false,
+    });
+    for (k, r) in [19u8, 21, 23, 25, 27, 29].iter().enumerate() {
+        a.push(Inst::StpX {
+            rt: x(*r),
+            rt2: x(r + 1),
+            rn: sp,
+            off: 16 * k as i16,
+        });
+    }
+    for (k, d) in [8u8, 10, 12, 14].iter().enumerate() {
+        a.push(Inst::StpD {
+            d1: *d,
+            d2: d + 1,
+            rn: sp,
+            off: 96 + 16 * k as i16,
+        });
+    }
+    a.push(mov_sp(STATE, x(0)));
+    // Lazy FPCR/FPSR switch (spec §5b): only arm FPCR/FPSR when entering an
+    // FP-using region (`OFF_FP_ARMED != 0`), and skip serializing `msr` writes
+    // whenever hardware FPCR/FPSR already match.
+    let skip_fp_enter = a.label();
+    let skip_fpcr_enter = a.label();
+    a.push(Inst::StpX {
+        rt: PReg::ZR,
+        rt2: PReg::ZR,
+        rn: sp,
+        off: HOST_FP,
+    });
+    a.push(ldr32(x(14), STATE, OFF_FP_ARMED));
+    a.push(Inst::Cbz {
+        nz: false,
+        sz: Sz::W,
+        rt: x(14),
+        target: skip_fp_enter,
+    });
+    a.push(Inst::MrsFp {
+        reg: FpReg::Fpcr,
+        rd: x(9),
+    });
+    // Host FPCR first; host FPSR is read and saved only in lazy mode below
+    // (live-FPSR mode never restores it, so skip the `mrs` there).
+    a.push(str(x(9), sp, HOST_FP as u32));
+    a.push(ldr32(x(11), STATE, state::MXCSR));
+    fpenv::emit_fpcr_for(x(11), x(12), x(13), afp)
+        .into_iter()
+        .for_each(|i| a.push(i));
+    a.push(Inst::Alu {
+        op: AluOp::Eor,
+        sz: Sz::X,
+        rd: x(13),
+        rn: x(12),
+        rm: x(9),
+        shift: Shift::Lsl,
+        amt: 0,
+    });
+    a.push(Inst::Cbz {
+        nz: false,
+        sz: Sz::X,
+        rt: x(13),
+        target: skip_fpcr_enter,
+    });
+    a.push(Inst::MsrFp {
+        reg: FpReg::Fpcr,
+        rn: x(12),
+    });
+    a.bind(skip_fpcr_enter);
+    // Live-FPSR mode (`OFF_FP_ARMED == 2`, bit 1 set): hardware FPSR already
+    // belongs to this guest thread and stays live across x64 <-> EC crossings.
+    a.push(Inst::LogImm {
+        op: LogOp::And,
+        sz: Sz::W,
+        rd: x(13),
+        rn: x(14),
+        imm: 2,
+    });
+    a.push(Inst::Cbz {
+        nz: true,
+        sz: Sz::W,
+        rt: x(13),
+        target: skip_fp_enter,
+    });
+    a.push(Inst::MrsFp {
+        reg: FpReg::Fpsr,
+        rd: x(10),
+    });
+    a.push(str(x(10), sp, HOST_FP as u32 + 8));
+    a.push(Inst::Cbz {
+        nz: false,
+        sz: Sz::X,
+        rt: x(10),
+        target: skip_fp_enter,
+    });
+    a.push(Inst::MsrFp {
+        reg: FpReg::Fpsr,
+        rn: PReg::ZR,
+    });
+    a.bind(skip_fp_enter);
+    a.push(mov_sp(SCRATCH0, sp));
+    a.push(str(SCRATCH0, STATE, state::HOST_SP));
+    a.push(ldr(SCRATCH0, STATE, state::NZCV));
+    a.push(Inst::MsrNzcv { rn: SCRATCH0 });
+    for (i, &h) in HOMES.iter().enumerate() {
+        if h != PReg::SP {
+            a.push(ldr(h, STATE, gpr(i)));
+        }
+    }
+    for n in 0..xmms {
+        a.push(Inst::LdQ {
+            rt: PReg::v(n),
+            rn: STATE,
+            off: (state::XMM + 16 * n as u32) as i32,
+        });
+    }
+    if x87_homes {
+        x87_homes_io(&mut a, false);
+    }
+    a.push(ldr(SCRATCH0, STATE, gpr(4)));
+    a.push(mov_sp(sp, SCRATCH0));
+    a.push(ldr(SCRATCH0, STATE, state::ENTRY));
+    a.push(Inst::Br(SCRATCH0));
+
+    let save = a.label();
+    let save_exit = a.label();
+    let miss = a.label();
+    let indirect_exit = a.label();
+    let l1_probe = a.label();
+    // exit: x16 = next rip, x17 = patchable site (0 for indirect)
+    let exit = a.offset();
+    a.push(Inst::Cbz {
+        nz: true,
+        sz: Sz::X,
+        rt: SCRATCH1,
+        target: save_exit,
+    });
+    // Indirect: optionally pay one unit of fuel, then probe the thread's L1.
+    let indirect_exit_off = a.offset();
+    a.bind(indirect_exit);
+    if check_fuel {
+        a.push(ldr(SCRATCH1, STATE, state::FUEL));
+        a.push(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: SCRATCH1,
+            target: miss,
+        });
+        a.push(Inst::AddImm {
+            op: AddOp::Sub,
+            sz: Sz::X,
+            rd: SCRATCH1,
+            rn: SCRATCH1,
+            imm12: 1,
+            lsl12: false,
+        });
+        a.push(str(SCRATCH1, STATE, state::FUEL));
+    }
+    a.bind(l1_probe);
+    a.push(ldr(lr, STATE, off(W_L1)));
+    a.push(Inst::Alu {
+        op: AluOp::Eor,
+        sz: Sz::X,
+        rd: SCRATCH1,
+        rn: SCRATCH0,
+        rm: SCRATCH0,
+        shift: Shift::Lsr,
+        amt: 12,
+    });
+    a.push(Inst::LogImm {
+        op: LogOp::And,
+        sz: Sz::X,
+        rd: SCRATCH1,
+        rn: SCRATCH1,
+        imm: (L1_ENTRIES - 1) as u64,
+    });
+    a.push(Inst::Alu {
+        op: AluOp::Add,
+        sz: Sz::X,
+        rd: lr,
+        rn: lr,
+        rm: SCRATCH1,
+        shift: Shift::Lsl,
+        amt: 4,
+    });
+    a.push(Inst::LdpX {
+        rt: SCRATCH1,
+        rt2: lr,
+        rn: lr,
+        off: 0,
+    });
+    a.push(Inst::Alu {
+        op: AluOp::Eor,
+        sz: Sz::X,
+        rd: SCRATCH1,
+        rn: SCRATCH1,
+        rm: SCRATCH0,
+        shift: Shift::Lsl,
+        amt: 0,
+    });
+    a.push(Inst::Cbz {
+        nz: true,
+        sz: Sz::X,
+        rt: SCRATCH1,
+        target: miss,
+    });
+    a.push(Inst::Br(lr));
+    a.bind(miss);
+    // poll: x16 = rip; straight to the dispatcher (never the L1: the poll bit is still set).
+    let poll = a.offset();
+    a.push(movz0(SCRATCH1));
+    a.bind(save_exit);
+    a.push(str(SCRATCH0, STATE, state::RIP));
+    a.push(str(SCRATCH1, STATE, state::EXIT_SITE));
+    a.push(str(PReg::ZR, STATE, state::REASON));
+    a.push(Inst::B(save));
+    // trap: x16 = rip, x17 = reason
+    let trap = a.offset();
+    a.push(str(SCRATCH0, STATE, state::RIP));
+    a.push(str(SCRATCH1, STATE, state::REASON));
+    a.push(str(PReg::ZR, STATE, state::EXIT_SITE));
+    a.bind(save);
+    for (i, &h) in HOMES.iter().enumerate() {
+        if h != PReg::SP {
+            a.push(str(h, STATE, gpr(i)));
+        }
+    }
+    for n in 0..xmms {
+        a.push(Inst::StQ {
+            rt: PReg::v(n),
+            rn: STATE,
+            off: (state::XMM + 16 * n as u32) as i32,
+        });
+    }
+    if x87_homes {
+        x87_homes_io(&mut a, true);
+    }
+    a.push(mov_sp(SCRATCH0, sp));
+    a.push(str(SCRATCH0, STATE, gpr(4)));
+    a.push(Inst::MrsNzcv { rd: SCRATCH0 });
+    a.push(str(SCRATCH0, STATE, state::NZCV));
+    a.push(ldr(SCRATCH0, STATE, state::HOST_SP));
+    a.push(mov_sp(sp, SCRATCH0));
+    // Lazy FP restore (§5b): integer-only runs leave FPCR/FPSR untouched and
+    // skip folding/restoring completely; FP runs fold non-zero FPSR and skip
+    // `msr` writes whenever FPCR/FPSR already match the saved host values.
+    let skip_fp_save = a.label();
+    let skip_fold = a.label();
+    let skip_fpcr_save = a.label();
+    a.push(ldr32(x(14), STATE, OFF_FP_ARMED));
+    a.push(Inst::Cbz {
+        nz: false,
+        sz: Sz::W,
+        rt: x(14),
+        target: skip_fp_save,
+    });
+    a.push(str32(PReg::ZR, STATE, OFF_FP_ARMED));
+    a.push(Inst::MrsFp {
+        reg: FpReg::Fpsr,
+        rd: x(9),
+    });
+    a.push(Inst::Cbz {
+        nz: false,
+        sz: Sz::X,
+        rt: x(9),
+        target: skip_fold,
+    });
+    a.push(ldr32(x(10), STATE, state::MXCSR));
+    fpenv::emit_fold_fpsr(x(10), x(9), x(11))
+        .into_iter()
+        .for_each(|i| a.push(i));
+    a.push(str32(x(10), STATE, state::MXCSR));
+    a.bind(skip_fold);
+    a.push(Inst::LdpX {
+        rt: x(10),
+        rt2: x(11),
+        rn: sp,
+        off: HOST_FP,
+    });
+    a.push(Inst::MrsFp {
+        reg: FpReg::Fpcr,
+        rd: x(12),
+    });
+    a.push(Inst::Alu {
+        op: AluOp::Eor,
+        sz: Sz::X,
+        rd: x(12),
+        rn: x(12),
+        rm: x(10),
+        shift: Shift::Lsl,
+        amt: 0,
+    });
+    a.push(Inst::Cbz {
+        nz: false,
+        sz: Sz::X,
+        rt: x(12),
+        target: skip_fpcr_save,
+    });
+    a.push(Inst::MsrFp {
+        reg: FpReg::Fpcr,
+        rn: x(10),
+    });
+    a.bind(skip_fpcr_save);
+    // Live-FPSR mode (`w14 & 2 != 0`): keep hardware FPSR intact for EC.
+    a.push(Inst::LogImm {
+        op: LogOp::And,
+        sz: Sz::W,
+        rd: x(13),
+        rn: x(14),
+        imm: 2,
+    });
+    a.push(Inst::Cbz {
+        nz: true,
+        sz: Sz::W,
+        rt: x(13),
+        target: skip_fp_save,
+    });
+    a.push(Inst::Alu {
+        op: AluOp::Eor,
+        sz: Sz::X,
+        rd: x(12),
+        rn: x(9),
+        rm: x(11),
+        shift: Shift::Lsl,
+        amt: 0,
+    });
+    a.push(Inst::Cbz {
+        nz: false,
+        sz: Sz::X,
+        rt: x(12),
+        target: skip_fp_save,
+    });
+    a.push(Inst::MsrFp {
+        reg: FpReg::Fpsr,
+        rn: x(11),
+    });
+    a.bind(skip_fp_save);
+    for (k, r) in [19u8, 21, 23, 25, 27, 29].iter().enumerate() {
+        a.push(Inst::LdpX {
+            rt: x(*r),
+            rt2: x(r + 1),
+            rn: sp,
+            off: 16 * k as i16,
+        });
+    }
+    for (k, d) in [8u8, 10, 12, 14].iter().enumerate() {
+        a.push(Inst::LdpD {
+            d1: *d,
+            d2: d + 1,
+            rn: sp,
+            off: 96 + 16 * k as i16,
+        });
+    }
+    a.push(Inst::AddImm {
+        op: AddOp::Add,
+        sz: Sz::X,
+        rd: sp,
+        rn: sp,
+        imm12: FRAME as u16,
+        lsl12: false,
+    });
+    a.push(Inst::Ret(lr));
+
+    // ras_push (direct CALL): x15 = guest return PC, x30 = &site (`bl`);
+    // pushes `{x15 ^ (ras_epoch << 48), x30 + 4}` onto the thread's RAS and
+    // returns to `site`. Preserves all guest homes, x15 and NZCV (§3.4).
+    let ras_push = a.offset();
+    a.push(Inst::AddImm {
+        op: AddOp::Add,
+        sz: Sz::X,
+        rd: x(10),
+        rn: lr,
+        imm12: 4,
+        lsl12: false,
+    });
+    ras_push_entry(&mut a, x(10));
+    // noop_ret: used as W_GLUE_RAS_PUSH while running a Checked-page region so
+    // its CALLs do not push a potentially modifiable continuation onto RAS.
+    let noop_ret = a.offset();
+    a.push(Inst::Ret(lr));
+
+    // call (indirect CALL): x16 = guest call target, x15 = guest return PC,
+    // x30 = &cont (from `blr`). Pushes `{x15 ^ (ras_epoch << 48), &cont}` and
+    // dispatches `x16` through the indirect L1 probe. Flag-free.
+    let call = a.offset();
+    ras_push_entry(&mut a, lr);
+    a.push(Inst::B(indirect_exit));
+
+    // ret (guest RET): x16 = popped guest return PC. Polls W_POLL (and fuel
+    // when enabled; W_XPWL is polled on loop back-edges and dispatch), then
+    // checks the top RAS entry. On hit: commits the pop and executes `ret x30`
+    // to the caller's continuation (matching the CPU RSB). On miss: leaves
+    // W_RAS_SP untouched and probes L1. Flag-free.
+    let ret = a.offset();
+    a.push(ldr(x(9), STATE, off(W_POLL)));
+    a.push(Inst::Cbz {
+        nz: true,
+        sz: Sz::X,
+        rt: x(9),
+        target: miss,
+    });
+    if check_fuel {
+        a.push(ldr(x(9), STATE, state::FUEL));
+        a.push(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x(9),
+            target: miss,
+        });
+        a.push(Inst::AddImm {
+            op: AddOp::Sub,
+            sz: Sz::X,
+            rd: x(9),
+            rn: x(9),
+            imm12: 1,
+            lsl12: false,
+        });
+        a.push(str(x(9), STATE, state::FUEL));
+    }
+    a.push(ldr(x(12), STATE, off(W_RAS_SP)));
+    a.push(Inst::AddImm {
+        op: AddOp::Sub,
+        sz: Sz::X,
+        rd: x(11),
+        rn: x(12),
+        imm12: 16,
+        lsl12: false,
+    });
+    a.push(ras_wrap(x(12), x(11)));
+    a.push(Inst::LdpX {
+        rt: x(9),
+        rt2: lr,
+        rn: x(12),
+        off: 0,
+    });
+    a.push(Inst::Cbz {
+        nz: false,
+        sz: Sz::X,
+        rt: lr,
+        target: l1_probe,
+    });
+    a.push(ldr(x(10), STATE, off(W_RAS_EPOCH)));
+    a.push(Inst::Alu {
+        op: AluOp::Eor,
+        sz: Sz::X,
+        rd: x(10),
+        rn: SCRATCH0,
+        rm: x(10),
+        shift: Shift::Lsl,
+        amt: 48,
+    });
+    a.push(Inst::Alu {
+        op: AluOp::Eor,
+        sz: Sz::X,
+        rd: x(9),
+        rn: x(9),
+        rm: x(10),
+        shift: Shift::Lsl,
+        amt: 0,
+    });
+    a.push(Inst::Cbz {
+        nz: true,
+        sz: Sz::X,
+        rt: x(9),
+        target: l1_probe,
+    });
+    a.push(str(x(12), STATE, off(W_RAS_SP)));
+    a.push(Inst::Ret(lr));
+
+    // arm_fp (in-register FPCR arming for live-FPSR mode, §5b): called via
+    // `bl glue.arm_fp` from a region's ARM_FP_STUB (offset 8), so lr points
+    // at POLL_ENTRY (offset 12) and `b slow` is at `lr - 12`. Bounces to `slow`
+    // if any MXCSR exception is unmasked (#XM); otherwise arms FPCR, sets
+    // OFF_FP_ARMED = 2 (live FPSR) and returns to lr (matching CPU RSB).
+    // Flag-free: preserves NZCV, SP, all guest homes, and hardware FPSR.
+    let arm_fp = a.offset();
+    let arm_fp_slow = a.label();
+    let arm_fp_skip_msr = a.label();
+    a.push(ldr32(x(16), STATE, state::MXCSR));
+    a.push(Inst::LogImm {
+        op: LogOp::And,
+        sz: Sz::W,
+        rd: x(17),
+        rn: x(16),
+        imm: 0x1f80,
+    });
+    a.push(Inst::MovWide {
+        op: MovOp::Z,
+        sz: Sz::W,
+        rd: x(9),
+        imm16: 0x1f80,
+        hw: 0,
+    });
+    a.push(Inst::Alu {
+        op: AluOp::Eor,
+        sz: Sz::W,
+        rd: x(17),
+        rn: x(17),
+        rm: x(9),
+        shift: Shift::Lsl,
+        amt: 0,
+    });
+    a.push(Inst::Cbz {
+        nz: true,
+        sz: Sz::W,
+        rt: x(17),
+        target: arm_fp_slow,
+    });
+    fpenv::emit_fpcr_for(x(16), x(17), x(9), afp)
+        .into_iter()
+        .for_each(|i| a.push(i));
+    a.push(Inst::MrsFp {
+        reg: FpReg::Fpcr,
+        rd: x(9),
+    });
+    a.push(ldr(x(10), STATE, state::HOST_SP));
+    a.push(str(x(9), x(10), HOST_FP as u32));
+    a.push(Inst::Alu {
+        op: AluOp::Eor,
+        sz: Sz::X,
+        rd: x(9),
+        rn: x(9),
+        rm: x(17),
+        shift: Shift::Lsl,
+        amt: 0,
+    });
+    a.push(Inst::Cbz {
+        nz: false,
+        sz: Sz::X,
+        rt: x(9),
+        target: arm_fp_skip_msr,
+    });
+    a.push(Inst::MsrFp {
+        reg: FpReg::Fpcr,
+        rn: x(17),
+    });
+    a.bind(arm_fp_skip_msr);
+    a.push(Inst::MovWide {
+        op: MovOp::Z,
+        sz: Sz::W,
+        rd: x(9),
+        imm16: 2,
+        hw: 0,
+    });
+    a.push(str32(x(9), STATE, OFF_FP_ARMED));
+    a.push(Inst::Ret(lr));
+    a.bind(arm_fp_slow);
+    a.push(Inst::AddImm {
+        op: AddOp::Sub,
+        sz: Sz::X,
+        rd: lr,
+        rn: lr,
+        imm12: POLL_ENTRY as u16,
+        lsl12: false,
+    });
+    a.push(Inst::Br(lr));
+
+    let code = a
+        .finish()
+        .map_err(|_| Error::Internal("glue does not encode".into()))?;
+    Ok(Built {
+        code,
+        enter,
+        exit,
+        indirect_exit: indirect_exit_off,
+        trap,
+        poll,
+        ras_push,
+        noop_ret,
+        call,
+        ret,
+        arm_fp,
+    })
+}
+
+/// The region prologue placed at host address `at`, whose slow path is the
+/// [`slow_stub`] at `slow` (above `at`, within ±1 MiB). With `uses_fp`, 40
+/// bytes:
+/// `+0:  b slow` (where `glue.arm_fp` bounces to)
+/// `+4:  nop`
+/// `+8:  arm_fp_stub: bl glue.arm_fp` (when `arm_fp` is in range) or `nop`
+/// `+12: poll_entry: ldr x16, [x28, poll]; ldr x17, [x28, xpwl]; ldr w17, [x17];`
+/// `             orr x16, x16, x17; cbnz x16, slow`
+/// `+32: fp_entry: ldr w16, [x28, OFF_FP_ARMED]; cbz w16, arm_fp_stub/slow`
+/// `+40: entry: …`
+///
+/// Without, 24 bytes ([`COMPACT_PROLOGUE`]): `+0: b slow` (never run, keeps
+/// the entry 8 mod 16), `+4: poll_entry` as above, `+24: entry`.
+///
+/// `None` if `slow` is out of reach.
+pub fn prologue_for(at: u64, slow: u64, uses_fp: bool, arm_fp: Option<u64>) -> Option<Prologue> {
+    let arm_bl = if uses_fp {
+        arm_fp.and_then(|target| branch_like(0x9400_0000, at + ARM_FP_STUB as u64, target))
+    } else {
+        None
+    };
+    // Offsets from `at`; `slow` lies above it.
+    let slow = u32::try_from(slow.checked_sub(at)?).ok()?;
+    let arm_stub = ARM_FP_STUB as u32;
+    let label = |l: armor_core::backend::a64::Label| if l.0 == 0 { slow } else { arm_stub };
+    let (slow_l, arm_l) = (
+        armor_core::backend::a64::Label(0),
+        armor_core::backend::a64::Label(1),
+    );
+    let mut words = if uses_fp {
+        [Inst::B(slow_l), Inst::Nop, Inst::Nop].to_vec()
+    } else {
+        [Inst::B(slow_l)].to_vec()
+    };
+    // poll_entry: check both the thread poll word and the host's
+    // cross-process work-list header without touching flags (§4.4, §5.5).
+    words.extend([
+        ldr(SCRATCH0, STATE, off(W_POLL)),
+        ldr(SCRATCH1, STATE, off(W_XPWL)),
+        ldr32(SCRATCH1, SCRATCH1, 0),
+        Inst::Alu {
+            op: AluOp::Orr,
+            sz: Sz::X,
+            rd: SCRATCH0,
+            rn: SCRATCH0,
+            rm: SCRATCH1,
+            shift: Shift::Lsl,
+            amt: 0,
+        },
+        Inst::Cbz {
+            nz: true,
+            sz: Sz::X,
+            rt: SCRATCH0,
+            target: slow_l,
+        },
+    ]);
+    // fp_entry: if this region uses FP/MXCSR and FPCR is not yet armed for
+    // this run, arm FPCR in-register (live-FPSR mode) or bounce to the
+    // dispatcher once (§5b).
+    if uses_fp {
+        words.extend([
+            ldr32(SCRATCH0, STATE, OFF_FP_ARMED),
+            Inst::Cbz {
+                nz: false,
+                sz: Sz::W,
+                rt: SCRATCH0,
+                target: if arm_bl.is_some() { arm_l } else { slow_l },
+            },
+        ]);
+    }
+    let mut out = Prologue {
+        buf: [0u8; PROLOGUE],
+        len: prologue_len(uses_fp),
+    };
+    debug_assert_eq!(4 * words.len(), out.len);
+    for (k, i) in words.iter().enumerate() {
+        let w = i.encode(4 * k as u32, &label).ok()?;
+        out.buf[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    if let Some(bl) = arm_bl {
+        out.buf[ARM_FP_STUB..ARM_FP_STUB + 4].copy_from_slice(&bl.to_le_bytes());
+    }
+    Some(out)
+}
+
+/// A region's slow path, in its cold part: `mov x16, #guest` (4 instructions);
+/// `ldr x30, [x28, glue_poll]; br x30`.
+pub fn slow_stub(guest: u64) -> [u8; SLOW_STUB] {
+    let mut mv = mov_imm(SCRATCH0, PReg::ZR, guest, Sz::X);
+    // Always four instructions, so the stub has a fixed size.
+    while mv.len() < 4 {
+        mv.push(Inst::Nop);
+    }
+    mv.push(ldr(PReg::LR, STATE, off(W_GLUE_POLL)));
+    mv.push(Inst::Br(PReg::LR));
+    let mut out = [0u8; SLOW_STUB];
+    for (k, i) in mv.iter().enumerate() {
+        let w = i.encode(0, &|_| 0).unwrap_or(0);
+        out[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+/// Most guest bytes a Checked region may cover and still get a
+/// [`checked_stub`]: 32 eight-byte compares.
+pub const CHECK_MAX_BYTES: usize = 256;
+/// A thread leaves an inline check for the dispatcher once per this many
+/// entries (`CpuState::chk_count`), so its Rust check keeps counting hits
+/// and quiet Checked pages still demote (§4.1).
+pub const CHECK_BUDGET: u32 = 1024;
+/// Bytes of a [`checked_stub`]'s fault-recovery trap.
+const CHECK_TRAP: usize = 28;
+
+/// The guest loads `(offset, log2 size)` a [`checked_stub`] compares for a
+/// region of `len` bytes: the widest size that fits, the last load
+/// overlapping the one before rather than reading past `len`.
+fn check_loads(len: usize) -> impl Iterator<Item = (usize, u8)> {
+    let lg: u8 = match len {
+        8.. => 3,
+        4..=7 => 2,
+        2..=3 => 1,
+        _ => 0,
+    };
+    let w = 1usize << lg;
+    let full = (0..=len.saturating_sub(w)).step_by(w);
+    let tail = (!len.is_multiple_of(w)).then(|| len - w);
+    full.chain(tail).map(move |o| (o, lg))
+}
+
+/// Bytes of a [`checked_stub`]'s code, its last part: the inline-checked
+/// entry is this many bytes before the end of the region's cold part.
+pub fn checked_stub_code_len(len: usize) -> usize {
+    4 * (7 + 4 * check_loads(len).count())
+}
+
+/// Bytes a [`checked_stub`] for `len` guest bytes takes at a cold address
+/// `at` (4-byte aligned).
+pub fn checked_stub_len(at: u64, len: usize) -> usize {
+    let pad = (at.wrapping_neg() % 8) as usize;
+    pad + 8 * (1 + check_loads(len).count()) + CHECK_TRAP + checked_stub_code_len(len)
+}
+
+/// Most bytes a [`checked_stub`] for `len` guest bytes takes anywhere (with
+/// the alignment padding): what a region reserves for it.
+pub fn checked_stub_max_len(len: usize) -> usize {
+    4 + 8 * (1 + check_loads(len).count()) + CHECK_TRAP + checked_stub_code_len(len)
+}
+
+/// A [`checked_stub`]: its bytes, the offsets (from its first byte) of
+/// its guest loads, and of the trap they recover to.
+#[derive(Debug)]
+pub struct CheckedStub {
+    pub bytes: Vec<u8>,
+    pub loads: Vec<u32>,
+    pub trap: u32,
+}
+
+/// A Checked region's inline byte check (§4.1), placed at `at` in its cold
+/// part. Links, L1 entries and in-region loop yields enter its code (the
+/// last [`checked_stub_code_len`] bytes) instead of returning to the
+/// dispatcher on every entry. The guest region at `guest` was translated
+/// from `src`; `slow` is its prologue's slow stub (re-dispatch at
+/// `guest`), `poll_entry` its prologue's poll entry.
+///
+/// Layout: padding to 8 bytes; literals (`guest`, then each load's expected
+/// bytes, zero-extended); the trap; the code:
+///
+/// ```text
+/// ldr w16, [x28, #CHK_COUNT]; add w16, w16, #1; str w16, [x28, #CHK_COUNT]
+/// and w16, w16, #(CHECK_BUDGET - 1); cbz w16, slow   // budget: Rust checks
+/// ldr x30, =guest
+/// per load: ldr{b,h,w,x} x16, [x30, #o]; ldr x17, =expected
+///           eor x16, x16, x17; cbnz x16, slow        // changed: Rust redoes it
+/// b poll_entry
+/// ```
+///
+/// Flag-free (NZCV holds the guest's flags); writes only x16, x17 and x30,
+/// which no region entry reads. A guest load that faults (the page went
+/// away under a stale link) resumes at the trap: `Reason::Access` at
+/// `guest`. `None` if `src` is empty or longer than [`CHECK_MAX_BYTES`],
+/// or a branch is out of range.
+pub fn checked_stub(
+    at: u64,
+    guest: u64,
+    src: &[u8],
+    slow: u64,
+    poll_entry: u64,
+) -> Option<CheckedStub> {
+    if src.is_empty() || src.len() > CHECK_MAX_BYTES || !at.is_multiple_of(4) {
+        return None;
+    }
+    let loads: Vec<(usize, u8)> = check_loads(src.len()).collect();
+    let lits = at + at.wrapping_neg() % 8;
+    let trap = lits + 8 * (1 + loads.len() as u64);
+    let code = trap + CHECK_TRAP as u64;
+    let total = checked_stub_len(at, src.len());
+    debug_assert_eq!(
+        code + checked_stub_code_len(src.len()) as u64,
+        at + total as u64
+    );
+    // Every address involved lies at or above `poll_entry` (the cold part
+    // lies above the region's entry): encode relative to it.
+    if slow < poll_entry || at < poll_entry || at + total as u64 - poll_entry > u32::MAX as u64 {
+        return None;
+    }
+    use armor_core::backend::a64::Label;
+    let (l_slow, l_poll, l_guest) = (Label(0), Label(1), Label(2));
+    let lit = |i: usize| Label(3 + i as u32);
+    let addr = |l: Label| match l.0 {
+        0 => slow,
+        1 => poll_entry,
+        n => lits + 8 * (n as u64 - 2),
+    };
+    let rel = |l: Label| (addr(l) - poll_entry) as u32;
+    let mut out = alloc::vec![0u8; total];
+    let mut put = |pc: u64, i: Inst<PReg>| -> Option<()> {
+        let w = i.encode((pc - poll_entry) as u32, &rel).ok()?;
+        let o = (pc - at) as usize;
+        out[o..o + 4].copy_from_slice(&w.to_le_bytes());
+        Some(())
+    };
+    // Literals.
+    let o = (lits - at) as usize;
+    let mut lit_bytes = alloc::vec![0u8; 8 * (1 + loads.len())];
+    lit_bytes[..8].copy_from_slice(&guest.to_le_bytes());
+    for (i, &(off, lg)) in loads.iter().enumerate() {
+        let n = 1usize << lg;
+        lit_bytes[8 * (1 + i)..8 * (1 + i) + n].copy_from_slice(&src[off..off + n]);
+    }
+    // The trap: `mov x16, #guest` (4 words); `movz x17, #Access`;
+    // `ldr x30, [x28, #GLUE_TRAP]; br x30`.
+    let mut t = mov_imm(SCRATCH0, PReg::ZR, guest, Sz::X);
+    while t.len() < 4 {
+        t.push(Inst::Nop);
+    }
+    t.push(Inst::MovWide {
+        op: MovOp::Z,
+        sz: Sz::X,
+        rd: SCRATCH1,
+        imm16: state::Reason::Access as u16,
+        hw: 0,
+    });
+    t.push(ldr(PReg::LR, STATE, state::GLUE_TRAP));
+    t.push(Inst::Br(PReg::LR));
+    debug_assert_eq!(4 * t.len(), CHECK_TRAP);
+    for (k, i) in t.into_iter().enumerate() {
+        put(trap + 4 * k as u64, i)?;
+    }
+    // The code.
+    let w16 = SCRATCH0;
+    let mut words: Vec<Inst<PReg>> = Vec::with_capacity(7 + 4 * loads.len());
+    words.extend([
+        ldr32(w16, STATE, state::CHK_COUNT),
+        Inst::AddImm {
+            op: AddOp::Add,
+            sz: Sz::W,
+            rd: w16,
+            rn: w16,
+            imm12: 1,
+            lsl12: false,
+        },
+        str32(w16, STATE, state::CHK_COUNT),
+        Inst::LogImm {
+            op: LogOp::And,
+            sz: Sz::W,
+            rd: w16,
+            rn: w16,
+            imm: u64::from(CHECK_BUDGET - 1),
+        },
+        Inst::Cbz {
+            nz: false,
+            sz: Sz::W,
+            rt: w16,
+            target: l_slow,
+        },
+        Inst::LdrLit {
+            rd: PReg::LR,
+            target: l_guest,
+        },
+    ]);
+    let mut load_at = Vec::with_capacity(loads.len());
+    for (i, &(off, lg)) in loads.iter().enumerate() {
+        load_at.push((code - at) as u32 + 4 * words.len() as u32);
+        words.extend([
+            Inst::Ld {
+                sz: [MSz::B, MSz::H, MSz::W, MSz::X][lg as usize],
+                rt: w16,
+                rn: PReg::LR,
+                off: off as i32,
+                acq: false,
+            },
+            Inst::LdrLit {
+                rd: SCRATCH1,
+                target: lit(i),
+            },
+            Inst::Alu {
+                op: AluOp::Eor,
+                sz: Sz::X,
+                rd: w16,
+                rn: w16,
+                rm: SCRATCH1,
+                shift: Shift::Lsl,
+                amt: 0,
+            },
+            Inst::Cbz {
+                nz: true,
+                sz: Sz::X,
+                rt: w16,
+                target: l_slow,
+            },
+        ]);
+    }
+    words.push(Inst::B(l_poll));
+    for (k, i) in words.into_iter().enumerate() {
+        put(code + 4 * k as u64, i)?;
+    }
+    out[o..o + lit_bytes.len()].copy_from_slice(&lit_bytes);
+    Some(CheckedStub {
+        bytes: out,
+        loads: load_at,
+        trap: (trap - at) as u32,
+    })
+}
+
+/// `b` or `bl` from `site` to `target`, preserving the opcode of `orig`
+/// (`0x1400_0000` for `b`, `0x9400_0000` for `bl`), if in range (±128 MiB).
+pub fn branch_like(orig: u32, site: u64, target: u64) -> Option<u32> {
+    let op = orig & 0xfc00_0000;
+    if op != 0x1400_0000 && op != 0x9400_0000 {
+        return None;
+    }
+    let delta = target.wrapping_sub(site) as i64;
+    ((-(1 << 27)..(1 << 27)).contains(&delta) && delta % 4 == 0)
+        .then_some(op | (((delta >> 2) as u32) & 0x03ff_ffff))
+}
+
+/// Bytes of an indirect-IC miss stub appended to a region's cold part at publish time.
+pub const IC_MISS_STUB: usize = 32;
+
+/// `b` from `site` to `target`, if in range (±128 MiB).
+pub fn branch(site: u64, target: u64) -> Option<u32> {
+    branch_like(0x1400_0000, site, target)
+}
+
+/// Build the 32-byte zero-`NZCV`-clobber miss stub placed at host address
+/// `stub` for an [`armor_core::backend::IcSite`] whose 8-byte literal lives at
+/// `lit` and whose patchable `b` lives at `branch` (both within ±1 MiB).
+///
+/// Entered from `slow_offset + 4` with `x16 = target guest RIP` and live guest
+/// `NZCV`:
+/// - If `[lit] == 0` (cold unpatched site): loads `x17 = branch | 1`
+///   and branches to `GLUE_EXIT`, which routes to the dispatcher to patch the IC.
+/// - If `[lit] != 0` (patched polymorphic miss or disabled site): sets `x17 = 0`
+///   and branches to `GLUE_EXIT`, hitting the fast inline L1 probe with zero
+///   dispatcher trip.
+pub fn ic_miss_stub(stub: u64, lit: u64, branch: u64) -> Option<[u8; IC_MISS_STUB]> {
+    let lit_delta = lit.wrapping_sub(stub) as i64;
+    if lit_delta % 4 != 0 || !(-(1 << 20)..(1 << 20)).contains(&lit_delta) {
+        return None;
+    }
+    let branch_delta = branch.wrapping_sub(stub + 8) as i64;
+    if !(-(1 << 20)..(1 << 20)).contains(&branch_delta) {
+        return None;
+    }
+    // `ldr x17, lit` (PC-relative 64-bit literal load)
+    let w_ldr_lit = 0x5800_0000u32 | (((lit_delta >> 2) as u32 & 0x7_ffff) << 5) | 17;
+    // `adr x17, branch` (PC-relative address of `branch_offset`)
+    let d_adr = (branch_delta as u32) & 0x1f_ffff;
+    let w_adr = 0x1000_0000u32 | ((d_adr & 3) << 29) | ((d_adr >> 2) << 5) | 17;
+
+    let mut a = Asm::new();
+    let poly = a.label();
+    let go = a.label();
+    a.push(Inst::Nop); // +0: spliced `ldr x17, lit`
+    a.push(Inst::Cbz {
+        nz: true,
+        sz: Sz::X,
+        rt: SCRATCH1,
+        target: poly,
+    }); // +4: cbnz x17, poly
+    a.push(Inst::Nop); // +8: spliced `adr x17, branch`
+    a.push(Inst::LogImm {
+        op: LogOp::Orr,
+        sz: Sz::X,
+        rd: SCRATCH1,
+        rn: SCRATCH1,
+        imm: 1,
+    }); // +12: orr x17, x17, #1
+    a.push(Inst::B(go)); // +16: b go
+    a.bind(poly);
+    a.push(movz0(SCRATCH1)); // +20: movz x17, #0
+    a.bind(go);
+    a.push(ldr(PReg::LR, STATE, state::GLUE_EXIT)); // +24: ldr x30, [x28, #GLUE_EXIT]
+    a.push(Inst::Br(PReg::LR)); // +28: br x30
+    let code = a.finish().ok()?;
+    if code.len() != IC_MISS_STUB {
+        return None;
+    }
+    let mut out = [0u8; IC_MISS_STUB];
+    out.copy_from_slice(&code);
+    out[0..4].copy_from_slice(&w_ldr_lit.to_le_bytes());
+    out[8..12].copy_from_slice(&w_adr.to_le_bytes());
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Run a [`super::checked_stub`] in a small interpreter of the forms it
+    /// emits, with `chk_count` = `count` and the live guest bytes `live`
+    /// (`None`: unreadable). Returns where it left (`"slow"`, `"poll"` or
+    /// `"fault"`, with the pc of the faulting load) and the new count.
+    fn run_stub(
+        st: &super::CheckedStub,
+        at: u64,
+        (guest, len): (u64, usize),
+        live: Option<&[u8]>,
+        count: u32,
+        (slow, poll): (u64, u64),
+    ) -> (&'static str, u64, u32) {
+        use armor_core::state::CHK_COUNT;
+        const STATE: u64 = 0x7000_0000;
+        let mut x = [0u64; 32];
+        x[28] = STATE;
+        let mut chk = count;
+        let code_at = at + st.bytes.len() as u64 - super::checked_stub_code_len(len) as u64;
+        let mut pc = code_at;
+        let word = |a: u64| {
+            let o = (a - at) as usize;
+            u32::from_le_bytes(st.bytes[o..o + 4].try_into().unwrap())
+        };
+        let lit = |a: u64| {
+            let o = (a - at) as usize;
+            u64::from_le_bytes(st.bytes[o..o + 8].try_into().unwrap())
+        };
+        let sext = |v: u64, bits: u32| (v << (64 - bits)) as i64 >> (64 - bits);
+        let and_w16 = super::Inst::LogImm {
+            op: super::LogOp::And,
+            sz: super::Sz::W,
+            rd: super::SCRATCH0,
+            rn: super::SCRATCH0,
+            imm: u64::from(super::CHECK_BUDGET - 1),
+        }
+        .encode(0, &|_| 0)
+        .unwrap();
+        for _ in 0..1000 {
+            if pc == slow {
+                return ("slow", 0, chk);
+            }
+            if pc == poll {
+                return ("poll", 0, chk);
+            }
+            let w = word(pc);
+            let (rt, rn) = ((w & 31) as usize, ((w >> 5) & 31) as usize);
+            let mut next = pc + 4;
+            if w & 0x3fc0_0000 == 0x3940_0000 || w & 0x3fe0_0c00 == 0x3840_0000 {
+                // ldr / ldur (immediate)
+                let size = w >> 30;
+                let off = if w & 0x3fc0_0000 == 0x3940_0000 {
+                    (((w >> 10) & 0xfff) << size) as i64
+                } else {
+                    sext(u64::from((w >> 12) & 0x1ff), 9)
+                };
+                let a = x[rn].wrapping_add(off as u64);
+                let n = 1usize << size;
+                x[rt] = if rn == 28 {
+                    assert_eq!((a, n), (STATE + u64::from(CHK_COUNT), 4));
+                    u64::from(chk)
+                } else {
+                    assert_eq!(rn, 30, "guest loads use x30");
+                    let Some(b) = live else {
+                        return ("fault", pc, chk);
+                    };
+                    let o = (a - guest) as usize;
+                    assert!(
+                        a >= guest && o + n <= len && b.len() == len,
+                        "load past the region"
+                    );
+                    let mut v = [0u8; 8];
+                    v[..n].copy_from_slice(&b[o..o + n]);
+                    u64::from_le_bytes(v)
+                };
+            } else if w & 0xffc0_0000 == 0xb900_0000 {
+                // str w16, [x28, #CHK_COUNT]
+                assert_eq!((rn, ((w >> 10) & 0xfff) * 4), (28, CHK_COUNT));
+                chk = x[rt] as u32;
+            } else if w & 0xff80_0000 == 0x1100_0000 {
+                // add w, w, #imm
+                x[rt] = u64::from((x[rn] as u32).wrapping_add((w >> 10) & 0xfff));
+            } else if w == and_w16 {
+                x[16] &= u64::from(super::CHECK_BUDGET - 1);
+            } else if w & 0xff20_fc00 == 0xca00_0000 {
+                // eor xd, xn, xm
+                x[rt] = x[rn] ^ x[((w >> 16) & 31) as usize];
+            } else if w & 0xff00_0000 == 0x5800_0000 {
+                // ldr x, literal
+                x[rt] = lit(pc.wrapping_add((sext(u64::from((w >> 5) & 0x7ffff), 19) * 4) as u64));
+            } else if w & 0x7e00_0000 == 0x3400_0000 {
+                // cbz / cbnz
+                let v = if w >> 31 != 0 {
+                    x[rt]
+                } else {
+                    x[rt] & 0xffff_ffff
+                };
+                if (v == 0) != (w & (1 << 24) != 0) {
+                    next = pc.wrapping_add((sext(u64::from((w >> 5) & 0x7ffff), 19) * 4) as u64);
+                }
+            } else if w & 0xfc00_0000 == 0x1400_0000 {
+                next = pc.wrapping_add((sext(u64::from(w & 0x3ff_ffff), 26) * 4) as u64);
+            } else {
+                panic!("unexpected word {w:#010x} at {pc:#x}");
+            }
+            assert!(
+                matches!(rt, 16 | 17 | 30)
+                    || w & 0xffc0_0000 == 0xb900_0000
+                    || w & 0x7e00_0000 == 0x3400_0000
+                    || w & 0xfc00_0000 == 0x1400_0000,
+                "writes x{rt}"
+            );
+            pc = next;
+        }
+        panic!("no exit");
+    }
+
+    /// Every length the stub takes: it never reads outside the region,
+    /// passes unchanged bytes to the poll entry, sends any one changed
+    /// byte to the slow stub, leaves for the dispatcher once per
+    /// `CHECK_BUDGET` entries, and every load that faults has the trap.
+    #[test]
+    fn checked_stub_checks_every_byte() {
+        let (poll, slow) = (0x40_0000u64, 0x40_1000u64);
+        let guest = 0x1234_5670_0003u64;
+        for len in 1..=super::CHECK_MAX_BYTES {
+            let src: alloc::vec::Vec<u8> = (0..len).map(|i| (i * 37 + len) as u8).collect();
+            for at in [0x40_2000u64, 0x40_2004] {
+                let st = super::checked_stub(at, guest, &src, slow, poll).unwrap();
+                assert_eq!(st.bytes.len(), super::checked_stub_len(at, len));
+                assert!(st.bytes.len() <= super::checked_stub_max_len(len));
+                let r = |live: Option<&[u8]>, count| {
+                    run_stub(&st, at, (guest, len), live, count, (slow, poll))
+                };
+                assert_eq!(r(Some(&src), 5).0, "poll", "len {len}");
+                assert_eq!(r(Some(&src), 5).2, 6, "counts the entry");
+                assert_eq!(r(Some(&src), super::CHECK_BUDGET - 1).0, "slow", "budget");
+                assert_eq!(r(Some(&src), u32::MAX).0, "slow", "wraps to 0");
+                for i in 0..len {
+                    let mut b = src.clone();
+                    b[i] ^= 0x40;
+                    assert_eq!(r(Some(&b), 5).0, "slow", "len {len}: byte {i} changed");
+                }
+                let (how, pc, _) = r(None, 5);
+                assert_eq!(how, "fault");
+                assert!(st.loads.contains(&((pc - at) as u32)), "fault point");
+                // The trap: `movz x17, #Access; ldr x30, [x28, #GLUE_TRAP]; br x30`.
+                let w = |o: u32| {
+                    u32::from_le_bytes(st.bytes[o as usize..o as usize + 4].try_into().unwrap())
+                };
+                assert_eq!(
+                    w(st.trap + 16),
+                    0xd280_0011 | (super::state::Reason::Access as u32) << 5
+                );
+                assert_eq!(
+                    w(st.trap + 20),
+                    0xf940_0000 | (super::state::GLUE_TRAP / 8) << 10 | 28 << 5 | 30
+                );
+                assert_eq!(w(st.trap + 24), 0xd61f_03c0, "br x30");
+            }
+        }
+        assert!(super::checked_stub(0x40_2000, guest, &[], slow, poll).is_none());
+        let big = [0u8; super::CHECK_MAX_BYTES + 1];
+        assert!(super::checked_stub(0x40_2000, guest, &big, slow, poll).is_none());
+    }
+
+    #[test]
+    fn glue_encodes() {
+        for afp in [true, false] {
+            let b = super::build_for(afp).unwrap();
+            assert!(
+                b.enter == 0
+                    && b.exit > 0
+                    && b.poll > b.exit
+                    && b.trap > b.poll
+                    && b.ras_push > b.trap
+                    && b.call > b.ras_push
+                    && b.ret > b.call
+                    && b.arm_fp > b.ret
+            );
+            assert_eq!(b.code.len() % 4, 0);
+        }
+        // Non-AFP omits FIZ bit extraction (2 fewer instructions each in enter and arm_fp).
+        assert_eq!(
+            super::build_for(true).unwrap().code.len()
+                - super::build_for(false).unwrap().code.len(),
+            16
+        );
+        // Omitting fuel checks saves 4 instructions each in indirect exit and ret (32 bytes).
+        assert_eq!(
+            super::build_opts(true, true).unwrap().code.len()
+                - super::build_opts(true, false).unwrap().code.len(),
+            32
+        );
+    }
+
+    #[test]
+    fn enter_reads_host_fpsr_only_outside_live_fpsr_mode() {
+        for afp in [true, false] {
+            let b = super::build_for(afp).unwrap();
+            let w = |i: usize| u32::from_le_bytes(b.code[4 * i..4 * i + 4].try_into().unwrap());
+            let enter_words = b.exit as usize / 4;
+            // `mrs x10, fpsr` in enter must sit right after the live-FPSR
+            // `cbnz w13` (and the host FPSR store), so live mode never reads it.
+            let mut hits = (0..enter_words).filter(|&i| w(i) == (0xd53b_4420 | 10));
+            let i = hits.next().expect("host FPSR read in enter");
+            assert!(hits.next().is_none(), "one host FPSR read in enter");
+            assert_eq!(w(i - 1) & 0xff00_001f, 0x3500_000d, "cbnz w13 precedes mrs");
+            // str x10, [sp, #168]
+            assert_eq!(w(i + 1), 0xf900_03e0 | (168 / 8) << 10 | 10, "str x10");
+        }
+    }
+
+    #[test]
+    fn prologue_has_fixed_offsets() {
+        let w = |p: &[u8], i: usize| u32::from_le_bytes(p[4 * i..4 * i + 4].try_into().unwrap());
+        // `slow` 4 KiB above the prologue: `b` +4096, `cbnz` from +28, `cbz` from +36.
+        let (at, slow) = (0x10_0000u64, 0x10_1000u64);
+        // No FP: 24 bytes, `b slow` then `poll_entry`; the entry stays 8 mod 16.
+        let p_int = super::prologue_for(at, slow, false, None).unwrap();
+        let p_int = p_int.bytes();
+        assert_eq!(p_int.len(), super::COMPACT_PROLOGUE);
+        assert_eq!((16 + p_int.len()) % 16, 8);
+        assert_eq!(w(p_int, 0), 0x1400_0000 | (4096 / 4), "b slow");
+        assert_eq!(
+            w(p_int, 1) & 0xffc0_03ff,
+            0xf940_0000 | (28 << 5) | 16,
+            "ldr x16"
+        );
+        assert_eq!(
+            w(p_int, 5),
+            0xb500_0010 | ((4096 - 20) / 4) << 5,
+            "cbnz x16, slow"
+        );
+        let p_fp = super::prologue_for(at, slow, true, None).unwrap();
+        let p_fp = p_fp.bytes();
+        assert_eq!(p_fp.len(), super::PROLOGUE);
+        assert_eq!(w(p_fp, 1), 0xd503_201f, "nop");
+        assert_eq!(w(p_fp, 2), 0xd503_201f, "nop arm_fp_stub");
+        assert_eq!(
+            w(p_fp, 7),
+            0xb500_0010 | ((4096 - 28) / 4) << 5,
+            "cbnz x16, slow"
+        );
+        assert_eq!(
+            w(p_fp, 9),
+            0x3400_0010 | ((4096 - 36) / 4) << 5,
+            "cbz w16, slow"
+        );
+        // `poll_entry` is `POLL_BACK` before the entry in both, and the last
+        // word tells the two apart.
+        for (p, fp) in [(p_int, false), (p_fp, true)] {
+            let poll = p.len() - super::POLL_BACK[fp as usize];
+            assert_eq!(w(p, poll / 4), w(p_int, 1), "ldr x16 at poll_entry");
+            assert_eq!(super::prologue_uses_fp(w(p, p.len() / 4 - 1)), fp);
+            assert_eq!(super::prologue_len(fp), p.len());
+        }
+        let p_arm = super::prologue_for(at, slow, true, Some(at - 0x1000)).unwrap();
+        let p_arm = p_arm.bytes();
+        assert_eq!(w(p_arm, 2) & 0xfc00_0000, 0x9400_0000, "bl arm_fp");
+        let back = ((8 - 36) / 4) as u32 & 0x7_ffff;
+        assert_eq!(w(p_arm, 9), 0x3400_0010 | back << 5, "cbz w16, arm_fp_stub");
+        // No FP: never a `bl arm_fp`, whatever `arm_fp` says.
+        let p_noarm = super::prologue_for(at, slow, false, Some(at - 0x1000)).unwrap();
+        assert_eq!(p_noarm.bytes(), p_int);
+        // `glue.arm_fp` returns to `poll_entry`, its slow path to `b slow`.
+        assert_eq!(super::POLL_ENTRY, super::ARM_FP_STUB + 4);
+        // `slow` must be above the prologue and within `cbnz` reach.
+        assert!(super::prologue_for(at, at - 4, false, None).is_none());
+        assert!(super::prologue_for(at, at + (1 << 20) + 28, true, None).is_none());
+        assert!(super::prologue_for(at, at + (1 << 20) + 24, true, None).is_some());
+        assert!(super::prologue_for(at, at + (1 << 20) + 20, false, None).is_none());
+        assert!(super::prologue_for(at, at + (1 << 20) + 16, false, None).is_some());
+        for g in [0u64, 0x1000, 0x80_0000_0000, u64::MAX] {
+            let s = super::slow_stub(g);
+            assert_eq!(
+                w(&s, 4) & 0xffc0_03ff,
+                0xf940_0000 | (28 << 5) | 30,
+                "ldr x30"
+            );
+            assert_eq!(w(&s, 5), 0xd61f_03c0, "br x30");
+        }
+        assert_eq!(super::branch(0x1000, 0x1008), Some(0x1400_0002));
+        assert_eq!(
+            super::branch_like(0x9400_0000, 0x1000, 0x1008),
+            Some(0x9400_0002)
+        );
+        assert_eq!(super::branch_like(0xd503_201f, 0x1000, 0x1008), None);
+        assert_eq!(super::branch(0, 1 << 28), None);
+        let stub = super::ic_miss_stub(0x100, 0xf0, 0x40).expect("in-range IC stub");
+        let sw = |i: usize| u32::from_le_bytes(stub[4 * i..4 * i + 4].try_into().unwrap());
+        // +0: ldr x17, #-16; +4: cbnz x17, +16; +8: adr x17, #-200; +20: movz x17, #0; +28: br x30
+        assert_eq!(sw(0) & 0xff00_001f, 0x5800_0011, "ldr x17, lit");
+        assert_eq!(sw(1), 0xb500_0091, "cbnz x17, +16");
+        assert_eq!(sw(2) & 0x9f00_001f, 0x1000_0011, "adr x17, branch");
+        assert_eq!(sw(4), 0x1400_0002, "b +8");
+        assert_eq!(sw(5), 0xd280_0011, "movz x17, #0");
+        assert_eq!(sw(7), 0xd61f_03c0, "br x30");
+        assert!(super::ic_miss_stub(0x20_0000, 0, 0).is_none());
+    }
+}

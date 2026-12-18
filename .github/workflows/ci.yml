@@ -1,0 +1,168 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # FEX-Emu commit whose unittests/ASM and unittests/32Bit_ASM the expected-failure list
+  # (verify/fex-asm/xfail.txt) was measured against.
+  FEX_REF: 5f8b5d670949c0e45f1ceefbeb8f5b5a5eed3b94
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: rustfmt
+        run: |
+          cargo fmt --all --check
+          cargo fmt --manifest-path crates/armor-arm64ec/pure/Cargo.toml --check
+      - name: clippy
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --manifest-path crates/armor-arm64ec/pure/Cargo.toml --target-dir target --all-targets -- -D warnings
+      - name: cfg lint (no_std / ARM64EC)
+        run: |
+          python3 tools/check-arm64ec-cfg.py --self-test
+          python3 tools/check-arm64ec-cfg.py
+      - name: ntdll import guard
+        run: |
+          # armor-arm64ec declares ntdll imports in exactly one raw-dylib block (the ntdll! macro).
+          n=$(grep -rn 'name = "ntdll"' crates/armor-arm64ec/src | wc -l)
+          if [ "$n" -ne 1 ]; then
+            grep -rn 'name = "ntdll"' crates/armor-arm64ec/src
+            echo "declare ntdll imports with ntdll! (crates/armor-arm64ec/src/lib.rs)"
+            exit 1
+          fi
+
+  licenses:
+    # cargo-deny-action ships an x86-64 image; it only reads Cargo metadata, so any host works.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Licenses (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses bans sources
+          # Not the action's default --all-features: deny.toml checks the default graph,
+          # without the opt-in GPL `unicorn` oracle features.
+          arguments: --workspace
+
+  test-arm64:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: toolchain
+        name: Install toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show
+      - name: Record macOS host profile
+        if: runner.os == 'macOS'
+        run: |
+          sw_vers
+          for key in machdep.cpu.brand_string hw.optional.arm.FEAT_AFP hw.optional.arm.FEAT_RPRES; do
+            sysctl "$key" || echo "$key unavailable"
+          done
+      - uses: Swatinem/rust-cache@v2
+      - name: Workspace tests (Linux ARM64)
+        if: runner.os == 'Linux'
+        run: cargo test --workspace
+      # GitHub-hosted macos-15 runners are Apple M1 VMs (FEAT_AFP=0, FEAT_RPRES=0,
+      # macOS 15.8.3 Rosetta without XSAVE/XRSTOR, and no nested Docker for QEMU
+      # tie-breakers). Run only crates that do not depend on FEAT_AFP+Rosetta+Docker
+      # here; see docs/macos-ci.md for full Rosetta/difffuzz verification on M2+/M4.
+      - name: Workspace tests (macOS M1 VM, non-Rosetta crates + AFP capability check)
+        if: runner.os == 'macOS'
+        run: |
+          cargo test --workspace --exclude armor-exec --exclude difffuzz
+          cargo test -p armor-exec --test afp
+      - name: armor-arm64ec-pure tests
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo test --manifest-path crates/armor-arm64ec/pure/Cargo.toml --target-dir target
+      - name: Code-size budget (armor-codegen)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo test -p armor-codegen
+
+  fex-asm-corpus:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup target add aarch64-unknown-linux-musl && rustup show
+      - name: Install NASM
+        run: sudo apt-get update -q && sudo apt-get install -y -q nasm
+      - uses: Swatinem/rust-cache@v2
+      - name: Fetch FEX-Emu .asm corpus (sparse, shallow)
+        run: |
+          git init -q "$RUNNER_TEMP/fex"
+          cd "$RUNNER_TEMP/fex"
+          git remote add origin https://github.com/FEX-Emu/FEX.git
+          git sparse-checkout set unittests/ASM unittests/32Bit_ASM
+          git fetch -q --depth 1 --filter=blob:none origin "$FEX_REF"
+          git checkout -q FETCH_HEAD
+          find unittests/ASM unittests/32Bit_ASM -name '*.asm' | wc -l
+      - name: Run corpus (0 unexpected failures, 0 unexpected passes)
+        run: FEX_ASM_REQUIRE=1 FEX_UNITTESTS_DIR="$RUNNER_TEMP/fex/unittests" verify/fex-asm/run.sh
+
+  reproducible-artifacts:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: a
+      - name: Install toolchain (rust-toolchain.toml)
+        working-directory: a
+        run: rustup toolchain install && rustup target add aarch64-unknown-linux-musl && rustup show
+      - name: Install LLVM (arm64ec clang, llvm-objdump)
+        run: |
+          brew install llvm
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+      - name: Second checkout at a different path
+        run: cp -R a "$RUNNER_TEMP/armor-second-checkout-with-a-longer-path"
+      - name: Build and check (two checkouts)
+        run: |
+          set -euo pipefail
+          build() {
+            local root=$1 out=$2
+            mkdir -p "$out"
+            (cd "$root" && tools/build-armor-dll.sh --standalone "$out/libarm64ecarmor.dll")
+            (cd "$root" && crates/armor-wow64/build.sh --standalone "$out/libwow64armor.dll")
+            (cd "$root" && crates/armor-linux/build.sh "$out/armor-linux")
+          }
+          build "$GITHUB_WORKSPACE/a" "$RUNNER_TEMP/out-a"
+          build "$RUNNER_TEMP/armor-second-checkout-with-a-longer-path" "$RUNNER_TEMP/out-b"
+          for f in libarm64ecarmor.dll libwow64armor.dll armor-linux; do
+            cmp "$RUNNER_TEMP/out-a/$f" "$RUNNER_TEMP/out-b/$f"
+            shasum -a 256 "$RUNNER_TEMP/out-a/$f"
+          done
+      - name: Check PE imports and __chkstk
+        run: |
+          set -euo pipefail
+          a/tools/check-pe-imports.sh "$RUNNER_TEMP/out-a/libarm64ecarmor.dll" ntdll.dll
+          a/tools/check-pe-imports.sh "$RUNNER_TEMP/out-a/libwow64armor.dll" ntdll.dll wow64.dll
+          for f in libarm64ecarmor.dll libwow64armor.dll; do
+            n=$(llvm-objdump -d "$RUNNER_TEMP/out-a/$f" | grep -c __chkstk || true)
+            test "$n" = 0 || { echo "$f: $n __chkstk references"; exit 1; }
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: armor-${{ github.sha }}
+          path: ${{ runner.temp }}/out-a/

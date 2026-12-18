@@ -1,0 +1,1973 @@
+//! x86-64 → IR for one region. Supports both straight traces and multi-block
+//! forward acyclic DAGs (forward `jmp` chaining, short `if` skips, `if/else`
+//! diamonds, and nested forward branches within a compact span).
+//!
+//! Guest registers stay in SSA inside the region (read once at entry, merged
+//! via block parameters at join blocks, listed at every exit). Every guest
+//! memory access is `Ordering::Tso`. An instruction Armor can't translate ends
+//! its arm before it, or fails with [`Error::Unsupported`] when it comes first;
+//! nothing is guessed.
+
+mod atomic;
+mod avx;
+mod bits;
+mod float;
+mod i386;
+mod int;
+mod mmx;
+mod muldiv;
+mod sse;
+mod sse4;
+mod sse42;
+mod string;
+mod sys;
+mod x87;
+
+use crate::Error;
+use crate::ir::{
+    BinOp, Block, Cast, Cc, ExitKind, ExitState, FlagOp, FlagSet, Func, Gpr, HostReg, Op, Ordering,
+    Term, TrapKind, Ty, Value,
+};
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::vec::Vec;
+use iced_x86::{
+    ConditionCode, Decoder, DecoderError, DecoderOptions, Instruction, Mnemonic, OpKind, Register,
+};
+
+/// Maximum number of guest-PC CFG basic blocks in one acyclic region.
+const MAX_CFG_BLOCKS: usize = 8;
+/// Maximum forward byte span from region entry `pc` for internal branches.
+const MAX_FORWARD_SPAN: u64 = 512;
+/// Maximum instructions inspected by SMC-safe direct-exit flag lookahead.
+const FLAG_LOOKAHEAD_INSTS: usize = 4;
+
+/// Build the IR for the region at `pc` (at most `max_insts` instructions).
+pub fn build(code: &[u8], pc: u64, max_insts: usize) -> Result<Func, Error> {
+    build_with(code, pc, max_insts, false)
+}
+
+/// [`build`], with the software MXCSR.DE check when `denormal_flag`.
+pub fn build_with(
+    code: &[u8],
+    pc: u64,
+    max_insts: usize,
+    denormal_flag: bool,
+) -> Result<Func, Error> {
+    build_opts(code, pc, max_insts, denormal_flag, crate::MXCSR_ALL_MASKED)
+}
+
+/// [`build_with`], with explicit MXCSR exception-mask bits `[12:7]` (`0x3f` = all masked).
+#[inline(never)]
+pub fn build_opts(
+    code: &[u8],
+    pc: u64,
+    max_insts: usize,
+    denormal_flag: bool,
+    mxcsr_masks: u8,
+) -> Result<Func, Error> {
+    build_full(code, pc, max_insts, denormal_flag, mxcsr_masks, false)
+}
+
+/// [`build_opts`], with optional AVX/AVX2/FMA3/F16C/BMI1/BMI2 translation (`avx`).
+#[inline(never)]
+pub fn build_full(
+    code: &[u8],
+    pc: u64,
+    max_insts: usize,
+    denormal_flag: bool,
+    mxcsr_masks: u8,
+    avx: bool,
+) -> Result<Func, Error> {
+    build_cfg(
+        code,
+        pc,
+        max_insts,
+        Cfg {
+            denormal_flag,
+            mxcsr_masks,
+            avx,
+            aes: false,
+            pmull: false,
+            sha: false,
+            x86: false,
+            guest_base: 0,
+            x87_top: None,
+        },
+    )
+}
+
+/// Frontend knobs (the [`crate::Options`] fields the frontend reads).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Cfg {
+    /// Emit software MXCSR.DE checks.
+    pub denormal_flag: bool,
+    /// MXCSR exception masks `[12:7]` (`0x3f` = all masked).
+    pub mxcsr_masks: u8,
+    /// Translate AVX/AVX2/FMA3/F16C/BMI1/BMI2.
+    pub avx: bool,
+    /// Translate AES-NI / VAES (`AES*` / 128- & 256-bit `VAES*`) and advertise `ecx1::AES` in CPUID.
+    pub aes: bool,
+    /// Translate `PCLMULQDQ` / 128- & 256-bit `VPCLMULQDQ` and advertise `ecx1::PCLMULQDQ` in CPUID.
+    pub pmull: bool,
+    /// Translate SHA-NI (`SHA1*` / `SHA256*`) and advertise `ebx7::SHA` in CPUID.
+    pub sha: bool,
+    /// Decode and translate 32-bit x86 ([`crate::Mode::X86`]).
+    pub x86: bool,
+    /// [`crate::Mode::X86`] host address of guest address 0.
+    pub guest_base: u64,
+    /// [`crate::Mode::X86`]: the x87 `TOP` at region entry
+    /// ([`crate::Options::x87_top`]); `Some` keeps x87 slots in their homes.
+    pub x87_top: Option<u8>,
+}
+
+impl Cfg {
+    fn bitness(&self) -> u32 {
+        if self.x86 { 32 } else { 64 }
+    }
+}
+
+/// [`build_full`] with every frontend knob, including [`crate::Mode::X86`].
+pub fn build_cfg(code: &[u8], pc: u64, max_insts: usize, cfg: Cfg) -> Result<Func, Error> {
+    build_cfg_in(&mut Scratch::default(), code, pc, max_insts, cfg)
+}
+
+/// Buffers the frontend reuses across compiles (part of [`crate::Scratch`]).
+#[derive(Default)]
+pub struct Scratch {
+    tr: Option<Box<Tr>>,
+    func: Option<Func>,
+    /// Input: in-region loop candidates keep x87 state cached across internal
+    /// edges and side exits, and write it back only before the back-edge.
+    /// Off (default): they write it back at every internal edge and side
+    /// exit, the form the loop lowering kept in registers before.
+    pub(crate) x87_cache_loops: bool,
+    /// Output: the last build was a loop candidate with x87 state cached
+    /// across its internal edges (`x87_cache_loops` on and x87 ops present).
+    pub(crate) x87_cached_loop: bool,
+    /// Output: the last build asked for pinned x87 homes
+    /// ([`Cfg::x87_top`]) but needed a stack index `TOP` doesn't fix (a
+    /// merge of different stack depths): its IR is void; build without.
+    pub(crate) x87_pin_failed: bool,
+    /// Input: translate Linux user-mode syscall instructions (`int 0x80` and
+    /// `sysenter` in [`crate::Mode::X86`]).
+    pub(crate) linux_syscall: bool,
+}
+
+impl core::fmt::Debug for Scratch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("frontend::Scratch")
+    }
+}
+
+impl Scratch {
+    /// Keep the buffers of a [`Func`] nobody needs any more for the next build.
+    pub fn recycle(&mut self, f: Func) {
+        self.func = Some(f);
+    }
+
+    /// A fresh translator for `pc`, in recycled buffers.
+    fn tr(&mut self, pc: u64) -> Box<Tr> {
+        let f = match self.func.take() {
+            Some(f) => f.reset(pc),
+            None => Func::new(pc),
+        };
+        match self.tr.take() {
+            Some(mut t) => {
+                let mut targets = core::mem::take(&mut t.internal_targets);
+                targets.clear();
+                *t = Tr::with_func(f);
+                t.internal_targets = targets;
+                t
+            }
+            None => Box::new(Tr::with_func(f)),
+        }
+    }
+
+    /// Done with `t`: keep its box, hand out its function.
+    fn finish(&mut self, mut t: Box<Tr>) -> Func {
+        t.x87_finish_exits();
+        self.x87_pin_failed = t.x87_pin_failed;
+        self.x87_cached_loop = t.x87_loop_candidate
+            && !t.x87_loop
+            && t.f.insts.iter().any(|i| {
+                matches!(
+                    i.op,
+                    Op::GetX87St(_) | Op::SetX87St { .. } | Op::X87Bin { .. } | Op::X87Cmp { .. }
+                )
+            });
+        let f = core::mem::take(&mut t.f);
+        self.tr = Some(t);
+        f
+    }
+}
+
+/// [`build_cfg`] in `s`'s buffers.
+#[inline(never)]
+pub fn build_cfg_in(
+    s: &mut Scratch,
+    code: &[u8],
+    pc: u64,
+    max_insts: usize,
+    cfg: Cfg,
+) -> Result<Func, Error> {
+    let starts = discover_cfg(code, pc, max_insts, cfg.bitness());
+    if starts.len() <= 1 {
+        return build_straight(s, code, pc, max_insts, cfg, starts.loops);
+    }
+    build_dag(s, code, pc, max_insts, cfg, starts.as_slice(), starts.loops)
+}
+
+/// Most guest instructions a region may grow to (`2 × max_insts`) so that a
+/// loop whose back-edge to the region start lies just past `max_insts`
+/// compiles as an in-region loop (32-bit code needs more instructions for the
+/// same loop: 64-bit math in register pairs, spills).
+const LOOP_EXTEND_FACTOR: usize = 2;
+
+/// The instruction budget that closes an in-region loop at `pc` when the
+/// region would otherwise stop at `max_insts` before its back-edge: the
+/// count up to and including the first branch back to `pc`, at most
+/// `LOOP_EXTEND_FACTOR × max_insts`. `None` when the region already closes
+/// a loop, ends before the cap, or no back-edge is in reach.
+pub fn loop_budget(code: &[u8], pc: u64, max_insts: usize, x86: bool) -> Option<usize> {
+    let bits = if x86 { 32 } else { 64 };
+    let s = discover_cfg(code, pc, max_insts, bits);
+    if s.loops || s.used < max_insts {
+        return None;
+    }
+    let ext = discover_cfg(code, pc, max_insts.saturating_mul(LOOP_EXTEND_FACTOR), bits);
+    ext.loop_at.filter(|&k| k > max_insts)
+}
+
+/// The sorted set of block starts [`discover_cfg`] finds (at most
+/// [`MAX_CFG_BLOCKS`]), inline so straight traces never allocate.
+struct Starts {
+    a: [u64; MAX_CFG_BLOCKS],
+    n: usize,
+    /// A scanned branch targets the region start (an in-region loop candidate).
+    loops: bool,
+    /// Instructions scanned when the first such branch was found.
+    loop_at: Option<usize>,
+    /// Instructions scanned in total.
+    used: usize,
+}
+
+impl Starts {
+    fn one(pc: u64) -> Starts {
+        let mut a = [0; MAX_CFG_BLOCKS];
+        a[0] = pc;
+        Starts {
+            a,
+            n: 1,
+            loops: false,
+            loop_at: None,
+            used: 0,
+        }
+    }
+
+    fn as_slice(&self) -> &[u64] {
+        &self.a[..self.n]
+    }
+
+    fn len(&self) -> usize {
+        self.n
+    }
+
+    fn contains(&self, x: &u64) -> bool {
+        self.as_slice().binary_search(x).is_ok()
+    }
+
+    fn insert(&mut self, x: u64) {
+        if let Err(i) = self.as_slice().binary_search(&x) {
+            self.a.copy_within(i..self.n, i + 1);
+            self.a[i] = x;
+            self.n += 1;
+        }
+    }
+
+    /// The first start in `[lo, hi)`.
+    fn first_in(&self, lo: u64, hi: u64) -> Option<u64> {
+        let s = self.as_slice();
+        s.get(s.partition_point(|&x| x < lo))
+            .copied()
+            .filter(|&x| x < hi)
+    }
+}
+
+/// Phase 1: discover reachable forward acyclic CFG block start PCs in strictly
+/// ascending guest-PC order (guaranteed topological / cycle-free).
+#[inline(never)]
+fn discover_cfg(code: &[u8], pc: u64, max_insts: usize, bitness: u32) -> Starts {
+    if max_insts <= 1 || code.is_empty() {
+        return Starts::one(pc);
+    }
+    let span_end = pc.saturating_add(code.len().min(MAX_FORWARD_SPAN as usize) as u64);
+    let mut discovered = Starts::one(pc);
+    let mut next_min = pc;
+    let mut budget = 0usize;
+    let mut ins = Instruction::default();
+    while let Some(b_pc) = discovered.first_in(next_min, u64::MAX) {
+        next_min = b_pc.saturating_add(1);
+        if budget >= max_insts {
+            break;
+        }
+        let off = (b_pc - pc) as usize;
+        if off >= code.len() {
+            continue;
+        }
+        let mut dec = Decoder::with_ip(bitness, &code[off..], b_pc, DecoderOptions::NONE);
+        let mut cur_ip = b_pc;
+        while budget < max_insts && dec.can_decode() {
+            if cur_ip > b_pc && discovered.contains(&cur_ip) {
+                break;
+            }
+            if b_pc > pc && cur_ip >= span_end {
+                break;
+            }
+            dec.decode_out(&mut ins);
+            if ins.is_invalid() {
+                break;
+            }
+            let next_ip = ins.next_ip();
+            if next_ip > pc.saturating_add(code.len() as u64) {
+                break;
+            }
+            budget += 1;
+            // If this instruction straddles an already-discovered block start,
+            // stop here so no instruction PC is ever decoded in two blocks.
+            if discovered.first_in(cur_ip + 1, next_ip).is_some() {
+                break;
+            }
+            let m = ins.mnemonic();
+            if matches!(
+                ins.flow_control(),
+                iced_x86::FlowControl::ConditionalBranch
+                    | iced_x86::FlowControl::UnconditionalBranch
+            ) && ins.near_branch_target() == pc
+            {
+                discovered.loops = true;
+                discovered.loop_at.get_or_insert(budget);
+            }
+            if ins.is_jcc_short_or_near() {
+                let target = ins.near_branch_target();
+                if target >= next_ip
+                    && target < span_end
+                    && next_ip < span_end
+                    && budget < max_insts
+                {
+                    let need = usize::from(!discovered.contains(&next_ip))
+                        + usize::from(target != next_ip && !discovered.contains(&target));
+                    if discovered.len() + need <= MAX_CFG_BLOCKS {
+                        discovered.insert(next_ip);
+                        discovered.insert(target);
+                        break;
+                    }
+                }
+                cur_ip = next_ip;
+                continue;
+            }
+            if m == Mnemonic::Jmp {
+                if matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32) {
+                    let target = ins.near_branch_target();
+                    if target >= next_ip
+                        && target < span_end
+                        && budget < max_insts
+                        && (discovered.contains(&target) || discovered.len() < MAX_CFG_BLOCKS)
+                    {
+                        discovered.insert(target);
+                    }
+                }
+                break;
+            }
+            if matches!(
+                m,
+                Mnemonic::Call
+                    | Mnemonic::Ret
+                    | Mnemonic::Retf
+                    | Mnemonic::Iretq
+                    | Mnemonic::Iretd
+                    | Mnemonic::Iret
+                    | Mnemonic::Ud2
+                    | Mnemonic::Hlt
+                    | Mnemonic::Int
+                    | Mnemonic::Int3
+                    | Mnemonic::Int1
+                    | Mnemonic::Syscall
+                    | Mnemonic::Sysenter
+                    | Mnemonic::Xgetbv
+                    | Mnemonic::Ldmxcsr
+                    | Mnemonic::Vldmxcsr
+                    | Mnemonic::Fxrstor
+                    | Mnemonic::Fxrstor64
+                    | Mnemonic::Xsave
+                    | Mnemonic::Xsave64
+                    | Mnemonic::Xsaveopt
+                    | Mnemonic::Xsaveopt64
+                    | Mnemonic::Xrstor
+                    | Mnemonic::Xrstor64
+                    | Mnemonic::Frstor
+            ) || (ins.is_string_instruction()
+                && (ins.has_rep_prefix() || ins.has_repne_prefix()))
+            {
+                break;
+            }
+            cur_ip = next_ip;
+        }
+    }
+    discovered.used = budget;
+    discovered
+}
+
+/// Fast path for straight-line traces (no internal forward branches).
+#[inline(never)]
+fn build_straight(
+    s: &mut Scratch,
+    code: &[u8],
+    pc: u64,
+    max_insts: usize,
+    cfg: Cfg,
+    loops: bool,
+) -> Result<Func, Error> {
+    let mut t = s.tr(pc);
+    t.set_cfg(cfg);
+    t.linux_syscall = s.linux_syscall;
+    t.x87_loop_candidate = loops;
+    t.x87_loop = loops && !s.x87_cache_loops;
+    let mut dec = Decoder::with_ip(cfg.bitness(), code, pc, DecoderOptions::NONE);
+    let mut ins = Instruction::default();
+    let mut n = 0;
+    let mut next = pc;
+    loop {
+        if n >= max_insts || !dec.can_decode() {
+            t.exit(ExitKind::Direct {
+                target: next,
+                backedge: false,
+            });
+            break;
+        }
+        dec.decode_out(&mut ins);
+        if ins.is_invalid() {
+            if dec.last_error() == DecoderError::NoMoreBytes {
+                if n == 0 {
+                    return Err(Error::Truncated { pc: next });
+                }
+                t.exit(ExitKind::Direct {
+                    target: next,
+                    backedge: false,
+                });
+            } else {
+                t.exit(ExitKind::Trap {
+                    kind: TrapKind::InvalidOpcode,
+                    pc: next,
+                });
+                next = ins.next_ip();
+                n += 1;
+            }
+            break;
+        }
+        let cp = t.checkpoint();
+        let arena = t.f.insts.len();
+        t.f.push(t.cur, Op::GuestPc(ins.ip()), Ty::Unit);
+        match t.inst(&ins) {
+            Ok(flow) => {
+                t.record_snapshots(&cp, arena, ins.ip());
+                n += 1;
+                next = ins.next_ip();
+                if flow == Flow::End {
+                    break;
+                }
+            }
+            Err(Error::Unsupported { .. }) if n > 0 => {
+                t.rollback(cp);
+                t.exit(ExitKind::Direct {
+                    target: ins.ip(),
+                    backedge: false,
+                });
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    t.f.guest_len = next - pc;
+    t.f.guest_insts = n;
+    kill_dead_exit_flags(&mut t.f, code, pc, cfg.bitness());
+    Ok(s.finish(t))
+}
+
+#[derive(Clone, Copy)]
+struct BlockState {
+    regs: [Option<Value>; 16],
+    xmm: [Option<Value>; 16],
+    ymm_hi: [Option<Value>; 16],
+    seg_sel: [Option<Value>; 6],
+    flags: Option<Value>,
+}
+
+enum EdgeSource {
+    Br(Block),
+    BrIf { block: Block, is_then: bool },
+}
+
+struct IncomingEdge {
+    src: EdgeSource,
+    state: BlockState,
+    /// The x87 cache on this edge (carried across internal blocks unflushed).
+    x87: x87::X87Cache,
+}
+
+/// Queue edge `src` with `t`'s current state (out of line: keeps the x87
+/// cache copies out of `build_dag`'s frame, which must stay under a page).
+#[inline(never)]
+fn push_edge(list: &mut Vec<IncomingEdge>, src: EdgeSource, t: &Tr) {
+    list.push(IncomingEdge {
+        src,
+        state: t.capture_state(),
+        x87: t.x87.clone(),
+    });
+}
+
+/// Phase 2: translate discovered forward CFG blocks in ascending guest-PC order,
+/// constructing real SSA block parameters at merge blocks and splitting critical
+/// edges so every edge `u -> v` satisfies `u.0 < v.0`.
+#[inline(never)]
+fn build_dag(
+    s: &mut Scratch,
+    code: &[u8],
+    pc: u64,
+    max_insts: usize,
+    cfg: Cfg,
+    starts: &[u64],
+    loops: bool,
+) -> Result<Func, Error> {
+    let span_end = pc.saturating_add(code.len().min(MAX_FORWARD_SPAN as usize) as u64);
+    let code_end = pc.saturating_add(code.len() as u64);
+    let mut t = s.tr(pc);
+    t.set_cfg(cfg);
+    t.linux_syscall = s.linux_syscall;
+    t.x87_loop_candidate = loops;
+    t.x87_loop = loops && !s.x87_cache_loops;
+    t.internal_targets.extend_from_slice(starts);
+
+    let mut incoming: Vec<Vec<IncomingEdge>> = (0..starts.len()).map(|_| Vec::new()).collect();
+    let mut ins = Instruction::default();
+    let mut n = 0usize;
+    let mut max_next_ip = pc;
+
+    for (k, &b_pc) in starts.iter().enumerate() {
+        if k > 0 {
+            let edges = core::mem::take(&mut incoming[k]);
+            if edges.is_empty() {
+                // Unreachable because predecessors exited early (e.g. Unsupported/Call/Trap).
+                continue;
+            }
+            if edges.len() == 1 {
+                let edge = edges.into_iter().next().unwrap();
+                let b_ir = t.f.new_block();
+                match edge.src {
+                    EdgeSource::Br(from) => {
+                        t.f.blocks[from.0 as usize].term = Some(Term::Br(b_ir, Vec::new()));
+                    }
+                    EdgeSource::BrIf { block, is_then } => {
+                        if let Some(Term::BrIf { then, els, .. }) =
+                            &mut t.f.blocks[block.0 as usize].term
+                        {
+                            if is_then {
+                                *then = b_ir;
+                            } else {
+                                *els = b_ir;
+                            }
+                        }
+                    }
+                }
+                t.cur = b_ir;
+                t.restore_state(edge.state);
+                t.x87 = edge.x87;
+            } else {
+                // Merge block: split any critical BrIf edges BEFORE allocating
+                // `merge_ir` so every edge `u -> v` strictly keeps `u.0 < v.0`.
+                let mut preds: Vec<(Block, BlockState)> = Vec::with_capacity(edges.len());
+                let mut caches: Vec<x87::X87Cache> = Vec::with_capacity(edges.len());
+                for edge in edges {
+                    caches.push(edge.x87);
+                    match edge.src {
+                        EdgeSource::Br(from) => preds.push((from, edge.state)),
+                        EdgeSource::BrIf { block, is_then } => {
+                            let split = t.f.new_block();
+                            if let Some(Term::BrIf { then, els, .. }) =
+                                &mut t.f.blocks[block.0 as usize].term
+                            {
+                                if is_then {
+                                    *then = split;
+                                } else {
+                                    *els = split;
+                                }
+                            }
+                            preds.push((split, edge.state));
+                        }
+                    }
+                }
+                let merge_ir = t.f.new_block();
+                let mut edge_args: Vec<Vec<Value>> = (0..preds.len()).map(|_| Vec::new()).collect();
+                let mut merged = BlockState {
+                    regs: [None; 16],
+                    xmm: [None; 16],
+                    ymm_hi: [None; 16],
+                    seg_sel: [None; 6],
+                    flags: None,
+                };
+                for r in 0..16 {
+                    let first = preds[0].1.regs[r];
+                    if preds[1..].iter().all(|(_, s)| s.regs[r] == first) {
+                        merged.regs[r] = first;
+                    } else {
+                        let p = t.f.add_param(merge_ir, Ty::I64);
+                        for (pi, (_, s)) in preds.iter().enumerate() {
+                            let arg = s.regs[r].unwrap_or_else(|| t.reg_entry(r));
+                            edge_args[pi].push(arg);
+                        }
+                        merged.regs[r] = Some(p);
+                    }
+                }
+                for x in 0..16 {
+                    let first = preds[0].1.xmm[x];
+                    if preds[1..].iter().all(|(_, s)| s.xmm[x] == first) {
+                        merged.xmm[x] = first;
+                    } else {
+                        let p = t.f.add_param(merge_ir, Ty::V128);
+                        for (pi, (_, s)) in preds.iter().enumerate() {
+                            let arg = s.xmm[x].unwrap_or_else(|| t.xmm_entry(x));
+                            edge_args[pi].push(arg);
+                        }
+                        merged.xmm[x] = Some(p);
+                    }
+                }
+                for y in 0..16 {
+                    let first = preds[0].1.ymm_hi[y];
+                    if preds[1..].iter().all(|(_, s)| s.ymm_hi[y] == first) {
+                        merged.ymm_hi[y] = first;
+                    } else {
+                        let p = t.f.add_param(merge_ir, Ty::V128);
+                        for (pi, (_, s)) in preds.iter().enumerate() {
+                            let arg = s.ymm_hi[y].unwrap_or_else(|| t.ymm_hi_entry(y));
+                            edge_args[pi].push(arg);
+                        }
+                        merged.ymm_hi[y] = Some(p);
+                    }
+                }
+                for s in 0..6 {
+                    let first = preds[0].1.seg_sel[s];
+                    if preds[1..].iter().all(|(_, st)| st.seg_sel[s] == first) {
+                        merged.seg_sel[s] = first;
+                    } else {
+                        let p = t.f.add_param(merge_ir, Ty::I16);
+                        for (pi, (_, st)) in preds.iter().enumerate() {
+                            let arg = st.seg_sel[s].unwrap_or_else(|| {
+                                t.entry(Op::Const(u64::from(t.default_seg_sel(s))), Ty::I16)
+                            });
+                            edge_args[pi].push(arg);
+                        }
+                        merged.seg_sel[s] = Some(p);
+                    }
+                }
+                let first_fl = preds[0].1.flags;
+                if preds[1..].iter().all(|(_, s)| s.flags == first_fl) {
+                    merged.flags = first_fl;
+                } else {
+                    let p = t.f.add_param(merge_ir, Ty::Flags);
+                    for (pi, (_, s)) in preds.iter().enumerate() {
+                        let arg = s.flags.unwrap_or_else(|| t.flags_entry());
+                        edge_args[pi].push(arg);
+                    }
+                    merged.flags = Some(p);
+                }
+                let edge_blocks: Vec<Block> = preds.iter().map(|&(b, _)| b).collect();
+                let x87 = t.x87_merge(merge_ir, &edge_blocks, &mut caches, &mut edge_args);
+                for ((from, _), args) in preds.into_iter().zip(edge_args) {
+                    t.f.blocks[from.0 as usize].term = Some(Term::Br(merge_ir, args));
+                }
+                t.cur = merge_ir;
+                t.restore_state(merged);
+                t.x87 = x87;
+            }
+        }
+
+        let off = (b_pc - pc) as usize;
+        if off >= code.len() || n >= max_insts || (k > 0 && b_pc >= span_end) {
+            t.exit(ExitKind::Direct {
+                target: b_pc,
+                backedge: false,
+            });
+            continue;
+        }
+        let mut dec = Decoder::with_ip(cfg.bitness(), &code[off..], b_pc, DecoderOptions::NONE);
+        let mut cur_ip = b_pc;
+        let next_start = starts.get(k + 1).copied();
+
+        loop {
+            if cur_ip > b_pc
+                && let Ok(ti) = starts.binary_search(&cur_ip)
+            {
+                t.x87_edge();
+                push_edge(&mut incoming[ti], EdgeSource::Br(t.cur), &t);
+                break;
+            }
+            if n >= max_insts || !dec.can_decode() || (k > 0 && cur_ip >= span_end) {
+                t.exit(ExitKind::Direct {
+                    target: cur_ip,
+                    backedge: false,
+                });
+                break;
+            }
+            dec.decode_out(&mut ins);
+            if ins.is_invalid() {
+                if dec.last_error() == DecoderError::NoMoreBytes {
+                    if n == 0 {
+                        return Err(Error::Truncated { pc: cur_ip });
+                    }
+                    t.exit(ExitKind::Direct {
+                        target: cur_ip,
+                        backedge: false,
+                    });
+                } else if k == 0 {
+                    t.exit(ExitKind::Trap {
+                        kind: TrapKind::InvalidOpcode,
+                        pc: cur_ip,
+                    });
+                    max_next_ip = max_next_ip.max(ins.next_ip());
+                    n += 1;
+                } else {
+                    // Defer non-entry #UD traps to a direct exit so cold invalid bytes
+                    // never expand `guest_len` or execute unless reached.
+                    t.exit(ExitKind::Direct {
+                        target: cur_ip,
+                        backedge: false,
+                    });
+                }
+                break;
+            }
+            let next_ip = ins.next_ip();
+            if next_ip > code_end {
+                if n == 0 {
+                    return Err(Error::Truncated { pc: cur_ip });
+                }
+                t.exit(ExitKind::Direct {
+                    target: cur_ip,
+                    backedge: false,
+                });
+                break;
+            }
+            let straddles = next_start.is_some_and(|ns| cur_ip < ns && ns < next_ip);
+            t.allow_internal_branch = !straddles && n + 1 < max_insts;
+            let cp = t.checkpoint();
+            let arena = t.f.insts.len();
+            t.f.push(t.cur, Op::GuestPc(ins.ip()), Ty::Unit);
+            match t.inst(&ins) {
+                Ok(flow) => {
+                    t.record_snapshots(&cp, arena, ins.ip());
+                    n += 1;
+                    max_next_ip = max_next_ip.max(next_ip);
+                    match flow {
+                        Flow::Next => {
+                            if straddles {
+                                t.exit(ExitKind::Direct {
+                                    target: next_ip,
+                                    backedge: false,
+                                });
+                                break;
+                            }
+                            cur_ip = next_ip;
+                        }
+                        Flow::End => break,
+                        Flow::Jump { target } => {
+                            t.x87_edge();
+                            let ti = starts.binary_search(&target).unwrap();
+                            push_edge(&mut incoming[ti], EdgeSource::Br(t.cur), &t);
+                            break;
+                        }
+                        Flow::Branch { cond, target } => {
+                            t.x87_edge();
+                            let ti = starts.binary_search(&target).unwrap();
+                            let fi = starts.binary_search(&next_ip).unwrap();
+                            if ti == fi {
+                                push_edge(&mut incoming[fi], EdgeSource::Br(t.cur), &t);
+                            } else {
+                                let cur = t.cur;
+                                t.f.blocks[cur.0 as usize].term = Some(Term::BrIf {
+                                    cond,
+                                    then: Block(0),
+                                    els: Block(0),
+                                });
+                                push_edge(
+                                    &mut incoming[ti],
+                                    EdgeSource::BrIf {
+                                        block: cur,
+                                        is_then: true,
+                                    },
+                                    &t,
+                                );
+                                push_edge(
+                                    &mut incoming[fi],
+                                    EdgeSource::BrIf {
+                                        block: cur,
+                                        is_then: false,
+                                    },
+                                    &t,
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
+                Err(Error::Unsupported { .. }) if n > 0 => {
+                    t.rollback(cp);
+                    t.exit(ExitKind::Direct {
+                        target: ins.ip(),
+                        backedge: false,
+                    });
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    t.f.guest_len = max_next_ip - pc;
+    t.f.guest_insts = n;
+    kill_dead_exit_flags(&mut t.f, code, pc, cfg.bitness());
+    Ok(s.finish(t))
+}
+
+/// SMC-safe direct-exit flag lookahead: for any `ExitKind::Direct { target, .. }`
+/// inside `[region_pc, region_pc + f.guest_len)`, inspect up to 4 non-branching,
+/// strictly non-faulting register-only instructions starting at `target` (all
+/// bytes strictly within `[region_pc, region_pc + f.guest_len)`). If they
+/// overwrite all 6 arithmetic flags (`CF|PF|AF|ZF|SF|OF`) before any instruction
+/// reads flags or can fault, mark `state.flags = None` on that exit edge.
+#[inline(never)]
+fn kill_dead_exit_flags(f: &mut Func, code: &[u8], region_pc: u64, bitness: u32) {
+    let guest_len = f.guest_len;
+    for b in &mut f.blocks {
+        if let Some(Term::Exit {
+            kind: ExitKind::Direct { target, .. },
+            state,
+        }) = &mut b.term
+            && target_kills_all_flags(code, region_pc, guest_len, *target, bitness)
+        {
+            state.flags = None;
+        }
+    }
+}
+
+fn target_kills_all_flags(
+    code: &[u8],
+    region_pc: u64,
+    guest_len: u64,
+    target: u64,
+    bitness: u32,
+) -> bool {
+    let limit = (guest_len as usize).min(code.len());
+    if target < region_pc {
+        return false;
+    }
+    let off = (target - region_pc) as usize;
+    if off >= limit {
+        return false;
+    }
+    let mut dec = Decoder::with_ip(bitness, &code[off..limit], target, DecoderOptions::NONE);
+    let mut ins = Instruction::default();
+    let mut killed = FlagSet(0);
+    for _ in 0..FLAG_LOOKAHEAD_INSTS {
+        if !dec.can_decode() {
+            return false;
+        }
+        dec.decode_out(&mut ins);
+        if ins.is_invalid() || ins.has_lock_prefix() {
+            return false;
+        }
+        let m = ins.mnemonic();
+        // LEA has OpKind::Memory on op1 without accessing memory; every other
+        // instruction with a memory operand can fault (I3) and stops lookahead.
+        if m == Mnemonic::Lea {
+            if ins.op_count() == 2
+                && ins.op0_kind() == OpKind::Register
+                && ins.op0_register().is_gpr()
+            {
+                continue;
+            }
+            return false;
+        }
+        if (0..ins.op_count()).any(|k| ins.op_kind(k) == OpKind::Memory) {
+            return false;
+        }
+        let gpr0 = ins.op_count() >= 1
+            && ins.op0_kind() == OpKind::Register
+            && ins.op0_register().is_gpr();
+        let gpr_or_imm1 = ins.op_count() == 2
+            && match ins.op1_kind() {
+                OpKind::Register => ins.op1_register().is_gpr(),
+                OpKind::Immediate8
+                | OpKind::Immediate16
+                | OpKind::Immediate32
+                | OpKind::Immediate64
+                | OpKind::Immediate8to16
+                | OpKind::Immediate8to32
+                | OpKind::Immediate8to64
+                | OpKind::Immediate32to64 => true,
+                _ => false,
+            };
+        let xmm0 = ins.op_count() >= 1
+            && ins.op0_kind() == OpKind::Register
+            && ins.op0_register().is_xmm();
+        let xmm1 = ins.op_count() == 2
+            && ins.op1_kind() == OpKind::Register
+            && ins.op1_register().is_xmm();
+
+        match m {
+            // Overwrite all 6 status flags (CF/PF/AF/ZF/SF/OF) without reading any
+            // flag or faulting. (Logic ops leave AF SDM-undefined, matching Armor.)
+            Mnemonic::Add
+            | Mnemonic::Sub
+            | Mnemonic::Cmp
+            | Mnemonic::And
+            | Mnemonic::Or
+            | Mnemonic::Xor
+            | Mnemonic::Test
+                if gpr0 && gpr_or_imm1 =>
+            {
+                return true;
+            }
+            Mnemonic::Neg if ins.op_count() == 1 && gpr0 => {
+                return true;
+            }
+            // INC/DEC overwrite PF/AF/ZF/SF/OF without reading any flag or faulting.
+            Mnemonic::Inc | Mnemonic::Dec if ins.op_count() == 1 && gpr0 => {
+                killed = killed.union(FlagSet::ALL.minus(FlagSet::CF));
+                if killed == FlagSet::ALL {
+                    return true;
+                }
+            }
+            // CLC/STC overwrite CF without reading any flag or faulting.
+            Mnemonic::Clc | Mnemonic::Stc => {
+                killed = killed.union(FlagSet::CF);
+                if killed == FlagSet::ALL {
+                    return true;
+                }
+            }
+            // Pure register/immediate ops that neither read/write flags nor fault.
+            Mnemonic::Mov if gpr0 && gpr_or_imm1 => {}
+            Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd | Mnemonic::Xchg
+                if gpr0
+                    && ins.op_count() == 2
+                    && ins.op1_kind() == OpKind::Register
+                    && ins.op1_register().is_gpr() => {}
+            Mnemonic::Not | Mnemonic::Bswap if ins.op_count() == 1 && gpr0 => {}
+            Mnemonic::Nop
+            | Mnemonic::Reservednop
+            | Mnemonic::Pause
+            | Mnemonic::Endbr64
+            | Mnemonic::Endbr32
+            | Mnemonic::Cbw
+            | Mnemonic::Cwde
+            | Mnemonic::Cdqe
+            | Mnemonic::Cwd
+            | Mnemonic::Cdq
+            | Mnemonic::Cqo => {}
+            // Non-FP-exception reg-reg SSE moves and integer SIMD ops.
+            Mnemonic::Movaps
+            | Mnemonic::Movapd
+            | Mnemonic::Movups
+            | Mnemonic::Movupd
+            | Mnemonic::Movdqa
+            | Mnemonic::Movdqu
+            | Mnemonic::Movss
+            | Mnemonic::Movsd
+            | Mnemonic::Pxor
+            | Mnemonic::Por
+            | Mnemonic::Pand
+            | Mnemonic::Pandn
+            | Mnemonic::Paddb
+            | Mnemonic::Paddw
+            | Mnemonic::Paddd
+            | Mnemonic::Paddq
+            | Mnemonic::Psubb
+            | Mnemonic::Psubw
+            | Mnemonic::Psubd
+            | Mnemonic::Psubq
+                if xmm0 && xmm1 => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Next,
+    End,
+    /// Internal forward conditional branch to `target` when `cond` holds.
+    Branch {
+        cond: Value,
+        target: u64,
+    },
+    /// Internal forward unconditional jump to `target`.
+    Jump {
+        target: u64,
+    },
+}
+
+/// Where an operand lives.
+#[derive(Clone, Copy)]
+enum Loc {
+    Reg(Register),
+    Mem(Value, Ty),
+}
+
+impl Loc {
+    fn ty(self) -> Ty {
+        match self {
+            Loc::Reg(r) => Ty::from_bytes(r.size()).unwrap_or(Ty::I64),
+            Loc::Mem(_, t) => t,
+        }
+    }
+}
+
+struct Checkpoint {
+    blocks: usize,
+    cur: Block,
+    cur_len: usize,
+    regs: [Option<Value>; 16],
+    xmm: [Option<Value>; 16],
+    ymm_hi: [Option<Value>; 16],
+    seg_sel: [Option<Value>; 6],
+    flags: Option<Value>,
+    x87: x87::X87Cache,
+    x87_exits: usize,
+    prologue: usize,
+}
+
+/// Translator state for one region.
+struct Tr {
+    f: Func,
+    cur: Block,
+    /// Current value of each GPR (I64); `None` = still the entry value.
+    regs: [Option<Value>; 16],
+    entry_regs: [Option<Value>; 16],
+    /// Current XMM values (V128); `None` = still the entry value.
+    xmm: [Option<Value>; 16],
+    entry_xmm: [Option<Value>; 16],
+    /// Current YMM high 128-bit halves (V128); `None` = still the entry value.
+    ymm_hi: [Option<Value>; 16],
+    entry_ymm_hi: [Option<Value>; 16],
+    /// In-region 16-bit segment selector overrides (ES, CS, SS, DS, FS, GS);
+    /// `None` = mode default selector ([`Tr::default_seg_sel`]).
+    seg_sel: [Option<Value>; 6],
+    /// Current flags; `None` = still the entry flags.
+    flags: Option<Value>,
+    entry_flags: Option<Value>,
+    /// Region-level hoisted x87 stack & status/tag cache.
+    x87: x87::X87Cache,
+    /// Source block of each `f.x87_exits` entry (same order).
+    x87_exit_srcs: Vec<Block>,
+    /// The region branches back to its start (an in-region loop candidate):
+    /// x87 state is written back at internal edges and before side exits,
+    /// the form the loop lowering keeps in registers across iterations.
+    x87_loop: bool,
+    /// The region branches back to its start, whatever `x87_loop` is.
+    x87_loop_candidate: bool,
+    /// `fcom`-family result: its `FSW` condition bits value, operands, and signaling flag.
+    x87_cmp_bits: Option<(Value, Value, Value, bool)>,
+    /// `fnstsw ax` of that compare: the `RAX` value it wrote, operands, and signaling flag.
+    x87_sw_ax: Option<(Value, Value, Value, bool)>,
+    /// Flags from `test ah, imm` (`Some(imm)`) or `sahf` (`None`) on that `AX`.
+    x87_flags: Option<(Value, Value, Value, Option<u8>, bool)>,
+    /// [`Func::x87_top`]: entry reads of the x87 homes (`GetX87Home`).
+    x87_entry_home: [Option<Value>; 8],
+    /// [`Func::x87_top`]: some stack index needed a dynamic `TOP`; the build
+    /// is void (see [`Scratch::x87_pin_failed`]).
+    x87_pin_failed: bool,
+    /// Exact integer shadows of x87 stack values: `(f64 value, i64)` for every
+    /// `fild m64` result. A slot holding that very SSA value holds exactly the
+    /// integer (x87 registers keep 64-bit mantissas, our `f64` only 53), so
+    /// `fistp m64` stores the integer; any new value (arithmetic, loads, block
+    /// parameters, entry reads) has no shadow and converts.
+    x87_int64: Vec<(Value, Value)>,
+    /// Entry reads sit at the start of block 0.
+    prologue: usize,
+    /// Emit software MXCSR.DE checks.
+    denormal_flag: bool,
+    /// MXCSR exception masks `[12:7]` (`0x3f` = all masked).
+    mxcsr_masks: u8,
+    /// Translate AVX/AVX2/FMA3/F16C/BMI1/BMI2 (VEX) and advertise them in CPUID/XGETBV.
+    avx: bool,
+    /// Translate AES-NI / VAES (`AES*` / 128- & 256-bit `VAES*`) and advertise `ecx1::AES` in CPUID.
+    aes: bool,
+    /// Translate `PCLMULQDQ` / 128- & 256-bit `VPCLMULQDQ` and advertise `ecx1::PCLMULQDQ` in CPUID.
+    pmull: bool,
+    /// Translate SHA-NI (`SHA1*` / `SHA256*`) and advertise `ebx7::SHA` in CPUID.
+    sha: bool,
+    /// Sorted internal CFG block entry PCs (empty for single-block traces).
+    internal_targets: Vec<u64>,
+    /// True when the current instruction may emit an internal forward edge.
+    allow_internal_branch: bool,
+    /// 32-bit x86 ([`crate::Mode::X86`]): ESP is GPR [`crate::state::X86_ESP`],
+    /// addresses wrap at 32 bits and get `guest_base`.
+    x86: bool,
+    /// [`crate::Mode::X86`] host address of guest address 0.
+    guest_base: u64,
+    /// Linux user-mode syscall instructions (`int 0x80`/`sysenter` in `Mode::X86`).
+    linux_syscall: bool,
+    /// The current instruction's memory operand address when its base or
+    /// index register is RSP/ESP (FEX `IsNonTSOReg`): accesses at it, or at
+    /// it plus a constant, go to [`Func::stack_accesses`]. Cleared per
+    /// instruction ([`Tr::inst`]); never set for `lock`ed instructions.
+    stack_ea: Option<Value>,
+}
+
+fn unsupported(i: &Instruction, what: &str) -> Error {
+    Error::Unsupported {
+        pc: i.ip(),
+        what: format!("{:?}: {what}", i.code()),
+    }
+}
+
+fn cc_of(c: ConditionCode) -> Option<Cc> {
+    use ConditionCode as C;
+    Some(match c {
+        C::o => Cc::O,
+        C::no => Cc::No,
+        C::b => Cc::B,
+        C::ae => Cc::Ae,
+        C::e => Cc::E,
+        C::ne => Cc::Ne,
+        C::be => Cc::Be,
+        C::a => Cc::A,
+        C::s => Cc::S,
+        C::ns => Cc::Ns,
+        C::p => Cc::P,
+        C::np => Cc::Np,
+        C::l => Cc::L,
+        C::ge => Cc::Ge,
+        C::le => Cc::Le,
+        C::g => Cc::G,
+        _ => return None,
+    })
+}
+
+impl Tr {
+    fn with_func(f: Func) -> Tr {
+        Tr {
+            f,
+            cur: Block(0),
+            regs: [None; 16],
+            entry_regs: [None; 16],
+            xmm: [None; 16],
+            entry_xmm: [None; 16],
+            ymm_hi: [None; 16],
+            entry_ymm_hi: [None; 16],
+            seg_sel: [None; 6],
+            flags: None,
+            entry_flags: None,
+            x87: x87::X87Cache::default(),
+            x87_exit_srcs: Vec::new(),
+            x87_loop: false,
+            x87_loop_candidate: false,
+            x87_cmp_bits: None,
+            x87_sw_ax: None,
+            x87_flags: None,
+            x87_int64: Vec::new(),
+            x87_entry_home: [None; 8],
+            x87_pin_failed: false,
+            prologue: 0,
+            denormal_flag: false,
+            mxcsr_masks: crate::MXCSR_ALL_MASKED,
+            avx: false,
+            aes: false,
+            pmull: false,
+            sha: false,
+            internal_targets: Vec::new(),
+            allow_internal_branch: false,
+            x86: false,
+            guest_base: 0,
+            linux_syscall: false,
+            stack_ea: None,
+        }
+    }
+
+    fn set_cfg(&mut self, cfg: Cfg) {
+        self.denormal_flag = cfg.denormal_flag;
+        self.mxcsr_masks = cfg.mxcsr_masks & crate::MXCSR_ALL_MASKED;
+        self.avx = cfg.avx;
+        self.aes = cfg.aes;
+        self.pmull = cfg.pmull;
+        self.sha = cfg.sha;
+        self.x86 = cfg.x86;
+        self.guest_base = if cfg.x86 { cfg.guest_base } else { 0 };
+        self.f.x86 = self.x86;
+        self.f.guest_base = self.guest_base;
+        self.f.x87_top = if cfg.x86 {
+            cfg.x87_top.map(|t| t & 7)
+        } else {
+            None
+        };
+        self.x87.base_top_known = self.f.x87_top;
+    }
+
+    fn is_internal_target(&self, pc: u64) -> bool {
+        self.allow_internal_branch && self.internal_targets.binary_search(&pc).is_ok()
+    }
+
+    fn has_internal_branch(&self, next_ip: u64, target: u64) -> bool {
+        self.allow_internal_branch
+            && target >= next_ip
+            && self.internal_targets.binary_search(&next_ip).is_ok()
+            && self.internal_targets.binary_search(&target).is_ok()
+    }
+
+    fn capture_state(&self) -> BlockState {
+        BlockState {
+            regs: self.regs,
+            xmm: self.xmm,
+            ymm_hi: self.ymm_hi,
+            seg_sel: self.seg_sel,
+            flags: self.flags,
+        }
+    }
+
+    fn restore_state(&mut self, s: BlockState) {
+        self.regs = s.regs;
+        self.xmm = s.xmm;
+        self.ymm_hi = s.ymm_hi;
+        self.seg_sel = s.seg_sel;
+        self.flags = s.flags;
+    }
+
+    fn record_snapshots(&mut self, cp: &Checkpoint, arena: usize, ip: u64) {
+        if self.f.insts[arena..].iter().any(|d| d.op.is_access()) {
+            let s = self.state_at(cp);
+            self.f.snapshots.push((ip, s));
+            if self.x86
+                && self.regs[crate::state::X86_ESP] != cp.regs[crate::state::X86_ESP]
+                && let Some(after) = self.regs[crate::state::X86_ESP]
+            {
+                self.f.x86_esp_after.push((ip, after));
+            }
+            let ins_wrote_fsw = self.f.insts[arena..].iter().any(|d| {
+                matches!(
+                    d.op,
+                    Op::SetX87Ctrl(crate::ir::X87Ctrl::Fsw | crate::ir::X87Ctrl::FswSticky, _)
+                )
+            });
+            let ins_wrote_ftw = self.f.insts[arena..]
+                .iter()
+                .any(|d| matches!(d.op, Op::SetX87Ctrl(crate::ir::X87Ctrl::Ftw, _)));
+            if let Some(xs) = self.x87_snapshot_at(cp, ins_wrote_fsw, ins_wrote_ftw) {
+                self.f.x87_snapshots.push((ip, xs));
+            }
+        }
+    }
+
+    fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            blocks: self.f.blocks.len(),
+            cur: self.cur,
+            cur_len: self.f.block(self.cur).insts.len(),
+            regs: self.regs,
+            xmm: self.xmm,
+            ymm_hi: self.ymm_hi,
+            seg_sel: self.seg_sel,
+            flags: self.flags,
+            x87: self.x87.clone(),
+            x87_exits: self.f.x87_exits.len(),
+            prologue: self.prologue,
+        }
+    }
+
+    /// Undo a partly translated instruction. Entry reads it added stay (they
+    /// are valid and the exits use them anyway); unplaced arena slots are dead.
+    fn rollback(&mut self, cp: Checkpoint) {
+        self.f.blocks.truncate(cp.blocks);
+        self.cur = cp.cur;
+        let extra = if cp.cur.0 == 0 {
+            self.prologue - cp.prologue
+        } else {
+            0
+        };
+        let b = &mut self.f.blocks[cp.cur.0 as usize];
+        b.insts.truncate(cp.cur_len + extra);
+        b.term = None;
+        self.regs = cp.regs;
+        self.xmm = cp.xmm;
+        self.ymm_hi = cp.ymm_hi;
+        self.seg_sel = cp.seg_sel;
+        self.flags = cp.flags;
+        self.x87 = cp.x87;
+        self.f.x87_exits.truncate(cp.x87_exits);
+        self.x87_exit_srcs.truncate(cp.x87_exits);
+    }
+
+    // ---- IR construction helpers ----
+
+    fn leaves_x87_fp_op(op: Op) -> bool {
+        matches!(
+            op,
+            Op::GetMxcsr
+                | Op::SetMxcsr(_)
+                | Op::FBin { .. }
+                | Op::FSqrt { .. }
+                | Op::FRound { .. }
+                | Op::FRecip { .. }
+                | Op::FCvt { .. }
+                | Op::FFromInt { .. }
+                | Op::FToInt { .. }
+                | Op::FCvtV { .. }
+                | Op::FCmpMask { .. }
+                | Op::FFma { .. }
+                | Op::FCvtPsToPh { .. }
+                | Op::FDenorm { .. }
+                | Op::FDenorm3 { .. }
+                | Op::FCheckXm { .. }
+                | Op::Flags {
+                    op: FlagOp::FCmp { .. },
+                    ..
+                }
+                | Op::SetX87Ctrl(crate::ir::X87Ctrl::Fcw, _)
+        )
+    }
+
+    fn push(&mut self, op: Op, ty: Ty) -> Value {
+        if self.x87.fsw_ie_pending && Self::leaves_x87_fp_op(op) {
+            self.x87_sync_ie();
+        }
+        let v = self.f.push(self.cur, op, ty);
+        if let Some(sa) = self.stack_ea
+            && let Op::Load { addr, .. }
+            | Op::Store { addr, .. }
+            | Op::MaskMovQ { addr, .. }
+            | Op::Store256 { addr, .. }
+            | Op::CondLoad { addr, .. }
+            | Op::VMaskStore { addr, .. } = op
+            && (addr == sa
+                || matches!(self.f.op(addr), Op::Bin(BinOp::Add, a, k)
+                    if a == sa && matches!(self.f.op(k), Op::Const(_))))
+        {
+            self.f.stack_accesses.push(v);
+        }
+        v
+    }
+
+    /// List the access `v` just built in [`Func::stack_accesses`] (an
+    /// implicit stack access: `push`, `pop`, `call`, `ret`, ...).
+    fn mark_stack(&mut self, v: Value) -> Value {
+        if self.f.stack_accesses.last() != Some(&v) {
+            self.f.stack_accesses.push(v);
+        }
+        v
+    }
+
+    fn konst(&mut self, ty: Ty, v: u64) -> Value {
+        self.push(Op::Const(v & ty.mask()), ty)
+    }
+
+    fn bin(&mut self, op: BinOp, a: Value, b: Value) -> Value {
+        let ty = self.f.ty(a);
+        self.push(Op::Bin(op, a, b), ty)
+    }
+
+    fn cast(&mut self, c: Cast, v: Value, ty: Ty) -> Value {
+        if self.f.ty(v) == ty {
+            return v;
+        }
+        self.push(Op::Cast(c, v), ty)
+    }
+
+    fn flags_op(&mut self, op: FlagOp, a: Value, b: Value, r: Value) -> Value {
+        self.push(Op::Flags { op, a, b, r }, Ty::Flags)
+    }
+
+    fn merge(&mut self, mask: FlagSet, new: Value) {
+        let old = self.cur_flags();
+        let v = self.push(Op::FlagsMerge { mask, new, old }, Ty::Flags);
+        self.flags = Some(v);
+    }
+
+    fn cond(&mut self, cc: Cc) -> Value {
+        if let Some(v) = self.x87_fused_cond(cc) {
+            return v;
+        }
+        let f = self.cur_flags();
+        self.push(Op::Cond(f, cc), Ty::B1)
+    }
+
+    /// Place an entry read in block 0's prologue.
+    fn entry(&mut self, op: Op, ty: Ty) -> Value {
+        let v = self.f.make(op, ty);
+        self.f.blocks[0].insts.insert(self.prologue, v);
+        self.prologue += 1;
+        v
+    }
+
+    fn flags_entry(&mut self) -> Value {
+        if self.entry_flags.is_none() {
+            self.entry_flags = Some(self.entry(Op::GetFlags, Ty::Flags));
+        }
+        self.entry_flags.unwrap_or(Value(0))
+    }
+
+    fn cur_flags(&mut self) -> Value {
+        if let Some(f) = self.flags {
+            return f;
+        }
+        self.flags_entry()
+    }
+
+    fn reg64(&mut self, r: usize) -> Value {
+        match self.regs[r] {
+            Some(v) => v,
+            None => self.reg_entry(r),
+        }
+    }
+
+    /// GPR `r` at region entry.
+    fn reg_entry(&mut self, r: usize) -> Value {
+        if let Some(v) = self.entry_regs[r] {
+            return v;
+        }
+        let v = self.entry(Op::GetReg(Gpr(r as u8)), Ty::I64);
+        self.entry_regs[r] = Some(v);
+        v
+    }
+
+    fn xmm_val(&mut self, n: usize) -> Value {
+        match self.xmm[n] {
+            Some(v) => v,
+            None => self.xmm_entry(n),
+        }
+    }
+
+    /// XMM `n` at region entry.
+    fn xmm_entry(&mut self, n: usize) -> Value {
+        if let Some(v) = self.entry_xmm[n] {
+            return v;
+        }
+        let v = self.entry(Op::GetXmm(n as u8), Ty::V128);
+        self.entry_xmm[n] = Some(v);
+        v
+    }
+
+    fn ymm_hi_val(&mut self, n: usize) -> Value {
+        match self.ymm_hi[n] {
+            Some(v) => v,
+            None => self.ymm_hi_entry(n),
+        }
+    }
+
+    /// YMM `n` upper 128-bit half at region entry.
+    fn ymm_hi_entry(&mut self, n: usize) -> Value {
+        if let Some(v) = self.entry_ymm_hi[n] {
+            return v;
+        }
+        let v = self.entry(Op::GetYmmHi(n as u8), Ty::V128);
+        self.entry_ymm_hi[n] = Some(v);
+        v
+    }
+
+    /// Zero 128-bit vector constant.
+    fn vzero(&mut self) -> Value {
+        let z = self.konst(Ty::I64, 0);
+        self.push(Op::VFromInt(z), Ty::V128)
+    }
+
+    /// 128-bit VEX destination write: writes `lo` to `xmm[n]` and zeros `ymm_hi[n]` (SDM).
+    fn set_vex_xmm(&mut self, n: usize, lo: Value) {
+        self.xmm[n] = Some(lo);
+        let z = self.vzero();
+        self.ymm_hi[n] = Some(z);
+    }
+
+    /// 256-bit VEX destination write: writes `(lo, hi)` to `(xmm[n], ymm_hi[n])`.
+    fn set_ymm(&mut self, n: usize, lo: Value, hi: Value) {
+        self.xmm[n] = Some(lo);
+        self.ymm_hi[n] = Some(hi);
+    }
+
+    /// Exit state: only registers the region wrote (the rest stay in their homes).
+    fn state(&mut self) -> ExitState {
+        let x87 = self.x87_exit_homes(None);
+        ExitState {
+            gpr: self.regs,
+            xmm: self.xmm,
+            ymm_hi: self.ymm_hi,
+            flags: Some(self.cur_flags()),
+            x87,
+        }
+    }
+
+    /// The guest state at checkpoint `cp` (before an instruction); registers
+    /// the region hadn't written by then stay `None` (still in their homes).
+    fn state_at(&mut self, cp: &Checkpoint) -> ExitState {
+        let (gpr, xmm, ymm_hi) = (cp.regs, cp.xmm, cp.ymm_hi);
+        let flags = match cp.flags {
+            Some(f) => f,
+            None => self.flags_entry(),
+        };
+        let x87 = self.x87_exit_homes(Some(&cp.x87));
+        ExitState {
+            gpr,
+            xmm,
+            ymm_hi,
+            flags: Some(flags),
+            x87,
+        }
+    }
+
+    fn exit(&mut self, kind: ExitKind) {
+        if self.x87.is_dirty() {
+            self.x87_flush_keep_clean();
+        }
+        if self.f.x87_pinned()
+            && matches!(kind, ExitKind::Direct { target, .. } if target == self.f.pc)
+            && self.x87.base_top_known != self.f.x87_top
+        {
+            self.f.x87_top_moves = true;
+        }
+        let state = self.state();
+        self.f.blocks[self.cur.0 as usize].term = Some(Term::Exit { kind, state });
+    }
+
+    /// Side exit when `cond` holds; continue in a fresh block otherwise.
+    ///
+    /// Dirty cached x87 state is written back only inside the exit (a cold
+    /// `Func::x87_exits` payload), so the fallthrough keeps it in registers.
+    /// A possible loop back-edge (`target == f.pc`) flushes before the branch
+    /// as before (`x87_finish_exits` handles regions that turn into loops).
+    fn side_exit(&mut self, cond: Value, kind: ExitKind) {
+        let back =
+            self.x87_loop || matches!(kind, ExitKind::Direct { target, .. } if target == self.f.pc);
+        let payload = if !self.x87.is_dirty() {
+            None
+        } else if back {
+            self.x87_flush_keep_clean();
+            None
+        } else {
+            Some(self.x87_exit_payload())
+        };
+        let src = self.cur;
+        let exit = self.f.new_block();
+        let cont = self.f.new_block();
+        self.f.blocks[src.0 as usize].term = Some(Term::BrIf {
+            cond,
+            then: exit,
+            els: cont,
+        });
+        self.cur = exit;
+        if let Some(xs) = payload {
+            self.f.x87_exits.push((exit, xs));
+            self.x87_exit_srcs.push(src);
+            let state = self.state();
+            self.f.blocks[exit.0 as usize].term = Some(Term::Exit { kind, state });
+        } else {
+            self.exit(kind);
+        }
+        self.cur = cont;
+    }
+
+    // ---- operands ----
+
+    /// The `regs` slot of a GPR operand (ESP is [`crate::state::X86_ESP`] in
+    /// [`crate::Mode::X86`]).
+    fn gpr_index(&self, i: &Instruction, r: Register) -> Result<usize, Error> {
+        if r.is_gpr() {
+            let n = r.full_register().number();
+            Ok(if self.x86 && n == 4 {
+                crate::state::X86_ESP
+            } else {
+                n
+            })
+        } else {
+            Err(unsupported(i, "non-GPR register operand"))
+        }
+    }
+
+    fn read_reg(&mut self, i: &Instruction, r: Register) -> Result<Value, Error> {
+        let idx = self.gpr_index(i, r)?;
+        let v = self.reg64(idx);
+        Ok(match r.size() {
+            8 => v,
+            4 => self.cast(Cast::Trunc, v, Ty::I32),
+            2 => self.cast(Cast::Trunc, v, Ty::I16),
+            _ if matches!(r, Register::AH | Register::CH | Register::DH | Register::BH) => {
+                self.push(Op::Extract(v, 8), Ty::I8)
+            }
+            _ => self.cast(Cast::Trunc, v, Ty::I8),
+        })
+    }
+
+    fn write_reg(&mut self, i: &Instruction, r: Register, v: Value) -> Result<(), Error> {
+        let idx = self.gpr_index(i, r)?;
+        let new = match r.size() {
+            8 => v,
+            4 => self.cast(Cast::Zext, v, Ty::I64),
+            size => {
+                let old = self.reg64(idx);
+                let lsb = if size == 1
+                    && matches!(r, Register::AH | Register::CH | Register::DH | Register::BH)
+                {
+                    8
+                } else {
+                    0
+                };
+                self.push(Op::Insert { base: old, v, lsb }, Ty::I64)
+            }
+        };
+        self.regs[idx] = Some(new);
+        Ok(())
+    }
+
+    /// Effective address of the memory operand (no access).
+    /// The linear address of the memory operand: the effective address plus
+    /// the FS/GS base (runtime.md §5.8: GS = the TEB, FS = 0 on Windows x64).
+    fn addr(&mut self, i: &Instruction) -> Result<Value, Error> {
+        self.addr_with_delta(i, None)
+    }
+
+    /// Linear address of the memory operand with an optional signed byte
+    /// `delta` added to the effective address before address-size wrapping,
+    /// segment base addition, and `guest_base` translation (`BT* [mem], reg`).
+    pub(super) fn addr_with_delta(
+        &mut self,
+        i: &Instruction,
+        delta: Option<Value>,
+    ) -> Result<Value, Error> {
+        let ea = self.ea_with_delta(i, delta)?;
+        let seg = match i.memory_segment() {
+            Register::FS => HostReg::FsBase,
+            Register::GS => HostReg::GsBase,
+            _ => {
+                let a = if self.x86 { self.lin(ea) } else { ea };
+                // FEX `IsNonTSOReg` (OpcodeDispatcher.h:1603): RSP/ESP as
+                // base or index. FS/GS operands are never stack ones here,
+                // nor `bt*` memory forms (FEX builds their address without
+                // the flag, OpcodeDispatcher.cpp:2527-2536).
+                if !i.has_lock_prefix()
+                    && delta.is_none()
+                    && !matches!(
+                        i.mnemonic(),
+                        Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
+                    )
+                    && (i.memory_base().full_register() == Register::RSP
+                        || i.memory_index().full_register() == Register::RSP)
+                {
+                    self.stack_ea = Some(a);
+                }
+                return Ok(a);
+            }
+        };
+        let base = self.push(Op::ReadHost(seg), Ty::I64);
+        let a = self.bin(BinOp::Add, ea, base);
+        if self.x86 {
+            // i386 linear addresses wrap at 4 GiB (`fs:[-4]`).
+            let a = self.zext32(a);
+            return Ok(self.lin(a));
+        }
+        Ok(a)
+    }
+
+    /// `v` (I64) wrapped to its low 32 bits.
+    fn zext32(&mut self, v: Value) -> Value {
+        let t = self.cast(Cast::Trunc, v, Ty::I32);
+        self.cast(Cast::Zext, t, Ty::I64)
+    }
+
+    /// [`crate::Mode::X86`]: host address of the 32-bit guest linear address
+    /// `a` (adds `guest_base`; nothing when it is 0, as under WoW64).
+    fn lin(&mut self, a: Value) -> Value {
+        if self.guest_base == 0 {
+            return a;
+        }
+        let b = self.konst(Ty::I64, self.guest_base);
+        self.bin(BinOp::Add, a, b)
+    }
+
+    /// Address register `r`, zero-extended to I64. In [`crate::Mode::X86`] a
+    /// 32-bit register whose value is known to have zero upper bits is used
+    /// as is: no `Trunc`/`Zext` pair, so lowering emits no `mov wD, wS`
+    /// before the 32-bit address add.
+    fn addr_reg(&mut self, i: &Instruction, r: Register) -> Result<Value, Error> {
+        if self.x86 && r.size() == 4 {
+            let v = self.reg64(self.gpr_index(i, r)?);
+            if self.upper_zero(v, 3) {
+                return Ok(v);
+            }
+        }
+        let x = self.read_reg(i, r)?;
+        Ok(self.cast(Cast::Zext, x, Ty::I64))
+    }
+
+    /// `v` (I64) provably has zero bits `[63:32]`. Guest GPRs enter an
+    /// [`crate::Mode::X86`] region zero-extended (the runtime keeps every
+    /// GPR 32-bit; `verify/difffuzz` x86-sdm checks it after every case);
+    /// host SP (`gpr[4]`) is never a guest register there.
+    fn upper_zero(&self, v: Value, depth: u32) -> bool {
+        match self.f.op(v) {
+            Op::GetReg(Gpr(r)) => self.x86 && r != 4,
+            Op::Const(c) => c >> 32 == 0,
+            Op::Cast(Cast::Zext, x) => self.f.ty(x).bits() <= 32,
+            Op::Insert { base, v: x, lsb } => {
+                depth > 0
+                    && self.f.ty(x).bits() + u32::from(lsb) <= 32
+                    && self.upper_zero(base, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// The effective address of the memory operand (LEA's result: no segment base).
+    pub(super) fn ea(&mut self, i: &Instruction) -> Result<Value, Error> {
+        self.ea_with_delta(i, None)
+    }
+
+    fn ea_with_delta(&mut self, i: &Instruction, delta: Option<Value>) -> Result<Value, Error> {
+        if i.is_ip_rel_memory_operand() {
+            let mut a = self.konst(Ty::I64, i.ip_rel_memory_address());
+            if let Some(d) = delta {
+                a = self.bin(BinOp::Add, a, d);
+                if i.memory_base().size() == 4 {
+                    a = self.zext32(a);
+                }
+            }
+            return Ok(a);
+        }
+        let base = i.memory_base();
+        let index = i.memory_index();
+        let addr32 = base.size() == 4 || index.size() == 4;
+        // 67h in 32-bit code: [bx+si+disp16] wraps at 64 KiB.
+        let addr16 = self.x86
+            && (base.size() == 2
+                || index.size() == 2
+                || (base == Register::None
+                    && index == Register::None
+                    && i.memory_displ_size() == 2));
+        let mut a: Option<Value> = None;
+        for (r, scale) in [(base, 1u32), (index, i.memory_index_scale())] {
+            if r == Register::None {
+                continue;
+            }
+            let mut x = self.addr_reg(i, r)?;
+            if scale > 1 {
+                let s = self.konst(Ty::I64, scale.trailing_zeros() as u64);
+                x = self.bin(BinOp::Shl, x, s);
+            }
+            a = Some(match a {
+                Some(p) => self.bin(BinOp::Add, p, x),
+                None => x,
+            });
+        }
+        let disp = i.memory_displacement64();
+        let mut a = match a {
+            None => self.konst(Ty::I64, disp),
+            Some(p) if disp != 0 => {
+                let d = self.konst(Ty::I64, disp);
+                self.bin(BinOp::Add, p, d)
+            }
+            Some(p) => p,
+        };
+        if let Some(d) = delta {
+            a = self.bin(BinOp::Add, a, d);
+        }
+        if let (true, Op::Const(c)) = (self.x86, self.f.op(a)) {
+            a = self.konst(Ty::I64, c & if addr16 { 0xffff } else { 0xffff_ffff });
+        } else if addr16 {
+            let t = self.cast(Cast::Trunc, a, Ty::I16);
+            a = self.cast(Cast::Zext, t, Ty::I64);
+        } else if (addr32 || self.x86) && !(self.x86 && self.upper_zero(a, 0)) {
+            let t = self.cast(Cast::Trunc, a, Ty::I32);
+            a = self.cast(Cast::Zext, t, Ty::I64);
+        }
+        Ok(a)
+    }
+
+    fn loc(&mut self, i: &Instruction, n: u32) -> Result<Loc, Error> {
+        match i.op_kind(n) {
+            OpKind::Register => Ok(Loc::Reg(i.op_register(n))),
+            OpKind::Memory => {
+                let ty = Ty::from_bytes(i.memory_size().size())
+                    .ok_or_else(|| unsupported(i, "memory operand size"))?;
+                Ok(Loc::Mem(self.addr(i)?, ty))
+            }
+            _ => Err(unsupported(i, "operand kind")),
+        }
+    }
+
+    /// A guest load. Every guest access starts as `Tso`; only the policy pass relaxes it.
+    fn load(&mut self, addr: Value, ty: Ty) -> Value {
+        self.push(
+            Op::Load {
+                addr,
+                ord: Ordering::Tso,
+                fp: false,
+            },
+            ty,
+        )
+    }
+
+    /// A guest store (`Tso`, see [`Tr::load`]).
+    fn store(&mut self, addr: Value, v: Value) {
+        self.push(
+            Op::Store {
+                addr,
+                v,
+                ord: Ordering::Tso,
+                fp: false,
+            },
+            Ty::Unit,
+        );
+    }
+
+    /// An implicit stack load (`pop`, `ret`, `leave`, ...): [`Tr::load`],
+    /// listed in [`Func::stack_accesses`].
+    pub(super) fn load_stack(&mut self, addr: Value, ty: Ty) -> Value {
+        let v = self.load(addr, ty);
+        self.mark_stack(v)
+    }
+
+    /// An implicit stack store (`push`, `call`, ...): [`Tr::store`], listed
+    /// in [`Func::stack_accesses`].
+    pub(super) fn store_stack(&mut self, addr: Value, v: Value) {
+        let s = self.push(
+            Op::Store {
+                addr,
+                v,
+                ord: Ordering::Tso,
+                fp: false,
+            },
+            Ty::Unit,
+        );
+        self.mark_stack(s);
+    }
+
+    /// A guest load whose data goes to an x87 slot or XMM/YMM/MM register
+    /// (FP/SIMD data, never control words): `Tso` like [`Tr::load`], but
+    /// `Options::relax_vector_tso` may relax it (FEX `VectorTSOEnabled=0`).
+    fn load_fp(&mut self, addr: Value, ty: Ty) -> Value {
+        self.push(
+            Op::Load {
+                addr,
+                ord: Ordering::Tso,
+                fp: true,
+            },
+            ty,
+        )
+    }
+
+    /// A guest store of x87/XMM/YMM/MM data (see [`Tr::load_fp`]).
+    fn store_fp(&mut self, addr: Value, v: Value) {
+        self.push(
+            Op::Store {
+                addr,
+                v,
+                ord: Ordering::Tso,
+                fp: true,
+            },
+            Ty::Unit,
+        );
+    }
+
+    fn get(&mut self, i: &Instruction, l: Loc) -> Result<Value, Error> {
+        match l {
+            Loc::Reg(r) => self.read_reg(i, r),
+            Loc::Mem(a, ty) => Ok(self.load(a, ty)),
+        }
+    }
+
+    fn put(&mut self, i: &Instruction, l: Loc, v: Value) -> Result<(), Error> {
+        match l {
+            Loc::Reg(r) => self.write_reg(i, r, v),
+            Loc::Mem(a, _) => {
+                self.store(a, v);
+                Ok(())
+            }
+        }
+    }
+
+    /// Segment register index in [`Tr::seg_sel`]: ES=0, CS=1, SS=2, DS=3, FS=4, GS=5.
+    pub(super) fn seg_index(r: Register) -> Option<usize> {
+        match r {
+            Register::ES => Some(0),
+            Register::CS => Some(1),
+            Register::SS => Some(2),
+            Register::DS => Some(3),
+            Register::FS => Some(4),
+            Register::GS => Some(5),
+            _ => None,
+        }
+    }
+
+    /// Default flat user-mode segment selector for index `idx` (ES..GS).
+    /// - `Mode::X86` (WoW64): `CS = 0x23`, `FS = 0x53`, `ES = SS = DS = GS = 0x2b`.
+    /// - `Mode::X64`: `CS = 0x33`, `SS = 0x2b`, `ES = DS = FS = GS = 0`.
+    pub(super) fn default_seg_sel(&self, idx: usize) -> u16 {
+        if self.x86 {
+            match idx {
+                1 => 0x23,
+                4 => 0x53,
+                _ => 0x2b,
+            }
+        } else {
+            match idx {
+                1 => 0x33,
+                2 => 0x2b,
+                _ => 0,
+            }
+        }
+    }
+
+    /// Read a 16-bit segment selector value (in-region override or mode default).
+    pub(super) fn read_seg_sel(&mut self, i: &Instruction, r: Register) -> Result<Value, Error> {
+        let idx = Self::seg_index(r).ok_or_else(|| unsupported(i, "segment register"))?;
+        Ok(match self.seg_sel[idx] {
+            Some(v) => v,
+            None => self.konst(Ty::I16, u64::from(self.default_seg_sel(idx))),
+        })
+    }
+
+    /// Record a 16-bit segment selector write (`MOV Sreg, r/m16` / `POP Sreg`);
+    /// leaves `FS`/`GS` bases in `CpuState.seg_base` untouched.
+    pub(super) fn write_seg_sel(
+        &mut self,
+        i: &Instruction,
+        r: Register,
+        v16: Value,
+    ) -> Result<(), Error> {
+        let idx = Self::seg_index(r).ok_or_else(|| unsupported(i, "segment register"))?;
+        if idx == 1 {
+            return Err(unsupported(i, "CS selector load"));
+        }
+        self.seg_sel[idx] = Some(v16);
+        Ok(())
+    }
+
+    /// Operand `n` as a value of type `ty` (immediates are masked to it).
+    fn read(&mut self, i: &Instruction, n: u32, ty: Ty) -> Result<Value, Error> {
+        match i.op_kind(n) {
+            OpKind::Immediate8
+            | OpKind::Immediate16
+            | OpKind::Immediate32
+            | OpKind::Immediate64
+            | OpKind::Immediate8to16
+            | OpKind::Immediate8to32
+            | OpKind::Immediate8to64
+            | OpKind::Immediate32to64 => Ok(self.konst(ty, i.immediate(n))),
+            OpKind::Register if i.op_register(n).is_segment_register() => {
+                let sel = self.read_seg_sel(i, i.op_register(n))?;
+                Ok(self.cast(Cast::Zext, sel, ty))
+            }
+            _ => {
+                let l = self.loc(i, n)?;
+                self.get(i, l)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

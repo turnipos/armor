@@ -1,0 +1,230 @@
+//! `SIGSEGV`/`SIGBUS` for translated code on aarch64 Linux
+//! (`docs/linux-elf.md` §7). The steps, in the order
+//! `crate::signal::host_fault_steps` gives:
+//! 1. `SIGSEGV` on a write to a guest page the SMC tracker holds read-only
+//!    → from translated code, a small patch store is finished in software
+//!    (`Cache::on_patch_fault`, step over it); otherwise
+//!    `Cache::on_write_fault`, retry (never for `SIGBUS`);
+//! 2. `SIGBUS` on an acquire/release or LSE atomic that crosses 16 bytes
+//!    (LSE2) → finish it in software (`armor_runtime::unaligned`), mark the
+//!    guest instruction for split retranslation, resume after it;
+//! 3. any other fault inside the code cache → the region's recovery stub,
+//!    which writes exact guest state back and leaves with `Reason::Access`
+//!    (the run loop turns it into the guest's `SIGSEGV`);
+//! 4. outside the code cache → the default action (an Armor bug or a real
+//!    crash).
+//!
+//! Before all of them: a fault in `mem`'s guest copy loop resumes at its
+//! fixup, which returns `EFAULT` to the syscall that passed the pointer.
+//!
+//! Translated code runs with hardware SP = guest RSP, so every thread that
+//! runs guest code gets its own alternate signal stack ([`alt_stack`]).
+
+use super::host::LinuxHost;
+use crate::layout::{GUEST_TOP_64, MMAP_MIN};
+use crate::signal::HostFaultStep as Step;
+use armor_core::state::{CpuState, Reason};
+use armor_runtime::rt::{INEXACT_BIT, W_FAULT_ADDR, W_INEXACT};
+use armor_runtime::{Cache, unaligned};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+
+static CACHE: AtomicPtr<Cache<LinuxHost>> = AtomicPtr::new(core::ptr::null_mut());
+/// Unaligned accesses finished in software (`--strace` summary).
+pub static EMULATED: AtomicU64 = AtomicU64::new(0);
+/// SMC write faults resolved.
+pub static SMC: AtomicU64 = AtomicU64::new(0);
+
+/// Install the process-wide handlers for `cache`.
+pub fn install(cache: &'static Cache<LinuxHost>) {
+    CACHE.store(cache as *const _ as *mut _, Ordering::Release);
+    install_handlers();
+}
+
+/// The `SIGSEGV`/`SIGBUS` handlers alone (no cache yet: only `mem`'s copy
+/// fixup and the default action).
+pub fn install_handlers() {
+    for sig in [libc::SIGSEGV, libc::SIGBUS] {
+        // SAFETY: zeroed sigaction is valid; the handler has the
+        // SA_SIGINFO shape.
+        unsafe {
+            let mut sa: libc::sigaction = core::mem::zeroed();
+            sa.sa_sigaction = handler as *const () as usize;
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, core::ptr::null_mut());
+        }
+    }
+    // Guest memory access may now fault: `mem` stops using process_vm_*.
+    super::mem::DIRECT.store(true, Ordering::Release);
+}
+
+/// Give the calling thread a 64 KiB alternate signal stack (leaked: it
+/// lives as long as the thread may run guest code).
+pub fn alt_stack() {
+    const SIZE: usize = 64 << 10;
+    // SAFETY: fresh anonymous memory, then sigaltstack on our own thread.
+    unsafe {
+        let p = libc::mmap(
+            core::ptr::null_mut(),
+            SIZE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if p == libc::MAP_FAILED {
+            return;
+        }
+        let ss = libc::stack_t {
+            ss_sp: p,
+            ss_flags: 0,
+            ss_size: SIZE,
+        };
+        libc::sigaltstack(&ss, core::ptr::null_mut());
+    }
+}
+
+fn default_action(sig: libc::c_int) {
+    // SAFETY: resetting a disposition is async-signal-safe; returning
+    // re-runs the access, which now takes the default action.
+    unsafe { libc::signal(sig, libc::SIG_DFL) };
+}
+
+thread_local! {
+    /// `(sig, pc, addr, count)` of the last fault on this thread: a fault
+    /// that repeats tens of thousands of times without progress is logged
+    /// once (a handler that "fixed" nothing would otherwise spin silently).
+    static LAST: core::cell::Cell<(i32, u64, u64, u64)> = const { core::cell::Cell::new((0, 0, 0, 0)) };
+}
+
+fn note_repeat(sig: i32, pc: u64, addr: u64, what: &str) {
+    let n = LAST.with(|l| {
+        let (s, p, a, n) = l.get();
+        let n = if (s, p, a) == (sig, pc, addr) {
+            n + 1
+        } else {
+            1
+        };
+        l.set((sig, pc, addr, n));
+        n
+    });
+    if n == 50_000 {
+        let host = armor_runtime::Host::query(&super::host::LinuxHost::new(), addr);
+        flog!(
+            "armor-linux: fault storm: sig {sig} pc {pc:#x} addr {addr:#x} -> {what}; host map {host:?}"
+        );
+    }
+}
+
+extern "C" fn handler(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
+    // SAFETY: the kernel passes valid siginfo/ucontext to SA_SIGINFO handlers.
+    let (addr, mc) = unsafe {
+        (
+            (*info).si_addr() as u64,
+            &mut (*(uc as *mut libc::ucontext_t)).uc_mcontext,
+        )
+    };
+    let pc = mc.pc;
+    // A bad guest pointer in `mem`'s copy loop: report it (`EFAULT`), as
+    // `process_vm_readv` did. First, and without the SMC step: it takes
+    // locks the faulting thread may hold (code fetch runs under them), and
+    // the syscall path never wrote SMC-held pages either.
+    if let Some(fix) = super::mem::uaccess_fixup(pc) {
+        mc.pc = fix;
+        return;
+    }
+    // SAFETY: set once in `install`, never freed.
+    let Some(cache) = (unsafe { CACHE.load(Ordering::Acquire).as_ref() }) else {
+        return default_action(sig);
+    };
+    let (jit_lo, jit_hi) = cache.code_range();
+    let in_cache = pc >= jit_lo && pc < jit_hi;
+    for step in crate::signal::host_fault_steps(sig == libc::SIGBUS, in_cache) {
+        match step {
+            Step::Smc => {
+                if in_cache {
+                    // A small patch store into protected code: finish it
+                    // here, the page stays protected (§4.2a).
+                    let mut regs = [0u64; 32];
+                    regs[..31].copy_from_slice(&mc.regs);
+                    regs[31] = mc.sp;
+                    // SAFETY: `regs` is this thread's register file at `pc`.
+                    if unsafe { cache.on_patch_fault(addr, pc, &mut regs) }.is_some() {
+                        mc.regs.copy_from_slice(&regs[..31]);
+                        mc.pc = pc + 4;
+                        SMC.fetch_add(1, Ordering::Relaxed);
+                        note_repeat(sig, pc, addr, "SMC patch store emulated");
+                        return;
+                    }
+                }
+                if cache.on_write_fault(addr) {
+                    SMC.fetch_add(1, Ordering::Relaxed);
+                    note_repeat(sig, pc, addr, "SMC write fault resolved");
+                    return;
+                }
+            }
+            Step::Unaligned => {
+                if emulate_unaligned(cache, mc) {
+                    note_repeat(sig, pc, addr, "unaligned access emulated");
+                    return;
+                }
+            }
+            Step::RecoveryStub => {
+                note_repeat(sig, pc, addr, "guest fault (recovery stub)");
+                recovery_stub(cache, mc, addr);
+                return;
+            }
+            Step::Default => {
+                note_repeat(sig, pc, addr, "outside the code cache: default action");
+                return default_action(sig);
+            }
+        }
+    }
+}
+
+/// Finish an LSE2-faulting access at `mc.pc` in software and step over it.
+fn emulate_unaligned(cache: &Cache<LinuxHost>, mc: &mut libc::mcontext_t) -> bool {
+    let pc = mc.pc;
+    // SAFETY: `pc` is inside the code cache, which is readable.
+    let insn = unsafe { *(pc as *const u32) };
+    let Some(a) = unaligned::decode(insn) else {
+        return false;
+    };
+    let mut regs = [0u64; 32];
+    regs[..31].copy_from_slice(&mc.regs);
+    regs[31] = mc.sp;
+    let ea = regs[a.rn].wrapping_add(a.offset as u64);
+    if ea < MMAP_MIN || ea.checked_add(1 << a.size).is_none_or(|e| e > GUEST_TOP_64) {
+        return false;
+    }
+    // SAFETY: the access lies in the guest window.
+    unsafe { unaligned::emulate(a, &mut regs) };
+    EMULATED.fetch_add(1, Ordering::Relaxed);
+    if let Some(rip) = cache.index().guest_pc_at(pc) {
+        cache.mark_unaligned(rip);
+    }
+    mc.regs.copy_from_slice(&regs[..31]);
+    mc.pc = pc + 4;
+    true
+}
+
+/// Leave translated code with exact guest state and `Reason::Access`.
+fn recovery_stub(cache: &Cache<LinuxHost>, mc: &mut libc::mcontext_t, addr: u64) {
+    let pc = mc.pc;
+    // x28 holds the thread's CpuState while translated code runs.
+    let st = mc.regs[28] as *mut CpuState;
+    // SAFETY: runtime words of the faulting thread's own state; the saved
+    // registers are restored by the kernel on return.
+    unsafe {
+        (*st).rt[W_FAULT_ADDR] = addr;
+        match cache.index().fault_stub(pc) {
+            Some(s) => mc.pc = s,
+            None => {
+                (*st).rt[W_INEXACT] |= INEXACT_BIT;
+                mc.regs[16] = pc;
+                mc.regs[17] = Reason::Access as u64;
+                mc.pc = cache.glue().trap;
+            }
+        }
+    }
+}

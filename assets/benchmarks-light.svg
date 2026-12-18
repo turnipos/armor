@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 332" width="720" height="332" role="img" aria-labelledby="title" aria-describedby="summary">
+  <title id="title">Reported translator microbenchmarks on Apple M4</title>
+  <desc id="summary">Wine in an arm64 Linux VM. The top panels share a scale: ARMOR inline took less time than the tested FEX build for one region and more for two. ARMOR dispatcher times are listed separately. The lower panels show Linux compute time and ARMOR compile time. No game FPS measured.</desc>
+  <style>
+    .panel { fill: #f6f8fa; stroke: #d0d7de; }
+    text { font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1f2328; }
+    .heading { font-weight: 600; font-size: 15px; }
+    .note { fill: #59636e; font-size: 12px; }
+    .value { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .armor { fill: #0969da; }
+    .other { fill: #8192a5; }
+  </style>
+  <!-- Both checked loops: 300 px per ns/pass. Dispatcher figures are off scale. -->
+  <g transform="translate(0 0)">
+    <rect class="panel" x=".5" y=".5" width="353" height="159" rx="5"/>
+    <text class="heading" x="16" y="27">Checked loop · one region</text>
+    <text class="note" x="16" y="47">Wine · ns/pass · lower is better</text>
+    <text x="16" y="76">ARMOR inline</text>
+    <rect class="armor" x="121" y="66" width="96" height="10" rx="2"/>
+    <text class="value" x="225" y="76">0.32</text>
+    <text x="16" y="105">FEX build</text>
+    <rect class="other" x="121" y="95" width="126" height="10" rx="2"/>
+    <text class="value" x="255" y="105">0.42</text>
+    <line x1="16" x2="338" y1="119" y2="119" stroke="#d0d7de"/>
+    <text class="note" x="16" y="142">ARMOR dispatcher: 31.4 ns/pass</text>
+  </g>
+  <g transform="translate(366 0)">
+    <rect class="panel" x=".5" y=".5" width="353" height="159" rx="5"/>
+    <text class="heading" x="16" y="27">Checked loop · two regions</text>
+    <text class="note" x="16" y="47">Wine · ns/pass · lower is better</text>
+    <text x="16" y="76">ARMOR inline</text>
+    <rect class="armor" x="121" y="66" width="171" height="10" rx="2"/>
+    <text class="value" x="300" y="76">0.57</text>
+    <text x="16" y="105">FEX build</text>
+    <rect class="other" x="121" y="95" width="150" height="10" rx="2"/>
+    <text class="value" x="279" y="105">0.50</text>
+    <line x1="16" x2="338" y1="119" y2="119" stroke="#d0d7de"/>
+    <text class="note" x="16" y="142">ARMOR dispatcher: 30.3 ns/pass</text>
+  </g>
+  <g transform="translate(0 172)">
+    <rect class="panel" x=".5" y=".5" width="353" height="159" rx="5"/>
+    <text class="heading" x="16" y="27">Linux compute</text>
+    <text class="note" x="16" y="47">t6_bench · seconds · lower is better</text>
+    <text x="16" y="76">ARMOR</text>
+    <rect class="armor" x="121" y="66" width="32.89" height="10" rx="2"/>
+    <text class="value" x="161.89" y="76">0.143</text>
+    <text x="16" y="105">Native arm64</text>
+    <rect class="other" x="121" y="95" width="31.97" height="10" rx="2"/>
+    <text class="value" x="160.97" y="105">0.139</text>
+    <text x="16" y="134">QEMU</text>
+    <rect class="other" x="121" y="124" width="159.16" height="10" rx="2"/>
+    <text class="value" x="288.15999999999997" y="134">0.692</text>
+  </g>
+  <g transform="translate(366 172)">
+    <rect class="panel" x=".5" y=".5" width="353" height="159" rx="5"/>
+    <text class="heading" x="16" y="27">ARMOR cache · compile time</text>
+    <text class="note" x="16" y="47">20,000 functions · ms · lower is better</text>
+    <text x="16" y="76">Warm</text>
+    <rect class="armor" x="121" y="66" width="13.05" height="10" rx="2"/>
+    <text class="value" x="142.05" y="76">29</text>
+    <text x="16" y="105">Cold</text>
+    <rect class="other" x="121" y="95" width="152.55" height="10" rx="2"/>
+    <text class="value" x="281.55" y="105">339</text>
+    <text x="16" y="134">All changed</text>
+    <rect class="other" x="121" y="124" width="167.4" height="10" rx="2"/>
+    <text class="value" x="296.4" y="134">372</text>
+  </g>
+</svg>

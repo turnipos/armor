@@ -1,0 +1,1529 @@
+//! End-to-end execution tests for the persistent `.armorcache` disk code cache
+//! on real ARM64 hardware (`MacHost`): cold compile -> save -> warm load with
+//! `compiles == 0`, direct `ExitSite`s, indirect `IcSite`s, in-region loops,
+//! AVX2 instructions, fault recovery stubs, key mismatch invalidation, and
+//! corrupt/truncated file graceful fallback.
+
+use crate::fault;
+use crate::host::MacHost;
+use armor_core::Options;
+use armor_core::policy::Policy;
+use armor_core::state::Reason;
+use armor_runtime::hints::{ModuleHints, parse_pe_hints};
+use armor_runtime::{Cache, Config, Host, Stop, slice_fetch};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p =
+            std::env::temp_dir().join(format!("armor-diskcache-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).expect("create temp cache dir");
+        TempDir(p)
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn put_u16(b: &mut [u8], off: usize, v: u16) {
+    b[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+fn put_u32(b: &mut [u8], off: usize, v: u32) {
+    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Build a synthetic mapped PE64 image (`0x4000` bytes) with:
+/// - `.text`  at RVA `0x1000..0x2000` (RX, immutable)
+/// - `.rdata` at RVA `0x2000..0x3000` (R, immutable)
+/// - `.data`  at RVA `0x3000..0x4000` (RW)
+fn build_pe64(base: u64, timestamp: u32, text: &[u8]) -> (Vec<u8>, ModuleHints) {
+    build_pe64_text(base, timestamp, text, 0x6000_0020)
+}
+
+/// [`build_pe64`] with `.text` characteristics `text_chars` (`0xe000_0020`:
+/// a packed image's RWX code section).
+fn build_pe64_text(
+    base: u64,
+    timestamp: u32,
+    text: &[u8],
+    text_chars: u32,
+) -> (Vec<u8>, ModuleHints) {
+    let mut img = vec![0u8; 0x4000];
+    img[0] = b'M';
+    img[1] = b'Z';
+    let lfanew = 0x80usize;
+    put_u32(&mut img, 0x3c, lfanew as u32);
+    img[lfanew..lfanew + 4].copy_from_slice(b"PE\0\0");
+    put_u16(&mut img, lfanew + 4, 0x8664); // AMD64
+    put_u16(&mut img, lfanew + 6, 3); // 3 sections
+    put_u32(&mut img, lfanew + 8, timestamp);
+    put_u16(&mut img, lfanew + 20, 0xf0); // SizeOfOptionalHeader
+
+    let opt = lfanew + 24;
+    put_u16(&mut img, opt, 0x20b); // PE32+
+    put_u32(&mut img, opt + 32, 0x1000); // SectionAlignment
+    put_u32(&mut img, opt + 56, 0x4000); // SizeOfImage
+    put_u32(&mut img, opt + 64, 0x1357_2468); // CheckSum
+    put_u32(&mut img, opt + 108, 16); // NumberOfRvaAndSizes
+
+    let sec = opt + 0xf0;
+    // .text (RX)
+    img[sec..sec + 5].copy_from_slice(b".text");
+    put_u32(&mut img, sec + 8, 0x1000);
+    put_u32(&mut img, sec + 12, 0x1000);
+    put_u32(&mut img, sec + 16, 0x1000);
+    put_u32(&mut img, sec + 36, text_chars); // CODE | EXECUTE | READ (| WRITE)
+    // .rdata (R)
+    let s1 = sec + 40;
+    img[s1..s1 + 6].copy_from_slice(b".rdata");
+    put_u32(&mut img, s1 + 8, 0x1000);
+    put_u32(&mut img, s1 + 12, 0x2000);
+    put_u32(&mut img, s1 + 16, 0x1000);
+    put_u32(&mut img, s1 + 36, 0x4000_0040); // INITIALIZED | READ
+    // .data (RW)
+    let s2 = sec + 80;
+    img[s2..s2 + 5].copy_from_slice(b".data");
+    put_u32(&mut img, s2 + 8, 0x1000);
+    put_u32(&mut img, s2 + 12, 0x3000);
+    put_u32(&mut img, s2 + 16, 0x1000);
+    put_u32(&mut img, s2 + 36, 0xc000_0040); // INITIALIZED | READ | WRITE
+
+    img[0x1000..0x1000 + text.len()].copy_from_slice(text);
+    let hints = parse_pe_hints(base, |addr, dst| {
+        let Some(off) = addr.checked_sub(base) else {
+            return false;
+        };
+        let off = off as usize;
+        if off + dst.len() > img.len() {
+            return false;
+        }
+        dst.copy_from_slice(&img[off..off + dst.len()]);
+        true
+    })
+    .expect("valid synthetic PE64");
+    (img, hints)
+}
+
+/// Guest program in `.text` (starts at `BASE + 0x1000`) exercising:
+/// 1. Direct `call` (`+0x00`) to `loop_fn` (`+0x10`) -> tests direct `ExitSite` pre-linking
+/// 2. Tight in-region loop (`loop_fn` at `+0x10`): `add rax, 7; sub rcx, 1; jnz -10; ret`
+/// 3. Indirect calls (`+0x05`): `lea rdx, [rip + helper]; call rdx; call rdx` -> tests `IcSite`
+/// 4. AVX2 256-bit `vpaddd ymm0, ymm0, ymm1` inside `helper` (`+0x40`) + `ret`
+/// 5. Faulting memory read (`+0x60`): `mov r8, [r9]; add rax, r8; ret`
+fn sample_program() -> (Vec<u8>, u64, u64, u64) {
+    let mut code = vec![0x90u8; 0x80];
+    // +0x00 (entry):
+    //   e8 0b 00 00 00        call +0x10             (next = 0x05, rel32 = 0x0b -> 0x10)
+    //   48 8d 15 34 00 00 00  lea rdx, [rip + 0x34]  (next = 0x0c -> 0x40)
+    //   ff d2                 call rdx               (IcSite #1)
+    //   ff d2                 call rdx               (IcSite #2)
+    //   eb 4e                 jmp +0x60              (next = 0x12? wait: 0x0c+2=0x0e, +2=0x10 -> put loop at 0x20!)
+    let entry: &[u8] = &[
+        0xe8, 0x1b, 0x00, 0x00, 0x00, // call +0x20 (next = 0x05, rel32 = 0x1b -> 0x20)
+        0x48, 0x8d, 0x15, 0x34, 0x00, 0x00,
+        0x00, // lea rdx, [rip + 0x34] (next = 0x0c -> 0x40)
+        0xff, 0xd2, // call rdx (IcSite #1, at 0x0c)
+        0xff, 0xd2, // call rdx (IcSite #2, at 0x0e)
+        0xeb, 0x4e, // jmp +0x60 (next = 0x12, rel8 = 0x4e -> 0x60)
+    ];
+    code[..entry.len()].copy_from_slice(entry);
+
+    // +0x20 (loop_fn): tight single-block in-region loop
+    //   48 83 c0 07       add rax, 7
+    //   48 83 e9 01       sub rcx, 1
+    //   75 f6             jnz +0x20
+    //   c3                ret
+    let loop_fn: &[u8] = &[
+        0x48, 0x83, 0xc0, 0x07, 0x48, 0x83, 0xe9, 0x01, 0x75, 0xf6, 0xc3,
+    ];
+    code[0x20..0x20 + loop_fn.len()].copy_from_slice(loop_fn);
+
+    // +0x40 (helper): vpaddd ymm0, ymm0, ymm1; add rax, 11; ret
+    //   c5 fd fe c1       vpaddd ymm0, ymm0, ymm1
+    //   48 83 c0 0b       add rax, 11
+    //   c3                ret
+    let helper: &[u8] = &[0xc5, 0xfd, 0xfe, 0xc1, 0x48, 0x83, 0xc0, 0x0b, 0xc3];
+    code[0x40..0x40 + helper.len()].copy_from_slice(helper);
+
+    // +0x60 (mem_op): mov r8, [r9]; add rax, r8; ret (returns to stop_addr on stack)
+    //   4d 8b 01          mov r8, [r9]    (faulting instruction at +0x60)
+    //   4c 01 c0          add rax, r8     (+0x63)
+    //   c3                ret             (+0x66)
+    let mem_op: &[u8] = &[0x4d, 0x8b, 0x01, 0x4c, 0x01, 0xc0, 0xc3];
+    code[0x60..0x60 + mem_op.len()].copy_from_slice(mem_op);
+
+    (code, 0x00, 0x60, 0x78)
+}
+
+fn cache_cfg(opts: Options, build_tag: u64) -> Config {
+    Config {
+        arena_size: 4 << 20,
+        arenas: 2,
+        l2_log2: 12,
+        max_threads: 4,
+        opts,
+        smc: false,
+        disk_cache: true,
+        build_tag,
+        ..Config::default()
+    }
+}
+
+fn run_prog(
+    cache: &Cache<MacHost>,
+    base: u64,
+    img: &[u8],
+    entry_off: u64,
+    stop_off: u64,
+    stack_top: u64,
+    r9_addr: u64,
+) -> (Stop, u64, u128, u128) {
+    let stop_addr = base + 0x1000 + stop_off;
+    // Push return address `stop_addr` at `[stack_top]` so `mem_op`'s `ret` lands on `stop_addr`.
+    // SAFETY: `stack_top` points inside caller's writable `mem` buffer.
+    unsafe { *(stack_top as *mut u64) = stop_addr };
+    let mut t = cache.attach().expect("attach");
+    t.state.rip = base + 0x1000 + entry_off;
+    t.state.gpr[0] = 5; // rax
+    t.state.gpr[1] = 100; // rcx (loop iterations)
+    t.state.gpr[4] = stack_top; // rsp
+    t.state.gpr[9] = r9_addr; // r9
+    t.state.xmm[0] = 0x0000_0001_0000_0002_0000_0003_0000_0004u128;
+    t.state.ymm_hi[0] = 0x0000_0010_0000_0020_0000_0030_0000_0040u128;
+    t.state.xmm[1] = 0x0000_0001_0000_0001_0000_0001_0000_0001u128;
+    t.state.ymm_hi[1] = 0x0000_0005_0000_0005_0000_0005_0000_0005u128;
+    t.state.fuel = 1_000_000;
+    t.state.mxcsr = 0x1f80;
+    let (jit_lo, jit_hi) = cache.code_range();
+    let _armed = fault::arm(fault::Ctx {
+        jit_lo,
+        jit_hi,
+        trap_glue: cache.glue().trap,
+        index: cache.index(),
+        mem_lo: 0,
+        mem_hi: 0,
+        smc: core::ptr::null(),
+    });
+    let fetch = slice_fetch(base, img);
+    let stop = cache.run(&mut t, &fetch, Some(stop_addr));
+    let out = (stop, t.state.gpr[0], t.state.xmm[0], t.state.ymm_hi[0]);
+    cache.detach(t);
+    out
+}
+
+#[test]
+fn cold_save_warm_load_zero_compiles_with_exits_ic_loops_avx_and_faults() {
+    fault::install().expect("install fault handler");
+    let dir = TempDir::new("warm");
+    let base = 0x1_4000_0000u64;
+    let (prog, entry_off, fault_off, stop_off) = sample_program();
+    let (img, hints) = build_pe64(base, 0x6700_0001, &prog);
+
+    // Allocate guest stack + readable data buffer for the normal path.
+    let mut mem = vec![0u64; 0x1000];
+    mem[0] = 1000u64;
+    let stack_top = (mem.as_ptr() as u64 + 0x4000) & !15;
+    let valid_r9 = mem.as_ptr() as u64;
+
+    let opts = Options {
+        policy: Policy::Proven,
+        in_region_loops: true,
+        indirect_ic: true,
+        avx: true,
+        ..Options::default()
+    };
+
+    // 1. Cold run: compile, execute normal + faulting paths, save `.armorcache`.
+    let c1 = Cache::new(
+        MacHost::with_cache_dir(&dir.0),
+        cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+    )
+    .expect("cold cache");
+    c1.add_pe_hints(hints.clone());
+
+    let (s_ok1, rax1, xmm1, ymm_hi1) =
+        run_prog(&c1, base, &img, entry_off, stop_off, stack_top, valid_r9);
+    assert_eq!(s_ok1, Stop::Done);
+    // Expected rax: 5 + 100*7 + 2*11 + 1000 = 1727
+    assert_eq!(rax1, 1727);
+    // Expected ymm0 = ymm0 + 2*ymm1 (both low and high 128-bit lanes)
+    assert_eq!(xmm1, 0x0000_0003_0000_0004_0000_0005_0000_0006u128);
+    assert_eq!(ymm_hi1, 0x0000_001a_0000_002a_0000_003a_0000_004au128);
+    let cold_compiles = c1.stats.compiles.load(Ordering::Relaxed);
+    assert!(
+        cold_compiles >= 4,
+        "expected >=4 cold regions, got {cold_compiles}"
+    );
+    assert!(c1.stats.loops_compiled.load(Ordering::Relaxed) >= 1);
+
+    let saved = c1.save_disk_caches();
+    assert_eq!(saved as u64, cold_compiles);
+    assert_eq!(c1.stats.disk_files_saved.load(Ordering::Relaxed), 1);
+    let cache_path = dir.0.join(c1.disk_file_name(&hints.identity));
+    assert!(
+        cache_path.is_file(),
+        "missing cache file {}",
+        cache_path.display()
+    );
+
+    // 2. Warm run on a brand-new Cache: MUST execute with ZERO compiles!
+    let c2 = Cache::new(
+        MacHost::with_cache_dir(&dir.0),
+        cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+    )
+    .expect("warm cache");
+    c2.add_pe_hints(hints.clone());
+
+    let (s_ok2, rax2, xmm2, ymm_hi2) =
+        run_prog(&c2, base, &img, entry_off, stop_off, stack_top, valid_r9);
+    assert_eq!(s_ok2, Stop::Done);
+    assert_eq!((rax2, xmm2, ymm_hi2), (rax1, xmm1, ymm_hi1));
+    assert_eq!(
+        c2.stats.compiles.load(Ordering::Relaxed),
+        0,
+        "warm load must perform 0 JIT compiles"
+    );
+    assert_eq!(c2.stats.disk_loaded.load(Ordering::Relaxed), cold_compiles);
+    assert_eq!(c2.stats.disk_files_loaded.load(Ordering::Relaxed), 1);
+    // Warm-loaded regions are laid out split, exactly like fresh ones: the
+    // same hot and cold bytes (cold stubs relocated into the cold windows).
+    assert!(c1.stats.cold_bytes.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        (
+            c2.stats.hot_bytes.load(Ordering::Relaxed),
+            c2.stats.cold_bytes.load(Ordering::Relaxed)
+        ),
+        (
+            c1.stats.hot_bytes.load(Ordering::Relaxed),
+            c1.stats.cold_bytes.load(Ordering::Relaxed)
+        )
+    );
+    assert!(
+        c2.stats.ic_patched.load(Ordering::Relaxed) >= 1,
+        "IcSite must still patch on warm-loaded regions"
+    );
+    assert!(
+        c2.stats.loops_compiled.load(Ordering::Relaxed) >= 1,
+        "loop counter preserved on warm load"
+    );
+    // Unchanged warm cache must not rewrite disk on save.
+    assert_eq!(c2.save_disk_caches(), 0);
+
+    // 3. Fault recovery stub on warm-loaded region (`r9 = 0x1000` unmapped):
+    //    must report exact `Reason::Access` at `base + 0x1000 + fault_off` with
+    //    exact pre-fault registers (`rax = 5 + 700 + 22 = 727`) and STILL 0 compiles!
+    let (s_flt, rax_flt, xmm_flt, ymm_flt) =
+        run_prog(&c2, base, &img, entry_off, stop_off, stack_top, 0x1000);
+    assert_eq!(
+        s_flt,
+        Stop::Fault {
+            reason: Reason::Access,
+            rip: base + 0x1000 + fault_off,
+        }
+    );
+    assert_eq!(rax_flt, 727);
+    assert_eq!((xmm_flt, ymm_flt), (xmm1, ymm_hi1));
+    assert_eq!(c2.stats.compiles.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn invalidates_on_version_feature_opts_base_and_pe_mismatch() {
+    let dir = TempDir::new("inval");
+    let base = 0x1_4000_0000u64;
+    let (prog, entry_off, _, stop_off) = sample_program();
+    let (img, hints) = build_pe64(base, 0x6700_0002, &prog);
+    let mut mem = vec![0u64; 0x1000];
+    mem[0] = 1000u64;
+    let stack_top = (mem.as_ptr() as u64 + 0x4000) & !15;
+    let valid_r9 = mem.as_ptr() as u64;
+
+    let opts = Options {
+        policy: Policy::Proven,
+        in_region_loops: true,
+        indirect_ic: true,
+        avx: true,
+        ..Options::default()
+    };
+
+    // Populate with the actual FP capabilities, never synthetic AFP.
+    let host = MacHost::with_cache_dir(&dir.0);
+    let opts = Options {
+        features: crate::afp::for_host(opts.features, host.features()),
+        ..opts
+    };
+    let c0 = Cache::new(
+        host,
+        cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+    )
+    .expect("cold");
+    c0.add_pe_hints(hints.clone());
+    assert_eq!(
+        run_prog(&c0, base, &img, entry_off, stop_off, stack_top, valid_r9).0,
+        Stop::Done
+    );
+    assert!(c0.save_disk_caches() > 0);
+
+    // 1. Build tag mismatch -> misses disk cache, falls back to JIT.
+    let c_ver = Cache::new(
+        MacHost::with_cache_dir(&dir.0),
+        cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG ^ 0xdead),
+    )
+    .expect("ver");
+    c_ver.add_pe_hints(hints.clone());
+    assert_eq!(
+        run_prog(&c_ver, base, &img, entry_off, stop_off, stack_top, valid_r9).1,
+        1727
+    );
+    assert_eq!(c_ver.stats.disk_loaded.load(Ordering::Relaxed), 0);
+    assert!(c_ver.stats.compiles.load(Ordering::Relaxed) > 0);
+
+    // 2. Disable AFP, or FlagM2 if AFP is already off. Never turn on a
+    // feature the host lacks just to force a different cache key.
+    let mut h_no_afp = MacHost::with_afp(false);
+    h_no_afp.cache_dir = Some(dir.0.clone());
+    let mut contrast = opts;
+    contrast.features = crate::afp::for_host(opts.features, h_no_afp.features());
+    if contrast.features == opts.features {
+        contrast.features.flagm2 = false;
+    }
+    let c_feat = Cache::new(
+        h_no_afp,
+        cache_cfg(contrast, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+    )
+    .expect("feat");
+    assert_ne!(
+        c0.disk_file_name(&hints.identity),
+        c_feat.disk_file_name(&hints.identity),
+        "feature profiles must key apart: {:?} vs {:?}",
+        opts.features,
+        contrast.features
+    );
+    c_feat.add_pe_hints(hints.clone());
+    assert_eq!(
+        run_prog(
+            &c_feat, base, &img, entry_off, stop_off, stack_top, valid_r9
+        )
+        .1,
+        1727
+    );
+    assert_eq!(c_feat.stats.disk_loaded.load(Ordering::Relaxed), 0);
+    assert!(c_feat.stats.compiles.load(Ordering::Relaxed) > 0);
+
+    // 3. Policy mismatch (`Strict` vs `Proven`) -> misses disk cache.
+    let c_pol = Cache::new(
+        MacHost::with_cache_dir(&dir.0),
+        cache_cfg(
+            Options {
+                policy: Policy::Strict,
+                ..opts
+            },
+            armor_runtime::diskcache::DEFAULT_BUILD_TAG,
+        ),
+    )
+    .expect("pol");
+    c_pol.add_pe_hints(hints.clone());
+    assert_eq!(
+        run_prog(&c_pol, base, &img, entry_off, stop_off, stack_top, valid_r9).1,
+        1727
+    );
+    assert_eq!(c_pol.stats.disk_loaded.load(Ordering::Relaxed), 0);
+
+    // 4. Updated PE timestamp/header -> misses disk cache.
+    let (img_new, hints_new) = build_pe64(base, 0x6700_9999, &prog);
+    let c_pe = Cache::new(
+        MacHost::with_cache_dir(&dir.0),
+        cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+    )
+    .expect("pe");
+    c_pe.add_pe_hints(hints_new);
+    assert_eq!(
+        run_prog(
+            &c_pe, base, &img_new, entry_off, stop_off, stack_top, valid_r9
+        )
+        .1,
+        1727
+    );
+    assert_eq!(c_pe.stats.disk_loaded.load(Ordering::Relaxed), 0);
+
+    // 5. Rebased module load base -> misses disk cache.
+    let base2 = base + 0x10_0000;
+    let (img_reb, hints_reb) = build_pe64(base2, 0x6700_0002, &prog);
+    let c_reb = Cache::new(
+        MacHost::with_cache_dir(&dir.0),
+        cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+    )
+    .expect("rebased");
+    c_reb.add_pe_hints(hints_reb);
+    assert_eq!(
+        run_prog(
+            &c_reb, base2, &img_reb, entry_off, stop_off, stack_top, valid_r9
+        )
+        .1,
+        1727
+    );
+    assert_eq!(c_reb.stats.disk_loaded.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn corrupt_and_truncated_cache_falls_back_gracefully() {
+    let dir = TempDir::new("corrupt");
+    let base = 0x1_4000_0000u64;
+    let (prog, entry_off, _, stop_off) = sample_program();
+    let (img, hints) = build_pe64(base, 0x6700_0003, &prog);
+    let mut mem = vec![0u64; 0x1000];
+    mem[0] = 1000u64;
+    let stack_top = (mem.as_ptr() as u64 + 0x4000) & !15;
+    let valid_r9 = mem.as_ptr() as u64;
+
+    let opts = Options {
+        policy: Policy::Proven,
+        in_region_loops: true,
+        indirect_ic: true,
+        avx: true,
+        ..Options::default()
+    };
+
+    let c0 = Cache::new(
+        MacHost::with_cache_dir(&dir.0),
+        cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+    )
+    .expect("cold");
+    c0.add_pe_hints(hints.clone());
+    assert_eq!(
+        run_prog(&c0, base, &img, entry_off, stop_off, stack_top, valid_r9).1,
+        1727
+    );
+    assert!(c0.save_disk_caches() > 0);
+
+    let path = dir.0.join(c0.disk_file_name(&hints.identity));
+    let orig = std::fs::read(&path).expect("read cache");
+
+    // 1. Truncated file (half size).
+    std::fs::write(&path, &orig[..orig.len() / 2]).expect("write trunc");
+    let c1 = Cache::new(
+        MacHost::with_cache_dir(&dir.0),
+        cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+    )
+    .expect("trunc");
+    c1.add_pe_hints(hints.clone());
+    assert_eq!(
+        run_prog(&c1, base, &img, entry_off, stop_off, stack_top, valid_r9).1,
+        1727
+    );
+    assert_eq!(c1.stats.disk_loaded.load(Ordering::Relaxed), 0);
+    assert!(c1.stats.compiles.load(Ordering::Relaxed) > 0);
+
+    // 2. Single flipped bit in payload.
+    let mut bad = orig.clone();
+    let mid = bad.len() - 7;
+    bad[mid] ^= 0x01;
+    std::fs::write(&path, &bad).expect("write flip");
+    let c2 = Cache::new(
+        MacHost::with_cache_dir(&dir.0),
+        cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+    )
+    .expect("flip");
+    c2.add_pe_hints(hints.clone());
+    assert_eq!(
+        run_prog(&c2, base, &img, entry_off, stop_off, stack_top, valid_r9).1,
+        1727
+    );
+    assert_eq!(c2.stats.disk_loaded.load(Ordering::Relaxed), 0);
+    assert!(c2.stats.compiles.load(Ordering::Relaxed) > 0);
+
+    // 3. Complete garbage bytes.
+    std::fs::write(&path, b"not an armorcache file at all").expect("write junk");
+    let c3 = Cache::new(
+        MacHost::with_cache_dir(&dir.0),
+        cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+    )
+    .expect("junk");
+    c3.add_pe_hints(hints);
+    assert_eq!(
+        run_prog(&c3, base, &img, entry_off, stop_off, stack_top, valid_r9).1,
+        1727
+    );
+    assert_eq!(c3.stats.disk_loaded.load(Ordering::Relaxed), 0);
+    assert!(c3.stats.compiles.load(Ordering::Relaxed) > 0);
+}
+
+/// Incremental (delta) checkpoint: a warm process that compiles new regions
+/// merges them into the existing `.armorcache`, a third process loads all of
+/// them with 0 compiles, and an SMC invalidation filters the stale region out
+/// of the next rewrite so it never resurrects from disk.
+#[test]
+fn delta_checkpoint_merges_and_smc_invalidation_filters() {
+    fault::install().expect("install fault handler");
+    let dir = TempDir::new("delta");
+    let base = 0x1_4000_0000u64;
+    let (prog, entry_off, _, stop_off) = sample_program();
+    let (img, hints) = build_pe64(base, 0x6700_0004, &prog);
+    let mut mem = vec![0u64; 0x1000];
+    mem[0] = 1000u64;
+    let stack_top = (mem.as_ptr() as u64 + 0x4000) & !15;
+    let valid_r9 = mem.as_ptr() as u64;
+    let opts = Options {
+        policy: Policy::Proven,
+        in_region_loops: true,
+        indirect_ic: true,
+        avx: true,
+        ..Options::default()
+    };
+    let new_cache = || {
+        let c = Cache::new(
+            MacHost::with_cache_dir(&dir.0),
+            cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+        )
+        .expect("cache");
+        c.add_pe_hints(hints.clone());
+        c
+    };
+    const LOOP_OFF: u64 = 0x20;
+
+    // 1. Cold: only `loop_fn` (`+0x20`, returns straight to the stop address).
+    let c1 = new_cache();
+    let (s1, ..) = run_prog(&c1, base, &img, LOOP_OFF, stop_off, stack_top, valid_r9);
+    assert_eq!(s1, Stop::Done);
+    let n1 = c1.stats.compiles.load(Ordering::Relaxed);
+    assert!(n1 >= 1);
+    assert_eq!(c1.save_disk_caches() as u64, n1);
+
+    // 2. Warm: loads `loop_fn`, compiles the rest of the program, merges the delta.
+    let c2 = new_cache();
+    let (s2, rax2, ..) = run_prog(&c2, base, &img, entry_off, stop_off, stack_top, valid_r9);
+    assert_eq!((s2, rax2), (Stop::Done, 1727));
+    assert_eq!(c2.stats.disk_loaded.load(Ordering::Relaxed), n1);
+    let n2 = c2.stats.compiles.load(Ordering::Relaxed);
+    assert!(n2 >= 3, "expected new regions, got {n2}");
+    // The file now holds the old regions plus the delta.
+    assert_eq!(c2.save_disk_caches() as u64, n1 + n2);
+    // The delta was dropped after the write: nothing left to save.
+    assert_eq!(c2.save_disk_caches(), 0);
+
+    // 3. Second warm load: every region, zero compiles.
+    let c3 = new_cache();
+    let (s3, rax3, ..) = run_prog(&c3, base, &img, entry_off, stop_off, stack_top, valid_r9);
+    assert_eq!((s3, rax3), (Stop::Done, 1727));
+    assert_eq!(c3.stats.compiles.load(Ordering::Relaxed), 0);
+    assert_eq!(c3.stats.disk_loaded.load(Ordering::Relaxed), n1 + n2);
+    assert_eq!(c3.save_disk_caches(), 0);
+
+    // 4. SMC invalidation of `loop_fn`'s bytes: the rewrite filters it out.
+    let lo = base + 0x1000 + LOOP_OFF;
+    c3.invalidate(None, lo, lo + 1);
+    let kept = c3.save_disk_caches() as u64;
+    assert!(kept >= 1 && kept < n1 + n2, "kept {kept} of {}", n1 + n2);
+
+    // 5. Next warm run loads only the survivors and recompiles `loop_fn`.
+    let c4 = new_cache();
+    let (s4, rax4, ..) = run_prog(&c4, base, &img, entry_off, stop_off, stack_top, valid_r9);
+    assert_eq!((s4, rax4), (Stop::Done, 1727));
+    assert_eq!(c4.stats.disk_loaded.load(Ordering::Relaxed), kept);
+    assert_eq!(c4.stats.compiles.load(Ordering::Relaxed), n1 + n2 - kept);
+}
+
+/// A mid-run checkpoint of a module this process loaded appends one segment
+/// holding only its new regions: the old bytes stay as they were, and the
+/// next process loads both segments with zero compiles. When another writer
+/// changed the file first, the checkpoint leaves it alone (strictly
+/// append-only mid-run) and `ProcessTerm` merges it.
+#[test]
+fn checkpoint_appends_a_segment_and_defers_when_the_file_changed() {
+    fault::install().expect("install fault handler");
+    let base = 0x1_4000_0000u64;
+    let (prog, entry_off, _, stop_off) = sample_program();
+    let (img, hints) = build_pe64(base, 0x6700_0005, &prog);
+    let mut mem = vec![0u64; 0x1000];
+    mem[0] = 1000u64;
+    let stack_top = (mem.as_ptr() as u64 + 0x4000) & !15;
+    let valid_r9 = mem.as_ptr() as u64;
+    let opts = Options {
+        policy: Policy::Proven,
+        in_region_loops: true,
+        indirect_ic: true,
+        avx: true,
+        ..Options::default()
+    };
+    const LOOP_OFF: u64 = 0x20;
+    for other_writer in [false, true] {
+        let dir = TempDir::new("append");
+        let new_cache = || {
+            let c = Cache::new(
+                MacHost::with_cache_dir(&dir.0),
+                cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+            )
+            .expect("cache");
+            c.add_pe_hints(hints.clone());
+            c
+        };
+        // 1. Cold: only `loop_fn`, saved as one segment.
+        let c1 = new_cache();
+        let path = dir.0.join(c1.disk_file_name(&hints.identity));
+        let (s1, ..) = run_prog(&c1, base, &img, LOOP_OFF, stop_off, stack_top, valid_r9);
+        assert_eq!(s1, Stop::Done);
+        let n1 = c1.stats.compiles.load(Ordering::Relaxed);
+        assert_eq!(c1.save_disk_caches() as u64, n1);
+
+        // 2. Warm: loads `loop_fn`, compiles the rest, checkpoints mid-run.
+        let c2 = new_cache();
+        let (s2, rax2, ..) = run_prog(&c2, base, &img, entry_off, stop_off, stack_top, valid_r9);
+        assert_eq!((s2, rax2), (Stop::Done, 1727));
+        assert_eq!(c2.stats.disk_loaded.load(Ordering::Relaxed), n1);
+        let n2 = c2.stats.compiles.load(Ordering::Relaxed);
+        assert!(n2 >= 3);
+        let mut before = std::fs::read(&path).expect("cache file");
+        if other_writer {
+            before.extend_from_slice(b"garbage");
+            std::fs::write(&path, &before).unwrap();
+        }
+        let written = c2.checkpoint_disk_caches_now() as u64;
+        let after = std::fs::read(&path).expect("cache file");
+        let appends = c2.stats.disk_appends.load(Ordering::Relaxed);
+        let rewrites = c2.stats.disk_rewrites.load(Ordering::Relaxed);
+        if other_writer {
+            // Not the file it loaded: untouched, the delta waits for `ProcessTerm`.
+            assert_eq!((written, appends, rewrites), (0, 0, 0));
+            assert_eq!(after, before);
+            assert_eq!(c2.stats.disk_ckpt_deferred.load(Ordering::Relaxed), 1);
+            // Later checkpoints don't retry it either.
+            assert_eq!(c2.checkpoint_disk_caches_now(), 0);
+            assert_eq!(c2.save_disk_caches() as u64, n1 + n2);
+            assert_eq!(c2.stats.disk_rewrites.load(Ordering::Relaxed), 1);
+        } else {
+            assert_eq!((written, appends, rewrites), (n2, 1, 0));
+            assert!(after.len() > before.len());
+            assert_eq!(&after[..before.len()], &before[..], "old bytes rewritten");
+        }
+        assert_eq!(c2.save_disk_caches(), 0, "nothing left for ProcessTerm");
+
+        // 3. Next process: every region from disk, zero compiles.
+        let c3 = new_cache();
+        let (s3, rax3, ..) = run_prog(&c3, base, &img, entry_off, stop_off, stack_top, valid_r9);
+        assert_eq!((s3, rax3), (Stop::Done, 1727));
+        assert_eq!(c3.stats.compiles.load(Ordering::Relaxed), 0);
+        assert_eq!(c3.stats.disk_loaded.load(Ordering::Relaxed), n1 + n2);
+
+        // 4. `ProcessTerm` after an invalidation folds the segments into one
+        //    that still loads.
+        let lo = base + 0x1000 + LOOP_OFF;
+        c3.invalidate(None, lo, lo + 1);
+        let kept = c3.save_disk_caches() as u64;
+        assert!(kept >= 1 && kept < n1 + n2);
+        let c4 = new_cache();
+        let (s4, rax4, ..) = run_prog(&c4, base, &img, entry_off, stop_off, stack_top, valid_r9);
+        assert_eq!((s4, rax4), (Stop::Done, 1727));
+        assert_eq!(c4.stats.disk_loaded.load(Ordering::Relaxed), kept);
+    }
+}
+
+/// Shared setup for the tombstone and unaligned tests: the sample program's
+/// image, a stack and data buffer, and a cache factory on `dir`.
+struct Rig {
+    base: u64,
+    img: Vec<u8>,
+    hints: ModuleHints,
+    entry_off: u64,
+    stop_off: u64,
+    stack_top: u64,
+    r9: u64,
+    _mem: Vec<u64>,
+    opts: Options,
+}
+
+impl Rig {
+    fn new(timestamp: u32) -> Rig {
+        let base = 0x1_4000_0000u64;
+        let (prog, entry_off, _, stop_off) = sample_program();
+        let (img, hints) = build_pe64(base, timestamp, &prog);
+        let mut mem = vec![0u64; 0x1000];
+        mem[0] = 1000u64;
+        let stack_top = (mem.as_ptr() as u64 + 0x4000) & !15;
+        let r9 = mem.as_ptr() as u64;
+        Rig {
+            base,
+            img,
+            hints,
+            entry_off,
+            stop_off,
+            stack_top,
+            r9,
+            _mem: mem,
+            opts: Options {
+                policy: Policy::Proven,
+                in_region_loops: true,
+                indirect_ic: true,
+                avx: true,
+                ..Options::default()
+            },
+        }
+    }
+    fn cache(&self, dir: &TempDir) -> Cache<MacHost> {
+        let c = Cache::new(
+            MacHost::with_cache_dir(&dir.0),
+            cache_cfg(self.opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+        )
+        .expect("cache");
+        c.add_pe_hints(self.hints.clone());
+        c
+    }
+    /// Run from `entry` (offset in `.text`); returns rax.
+    fn run(&self, c: &Cache<MacHost>, entry: u64) -> u64 {
+        let (s, rax, ..) = run_prog(
+            c,
+            self.base,
+            &self.img,
+            entry,
+            self.stop_off,
+            self.stack_top,
+            self.r9,
+        );
+        assert_eq!(s, Stop::Done);
+        rax
+    }
+}
+
+fn stat(a: &AtomicU64) -> u64 {
+    a.load(Ordering::Relaxed)
+}
+
+/// Q3: an invalidation of an on-disk region no longer forces a mid-run full
+/// rewrite. The checkpoint appends one segment carrying the new regions and
+/// a tombstone (old bytes untouched); the next process skips the tombstoned
+/// region. If the region was retranslated before the checkpoint, the new
+/// record sits in the same segment, outlives the tombstone and loads warm.
+/// `ProcessTerm` then compacts the segments into one.
+#[test]
+fn mid_run_checkpoints_append_tombstones_and_never_rewrite() {
+    fault::install().expect("install fault handler");
+    const LOOP_OFF: u64 = 0x20;
+    for retranslate in [false, true] {
+        let rig = Rig::new(0x6700_0010);
+        let dir = TempDir::new("tomb");
+        // 1. Cold: only `loop_fn`, saved as one segment.
+        let c1 = rig.cache(&dir);
+        let path = dir.0.join(c1.disk_file_name(&rig.hints.identity));
+        rig.run(&c1, LOOP_OFF);
+        let n1 = stat(&c1.stats.compiles);
+        assert_eq!(c1.save_disk_caches() as u64, n1);
+
+        // 2. Warm: loads `loop_fn`, compiles the rest, then SMC hits
+        //    `loop_fn`'s bytes (unlinked; its record must go).
+        let c2 = rig.cache(&dir);
+        assert_eq!(rig.run(&c2, rig.entry_off), 1727);
+        let n2 = stat(&c2.stats.compiles);
+        assert_eq!(stat(&c2.stats.disk_loaded), n1);
+        let lo = rig.base + 0x1000 + LOOP_OFF;
+        c2.invalidate(None, lo, lo + 1);
+        if retranslate {
+            // `loop_fn` and every region whose guest span covers it (the
+            // `jmp` at +0x10 runs on to +0x60) recompile.
+            assert_eq!(rig.run(&c2, rig.entry_off), 1727);
+            assert!(stat(&c2.stats.compiles) > n2, "loop_fn recompiled");
+        }
+        let before = std::fs::read(&path).expect("cache file");
+        let written = c2.checkpoint_disk_caches_now() as u64;
+        let after = std::fs::read(&path).expect("cache file");
+        if retranslate {
+            assert_eq!(written, n1 + n2, "every region, newer than the tombstone");
+        } else {
+            assert!(written >= 1 && written < n2, "written {written} of {n2}");
+        }
+        assert_eq!(stat(&c2.stats.disk_appends), 1);
+        assert_eq!(stat(&c2.stats.disk_tombstones), 1);
+        assert_eq!(stat(&c2.stats.disk_rewrites), 0, "mid-run full rewrite");
+        assert_eq!(stat(&c2.stats.disk_ckpt_deferred), 0);
+        assert_eq!(&after[..before.len()], &before[..], "old bytes rewritten");
+        // The tombstone is applied: nothing left for `ProcessTerm`.
+        assert_eq!(c2.save_disk_caches(), 0);
+
+        // 3. Next process: two segments; `loop_fn` comes back from disk only
+        //    if it was retranslated before the checkpoint.
+        let c3 = rig.cache(&dir);
+        assert_eq!(rig.run(&c3, rig.entry_off), 1727);
+        assert_eq!(stat(&c3.stats.disk_segments_loaded), 2);
+        assert_eq!(stat(&c3.stats.disk_loaded), written);
+        assert_eq!(
+            stat(&c3.stats.disk_loaded) + stat(&c3.stats.compiles),
+            n1 + n2
+        );
+        if retranslate {
+            assert_eq!(stat(&c3.stats.compiles), 0);
+        } else {
+            assert!(c3.lookup(lo).is_some() && stat(&c3.stats.compiles) >= 1);
+        }
+
+        // 4. `ProcessTerm` folds the segments (and the recompiles) into one.
+        let saved = c3.save_disk_caches() as u64;
+        if retranslate {
+            assert_eq!(saved, 0, "clean warm run writes nothing");
+        } else {
+            assert_eq!(saved, n1 + n2);
+            assert_eq!(stat(&c3.stats.disk_rewrites), 1);
+            let c4 = rig.cache(&dir);
+            assert_eq!(rig.run(&c4, rig.entry_off), 1727);
+            assert_eq!(stat(&c4.stats.compiles), 0);
+            assert_eq!(stat(&c4.stats.disk_segments_loaded), 1);
+            assert_eq!(stat(&c4.stats.disk_loaded), n1 + n2);
+        }
+    }
+}
+
+/// A/B launches alternating a switch (default, then
+/// `ARMOR_STACK_TSO` flipped, then default again) each found the other
+/// arm's file under the one per-module name, missed (`disk_loaded=0`),
+/// and replaced it, first at a mid-run checkpoint and again at
+/// `ProcessTerm`, so the launch after missed too. Each configuration now
+/// keeps its own file: the second launch of either arm loads warm.
+#[test]
+fn alternating_switches_keep_each_configs_cache() {
+    fault::install().expect("install fault handler");
+    let rig = Rig::new(0x6700_0020);
+    let dir = TempDir::new("arms");
+    let cache = |relax_stack_tso: bool| {
+        let c = Cache::new(
+            MacHost::with_cache_dir(&dir.0),
+            cache_cfg(
+                Options {
+                    relax_stack_tso,
+                    ..rig.opts
+                },
+                armor_runtime::diskcache::DEFAULT_BUILD_TAG,
+            ),
+        )
+        .expect("cache");
+        c.add_pe_hints(rig.hints.clone());
+        c
+    };
+    // A process the way a game exits: a mid-run checkpoint, then `ProcessTerm`.
+    let launch = |relax: bool| {
+        let c = cache(relax);
+        assert_eq!(rig.run(&c, rig.entry_off), 1727);
+        c.checkpoint_disk_caches_now();
+        c.save_disk_caches();
+        (
+            stat(&c.stats.disk_loaded),
+            stat(&c.stats.compiles),
+            c.disk_file_name(&rig.hints.identity),
+        )
+    };
+
+    // 1. Cold default.
+    let (loaded, n, name_a) = launch(false);
+    assert_eq!(loaded, 0);
+    assert!(n >= 4);
+    // 2. The other arm: a different key, so a miss, written to its own file.
+    let (loaded, compiles, name_b) = launch(true);
+    assert_eq!((loaded, compiles), (0, n));
+    // 3. Default again: its file survived the other arm (was disk_loaded=0).
+    let (loaded, compiles, _) = launch(false);
+    assert_eq!((loaded, compiles), (n, 0));
+    // 4. And the other arm's file survived the default.
+    let (loaded, compiles, _) = launch(true);
+    assert_eq!((loaded, compiles), (n, 0));
+    assert_ne!(name_a, name_b);
+    assert!(dir.0.join(&name_a).is_file() && dir.0.join(&name_b).is_file());
+}
+
+/// 1st launch -> 2nd launch with a code page made writable before the 2nd
+/// launch's first miss in the module (a protect, an SMC write). Before
+/// 2026-12-12 the one record on that page made the whole file decode to
+/// `None`: the 2nd launch loaded nothing, wrote a fresh file, and only the
+/// 3rd launch loaded. Now the 2nd launch skips that record and loads the
+/// rest; its `ProcessTerm` drops the record, and the 3rd launch loads the
+/// survivors and recompiles only the tainted page's code.
+#[test]
+fn second_launch_loads_when_a_code_page_went_writable() {
+    fault::install().expect("install fault handler");
+    let dir = TempDir::new("taint");
+    let base = 0x1_4000_0000u64;
+    // .text page 1: call page 2, add rax, 1, ret. Page 2: add rax, 7, ret.
+    let page1: &[u8] = &[
+        0xe8, 0xfb, 0x0f, 0x00, 0x00, // call +0x1000 (next 0x05)
+        0x48, 0x83, 0xc0, 0x01, // add rax, 1
+        0xc3, // ret
+    ];
+    let mut text = vec![0x90u8; 0x80];
+    text[..page1.len()].copy_from_slice(page1);
+    let (mut img, mut hints) = build_pe64(base, 0x6700_0030, &text);
+    img[0x2000..0x2005].copy_from_slice(&[0x48, 0x83, 0xc0, 0x07, 0xc3]);
+    // Both pages hold code (`build_pe64`'s second one is `.rdata`).
+    hints.exec_ranges = vec![armor_core::policy::AddrRange::new(
+        base + 0x1000,
+        base + 0x3000,
+    )];
+    hints.readonly_ranges.clear();
+    let mut mem = vec![0u64; 0x1000];
+    let stack_top = (mem.as_mut_ptr() as u64 + 0x4000) & !15;
+    let opts = Options {
+        policy: Policy::Proven,
+        ..Options::default()
+    };
+    let launch = |taint_page2: bool| {
+        let c = Cache::new(
+            MacHost::with_cache_dir(&dir.0),
+            cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+        )
+        .expect("cache");
+        c.add_pe_hints(hints.clone());
+        if taint_page2 {
+            // `NotifyMemoryProtect` to RW before the first miss.
+            c.invalidate_readonly_hints(base + 0x2000, base + 0x2001);
+        }
+        let (stop, rax, ..) = run_prog(&c, base, &img, 0, 0x78, stack_top, 0);
+        assert_eq!((stop, rax), (Stop::Done, 5 + 7 + 1));
+        c.save_disk_caches();
+        (stat(&c.stats.disk_loaded), stat(&c.stats.compiles))
+    };
+    // 1st launch: cold.
+    let (loaded, n) = launch(false);
+    assert_eq!(loaded, 0);
+    assert!(n >= 3, "page 1 entry, page 2, the return site: {n}");
+    // 2nd launch: everything but page 2 loads (was disk_loaded=0).
+    let (loaded, compiles) = launch(true);
+    assert_eq!((loaded, compiles), (n - 1, 1));
+    // 3rd launch (page 2 untouched): the survivors load, page 2 recompiles.
+    let (loaded, compiles) = launch(false);
+    assert_eq!((loaded, compiles), (n - 1, 1));
+    drop(mem);
+}
+
+/// Q3: unaligned sites persist. A site marked unaligned (as the SIGBUS
+/// handler does) is noted for the module's file; its region recompiles
+/// split and is cached with `FLAG_SPLIT`. The next process seeds the site
+/// (no fault needed: `unaligned_loaded`, `unaligned` stays 0), loads the
+/// split region warm with zero compiles, and computes the same result.
+#[test]
+fn unaligned_sites_and_split_regions_persist_across_runs() {
+    fault::install().expect("install fault handler");
+    let rig = Rig::new(0x6700_0011);
+    let dir = TempDir::new("unaligned");
+    const MEM_OP: u64 = 0x60; // `mov r8, [r9]`
+
+    // 1. Cold run, then a 16-byte-crossing fault at `mem_op`'s load.
+    let c1 = rig.cache(&dir);
+    assert_eq!(rig.run(&c1, rig.entry_off), 1727);
+    let n1 = stat(&c1.stats.compiles);
+    let rip = rig.base + 0x1000 + MEM_OP;
+    c1.mark_unaligned(rip);
+    assert_eq!(stat(&c1.stats.unaligned), 1);
+    // The region holding it recompiles with split accesses.
+    assert_eq!(rig.run(&c1, rig.entry_off), 1727);
+    assert_eq!(stat(&c1.stats.compiles), n1 + 1);
+    assert_eq!(c1.save_disk_caches() as u64, n1);
+
+    // 2. Warm: the site is known before anything runs; every region,
+    //    the split one included, loads from disk.
+    let c2 = rig.cache(&dir);
+    assert_eq!(rig.run(&c2, rig.entry_off), 1727);
+    assert_eq!(stat(&c2.stats.compiles), 0);
+    assert_eq!(stat(&c2.stats.disk_loaded), n1);
+    assert_eq!(stat(&c2.stats.unaligned_loaded), 1);
+    assert_eq!(stat(&c2.stats.unaligned), 0);
+    // Nothing new: no write.
+    assert_eq!(c2.save_disk_caches(), 0);
+}
+
+/// Warm `.armorcache` load followed by `VirtualProtect(.rdata, RW)` (e.g. CoreCLR
+/// `EEStartup`): only `used_ro_hint` regions are unlinked, non-RO warm regions
+/// stay live, and `flushes == 0`.
+#[test]
+fn disk_cache_selective_ro_unlink_preserves_warm_regions() {
+    fault::install().expect("install fault handler");
+    let dir = TempDir::new("ro_selective");
+    // Use high VA outside macOS's low/shared regions and distinct from oracle's 0x80_0000_0000.
+    let base = 0x81_0000_0000u64;
+    let mut text = vec![0x90u8; 0x80];
+    // +0x00 (non-RO): add rax, 7; ret
+    let plain: &[u8] = &[0x48, 0x83, 0xc0, 0x07, 0xc3];
+    text[0x00..plain.len()].copy_from_slice(plain);
+    // +0x20 (RO-hint): mov rax, [rip + (0x1000 - 0x27)]; ret -> reads base + 0x2000 (.rdata)
+    let disp = (0x1000i32 - 0x27).to_le_bytes();
+    let ro_fn: [u8; 8] = [0x48, 0x8b, 0x05, disp[0], disp[1], disp[2], disp[3], 0xc3];
+    text[0x20..0x20 + ro_fn.len()].copy_from_slice(&ro_fn);
+
+    let (mut img, hints) = build_pe64(base, 0x6700_0005, &text);
+    // Map a 16 KiB (macOS page-aligned) backing image at `base` so `.rdata` at `base + 0x2000` is readable.
+    let mut ro_map = crate::host::Mapping::new(base, 1).expect("map image");
+    ro_map.bytes_mut()[0x2000..0x2008].copy_from_slice(&0x55aa_1234_9988_7766u64.to_le_bytes());
+    img[0x2000..0x2008].copy_from_slice(&0x55aa_1234_9988_7766u64.to_le_bytes());
+
+    let mem = vec![0u64; 0x1000];
+    let stack_top = (mem.as_ptr() as u64 + 0x4000) & !15;
+    let valid_r9 = mem.as_ptr() as u64;
+    let opts = Options {
+        policy: Policy::Proven,
+        ..Options::default()
+    };
+    let new_cache = || {
+        let c = Cache::new(
+            MacHost::with_cache_dir(&dir.0),
+            cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+        )
+        .expect("cache");
+        c.add_pe_hints(hints.clone());
+        c
+    };
+
+    // 1. Cold run: compile both `plain` and `ro_fn`, then save `.armorcache`.
+    let c1 = new_cache();
+    assert_eq!(
+        run_prog(&c1, base, &img, 0x00, 0x70, stack_top, valid_r9).1,
+        12
+    );
+    assert_eq!(
+        run_prog(&c1, base, &img, 0x20, 0x70, stack_top, valid_r9).1,
+        0x55aa_1234_9988_7766
+    );
+    assert_eq!(c1.save_disk_caches(), 2);
+
+    // 2. Warm run: `.armorcache` loads both regions (0 compiles).
+    let c2 = new_cache();
+    assert_eq!(
+        run_prog(&c2, base, &img, 0x00, 0x70, stack_top, valid_r9).1,
+        12
+    );
+    assert_eq!(c2.stats.compiles.load(Ordering::Relaxed), 0);
+    assert_eq!(c2.stats.disk_loaded.load(Ordering::Relaxed), 2);
+    let plain_entry = c2.lookup(base + 0x1000).expect("plain loaded from disk");
+    let ro_entry = c2.lookup(base + 0x1020).expect("ro_fn loaded from disk");
+    assert_ne!(plain_entry, ro_entry);
+
+    // 3. `VirtualProtect(.rdata, 8, RW)`: unlinks ONLY `ro_fn`, preserves `plain`, 0 flushes!
+    assert_eq!(
+        c2.invalidate_readonly_hints(base + 0x2000, base + 0x2008),
+        1
+    );
+    assert_eq!(c2.stats.flushes.load(Ordering::Relaxed), 0);
+    assert_eq!(c2.lookup(base + 0x1000), Some(plain_entry));
+    assert!(c2.lookup(base + 0x1020).is_none());
+    // Re-running `plain` hits L2 (0 compiles); re-running `ro_fn` recompiles just `ro_fn`.
+    assert_eq!(
+        run_prog(&c2, base, &img, 0x00, 0x70, stack_top, valid_r9).1,
+        12
+    );
+    assert_eq!(c2.stats.compiles.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        run_prog(&c2, base, &img, 0x20, 0x70, stack_top, valid_r9).1,
+        0x55aa_1234_9988_7766
+    );
+    assert_eq!(c2.stats.compiles.load(Ordering::Relaxed), 1);
+    assert_eq!(c2.stats.flushes.load(Ordering::Relaxed), 0);
+}
+
+/// Cost of one mid-run checkpoint on the thread that runs it: the full merge
+/// (read the module's file, re-hash it, copy every record, write it all) vs
+/// one appended segment. Synthetic regions sized like LEGO/Unity's (~1 KiB).
+///
+/// `cargo test --release -p armor-exec checkpoint_cost_bench -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn checkpoint_cost_bench() {
+    use armor_runtime::Host;
+    use armor_runtime::diskcache::{DiskRegion, encode, encode_segment, merge_encode};
+    use std::time::Instant;
+    let (key, exec) = bench_module();
+    let region = |i: u32| bench_region(key.module_load_base, i);
+    println!("| file | new regions | full merge ms (read + hash + copy + write) | append ms | x |");
+    println!("|---:|---:|---:|---:|---:|");
+    for mb in [8usize, 32, 64] {
+        let n_old = (mb << 20) / region(0).serialized_size();
+        let old: Vec<DiskRegion> = (0..n_old as u32).map(region).collect();
+        let blob = encode(&key, &old).expect("encode");
+        drop(old);
+        let t = Instant::now();
+        let n = armor_runtime::diskcache::decode(&blob, &key, &exec).map_or(0, |r| r.len());
+        assert_eq!(n, n_old);
+        println!(
+            "<!-- warm-load decode of {mb} MiB ({n_old} regions): {:.1} ms -->",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        for delta in [64u32, 512] {
+            let pending: Vec<DiskRegion> = (0..delta).map(|i| region(n_old as u32 + i)).collect();
+            let dir = TempDir::new("ckpt");
+            let host = MacHost::with_cache_dir(&dir.0);
+            let name = "bench.armorcache";
+            let (mut full, mut app) = (Vec::new(), Vec::new());
+            for _ in 0..5 {
+                assert!(host.cache_write_atomic(name, &blob));
+                let t = Instant::now();
+                let existing = host.cache_read(name, 128 << 20);
+                let m = merge_encode(&key, existing.as_deref(), &exec, &[], &pending, &[]);
+                assert!(host.cache_write_atomic(name, &m.blob));
+                full.push(t.elapsed().as_secs_f64() * 1e3);
+                assert!(host.cache_write_atomic(name, &blob));
+                let t = Instant::now();
+                let (seg, _) = encode_segment(&key, &exec, &pending, &[], &[]).expect("segment");
+                assert!(host.cache_append(name, blob.len(), &seg));
+                app.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            full.sort_by(f64::total_cmp);
+            app.sort_by(f64::total_cmp);
+            println!(
+                "| {} MiB | {delta} | {:.1} | {:.2} | {:.0}x |",
+                mb,
+                full[2],
+                app[2],
+                full[2] / app[2]
+            );
+        }
+    }
+}
+
+/// The synthetic module both cache benches use: a 1 GiB image and its key.
+fn bench_module() -> (
+    armor_runtime::diskcache::CacheKey,
+    Vec<armor_core::policy::AddrRange>,
+) {
+    let base = 0x1_4000_0000u64;
+    let size = 0x4000_0000u32;
+    let id = armor_runtime::hints::PeIdentity {
+        image_base: base,
+        time_date_stamp: 0x6700_1234,
+        size_of_image: size,
+        checksum: 1,
+        header_hash: 2,
+    };
+    let key = armor_runtime::diskcache::CacheKey::for_module(
+        armor_runtime::diskcache::DEFAULT_BUILD_TAG,
+        &Config::default(),
+        armor_runtime::host::HostFeatures::default(),
+        id,
+    );
+    let exec = vec![armor_core::policy::AddrRange::new(base, base + size as u64)];
+    (key, exec)
+}
+
+/// Region `i` of [`bench_module`]: ~1 KiB, sized like LEGO's and Unity's.
+fn bench_region(base: u64, i: u32) -> armor_runtime::diskcache::DiskRegion {
+    use armor_core::backend::ExitSite;
+    let rva = 0x1000 + i * 0x40;
+    armor_runtime::diskcache::DiskRegion {
+        rip_rva: rva,
+        guest_len: 0x30,
+        guest_insts: 10,
+        sets_mxcsr: false,
+        used_ro_hint: false,
+        compiled_loop: false,
+        split: false,
+        code: vec![0x1fu8; 1024],
+        exits: (0..3)
+            .map(|k| ExitSite {
+                offset: 600 + 4 * k,
+                target: base + rva as u64 + 0x30,
+            })
+            .collect(),
+        ic_sites: Vec::new(),
+        pcs: (0..10).map(|k| (40 * k, rva + 4 * k)).collect(),
+        faults: (0..6).map(|k| (40 + 40 * k, 800 + 4 * k)).collect(),
+        hot_len: 640,
+        relocs: (0..6).map(|k| 100 + 4 * k).collect(),
+        verify: None,
+    }
+}
+
+/// Warm load of the same regions as one segment vs split over 2, 8 and 64
+/// appended segments (the most a file gets before a full merge), and the
+/// `ProcessTerm` compaction of the 64-segment file. Answers whether a
+/// multi-segment `.armorcache` loads slower (Bet #8, Muck R7).
+///
+/// `cargo test --release -p armor-exec segment_load_cost_bench -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn segment_load_cost_bench() {
+    use armor_runtime::diskcache::{DiskRegion, decode_with_layout, encode, merge_encode};
+    use std::time::Instant;
+    let (key, exec) = bench_module();
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    println!("| file | segments | load ms | vs 1 segment |");
+    println!("|---:|---:|---:|---:|");
+    for mb in [8usize, 32, 64] {
+        let one = bench_region(key.module_load_base, 0).serialized_size();
+        let n = (mb << 20) / one;
+        let all: Vec<DiskRegion> = (0..n as u32)
+            .map(|i| bench_region(key.module_load_base, i))
+            .collect();
+        let mut base_ms = 0.0;
+        for segs in [1usize, 2, 8, 64] {
+            let mut blob = Vec::new();
+            for chunk in all.chunks(n.div_ceil(segs)) {
+                blob.extend(encode(&key, chunk).expect("encode"));
+            }
+            let mut t = Vec::new();
+            for _ in 0..5 {
+                let s = Instant::now();
+                let (r, l) = decode_with_layout(&blob, &key, &exec).expect("decode");
+                t.push(s.elapsed().as_secs_f64() * 1e3);
+                assert_eq!((r.len(), l.segments as usize), (n, segs));
+                assert_eq!(l.appendable_len, Some(blob.len()));
+            }
+            let ms = median(t);
+            if segs == 1 {
+                base_ms = ms;
+            }
+            println!(
+                "| {mb} MiB | {segs} | {ms:.1} | {:+.0} % |",
+                (ms / base_ms - 1.0) * 100.0
+            );
+            if segs == 64 {
+                let mut t = Vec::new();
+                for _ in 0..5 {
+                    let s = Instant::now();
+                    let m = merge_encode(&key, Some(&blob), &exec, &[], &[], &[]);
+                    t.push(s.elapsed().as_secs_f64() * 1e3);
+                    assert_eq!(m.rvas.len(), n);
+                }
+                println!(
+                    "<!-- {mb} MiB, 64 segments: compaction (merge, no I/O) {:.1} ms -->",
+                    median(t)
+                );
+            }
+        }
+    }
+}
+
+/// A packed image's code (MH Rise: every section RWX but SteamStub's `.bind`)
+/// persists as byte-verified records: `.text` is RWX, so nothing is immutable
+/// (`exec_ranges` empty) and before format 8 nothing was cached. A warm
+/// launch over the same bytes runs with zero translations; a launch whose
+/// bytes differ in one function translates that function (the record does
+/// not match) and runs the new code, and its file then holds the new record.
+/// `ARMOR_CACHE=0` (`disk_cache: false`) neither loads nor saves.
+#[test]
+fn rwx_text_persists_verified_records_and_rechecks_bytes() {
+    fault::install().expect("install fault handler");
+    let dir = TempDir::new("rwx");
+    let base = 0x1_4000_0000u64;
+    let (prog, entry_off, _, stop_off) = sample_program();
+    let (img, hints) = build_pe64_text(base, 0x6700_0040, &prog, 0xe000_0020);
+    assert!(hints.exec_ranges.is_empty(), "RWX .text is not immutable");
+    assert_eq!(
+        hints.code_ranges,
+        vec![armor_core::policy::AddrRange::new(
+            base + 0x1000,
+            base + 0x2000
+        )]
+    );
+    // The same image with `helper`'s `add rax, 11` turned into `add rax, 13`.
+    let mut patched = img.clone();
+    assert_eq!(patched[0x1000 + 0x47], 11);
+    patched[0x1000 + 0x47] = 13;
+
+    let mut mem = vec![0u64; 0x1000];
+    mem[0] = 1000u64;
+    let stack_top = (mem.as_ptr() as u64 + 0x4000) & !15;
+    let valid_r9 = mem.as_ptr() as u64;
+    let opts = Options {
+        policy: Policy::Proven,
+        in_region_loops: true,
+        indirect_ic: true,
+        avx: true,
+        ..Options::default()
+    };
+    struct Launch {
+        rax: u64,
+        translations: u64,
+        verified: u64,
+        misses: u64,
+        loaded: u64,
+        saved: usize,
+    }
+    let launch = |image: &[u8], disk: bool| {
+        let mut cfg = cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG);
+        cfg.disk_cache = disk;
+        let c = Cache::new(MacHost::with_cache_dir(&dir.0), cfg).expect("cache");
+        c.add_pe_hints(hints.clone());
+        let (stop, rax, ..) = run_prog(&c, base, image, entry_off, stop_off, stack_top, valid_r9);
+        assert_eq!(stop, Stop::Done);
+        let saved = c.save_disk_caches();
+        Launch {
+            rax,
+            translations: stat(&c.stats.translations),
+            verified: stat(&c.stats.disk_verified),
+            misses: stat(&c.stats.disk_verify_misses),
+            loaded: stat(&c.stats.disk_verified_loaded),
+            saved,
+        }
+    };
+    let file = dir.0.join(
+        Cache::new(
+            MacHost::with_cache_dir(&dir.0),
+            cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+        )
+        .unwrap()
+        .disk_file_name(&hints.identity),
+    );
+
+    // `ARMOR_CACHE=0`: no file.
+    let off = launch(&img, false);
+    assert_eq!((off.rax, off.saved, off.loaded), (1727, 0, 0));
+    assert!(!file.exists());
+
+    // Cold: every region translated and staged as a verified record.
+    let cold = launch(&img, true);
+    assert_eq!(cold.rax, 1727); // 5 + 100*7 + 2*11 + 1000
+    assert!(cold.translations >= 4, "{}", cold.translations);
+    assert_eq!(cold.saved as u64, cold.translations);
+    assert_eq!((cold.verified, cold.loaded), (0, 0));
+    let bytes1 = std::fs::read(&file).expect("cache file");
+
+    // Warm, same bytes: every miss takes its record, nothing translates,
+    // and the file is not rewritten.
+    let warm = launch(&img, true);
+    assert_eq!(warm.rax, 1727);
+    assert_eq!(warm.loaded, cold.translations);
+    assert_eq!(
+        (warm.translations, warm.verified, warm.misses, warm.saved),
+        (0, cold.translations, 0, 0)
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), bytes1);
+
+    // `helper` changed: the records over its bytes miss and translate
+    // (`helper` itself and the region at +0x10, whose `jmp +0x60` spans it);
+    // the result is the new code's (5 + 700 + 2*13 + 1000), never 1727.
+    let changed = launch(&patched, true);
+    assert_eq!(changed.rax, 1731);
+    assert_eq!((changed.misses, changed.translations), (2, 2));
+    assert_eq!(changed.verified, cold.translations - 2);
+    // The rewrite holds as many records: the 2 new ones replaced the old.
+    assert_eq!(changed.saved as u64, cold.translations);
+
+    // The file now holds the new regions: patched bytes hit everywhere, and
+    // the original bytes miss on them again (no stale record resurrects).
+    let again = launch(&patched, true);
+    assert_eq!((again.rax, again.translations, again.misses), (1731, 0, 0));
+    let back = launch(&img, true);
+    assert_eq!((back.rax, back.misses, back.translations), (1727, 2, 2));
+    drop(mem);
+}
+
+/// What a verified record saves: `n` functions in an RWX code section, each
+/// run once per launch (a boot's cold code). Cold translates every one;
+/// warm takes each from its record (bytes compared, then published);
+/// `changed` has every function's bytes changed (all miss and translate).
+/// `cargo test --release -p armor-exec verified_record_cost_bench -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn verified_record_cost_bench() {
+    use armor_core::policy::AddrRange;
+    use armor_runtime::hints::PeIdentity;
+    fault::install().expect("install fault handler");
+    let dir = TempDir::new("vbench");
+    let base = 0x1_4000_0000u64;
+    const STRIDE: usize = 64;
+    let n = 20_000usize;
+    let size = 0x1000 + n * STRIDE + 0x1000;
+    // Each function: 10 instructions of ALU, a load, a branch and a ret.
+    let func = |k: u32, salt: u32| -> Vec<u8> {
+        let imm = k.wrapping_mul(7919) ^ salt;
+        let mut f = vec![0x8d, 0x81]; // lea eax, [rcx + imm32]
+        f.extend_from_slice(&imm.to_le_bytes());
+        f.extend_from_slice(&[0x6b, 0xc0, 0x07]); // imul eax, eax, 7
+        f.extend_from_slice(&[0x31, 0xd0]); // xor eax, edx
+        f.extend_from_slice(&[0x48, 0x01, 0xc8]); // add rax, rcx
+        f.extend_from_slice(&[0x48, 0x8b, 0x14, 0x24]); // mov rdx, [rsp]
+        f.extend_from_slice(&[0xc1, 0xe0, 0x03]); // shl eax, 3
+        f.extend_from_slice(&[0x3d]); // cmp eax, imm32
+        f.extend_from_slice(&imm.rotate_left(7).to_le_bytes());
+        f.extend_from_slice(&[0x74, 0x03]); // je +3
+        f.extend_from_slice(&[0x48, 0xff, 0xc0]); // inc rax
+        f.extend_from_slice(&[0x0f, 0xaf, 0xc1]); // imul eax, ecx
+        f.push(0xc3); // ret
+        assert!(f.len() <= STRIDE);
+        f
+    };
+    let image = |salt: u32| {
+        let mut img = vec![0xccu8; size];
+        for k in 0..n as u32 {
+            let off = 0x1000 + k as usize * STRIDE;
+            let f = func(k, salt);
+            img[off..off + f.len()].copy_from_slice(&f);
+        }
+        img
+    };
+    let hints = ModuleHints {
+        base,
+        end: base + size as u64,
+        identity: PeIdentity {
+            image_base: base,
+            time_date_stamp: 0x6700_0050,
+            size_of_image: size as u32,
+            checksum: 0,
+            header_hash: 0x7277_7862_656e,
+        },
+        code_ranges: vec![AddrRange::new(base + 0x1000, base + size as u64)],
+        ..ModuleHints::default()
+    };
+    let opts = Options {
+        policy: Policy::Proven,
+        ..Options::default()
+    };
+    let mut mem = vec![0u64; 0x1000];
+    let stack_top = (mem.as_mut_ptr() as u64 + 0x4000) & !15;
+    let launch = |img: &[u8]| {
+        let mut cfg = cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG);
+        cfg.arena_size = 64 << 20;
+        let c = Cache::new(MacHost::with_cache_dir(&dir.0), cfg).expect("cache");
+        c.add_pe_hints(hints.clone());
+        let stop = base + 0x800;
+        let fetch = slice_fetch(base, img);
+        let mut t = c.attach().expect("attach");
+        let t0 = std::time::Instant::now();
+        for k in 0..n as u64 {
+            // SAFETY: `stack_top` lies in `mem`.
+            unsafe { *(stack_top as *mut u64) = stop };
+            t.state.rip = base + 0x1000 + k * STRIDE as u64;
+            t.state.gpr[1] = k;
+            t.state.gpr[4] = stack_top;
+            t.state.fuel = 1_000_000;
+            t.state.mxcsr = 0x1f80;
+            assert_eq!(c.run(&mut t, &fetch, Some(stop)), Stop::Done);
+        }
+        let run_ms = t0.elapsed().as_secs_f64() * 1e3;
+        c.detach(t);
+        let t1 = std::time::Instant::now();
+        let saved = c.save_disk_caches();
+        let save_ms = t1.elapsed().as_secs_f64() * 1e3;
+        let s = &c.stats;
+        println!(
+            "| {run_ms:.0} | {:.0} | {} | {} | {} | {:.1} | {save_ms:.0} | {saved} |",
+            stat(&s.compile_ns) as f64 / 1e6,
+            stat(&s.translations),
+            stat(&s.disk_verified),
+            stat(&s.disk_verify_misses),
+            stat(&s.disk_load_ns) as f64 / 1e6,
+        );
+    };
+    println!("{n} functions, one call each");
+    println!(
+        "| run ms | compile ms | translations | verified hits | verify misses | load ms | save ms | file records |"
+    );
+    println!("|---:|---:|---:|---:|---:|---:|---:|---:|");
+    let (a, b) = (image(0), image(0x55));
+    launch(&a); // cold
+    launch(&a); // warm
+    launch(&b); // every function changed
+    let file = dir.0.join(
+        Cache::new(
+            MacHost::with_cache_dir(&dir.0),
+            cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+        )
+        .unwrap()
+        .disk_file_name(&hints.identity),
+    );
+    println!(
+        "file: {} KiB",
+        std::fs::metadata(&file).map_or(0, |m| m.len() >> 10)
+    );
+    drop(mem);
+}

@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+# armor-arm64ec builds only for arm64ec-pc-windows-msvc: its own workspace (crates/armor-arm64ec/build.sh).
+exclude = ["crates/armor-arm64ec"]
+members = ["crates/*", "verify/oracle", "verify/difffuzz", "verify/litmus", "verify/codegen", "verify/compile-bench", "verify/armor-exec", "verify/isa-census", "verify/fex-asm"]
+
+[workspace.package]
+edition = "2024"
+license-file = "LICENSE"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+debug = 1
