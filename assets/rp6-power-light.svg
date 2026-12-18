@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 184" width="720" height="184" role="img" aria-labelledby="t" aria-describedby="d">
   <title id="t">Retroid Pocket 6 power and thermals: TurnipOS + ARMOR vs. DroidDeck</title>
-  <desc id="d">Same 8 GB Retroid Pocket 6, 720p, 60 FPS cap, Smart fan. Power: Stardew 2.09 W vs 4.03 W (-48%), BO2 Zombies 4.9 W vs 9.2 W (-46%), Skyrim SE 7.4 W vs 9.7 W (-24%). Temps: BO2 71 C vs 96 C, Skyrim 80 C vs 95 C.</desc>
+  <desc id="d">Same 8 GB Retroid Pocket 6, 720p, 60 FPS cap, Smart fan. Power: Stardew 2.09 W vs 4.03 W (-48%), BO2 Zombies 4.9 W vs 9.2 W (-46%), Skyrim SE 6.9 W vs 9.7 W (-28%). Temps: BO2 71 C vs 96 C, Skyrim 77 C vs 95 C.</desc>
   <style>
     .panel { fill: #f6f8fa; stroke: #d0d7de; }
     text { font: 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1f2328; }
@@ -25,7 +25,7 @@
     <rect class="b" x="102" y="113" width="124.2" height="7" rx="1.5"/><text class="sub" x="232" y="121">9.2 W</text>
 
     <text x="16" y="157">Skyrim SE</text>
-    <rect class="a" x="102" y="145" width="99.9" height="7" rx="1.5"/><text class="val" x="208" y="153">7.4 W</text><text class="delta" x="337" y="159">−24%</text>
+    <rect class="a" x="102" y="145" width="93.2" height="7" rx="1.5"/><text class="val" x="201" y="153">6.9 W</text><text class="delta" x="337" y="159">−28%</text>
     <rect class="b" x="102" y="155" width="131.0" height="7" rx="1.5"/><text class="sub" x="239" y="163">9.7 W</text>
   </g>
   <g transform="translate(366 0)">
@@ -38,7 +38,7 @@
     <rect class="b" x="102" y="75" width="120.0" height="7" rx="1.5"/><text class="sub" x="228" y="83">96 °C</text>
 
     <text x="16" y="120">Skyrim SE</text>
-    <rect class="a" x="102" y="109" width="100.0" height="7" rx="1.5"/><text class="val" x="208" y="117">80 °C</text><text class="delta" x="337" y="123">−15 °C</text>
+    <rect class="a" x="102" y="109" width="96.3" height="7" rx="1.5"/><text class="val" x="204" y="117">77 °C</text><text class="delta" x="337" y="123">−18 °C</text>
     <rect class="b" x="102" y="119" width="118.8" height="7" rx="1.5"/><text class="sub" x="227" y="127">95 °C</text>
 
     <line x1="16" x2="337" y1="149" y2="149" stroke="#d0d7de"/>
