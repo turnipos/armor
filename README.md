@@ -30,8 +30,8 @@
     <td align="center" width="210">
       <img src="https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/413150/library_600x900.jpg" width="76" alt="Stardew Valley" /><br />
       <strong>Stardew Valley</strong><br />
-      <img alt="60 FPS · 2.25W" src="https://img.shields.io/badge/60_FPS-2.25W-2da44e?style=flat-square" /><br />
-      <img alt="−44% power · +4.5h" src="https://img.shields.io/badge/%E2%88%9244%25_W-%2B4.5h-0969da?style=flat-square" />
+      <img alt="60 FPS · 2.09W" src="https://img.shields.io/badge/60_FPS-2.09W-2da44e?style=flat-square" /><br />
+      <img alt="−48% power · +5.3h" src="https://img.shields.io/badge/%E2%88%9248%25_W-%2B5.3h-0969da?style=flat-square" />
     </td>
     <td align="center" width="210">
       <img src="https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/202970/library_600x900.jpg" width="76" alt="Black Ops II Zombies" /><br />
@@ -42,8 +42,8 @@
     <td align="center" width="210">
       <img src="https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/489830/library_600x900.jpg" width="76" alt="Skyrim SE" /><br />
       <strong>Skyrim SE</strong><br />
-      <img alt="51.5 FPS · 7.6W · 80°C" src="https://img.shields.io/badge/51.5_FPS-7.6W_%C2%B7_80%C2%B0C-2da44e?style=flat-square" /><br />
-      <img alt="−21% power · 15°C cooler" src="https://img.shields.io/badge/%E2%88%9221%25_W-15%C2%B0C_cooler-0969da?style=flat-square" />
+      <img alt="52.3 FPS · 7.4W · 80°C" src="https://img.shields.io/badge/52.3_FPS-7.4W_%C2%B7_80%C2%B0C-2da44e?style=flat-square" /><br />
+      <img alt="−24% power · 15°C cooler" src="https://img.shields.io/badge/%E2%88%9224%25_W-15%C2%B0C_cooler-0969da?style=flat-square" />
     </td>
   </tr>
 </table>
@@ -55,7 +55,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/rp6-power-dark.svg" />
-    <img src="assets/rp6-power-light.svg" width="100%" alt="RP6 power and thermal comparison: Stardew -44%, BO2 Zombies -46% and 25 C cooler, Skyrim SE -21% and 15 C cooler." />
+    <img src="assets/rp6-power-light.svg" width="100%" alt="RP6 power and thermal comparison: Stardew -48%, BO2 Zombies -46% and 25 C cooler, Skyrim SE -24% and 15 C cooler." />
   </picture>
 </p>
 
