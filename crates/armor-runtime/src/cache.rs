@@ -17,13 +17,15 @@
 //! - Lock order: `ThreadLock → CodeLock` (I11). Every spin is an ack-only
 //!   wait (§5.5).
 
-use crate::glue::{self, FP_ENTRY, Glue, PROLOGUE, poll_back, prologue_len, prologue_uses_fp};
+use crate::glue::{
+    self, FP_ENTRY, FpPrologue, Glue, PROLOGUE, poll_back, prologue_len, prologue_uses_fp,
+};
 use crate::host::{BarrierMode, CodeMem, Host, HostError, MemInfo, Prot};
 use crate::l2::{EMPTY, Table};
 use crate::rt::{
-    DEV_TIMEOUT, DOORBELL, FLUSH, FP_ARMED_BIT, FP_ARMED_LIVE, INEXACT_BIT, ISB_REQ, RAS_RESET,
-    W_ACK_EPOCH, W_ENTERED_EPOCH, W_GLUE_CALL, W_GLUE_POLL, W_GLUE_RAS_PUSH, W_GLUE_RET, W_IN_SIM,
-    W_INEXACT, W_ISB_SEQ, W_POLL, W_RAS_EPOCH, W_XPWL, ZERO_XPWL, isb, word,
+    DEV_TIMEOUT, DOORBELL, FLUSH, FP_ARMED_BIT, FP_ARMED_LIVE, FP_ARMED_X87, INEXACT_BIT, ISB_REQ,
+    RAS_RESET, W_ACK_EPOCH, W_ENTERED_EPOCH, W_GLUE_CALL, W_GLUE_POLL, W_GLUE_RAS_PUSH, W_GLUE_RET,
+    W_IN_SIM, W_INEXACT, W_ISB_SEQ, W_POLL, W_RAS_EPOCH, W_XPWL, ZERO_XPWL, isb, word,
 };
 use crate::sync::SpinLock;
 use crate::thread::{Thread, l1_index, l1_of, pop_ras_if, reset_ras};
@@ -250,6 +252,7 @@ const RI_SETS_MXCSR: u8 = 1 << 3;
 const RI_WIDE_TABLES: u8 = 1 << 4;
 const RI_INLINE_CHECK: u8 = 1 << 5;
 const RI_NO_XPWL: u8 = 1 << 6;
+const RI_PURE_X87: u8 = 1 << 7;
 
 /// What a published region looks like; immutable until its arena is reused.
 ///
@@ -365,6 +368,11 @@ impl RegionInfo {
     /// Uses ARM64 SIMD/FP or FPCR/FPSR instructions (needs guest FPCR armed, §5b).
     pub fn uses_fp(&self) -> bool {
         self.flags & RI_USES_FP != 0
+    }
+
+    /// Pure x87 FP region using runtime-managed lazy x87 FPCR/FPSR mode (`OFF_X87_ARMED`).
+    pub fn pure_x87(&self) -> bool {
+        self.flags & RI_PURE_X87 != 0
     }
 
     /// Writes FPCR (`LDMXCSR` / `FXRSTOR`): never direct-linked out so the
@@ -547,6 +555,7 @@ struct RegionSpec<'a> {
     inline_check: bool,
     has_call: bool,
     uses_fp: bool,
+    pure_x87: bool,
     has_xpwl: bool,
     sets_mxcsr: bool,
     mxcsr_masks: u8,
@@ -615,7 +624,8 @@ impl MetaSlab {
             | (u8::from(spec.sets_mxcsr) * RI_SETS_MXCSR)
             | (u8::from(wide) * RI_WIDE_TABLES)
             | (u8::from(spec.inline_check) * RI_INLINE_CHECK)
-            | (u8::from(!spec.has_xpwl) * RI_NO_XPWL);
+            | (u8::from(!spec.has_xpwl) * RI_NO_XPWL)
+            | (u8::from(spec.pure_x87) * RI_PURE_X87);
 
         // SAFETY: `base_words..base_words + need_words` is an exclusive,
         // 8-byte-aligned range inside `chunk`. `tail_ptr` is derived from
@@ -1930,6 +1940,7 @@ struct Target {
     checked: bool,
     has_call: bool,
     uses_fp: bool,
+    pure_x87: bool,
     /// Where links and L1 enter the region ([`RegionInfo::l1_host`]):
     /// `None` for a Checked region the dispatcher alone verifies.
     l1_host: Option<u64>,
@@ -3432,6 +3443,7 @@ impl<H: Host> Cache<H> {
                             checked: false,
                             has_call: false,
                             uses_fp: info.uses_fp(),
+                            pure_x87: info.pure_x87(),
                             l1_host: info.l1_host(),
                         }
                     } else {
@@ -3469,6 +3481,7 @@ impl<H: Host> Cache<H> {
                                     checked: true,
                                     has_call: info.has_call(),
                                     uses_fp: info.uses_fp(),
+                                    pure_x87: info.pure_x87(),
                                     l1_host: info.l1_host(),
                                 }
                             }
@@ -3512,8 +3525,10 @@ impl<H: Host> Cache<H> {
             }
             s.entry = entry;
             s.rt[W_ENTERED_EPOCH] = e_top;
-            s.rt[W_INEXACT] &= !(FP_ARMED_BIT | FP_ARMED_LIVE);
-            if tgt.uses_fp {
+            s.rt[W_INEXACT] &= !(FP_ARMED_BIT | FP_ARMED_LIVE | FP_ARMED_X87);
+            if tgt.pure_x87 {
+                s.rt[W_INEXACT] |= FP_ARMED_X87;
+            } else if tgt.uses_fp {
                 s.rt[W_INEXACT] |= if self.cfg.live_fpsr && !unmasked {
                     FP_ARMED_LIVE
                 } else {
@@ -3635,6 +3650,7 @@ impl<H: Host> Cache<H> {
                                 checked: false,
                                 has_call: false,
                                 uses_fp: info.uses_fp(),
+                                pure_x87: info.pure_x87(),
                                 l1_host: info.l1_host(),
                             });
                         }
@@ -3844,6 +3860,7 @@ impl<H: Host> Cache<H> {
             checked: false,
             has_call: false,
             uses_fp: info.uses_fp(),
+            pure_x87: info.pure_x87(),
             l1_host: info.l1_host(),
         })
     }
@@ -3873,11 +3890,11 @@ impl<H: Host> Cache<H> {
         let mut loaded_count = 0u64;
         let mut loop_count = 0u64;
         let mut prelinked_count = 0u64;
-        type PendingLink = (u32, u64, bool, Vec<(u32, u64, u32, u64)>);
+        type PendingLink = (u32, u64, bool, bool, Vec<(u32, u64, u32, u64, bool)>);
         let mut batch_entries: Vec<(u64, u64)> = Vec::with_capacity(regions.len());
-        // guest_rip -> (slot, entry, uses_fp, fp_entry, poll_entry)
-        let mut batch_targets: BTreeMap<u64, (u32, u64, bool, u64, u64)> = BTreeMap::new();
-        // (src_slot, src_guest, src_uses_fp, [(off, site, orig, target_rip)])
+        // guest_rip -> (slot, entry, uses_fp, pure_x87, fp_entry, poll_entry)
+        let mut batch_targets: BTreeMap<u64, (u32, u64, bool, bool, u64, u64)> = BTreeMap::new();
+        // (src_slot, src_guest, src_uses_fp, src_pure_x87, [(off, site, orig, target_rip, is_call_cont)])
         let mut pending_links: Vec<PendingLink> = Vec::new();
 
         for dr in regions {
@@ -3890,7 +3907,8 @@ impl<H: Host> Cache<H> {
             }
             let mut c = dr.to_compiled(base);
             let sets_mxcsr = c.sets_mxcsr;
-            let uses_fp = uses_fp_code(&c.code);
+            let pure_x87 = c.pure_x87;
+            let uses_fp = pure_x87 || c.x87_sync || uses_fp_code(&c.code);
             let need = region_bytes(&c, !sets_mxcsr, uses_fp);
             if (need.0 + need.1 + 15) & !15 > self.cfg.arena_size || ix_n >= ix.capacity() {
                 continue;
@@ -3917,9 +3935,16 @@ impl<H: Host> Cache<H> {
                 continue;
             };
             let has_xpwl = self.host.has_xpwl();
-            let arm_fp = self.cfg.live_fpsr.then(|| self.arm_fp_for(k, block));
+            let fp_mode = if pure_x87 {
+                FpPrologue::X87
+            } else if uses_fp {
+                FpPrologue::Sse
+            } else {
+                FpPrologue::None
+            };
+            let arm_fp = (self.cfg.live_fpsr && !pure_x87).then(|| self.arm_fp_for(k, block));
             let Some(pro) =
-                glue::prologue_for_xpwl(block + HEADER as u64, slow, uses_fp, arm_fp, has_xpwl)
+                glue::prologue_for_mode(block + HEADER as u64, slow, fp_mode, arm_fp, has_xpwl)
             else {
                 g.arenas[k].ic_pool.truncate(ic_pool_len);
                 continue;
@@ -3930,10 +3955,9 @@ impl<H: Host> Cache<H> {
             let mut sites_len = 0usize;
             let mut link_exits = Vec::new();
             for x in &c.exits {
+                let off_us = x.offset as usize;
                 let orig = u32::from_le_bytes(
-                    c.code[x.offset as usize..x.offset as usize + 4]
-                        .try_into()
-                        .unwrap_or([0; 4]),
+                    c.code[off_us..off_us + 4].try_into().unwrap_or([0; 4]),
                 );
                 g.arenas[k].sites_pool.push(Site {
                     off: x.offset,
@@ -3941,12 +3965,18 @@ impl<H: Host> Cache<H> {
                 });
                 sites_len += 1;
                 if !sets_mxcsr {
-                    let site = if (x.offset as usize) < hot {
+                    let is_call_cont = off_us >= 4 && {
+                        let prev = u32::from_le_bytes(
+                            c.code[off_us - 4..off_us].try_into().unwrap_or([0; 4]),
+                        );
+                        (prev & 0xfc00_0000) == 0x9400_0000 || prev == 0xd63f_03c0
+                    };
+                    let site = if off_us < hot {
                         entry + x.offset as u64
                     } else {
-                        place.cold + (x.offset as usize - hot) as u64
+                        place.cold + (off_us - hot) as u64
                     };
-                    link_exits.push((x.offset, site, orig, x.target));
+                    link_exits.push((x.offset, site, orig, x.target, is_call_cont));
                 }
             }
             let cold_len = c.code.len() - hot;
@@ -3961,6 +3991,7 @@ impl<H: Host> Cache<H> {
                 inline_check: false,
                 has_call: false,
                 uses_fp,
+                pure_x87,
                 has_xpwl,
                 sets_mxcsr,
                 mxcsr_masks: MXCSR_ALL_MASKED,
@@ -3998,9 +4029,12 @@ impl<H: Host> Cache<H> {
                 .max(block + len as u64)
                 .max(place.cold + cold_len as u64);
             batch_entries.push((r_rip, entry));
-            batch_targets.insert(r_rip, (slot, entry, uses_fp, fp_entry, poll_entry));
+            batch_targets.insert(
+                r_rip,
+                (slot, entry, uses_fp, pure_x87, fp_entry, poll_entry),
+            );
             if !link_exits.is_empty() {
-                pending_links.push((slot, r_rip, uses_fp, link_exits));
+                pending_links.push((slot, r_rip, uses_fp, pure_x87, link_exits));
             }
             loaded_count += 1;
             if dr.compiled_loop {
@@ -4010,15 +4044,23 @@ impl<H: Host> Cache<H> {
 
         // Intra-module direct pre-linking before the single batched `flush_icache`
         // and before any region in this batch is published to L2.
-        for (src_slot, src_guest, src_uses_fp, exits) in pending_links {
-            for (off, site, orig, target_rip) in exits {
-                let Some(&(dst_slot, dst_entry, dst_uses_fp, dst_fp_entry, dst_poll_entry)) =
-                    batch_targets.get(&target_rip)
+        for (src_slot, src_guest, src_uses_fp, src_pure_x87, exits) in pending_links {
+            for (off, site, orig, target_rip, is_call_cont) in exits {
+                let Some(&(
+                    dst_slot,
+                    dst_entry,
+                    dst_uses_fp,
+                    dst_pure_x87,
+                    dst_fp_entry,
+                    dst_poll_entry,
+                )) = batch_targets.get(&target_rip)
                 else {
                     continue;
                 };
                 let target_host = if target_rip > src_guest {
-                    if dst_uses_fp && !src_uses_fp {
+                    if dst_uses_fp
+                        && (is_call_cont || !src_uses_fp || src_pure_x87 != dst_pure_x87)
+                    {
                         dst_fp_entry
                     } else {
                         dst_entry
@@ -4146,6 +4188,7 @@ impl<H: Host> Cache<H> {
             };
             let mut opts = self.cfg.opts;
             opts.mxcsr_masks = masks & MXCSR_ALL_MASKED;
+            opts.x87_fp_armed = masks == MXCSR_ALL_MASKED;
             if masks & STEP_KEY != 0 {
                 opts.max_insts = 1;
             }
@@ -4424,9 +4467,10 @@ impl<H: Host> Cache<H> {
             };
             let checked = tracked.checked;
             let sets_mxcsr = c.sets_mxcsr;
+            let pure_x87 = c.pure_x87;
             let ic_eligible =
                 !checked && !sets_mxcsr && masks == MXCSR_ALL_MASKED && !c.ic_sites.is_empty();
-            let uses_fp = uses_fp_code(&c.code);
+            let uses_fp = pure_x87 || c.x87_sync || uses_fp_code(&c.code);
             let has_call = checked && has_call_glue(&c.code);
             // Checked CALL regions keep the dispatcher's glue swap (no RAS
             // pushes): links, L1 and RAS never reach them.
@@ -4486,6 +4530,7 @@ impl<H: Host> Cache<H> {
                         checked: false,
                         has_call: false,
                         uses_fp: other.uses_fp(),
+                        pure_x87: other.pure_x87(),
                         l1_host: other.l1_host(),
                     });
                 }
@@ -4496,6 +4541,7 @@ impl<H: Host> Cache<H> {
                         checked: true,
                         has_call: other.has_call(),
                         uses_fp: other.uses_fp(),
+                        pure_x87: other.pure_x87(),
                         l1_host: other.l1_host(),
                     });
                 }
@@ -4569,6 +4615,7 @@ impl<H: Host> Cache<H> {
                 checked,
                 has_call,
                 uses_fp,
+                pure_x87,
                 l1_host,
             });
         }
@@ -4638,10 +4685,21 @@ impl<H: Host> Cache<H> {
             c.code.extend_from_slice(&stub.bytes);
             self.stats.checked_inline.fetch_add(1, Ordering::Relaxed);
         }
-        let arm_fp = (self.cfg.live_fpsr && mxcsr_masks == MXCSR_ALL_MASKED && !checked)
+        let pure_x87 = c.pure_x87;
+        let fp_mode = if pure_x87 {
+            FpPrologue::X87
+        } else if uses_fp {
+            FpPrologue::Sse
+        } else {
+            FpPrologue::None
+        };
+        let arm_fp = (self.cfg.live_fpsr
+            && !pure_x87
+            && mxcsr_masks == MXCSR_ALL_MASKED
+            && !checked)
             .then(|| self.arm_fp_for(k, block));
         let Some(pro) =
-            glue::prologue_for_xpwl(block + HEADER as u64, slow, uses_fp, arm_fp, has_xpwl)
+            glue::prologue_for_mode(block + HEADER as u64, slow, fp_mode, arm_fp, has_xpwl)
         else {
             g.arenas[k].ic_pool.truncate(ic_pool_len);
             return None;
@@ -4672,6 +4730,7 @@ impl<H: Host> Cache<H> {
             inline_check,
             has_call,
             uses_fp,
+            pure_x87,
             has_xpwl,
             sets_mxcsr,
             mxcsr_masks,
@@ -4804,6 +4863,12 @@ impl<H: Host> Cache<H> {
         let src_guest = src_info.guest;
         let src_has_call = src_info.has_call();
         let src_uses_fp = src_info.uses_fp();
+        let src_pure_x87 = src_info.pure_x87();
+        let is_call_cont = site >= src_info.entry + 4 && {
+            // SAFETY: `site - 4` is the instruction preceding this exit site inside `src`.
+            let prev = unsafe { *((site - 4) as *const u32) };
+            (prev & 0xfc00_0000) == 0x9400_0000 || prev == 0xd63f_03c0
+        };
         let Some(orig) = g.arenas[k].sites_pool[src.sites_range()]
             .iter()
             .find(|s| s.off == off)
@@ -4833,7 +4898,12 @@ impl<H: Host> Cache<H> {
         let target = if dst_info.checked() {
             dst_l1
         } else if dst_info.guest > src_guest {
-            if dst_info.uses_fp() && (src_has_call || !src_uses_fp) {
+            if dst_info.uses_fp()
+                && (src_has_call
+                    || is_call_cont
+                    || !src_uses_fp
+                    || src_pure_x87 != dst_info.pure_x87())
+            {
                 dst_info.fp_entry()
             } else {
                 entry
@@ -4913,6 +4983,7 @@ impl<H: Host> Cache<H> {
         let src_guest = src_info.guest;
         let src_has_call = src_info.has_call();
         let src_uses_fp = src_info.uses_fp();
+        let src_pure_x87 = src_info.pure_x87();
         let ic_range = src.ic_range();
         let Some((ic_idx, lit_off, lit_addr, slow_site, orig_branch, patched_rip, repatch_seq)) =
             g.arenas[k].ic_pool[ic_range.clone()]
@@ -4959,7 +5030,9 @@ impl<H: Host> Cache<H> {
         let target = if dst_info.checked() {
             dst_l1
         } else if dst_info.guest > src_guest {
-            if dst_info.uses_fp() && (src_has_call || !src_uses_fp) {
+            if dst_info.uses_fp()
+                && (src_has_call || !src_uses_fp || src_pure_x87 != dst_info.pure_x87())
+            {
                 dst_info.fp_entry()
             } else {
                 entry
@@ -6559,6 +6632,7 @@ mod tests {
             inline_check: false,
             has_call: false,
             uses_fp: false,
+            pure_x87: false,
             has_xpwl: true,
             sets_mxcsr: false,
             mxcsr_masks: MXCSR_ALL_MASKED,
@@ -6595,6 +6669,7 @@ mod tests {
             inline_check: false,
             has_call: true,
             uses_fp: true,
+            pure_x87: false,
             has_xpwl: true,
             sets_mxcsr: false,
             mxcsr_masks: MXCSR_ALL_MASKED,
@@ -6632,6 +6707,7 @@ mod tests {
             inline_check: false,
             has_call: false,
             uses_fp: false,
+            pure_x87: false,
             has_xpwl: true,
             sets_mxcsr: true,
             mxcsr_masks: 0x15,
@@ -6675,6 +6751,7 @@ mod tests {
                 inline_check: false,
                 has_call: false,
                 uses_fp: false,
+                pure_x87: false,
                 has_xpwl: true,
                 sets_mxcsr: false,
                 mxcsr_masks: MXCSR_ALL_MASKED,
@@ -7666,9 +7743,9 @@ mod tests {
             );
             assert_eq!(e - poll, if uses_fp { 28 } else { 20 });
             if uses_fp {
-                // `ldr w16, [x28, OFF_FP_ARMED]; cbz w16`
+                // `ldrb w16, [x28, OFF_FP_ARMED]; cbz w16`
                 assert_eq!(info.fp_entry(), e - 8);
-                assert_eq!(word(e - 8) & 0xffc0_03ff, 0xb940_0000 | (28 << 5) | 16);
+                assert_eq!(word(e - 8) & 0xffc0_03ff, 0x3940_0000 | (28 << 5) | 16);
             } else {
                 assert_eq!(info.fp_entry(), e);
                 assert_eq!(

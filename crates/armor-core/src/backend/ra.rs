@@ -1680,6 +1680,8 @@ mod tests {
             vec: vec![false; nv as usize],
             reserved: Vec::new(),
             is_loop: false,
+            pure_x87: false,
+            x87_sync: false,
             unaligned_fallback: None,
             cold_at,
         };

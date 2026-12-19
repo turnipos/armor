@@ -285,6 +285,11 @@ pub struct Options {
     /// `add w` per access): when `x + d` wraps, both accesses fault, and the
     /// host fault address minus `guest_base`, mod 2³², is the x86 one.
     pub wrap_guard: bool,
+    /// Runtime manages lazy x87 FP mode (`OFF_X87_ARMED`): pure-x87 regions
+    /// omit per-region `enter_x87_fp`/`leave_x87_fp` and set `Compiled::pure_x87`
+    /// so the runtime arms `FPCR` (with `AH`, no `NEP`) and isolates `FPSR`
+    /// once across contiguous x87 regions (default `false`).
+    pub x87_fp_armed: bool,
 }
 
 /// Bytes past 4 GiB a [`Options::wrap_guard`] host keeps inaccessible (and
@@ -316,6 +321,7 @@ impl Default for Options {
             linux_syscall: false,
             x87_top: None,
             wrap_guard: false,
+            x87_fp_armed: false,
         }
     }
 }
@@ -488,7 +494,11 @@ pub fn translate_probed(
             },
             &mut s.0.policy,
         );
-        policy::split(&mut f, split, opts.features.lse2);
+        // Use branchless `TsoSplit` (`ldr; dmb ishld` / `dmb ishst; str`) for
+        // guest PCs that already faulted crossing 16 bytes: on unaligned streams
+        // (LZ4/codecs/parsers), `TsoChecked`'s runtime branch mispredicts up to
+        // 44% of 8B accesses and adds a 5-insn address check + cold jump.
+        policy::split(&mut f, split, false);
         policy::split_const(&mut f);
         policy::fault_free_unwindless(&mut f, hints.no_unwind_ranges);
         probe(Stage::Policy);
@@ -512,6 +522,7 @@ pub fn translate_probed(
                 inline_l1: opts.inline_l1_indirect && opts.mxcsr_masks == MXCSR_ALL_MASKED,
                 inline_ras: opts.inline_ras && opts.mxcsr_masks == MXCSR_ALL_MASKED,
                 wrap_guard: opts.wrap_guard && opts.mode == Mode::X86,
+                x87_fp_armed: opts.x87_fp_armed && opts.mxcsr_masks == MXCSR_ALL_MASKED,
             },
             probe,
             &mut s.0.backend,

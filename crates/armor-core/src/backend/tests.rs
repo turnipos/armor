@@ -1819,6 +1819,7 @@ fn tb_x87_fp64_and_atomic_loops_compile_with_zero_hot_spills_and_back_cbnz() {
                 inline_l1: false,
                 inline_ras: false,
                 wrap_guard: false,
+                x87_fp_armed: false,
             };
             for &(name, pc, bytes, is_x87) in cases {
                 let mut f = crate::frontend::build_full(

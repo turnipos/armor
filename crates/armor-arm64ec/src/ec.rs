@@ -1560,6 +1560,9 @@ global_asm!(
     "  lsr w17, w17, w15",
     "  tbz w17, #0, 39f",
     "  ldr w14, [x28, #{off_fp_armed}]",
+    // If x87 lazy FP mode is armed (byte +5 = bit 8), leave via slow path so
+    // `glue::save` folds x87 FPSR.IOC into `x87_fsw.IE` and restores SSE FPSR.
+    "  tbnz w14, #8, 39f",
     "  ldr w11, [x28, #{mxcsr}]",
     "  cbnz w14, 31f",
     "  and w12, w11, #0xffc0",

@@ -1317,6 +1317,9 @@ impl Tr {
                 if self.x87.fsw_ie_pending {
                     let ioc = self.push(Op::GetX87Ioc, Ty::I16);
                     fsw = self.bin(BinOp::Or, fsw, ioc);
+                } else {
+                    // Ensures lazy x87 FP mode flushes pending `FPSR.IOC` before reading `X87_FSW`.
+                    self.push(Op::X87LeaveFp, Ty::Unit);
                 }
                 match i.op0_kind() {
                     OpKind::Register => {

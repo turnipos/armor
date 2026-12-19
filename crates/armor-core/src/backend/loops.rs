@@ -106,12 +106,13 @@ pub(super) struct PreheaderAlignCheck {
 }
 
 /// Loop-carried x87 stack slots (`ST(0..7)`) and deferred `FSW`/`FTW` updates for
-/// pure-x87 single-body inner loops (`hoist_x87_fp == true`, `top_delta == 0`).
+/// pure-x87 single-body inner loops (`has_pure_x87_body`, `top_delta == 0`), both
+/// unpinned (register-kept `st_homes`) and pinned (`f.x87_pinned()`, control-word deferral).
 pub(super) struct LoopX87 {
-    /// Entry `GetX87Ctrl(Fsw)` in `Block(0)` (skipped on hot path).
-    pub fsw0: Value,
-    /// `base_top = (Zext(fsw0) >> 11) & 7` value in `Block(0)`.
-    pub base_top_val: Value,
+    /// Entry `GetX87Ctrl(Fsw)` in `Block(0)`, if present (skipped on hot path).
+    pub fsw0: Option<Value>,
+    /// `base_top = (Zext(fsw0) >> 11) & 7` value in `Block(0)` (`None` when pinned).
+    pub base_top_val: Option<Value>,
     /// Entry `GetX87Ctrl(Ftw)` in `Block(0)`, if present (skipped on hot path).
     pub ftw0: Option<Value>,
     /// Entry/flush `GetX87Ctrl(MmxMask)` in `Block(0)`, if present (skipped on hot path).
@@ -155,6 +156,11 @@ pub(super) struct LoopInfo {
     pub hoist_vals: Vec<Value>,
     /// Loop-carried `ymm_hi[n]` halves kept in physical NEON homes `v16..v25` across back-edges.
     pub ymm_homes: Vec<(u8, PReg)>,
+    /// Bitmask of `ymm_hi[n]` halves written exclusively with `vzero` on every back-edge
+    /// and never read inside the loop: elided from `ymm_homes` and zeroed lazily on exit/yield.
+    pub ymm_zero_mask: u16,
+    /// Subset of `ymm_zero_mask` left `None` on at least one `!in_loop` exit or snapshot.
+    pub post_unwritten_ymm_zero: u16,
     /// Loop-invariant `GetYmmHi(m)` values hoisted into preheader NEON registers (`v16..v30`).
     pub hoist_ymm_hi: Vec<(Value, u8)>,
     /// Subset of `ymm_homes` left `None` on at least one `!in_loop` exit or snapshot.
@@ -292,14 +298,35 @@ impl Lower<'_> {
 
         // 4b. Assign up to 10 loop-carried `ymm_hi[n]` halves to NEON homes `v16..v25`
         //     so AVX/AVX2 loops keep `(lo, hi)` pairs in registers with 0 `CpuState` spills.
+        //     128-bit VEX ops write `vzero` to `ymm_hi[y]` on every back-edge: never pin a
+        //     NEON register for a known-zero half (zero lazily via `ymm_zero_mask` on exit/yield).
         let mut ymm_homes: Vec<(u8, PReg)> = Vec::new();
+        let mut ymm_zero_mask: u16 = 0;
         let mut ymm_written = [false; 16];
         for y in 0..16u8 {
             let written = backedges
                 .iter()
                 .any(|(_, st)| st.ymm_hi[y as usize].is_some_and(|v| f.op(v) != Op::GetYmmHi(y)));
             ymm_written[y as usize] = written;
-            if written && ymm_homes.len() < 10 {
+            if !written {
+                continue;
+            }
+            let all_zero = backedges
+                .iter()
+                .all(|(_, st)| st.ymm_hi[y as usize].is_some_and(|v| self.is_zero_v128(v)));
+            if all_zero {
+                let read_in_loop = f.blocks.iter().enumerate().any(|(bi, b)| {
+                    in_loop[bi]
+                        && b.insts
+                            .iter()
+                            .any(|&v| self.live(v) && f.op(v) == Op::GetYmmHi(y))
+                });
+                if !read_in_loop {
+                    ymm_zero_mask |= 1 << y;
+                    continue;
+                }
+            }
+            if ymm_homes.len() < 10 {
                 let home = PReg::v(16 + ymm_homes.len() as u8);
                 ymm_homes.push((y, home));
                 if backedges
@@ -359,6 +386,41 @@ impl Lower<'_> {
                 post_unwritten_ymm.push((y, home));
             }
         }
+        let mut post_unwritten_ymm_zero: u16 = 0;
+        if ymm_zero_mask != 0 {
+            for y in 0..16u8 {
+                if ymm_zero_mask & (1 << y) == 0 {
+                    continue;
+                }
+                let mut needed = false;
+                for (bi, b) in f.blocks.iter().enumerate() {
+                    if in_loop[bi] {
+                        continue;
+                    }
+                    if let Some(Term::Exit { state, .. }) = &b.term
+                        && state.ymm_hi[y as usize].is_none()
+                    {
+                        needed = true;
+                        break;
+                    }
+                    for &v in &b.insts {
+                        if let Op::GuestPc(pc) = f.op(v)
+                            && let Some(snap) = f.snapshot(pc)
+                            && snap.ymm_hi[y as usize].is_none()
+                        {
+                            needed = true;
+                            break;
+                        }
+                    }
+                    if needed {
+                        break;
+                    }
+                }
+                if needed {
+                    post_unwritten_ymm_zero |= 1 << y;
+                }
+            }
+        }
 
         // 5. Analyse entry-flag liveness (hot vs cold) to pick `LoopFlags`.
         let entry_flags = f.blocks[0]
@@ -374,9 +436,11 @@ impl Lower<'_> {
         let deferred_align =
             self.detect_deferred_preheader_align(&in_loop, &backedges, &preheader_align);
 
-        // 7. Detect register-kept x87 stack slots (`LoopX87`) for pure-x87 loops.
-        let hoist_x87_fp = has_x87_fp && !has_x87_blocker;
-        let x87 = if hoist_x87_fp && ymm_homes.is_empty() && hoist_ymm_hi.is_empty() {
+        // 7. Detect register-kept x87 stack slots / deferred control words (`LoopX87`)
+        //    for pure-x87 loops. When `self.pure_x87`, skip hoisting `enter_x87_fp` (runtime arms it).
+        let has_pure_x87_body = has_x87_fp && !has_x87_blocker;
+        let hoist_x87_fp = has_pure_x87_body && !self.pure_x87;
+        let x87 = if has_pure_x87_body && ymm_homes.is_empty() && hoist_ymm_hi.is_empty() {
             self.detect_loop_x87(&in_loop, &is_backedge)
         } else {
             None
@@ -415,6 +479,8 @@ impl Lower<'_> {
             backedge_unwritten,
             hoist_vals,
             ymm_homes,
+            ymm_zero_mask,
+            post_unwritten_ymm_zero,
             hoist_ymm_hi,
             post_unwritten_ymm,
             saved_scalar_xmm: Vec::new(),
@@ -1128,43 +1194,55 @@ impl Lower<'_> {
             }
         }
 
-        let fsw0 = fsw0?;
-        if gets.is_empty() && sets.is_empty() {
-            return None;
-        }
-
-        // Find `base_top_val = And(Lshr(Zext(fsw0), 11), 7)` in `Block(0)`.
-        let base_top_val = b0.insts.iter().copied().find(|&v| {
-            let Op::Bin(BinOp::And, sh, k7) = f.op(v) else {
-                return false;
-            };
-            if self.konst(k7) != Some(7) {
-                return false;
+        let pinned_top = f.x87_top.filter(|_| f.x87_pinned());
+        let base_top_val = if pinned_top.is_some() {
+            if !gets.is_empty() || !sets.is_empty() {
+                return None;
             }
-            let Op::Bin(BinOp::Lshr, z, k11) = f.op(sh) else {
-                return false;
-            };
-            self.konst(k11) == Some(11) && matches!(f.op(z), Op::Cast(Cast::Zext, x) if x == fsw0)
-        })?;
+            None
+        } else {
+            let fsw0_v = fsw0?;
+            if gets.is_empty() && sets.is_empty() {
+                return None;
+            }
+            // Find `base_top_val = And(Lshr(Zext(fsw0), 11), 7)` in `Block(0)`.
+            let bt = b0.insts.iter().copied().find(|&v| {
+                let Op::Bin(BinOp::And, sh, k7) = f.op(v) else {
+                    return false;
+                };
+                if self.konst(k7) != Some(7) {
+                    return false;
+                }
+                let Op::Bin(BinOp::Lshr, z, k11) = f.op(sh) else {
+                    return false;
+                };
+                self.konst(k11) == Some(11)
+                    && matches!(f.op(z), Op::Cast(Cast::Zext, x) if x == fsw0_v)
+            })?;
+            Some(bt)
+        };
 
         // Resolve every `GetX87St` and `SetX87St` index to a relative slot `0..8`.
         let mut read_gets: [Vec<Value>; 8] = Default::default();
-        for (v, idx) in gets {
-            let s = self.x87_rel_slot(idx, base_top_val)?;
-            read_gets[s as usize].push(v);
-        }
         let mut slot_set: [Option<(Value, Value)>; 8] = [None; 8];
-        for (v, idx, val) in sets {
-            let s = self.x87_rel_slot(idx, base_top_val)?;
-            if slot_set[s as usize].is_some() {
-                return None;
+        if let Some(bt) = base_top_val {
+            for (v, idx) in gets {
+                let s = self.x87_rel_slot(idx, bt)?;
+                read_gets[s as usize].push(v);
             }
-            slot_set[s as usize] = Some((v, val));
+            for (v, idx, val) in sets {
+                let s = self.x87_rel_slot(idx, bt)?;
+                if slot_set[s as usize].is_some() {
+                    return None;
+                }
+                slot_set[s as usize] = Some((v, val));
+            }
         }
 
         // Match `SetX87Ctrl(Fsw, fsw_end)` (must preserve TOP bits `0x3800` and be idempotent).
         let defer_fsw = if let Some((set_inst, fsw_end)) = set_fsw {
-            let clear_mask = if fsw_end == fsw0 {
+            let fsw0_v = fsw0?;
+            let clear_mask = if fsw_end == fsw0_v {
                 0u16
             } else {
                 let Op::Cast(Cast::Trunc, cur) = f.op(fsw_end) else {
@@ -1173,7 +1251,7 @@ impl Lower<'_> {
                 let Op::Bin(BinOp::And, z, k) = f.op(cur) else {
                     return None;
                 };
-                if !matches!(f.op(z), Op::Cast(Cast::Zext, x) if x == fsw0) {
+                if !matches!(f.op(z), Op::Cast(Cast::Zext, x) if x == fsw0_v) {
                     return None;
                 }
                 let keep = self.konst(k)?;
@@ -1189,39 +1267,89 @@ impl Lower<'_> {
 
         // Match `SetX87Ctrl(Ftw, ftw_end)` (must be idempotent rotated `(ftw & !rot(C)) | rot(S)`).
         let defer_ftw = if let Some((set_inst, ftw_end)) = set_ftw {
-            let Op::Cast(Cast::Trunc, cur) = f.op(ftw_end) else {
-                return None;
-            };
             let is_zext_ftw0 = |v: Value| {
                 ftw0.is_some_and(|ft| matches!(f.op(v), Op::Cast(Cast::Zext, x) if x == ft))
             };
-            let (c_mask, s_mask) = if self.konst(cur) == Some(0) {
-                (0xffffu16, 0u16)
-            } else if let Some(s) = self.match_ftw_rot_mask(cur, base_top_val) {
-                (0xffffu16, s)
-            } else if is_zext_ftw0(cur) {
-                (0u16, 0u16)
-            } else if let Op::Bin(BinOp::Or, lhs, rhs) = f.op(cur) {
-                let s = self.match_ftw_rot_mask(rhs, base_top_val)?;
-                if is_zext_ftw0(lhs) {
-                    (s, s)
-                } else if let Op::Bin(BinOp::And, base, inv) = f.op(lhs)
+            let (c_mask, s_mask) = if let Some(bt) = pinned_top {
+                let unrot = |m: u16| m.rotate_right(2 * u32::from(bt));
+                if let Some(k) = self.konst(ftw_end) {
+                    (0xffffu16, unrot(k as u16))
+                } else if ftw0 == Some(ftw_end) {
+                    (0u16, 0u16)
+                } else {
+                    let Op::Cast(Cast::Trunc, cur) = f.op(ftw_end) else {
+                        return None;
+                    };
+                    if let Some(k) = self.konst(cur) {
+                        (0xffffu16, unrot(k as u16))
+                    } else if is_zext_ftw0(cur) {
+                        (0u16, 0u16)
+                    } else if let Op::Bin(BinOp::Or, lhs, rhs) = f.op(cur) {
+                        let s = unrot(self.konst(rhs)? as u16);
+                        if is_zext_ftw0(lhs) {
+                            (s, s)
+                        } else if let Op::Bin(BinOp::And, base, km) = f.op(lhs)
+                            && is_zext_ftw0(base)
+                        {
+                            let c = if let Some(keep) = self.konst(km) {
+                                unrot(!keep as u16)
+                            } else if let Op::Un(UnOp::Not, cm) = f.op(km) {
+                                unrot(self.konst(cm)? as u16)
+                            } else {
+                                return None;
+                            };
+                            (c, s)
+                        } else {
+                            return None;
+                        }
+                    } else if let Op::Bin(BinOp::And, base, km) = f.op(cur)
+                        && is_zext_ftw0(base)
+                    {
+                        let c = if let Some(keep) = self.konst(km) {
+                            unrot(!keep as u16)
+                        } else if let Op::Un(UnOp::Not, cm) = f.op(km) {
+                            unrot(self.konst(cm)? as u16)
+                        } else {
+                            return None;
+                        };
+                        (c, 0u16)
+                    } else {
+                        return None;
+                    }
+                }
+            } else {
+                let bt = base_top_val?;
+                let Op::Cast(Cast::Trunc, cur) = f.op(ftw_end) else {
+                    return None;
+                };
+                if self.konst(cur) == Some(0) {
+                    (0xffffu16, 0u16)
+                } else if let Some(s) = self.match_ftw_rot_mask(cur, bt) {
+                    (0xffffu16, s)
+                } else if is_zext_ftw0(cur) {
+                    (0u16, 0u16)
+                } else if let Op::Bin(BinOp::Or, lhs, rhs) = f.op(cur) {
+                    let s = self.match_ftw_rot_mask(rhs, bt)?;
+                    if is_zext_ftw0(lhs) {
+                        (s, s)
+                    } else if let Op::Bin(BinOp::And, base, inv) = f.op(lhs)
+                        && is_zext_ftw0(base)
+                        && let Op::Un(UnOp::Not, cm) = f.op(inv)
+                    {
+                        let c = self.match_ftw_rot_mask(cm, bt)?;
+                        (c, s)
+                    } else {
+                        return None;
+                    }
+                } else if let Op::Bin(BinOp::And, base, inv) = f.op(cur)
                     && is_zext_ftw0(base)
                     && let Op::Un(UnOp::Not, cm) = f.op(inv)
                 {
-                    let c = self.match_ftw_rot_mask(cm, base_top_val)?;
-                    (c, s)
+                    let c = self.match_ftw_rot_mask(cm, bt)?;
+                    (c, 0u16)
                 } else {
                     return None;
                 }
-            } else if let Op::Bin(BinOp::And, base, inv) = f.op(cur)
-                && is_zext_ftw0(base)
-                && let Op::Un(UnOp::Not, cm) = f.op(inv)
-            {
-                let c = self.match_ftw_rot_mask(cm, base_top_val)?;
-                (c, 0u16)
-            } else {
-                return None;
             };
             if (s_mask & !c_mask) != 0 {
                 return None;
@@ -1243,7 +1371,29 @@ impl Lower<'_> {
         let defer_mmx = if let Some((set_inst, mmx_end)) = set_mmx {
             let clear_mask = if self.konst(mmx_end) == Some(0xff00) {
                 0xffu8
+            } else if let Some(bt) = pinned_top {
+                let Op::Cast(Cast::Trunc, cur) = f.op(mmx_end) else {
+                    return None;
+                };
+                let Op::Bin(BinOp::Or, cleared, set_hi) = f.op(cur) else {
+                    return None;
+                };
+                let Op::Bin(BinOp::And, base, keep_v) = f.op(cleared) else {
+                    return None;
+                };
+                if !mmx0.is_some_and(|m0| matches!(f.op(base), Op::Cast(Cast::Zext, x) if x == m0))
+                {
+                    return None;
+                }
+                let hi_val = self.konst(set_hi)?;
+                let keep = self.konst(keep_v)?;
+                let rot = (hi_val >> 8) as u8;
+                if (hi_val & !0xff00) != 0 || (keep & 0xffff) != (!(rot as u64) & 0xffff) {
+                    return None;
+                }
+                rot.rotate_right(u32::from(bt))
             } else {
+                let bt_val = base_top_val?;
                 let Op::Cast(Cast::Trunc, cur) = f.op(mmx_end) else {
                     return None;
                 };
@@ -1275,7 +1425,7 @@ impl Lower<'_> {
                 let Op::Bin(BinOp::Shl, m16, bt) = f.op(sl) else {
                     return None;
                 };
-                if bt != base_top_val {
+                if bt != bt_val {
                     return None;
                 }
                 let mc = self.konst(m16)?;
@@ -1296,7 +1446,9 @@ impl Lower<'_> {
         let mut allowed_ftw_zext_users: Vec<Value> = Vec::new();
         let mut allowed_mmx_zext_users: Vec<Value> = Vec::new();
         // `Lshr(Zext(fsw0), 11)` feeding `base_top_val`
-        if let Op::Bin(BinOp::And, sh, _) = f.op(base_top_val) {
+        if let Some(bt) = base_top_val
+            && let Op::Bin(BinOp::And, sh, _) = f.op(bt)
+        {
             allowed_fsw_zext_users.push(sh);
         }
         // `And(Zext(fsw0), keep)` feeding `fsw_end`
@@ -1337,8 +1489,10 @@ impl Lower<'_> {
             if !b0_pcs.contains(pc) {
                 continue;
             }
-            for &(idx, _) in &xs.st {
-                self.x87_rel_slot(idx, base_top_val)?;
+            if let Some(bt) = base_top_val {
+                for &(idx, _) in &xs.st {
+                    self.x87_rel_slot(idx, bt)?;
+                }
             }
             if let Some(v) = xs.fsw {
                 snap_work.push(v);
@@ -1357,7 +1511,7 @@ impl Lower<'_> {
             if core::mem::replace(&mut snap_val[v.0 as usize], true) {
                 continue;
             }
-            if v == fsw0 || ftw0 == Some(v) || mmx0 == Some(v) {
+            if fsw0 == Some(v) || ftw0 == Some(v) || mmx0 == Some(v) {
                 continue;
             }
             for a in f.op(v).args() {
@@ -1371,7 +1525,7 @@ impl Lower<'_> {
         for b in &f.blocks {
             for &v in &b.insts {
                 if let Op::Cast(Cast::Zext, x) = f.op(v) {
-                    if x == fsw0 {
+                    if fsw0 == Some(x) {
                         fsw_zexts.push(v);
                     }
                     if ftw0 == Some(x) {
@@ -1390,13 +1544,16 @@ impl Lower<'_> {
                     continue;
                 }
                 for a in f.op(v).args() {
-                    if a == fsw0 && !fsw_zexts.contains(&v) {
-                        if defer_fsw.is_some_and(|(si, fe, _)| v == si && fe == fsw0) {
+                    if fsw0 == Some(a) && !fsw_zexts.contains(&v) {
+                        if defer_fsw.is_some_and(|(si, fe, _)| v == si && fe == a) {
                             continue;
                         }
                         return None;
                     }
                     if ftw0 == Some(a) && !ftw_zexts.contains(&v) {
+                        if defer_ftw.is_some_and(|(si, fe, _, _)| v == si && fe == a) {
+                            continue;
+                        }
                         return None;
                     }
                     if mmx0 == Some(a) && !mmx_zexts.contains(&v) {
@@ -1416,7 +1573,7 @@ impl Lower<'_> {
             if let Some(t) = &b.term {
                 let mut bad = false;
                 t.for_each_use(|a| {
-                    if a == fsw0
+                    if fsw0 == Some(a)
                         || ftw0 == Some(a)
                         || mmx0 == Some(a)
                         || fsw_zexts.contains(&a)
@@ -1447,7 +1604,13 @@ impl Lower<'_> {
                 ro_slots.push((s, read_gets[s as usize].clone()));
             }
         }
-        if st_homes.is_empty() && ro_slots.is_empty() {
+        if st_homes.is_empty()
+            && ro_slots.is_empty()
+            && defer_fsw.is_none()
+            && defer_ftw.is_none()
+            && defer_fip.is_none()
+            && defer_mmx.is_none()
+        {
             return None;
         }
 
@@ -1473,7 +1636,9 @@ impl Lower<'_> {
         let f = self.f;
         let n = f.insts.len();
         let mut deferred = vec![false; n];
-        deferred[lx.fsw0.0 as usize] = true;
+        if let Some(fsw0) = lx.fsw0 {
+            deferred[fsw0.0 as usize] = true;
+        }
         if let Some(ftw0) = lx.ftw0 {
             deferred[ftw0.0 as usize] = true;
         }
@@ -1520,7 +1685,9 @@ impl Lower<'_> {
 
         // Values `leave_loop_to_post()` materializes at `!in_loop` entry.
         let mut post_bound = vec![false; n];
-        post_bound[lx.base_top_val.0 as usize] = true;
+        if let Some(bt) = lx.base_top_val {
+            post_bound[bt.0 as usize] = true;
+        }
         if let Some((_, fe, _)) = lx.defer_fsw {
             post_bound[fe.0 as usize] = true;
         }
@@ -1911,14 +2078,17 @@ impl Lower<'_> {
     ) -> Vec<Value> {
         let f = self.f;
         let n = f.insts.len();
-        // Keep ample scratch headroom (12 scratch GPRs total; trip takes 1, fuel_base 1,
-        // entry_rsp 1, hoisted x87_fp takes 3, entry_nzcv 1).
+        // Keep ample scratch headroom (12 scratch GPRs + up to 7 dead guest GPRs
+        // in 32-bit Mode::X86; trip takes 1, fuel_base 1, entry_rsp 1, hoisted
+        // x87_fp takes 3, entry_nzcv 1).
         let used_pre = 1
             + usize::from(self.fuel_poll)
             + usize::from(self.entry_rsp.is_some())
             + if hoist_x87_fp { 3 } else { 0 }
             + usize::from(needs_entry_nzcv);
-        let budget = 5usize.saturating_sub(used_pre);
+        let extra_dead = (0..16).filter(|&g| super::dead_gpr(f, g)).count();
+        let cap = 5 + extra_dead.min(4);
+        let budget = cap.saturating_sub(used_pre);
         if budget == 0 {
             return Vec::new();
         }
@@ -2309,7 +2479,9 @@ impl Lower<'_> {
         }
 
         // 5d. Load loop-carried & read-only x87 `ST(0..7)` slots ONCE into NEON `d` regs.
-        if let Some(lx) = &info.x87 {
+        if let Some(lx) = &info.x87
+            && (!lx.ro_slots.is_empty() || !lx.st_homes.is_empty())
+        {
             let x16 = Reg::P(SCRATCH0);
             let x17 = Reg::P(SCRATCH1);
             self.emit_load_x87_base_top(x16);
@@ -2348,16 +2520,24 @@ impl Lower<'_> {
             *save_r = d;
         }
 
-        // 6. Reserve ALL 15 guest GPR homes, 16 guest XMM homes, and pinned YMM/x87 homes up to
-        //    `LoopHeader` so preheader vregs live exclusively in disjoint scratch registers!
+        // 6. Reserve live guest GPR homes, live guest XMM/x87 homes, and pinned YMM/x87 homes
+        //    up to `LoopHeader` so preheader vregs live in disjoint scratch registers (while
+        //    dead 32-bit GPRs `x2..x5, x20..x22` remain allocatable in `Mode::X86`).
         let header_idx = self.out.len();
         for (g, &home) in HOMES.iter().enumerate() {
-            if g != Gpr::RSP.0 as usize {
+            if g != Gpr::RSP.0 as usize && !super::dead_gpr(self.f, g) {
                 self.reserve_home(home, header_idx);
             }
         }
         for x in 0..16u8 {
-            self.reserve_home(PReg::v(x), header_idx);
+            if !super::dead_xmm(self.f, x as usize) {
+                self.reserve_home(PReg::v(x), header_idx);
+            }
+        }
+        if self.f.x86 && !self.x87_mem {
+            for p in 0..8u8 {
+                self.reserve_home(super::lower::x87_home(p), header_idx);
+            }
         }
         for &(_, home) in &info.ymm_homes {
             self.reserve_home(home, header_idx);
@@ -2699,7 +2879,7 @@ impl Lower<'_> {
         let Some(lx) = self.loop_info.as_ref().and_then(|li| li.x87.as_ref()) else {
             return false;
         };
-        v == lx.fsw0 || lx.ftw0 == Some(v) || lx.mmx0 == Some(v)
+        lx.fsw0 == Some(v) || lx.ftw0 == Some(v) || lx.mmx0 == Some(v)
     }
 
     /// True if `v` is a `SetX87St` or `SetX87Ctrl(Fsw/Ftw/Fip/MmxMask)` skipped inside `Block(0)` by `LoopX87`.
@@ -2795,7 +2975,9 @@ impl Lower<'_> {
         self.emit_x87_ctrl_flush_cold(fsw_clear, ftw_clear, ftw_set, fip, mmx_clear);
 
         // Materialize post-loop handles (ra.rs DCE deletes any that `!in_loop` never reads).
-        if self.vreg[base_top_val.0 as usize].is_none() {
+        if let Some(bt_val) = base_top_val
+            && self.vreg[bt_val.0 as usize].is_none()
+        {
             let fsw = self.new_v();
             self.emit(Inst::Ld {
                 sz: MSz::H,
@@ -2805,7 +2987,7 @@ impl Lower<'_> {
                 acq: false,
             });
             let bt = self.ubfx(Sz::W, fsw, 11, 3);
-            self.set_vreg(base_top_val, bt, true);
+            self.set_vreg(bt_val, bt, true);
             if let Some((_, fsw_end, _)) = defer_fsw
                 && self.vreg[fsw_end.0 as usize].is_none()
             {
@@ -2867,9 +3049,11 @@ impl Lower<'_> {
                 return;
             };
             let mut covered = [false; 8];
-            if let Some(xs) = xs {
+            if let Some(xs) = xs
+                && let Some(bt) = lx.base_top_val
+            {
                 for &(idx, _) in &xs.st {
-                    if let Some(s) = self.x87_rel_slot(idx, lx.base_top_val) {
+                    if let Some(s) = self.x87_rel_slot(idx, bt) {
                         covered[s as usize] = true;
                     }
                 }
@@ -3053,6 +3237,65 @@ impl Lower<'_> {
         });
     }
 
+    /// Zero `CpuState.ymm_hi` lanes in `mask` only when `iter > 0` (so an exit or
+    /// fault on iteration 0 before the VEX.128 write preserves entry `ymm_hi`).
+    /// Uses only `x16`/`x17`/`xzr`; zero `NZCV` clobber.
+    pub(super) fn emit_loop_iter_gt0_zero_ymm(&mut self, mask: u16, lazy: bool) {
+        let Some((trip, fuel_base)) = self
+            .loop_info
+            .as_ref()
+            .map(|li| (Reg::V(li.trip), li.fuel_base))
+        else {
+            return;
+        };
+        let x16 = Reg::P(SCRATCH0);
+        let x17 = Reg::P(SCRATCH1);
+        let skip = self.label();
+        if let Some(fb) = fuel_base {
+            self.emit(Inst::Alu {
+                op: AluOp::Add,
+                sz: Sz::X,
+                rd: x16,
+                rn: fb,
+                rm: trip,
+                shift: Shift::Lsl,
+                amt: 0,
+            });
+            self.emit(Inst::Ld {
+                sz: MSz::X,
+                rt: x17,
+                rn: Reg::P(STATE),
+                off: state::FUEL as i32,
+                acq: false,
+            });
+            self.alu_to(AluOp::Eor, Sz::X, x17, x16, x17, Shift::Lsl, 0);
+            self.emit(Inst::Cbz {
+                nz: false,
+                sz: Sz::X,
+                rt: x17,
+                target: skip,
+            });
+        } else {
+            let (_, sub_imm12, sub_lsl12) = self.loop_chunk();
+            self.emit(Inst::AddImm {
+                op: AddOp::Sub,
+                sz: Sz::W,
+                rd: x16,
+                rn: trip,
+                imm12: sub_imm12,
+                lsl12: sub_lsl12,
+            });
+            self.emit(Inst::Cbz {
+                nz: false,
+                sz: Sz::W,
+                rt: x16,
+                target: skip,
+            });
+        }
+        self.zero_ymm_hi(mask, lazy);
+        self.out.push(MInst::Label(skip));
+    }
+
     /// Transition cleanly from `in_loop` to a `!in_loop` post-loop block:
     /// restore SSE `FPCR`/`FPSR`, flush exact `state.fuel`, flush `LoopX87` state,
     /// flush any loop-pinned `ymm_hi` homes left unwritten on `!in_loop` paths, and emit
@@ -3064,9 +3307,9 @@ impl Lower<'_> {
         self.leave_x87_fp();
         self.flush_loop_fuel();
         self.flush_loop_x87_to_post()?;
-        let to_flush: Vec<(u8, PReg)> = match &self.loop_info {
-            Some(li) => li.post_unwritten_ymm.clone(),
-            None => Vec::new(),
+        let (to_flush, post_zero) = match &self.loop_info {
+            Some(li) => (li.post_unwritten_ymm.clone(), li.post_unwritten_ymm_zero),
+            None => (Vec::new(), 0),
         };
         if !to_flush.is_empty() {
             for &(y, home) in &to_flush {
@@ -3081,6 +3324,9 @@ impl Lower<'_> {
             for &(_, home) in &to_flush {
                 self.reserve_home(home, at);
             }
+        }
+        if post_zero != 0 {
+            self.emit_loop_iter_gt0_zero_ymm(post_zero, to_flush.is_empty());
         }
         self.out.push(MInst::LoopExit);
         self.in_loop_active = false;
@@ -3645,8 +3891,12 @@ impl Lower<'_> {
         let mut moves = Vec::with_capacity(16);
         let mut unwritten = Vec::new();
         let mut dirty = false;
+        let ymm_zero_mask = self.loop_info.as_ref().map_or(0, |li| li.ymm_zero_mask);
         for (i, &y) in s_back.ymm_hi.iter().enumerate() {
             let idx = i as u8;
+            if ymm_zero_mask & (1 << idx) != 0 {
+                continue;
+            }
             if let Some(home) = self.loop_ymm_home(idx) {
                 match y {
                     Some(yv) => moves.push((home, self.val(yv)?)),
@@ -3714,7 +3964,17 @@ impl Lower<'_> {
         let Some(Term::Exit { state: s_back, .. }) = &f.block(b).term else {
             return Err(Error::Internal(format!("{b} is not a back-edge exit")));
         };
-        let (loop_top, trip, trip_sz, fuel_base, flags_mode, entry_flags, entry_nzcv, ymm_homes) = {
+        let (
+            loop_top,
+            trip,
+            trip_sz,
+            fuel_base,
+            flags_mode,
+            entry_flags,
+            entry_nzcv,
+            ymm_homes,
+            ymm_zero_mask,
+        ) = {
             let li = self
                 .loop_info
                 .as_ref()
@@ -3728,6 +3988,7 @@ impl Lower<'_> {
                 li.entry_flags,
                 li.entry_nzcv,
                 li.ymm_homes.clone(),
+                li.ymm_zero_mask,
             )
         };
 
@@ -3854,6 +4115,9 @@ impl Lower<'_> {
                     off: state::YMM_CLEAN as i32,
                     rel: false,
                 }));
+            }
+            if ymm_zero_mask != 0 {
+                self.zero_ymm_hi(ymm_zero_mask, ymm_homes.is_empty());
             }
             // Restore deferred `!afp` upper lanes on `s_back` XMM homes in place via `v31`
             // (0 virtual registers allocated in the fast yield stub).

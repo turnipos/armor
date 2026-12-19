@@ -203,6 +203,105 @@ impl Scratch {
 }
 
 /// [`build_cfg`] in `s`'s buffers.
+/// Maximum cold post-loop instructions kept after the last back-edge to `pc`
+/// (enough for short flag-killing epilogues like `cmp; jnz` or `vzeroupper; ret`
+/// without dragging cold `fldt`/outer-loop code into the hot inner loop).
+const POST_LOOP_CAP: usize = 8;
+
+/// Instructions that trap via `X87Assist` or switch/mutate x87 control state
+/// (`FLDCW`, `FNINIT`, `FNCLEX`, `FNSTSW`, `FNSAVE`, `FXSAVE`, etc.) and must
+/// not be dragged into a hot loop region's cold post-loop epilogue.
+fn is_x87_assist_or_ctrl(ins: &Instruction) -> bool {
+    use iced_x86::MemorySize;
+    let m = ins.mnemonic();
+    if matches!(
+        m,
+        Mnemonic::Fld | Mnemonic::Fstp | Mnemonic::Fst
+    ) && ins.memory_size() == MemorySize::Float80
+    {
+        return true;
+    }
+    matches!(
+        m,
+        Mnemonic::Fbld
+            | Mnemonic::Fbstp
+            | Mnemonic::Fsin
+            | Mnemonic::Fcos
+            | Mnemonic::Fsincos
+            | Mnemonic::Fptan
+            | Mnemonic::Fpatan
+            | Mnemonic::F2xm1
+            | Mnemonic::Fyl2x
+            | Mnemonic::Fyl2xp1
+            | Mnemonic::Fprem
+            | Mnemonic::Fprem1
+            | Mnemonic::Fscale
+            | Mnemonic::Fxtract
+            | Mnemonic::Fldcw
+            | Mnemonic::Fninit
+            | Mnemonic::Finit
+            | Mnemonic::Fnclex
+            | Mnemonic::Fclex
+            | Mnemonic::Fnstsw
+            | Mnemonic::Fstsw
+            | Mnemonic::Fnsave
+            | Mnemonic::Fsave
+            | Mnemonic::Frstor
+            | Mnemonic::Fnstenv
+            | Mnemonic::Fstenv
+            | Mnemonic::Fldenv
+            | Mnemonic::Fxsave
+            | Mnemonic::Fxsave64
+            | Mnemonic::Fxrstor
+            | Mnemonic::Fxrstor64
+            | Mnemonic::Ldmxcsr
+            | Mnemonic::Vldmxcsr
+    )
+}
+
+/// Find the end PC of a bounded straight-line post-loop tail starting at
+/// `back_end` (after the last back-edge to `pc`), stopping before cold
+/// `x87_assist`/control ops or after `POST_LOOP_CAP` instructions.
+fn post_loop_stop_ip(code: &[u8], pc: u64, back_end: u64, bitness: u32) -> u64 {
+    let Some(off) = back_end.checked_sub(pc).map(|d| d as usize) else {
+        return back_end;
+    };
+    if off >= code.len() {
+        return back_end;
+    }
+    let mut dec = Decoder::with_ip(bitness, &code[off..], back_end, DecoderOptions::NONE);
+    let mut ins = Instruction::default();
+    let mut end_ip = back_end;
+    for _ in 0..POST_LOOP_CAP {
+        if !dec.can_decode() {
+            break;
+        }
+        dec.decode_out(&mut ins);
+        if ins.is_invalid() || is_x87_assist_or_ctrl(&ins) {
+            break;
+        }
+        end_ip = ins.next_ip();
+        if matches!(
+            ins.flow_control(),
+            iced_x86::FlowControl::UnconditionalBranch
+                | iced_x86::FlowControl::IndirectBranch
+                | iced_x86::FlowControl::Call
+                | iced_x86::FlowControl::IndirectCall
+                | iced_x86::FlowControl::Return
+                | iced_x86::FlowControl::Interrupt
+                | iced_x86::FlowControl::Exception
+        ) {
+            break;
+        }
+        if ins.is_jcc_short_or_near() && ins.near_branch_target() >= end_ip {
+            // Don't drag forward post-loop diamonds (e.g. cold `sqrtl` fallback) into the loop.
+            break;
+        }
+    }
+    end_ip
+}
+
+/// [`build_cfg`] in `s`'s buffers.
 #[inline(never)]
 pub fn build_cfg_in(
     s: &mut Scratch,
@@ -211,11 +310,28 @@ pub fn build_cfg_in(
     max_insts: usize,
     cfg: Cfg,
 ) -> Result<Func, Error> {
-    let starts = discover_cfg(code, pc, max_insts, cfg.bitness());
-    if starts.len() <= 1 {
-        return build_straight(s, code, pc, max_insts, cfg, starts.loops);
+    let mut starts = discover_cfg(code, pc, max_insts, cfg.bitness());
+    let stop_ip = starts
+        .last_backedge_ip
+        .map(|back_end| post_loop_stop_ip(code, pc, back_end, cfg.bitness()));
+    if let Some(end) = stop_ip {
+        // Bound cold post-loop epilogue code past the last back-edge to `pc`
+        // so cold `fldt`/outer-loop code never bloats or disqualifies the hot loop.
+        starts.truncate_at(end);
     }
-    build_dag(s, code, pc, max_insts, cfg, starts.as_slice(), starts.loops)
+    if starts.len() <= 1 {
+        return build_straight(s, code, pc, max_insts, cfg, starts.loops, stop_ip);
+    }
+    build_dag(
+        s,
+        code,
+        pc,
+        max_insts,
+        cfg,
+        starts.as_slice(),
+        starts.loops,
+        stop_ip,
+    )
 }
 
 /// Most guest instructions a region may grow to (`2 × max_insts`) so that a
@@ -248,6 +364,8 @@ struct Starts {
     loops: bool,
     /// Instructions scanned when the first such branch was found.
     loop_at: Option<usize>,
+    /// `next_ip` of the last branch targeting `pc` (`None` when `!loops`).
+    last_backedge_ip: Option<u64>,
     /// Instructions scanned in total.
     used: usize,
 }
@@ -261,8 +379,14 @@ impl Starts {
             n: 1,
             loops: false,
             loop_at: None,
+            last_backedge_ip: None,
             used: 0,
         }
+    }
+
+    fn truncate_at(&mut self, stop_ip: u64) {
+        let keep = self.as_slice().partition_point(|&x| x < stop_ip).max(1);
+        self.n = keep;
     }
 
     fn as_slice(&self) -> &[u64] {
@@ -347,6 +471,11 @@ fn discover_cfg(code: &[u8], pc: u64, max_insts: usize, bitness: u32) -> Starts 
             {
                 discovered.loops = true;
                 discovered.loop_at.get_or_insert(budget);
+                discovered.last_backedge_ip = Some(
+                    discovered
+                        .last_backedge_ip
+                        .map_or(next_ip, |prev| prev.max(next_ip)),
+                );
             }
             if ins.is_jcc_short_or_near() {
                 let target = ins.near_branch_target();
@@ -427,6 +556,7 @@ fn build_straight(
     max_insts: usize,
     cfg: Cfg,
     loops: bool,
+    stop_ip: Option<u64>,
 ) -> Result<Func, Error> {
     let mut t = s.tr(pc);
     t.set_cfg(cfg);
@@ -438,7 +568,7 @@ fn build_straight(
     let mut n = 0;
     let mut next = pc;
     loop {
-        if n >= max_insts || !dec.can_decode() {
+        if n >= max_insts || !dec.can_decode() || stop_ip.is_some_and(|e| next >= e) {
             t.exit(ExitKind::Direct {
                 target: next,
                 backedge: false,
@@ -538,8 +668,11 @@ fn build_dag(
     cfg: Cfg,
     starts: &[u64],
     loops: bool,
+    stop_ip: Option<u64>,
 ) -> Result<Func, Error> {
-    let span_end = pc.saturating_add(code.len().min(MAX_FORWARD_SPAN as usize) as u64);
+    let span_end = pc
+        .saturating_add(code.len().min(MAX_FORWARD_SPAN as usize) as u64)
+        .min(stop_ip.unwrap_or(u64::MAX));
     let code_end = pc.saturating_add(code.len() as u64);
     let mut t = s.tr(pc);
     t.set_cfg(cfg);
@@ -711,7 +844,11 @@ fn build_dag(
                 push_edge(&mut incoming[ti], EdgeSource::Br(t.cur), &t);
                 break;
             }
-            if n >= max_insts || !dec.can_decode() || (k > 0 && cur_ip >= span_end) {
+            if n >= max_insts
+                || !dec.can_decode()
+                || (k > 0 && cur_ip >= span_end)
+                || stop_ip.is_some_and(|e| cur_ip >= e)
+            {
                 t.exit(ExitKind::Direct {
                     target: cur_ip,
                     backedge: false,

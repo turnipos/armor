@@ -212,6 +212,8 @@ impl Tr {
     /// Store the x87 legacy save area (`FCW`, `FSW`, abridged `FTW`, `FIP`, zeroed `FOP`/`FDP`
     /// at `+0..+24`, and `ST0..ST7` binary80 at `+32..+160`), leaving `+24..+32` untouched.
     fn save_x87_legacy(&mut self, a: Value, is64: bool) {
+        // Ensures lazy x87 FP mode flushes pending `FPSR.IOC` before reading `X87_FSW`.
+        self.push(Op::X87LeaveFp, Ty::Unit);
         let fcw = self.push(Op::GetX87Ctrl(X87Ctrl::Fcw), Ty::I16);
         let fsw = self.push(Op::GetX87Ctrl(X87Ctrl::Fsw), Ty::I16);
         let ftw = self.push(Op::GetX87Ctrl(X87Ctrl::Ftw), Ty::I16);

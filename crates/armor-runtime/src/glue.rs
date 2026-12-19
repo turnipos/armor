@@ -16,12 +16,14 @@
 //!   40 bytes, 24 without FP); their slow path, which leaves through `poll`,
 //!   is a [`slow_stub`] in the region's cold part.
 
-use crate::rt::{OFF_FP_ARMED, W_GLUE_POLL, W_L1, W_POLL, W_RAS_EPOCH, W_RAS_SP, W_XPWL, off};
+use crate::rt::{
+    OFF_FP_ARMED, OFF_X87_ARMED, W_GLUE_POLL, W_L1, W_POLL, W_RAS_EPOCH, W_RAS_SP, W_XPWL, off,
+};
 use crate::thread::{L1_ENTRIES, RAS_BITS};
 use alloc::vec::Vec;
 use armor_core::Error;
 use armor_core::backend::a64::{
-    AddOp, AluOp, Asm, FpReg, Inst, LogOp, MSz, MovOp, PReg, Shift, Sz, mov_imm,
+    AddOp, AluOp, Asm, BfOp, FpReg, Inst, LogOp, MSz, MovOp, PReg, Shift, Sz, Un1, mov_imm,
 };
 use armor_core::backend::{HOMES, SCRATCH0, SCRATCH1, STATE, fpenv};
 use armor_core::state;
@@ -155,6 +157,36 @@ fn ldr32(rt: PReg, rn: PReg, off: u32) -> Inst<PReg> {
         rn,
         off: off as i32,
         acq: false,
+    }
+}
+
+fn ldr16(rt: PReg, rn: PReg, off: u32) -> Inst<PReg> {
+    Inst::Ld {
+        sz: MSz::H,
+        rt,
+        rn,
+        off: off as i32,
+        acq: false,
+    }
+}
+
+fn ldr8(rt: PReg, rn: PReg, off: u32) -> Inst<PReg> {
+    Inst::Ld {
+        sz: MSz::B,
+        rt,
+        rn,
+        off: off as i32,
+        acq: false,
+    }
+}
+
+fn str16(rt: PReg, rn: PReg, off: u32) -> Inst<PReg> {
+    Inst::St {
+        sz: MSz::H,
+        rt,
+        rn,
+        off: off as i32,
+        rel: false,
     }
 }
 
@@ -315,8 +347,12 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
     a.push(mov_sp(STATE, x(0)));
     // Lazy FPCR/FPSR switch (spec §5b): only arm FPCR/FPSR when entering an
     // FP-using region (`OFF_FP_ARMED != 0`), and skip serializing `msr` writes
-    // whenever hardware FPCR/FPSR already match.
+    // whenever hardware FPCR/FPSR already match. Bit 8 (`OFF_X87_ARMED != 0`)
+    // arms x87 FPCR (`AH` only, no `NEP`, `FTZ=0`, `DAZ=0`, `x87_fcw.RC`) and
+    // isolates hardware FPSR across contiguous pure-x87 regions.
     let skip_fp_enter = a.label();
+    let enter_x87 = a.label();
+    let apply_fpcr_enter = a.label();
     let skip_fpcr_enter = a.label();
     a.push(Inst::StpX {
         rt: PReg::ZR,
@@ -335,13 +371,60 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
         reg: FpReg::Fpcr,
         rd: x(9),
     });
-    // Host FPCR first; host FPSR is read and saved only in lazy mode below
-    // (live-FPSR mode never restores it, so skip the `mrs` there).
+    // Host FPCR first; host FPSR is read and saved only in lazy/x87 mode below
+    // (live-FPSR SSE mode never restores it, so skip the `mrs` there).
     a.push(str(x(9), sp, HOST_FP as u32));
+    a.push(Inst::LogImm {
+        op: LogOp::And,
+        sz: Sz::W,
+        rd: x(13),
+        rn: x(14),
+        imm: 0x100,
+    });
+    a.push(Inst::Cbz {
+        nz: true,
+        sz: Sz::W,
+        rt: x(13),
+        target: enter_x87,
+    });
     a.push(ldr32(x(11), STATE, state::MXCSR));
     fpenv::emit_fpcr_for(x(11), x(12), x(13), afp)
         .into_iter()
         .for_each(|i| a.push(i));
+    a.push(Inst::B(apply_fpcr_enter));
+    a.bind(enter_x87);
+    a.push(Inst::MovWide {
+        op: MovOp::Z,
+        sz: Sz::W,
+        rd: x(12),
+        imm16: if afp { fpenv::AH as u16 } else { 0 },
+        hw: 0,
+    });
+    a.push(ldr16(x(11), STATE, state::X87_FCW));
+    a.push(Inst::Unary {
+        op: Un1::Rbit,
+        sz: Sz::W,
+        rd: x(11),
+        rn: x(11),
+    });
+    a.push(Inst::Bitfield {
+        op: BfOp::Ubfm,
+        sz: Sz::W,
+        rd: x(11),
+        rn: x(11),
+        immr: 20,
+        imms: 21,
+    });
+    a.push(Inst::Alu {
+        op: AluOp::Orr,
+        sz: Sz::W,
+        rd: x(12),
+        rn: x(12),
+        rm: x(11),
+        shift: Shift::Lsl,
+        amt: 22,
+    });
+    a.bind(apply_fpcr_enter);
     a.push(Inst::Alu {
         op: AluOp::Eor,
         sz: Sz::X,
@@ -554,9 +637,11 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
     a.push(ldr(SCRATCH0, STATE, state::HOST_SP));
     a.push(mov_sp(sp, SCRATCH0));
     // Lazy FP restore (§5b): integer-only runs leave FPCR/FPSR untouched and
-    // skip folding/restoring completely; FP runs fold non-zero FPSR and skip
-    // `msr` writes whenever FPCR/FPSR already match the saved host values.
+    // skip folding/restoring completely; SSE runs fold non-zero FPSR into MXCSR,
+    // x87 runs fold only FPSR.IOC into x87_fsw.IE, and both skip `msr` writes
+    // whenever FPCR/FPSR already match the saved host values.
     let skip_fp_save = a.label();
+    let save_x87_fold = a.label();
     let skip_fold = a.label();
     let skip_fpcr_save = a.label();
     a.push(ldr32(x(14), STATE, OFF_FP_ARMED));
@@ -577,11 +662,48 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
         rt: x(9),
         target: skip_fold,
     });
+    a.push(Inst::LogImm {
+        op: LogOp::And,
+        sz: Sz::W,
+        rd: x(13),
+        rn: x(14),
+        imm: 0x100,
+    });
+    a.push(Inst::Cbz {
+        nz: true,
+        sz: Sz::W,
+        rt: x(13),
+        target: save_x87_fold,
+    });
     a.push(ldr32(x(10), STATE, state::MXCSR));
     fpenv::emit_fold_fpsr(x(10), x(9), x(11))
         .into_iter()
         .for_each(|i| a.push(i));
     a.push(str32(x(10), STATE, state::MXCSR));
+    a.push(Inst::B(skip_fold));
+    a.bind(save_x87_fold);
+    a.push(Inst::LogImm {
+        op: LogOp::And,
+        sz: Sz::W,
+        rd: x(10),
+        rn: x(9),
+        imm: 1,
+    });
+    a.push(Inst::Cbz {
+        nz: false,
+        sz: Sz::W,
+        rt: x(10),
+        target: skip_fold,
+    });
+    a.push(ldr16(x(10), STATE, state::X87_FSW));
+    a.push(Inst::LogImm {
+        op: LogOp::Orr,
+        sz: Sz::W,
+        rd: x(10),
+        rn: x(10),
+        imm: 1,
+    });
+    a.push(str16(x(10), STATE, state::X87_FSW));
     a.bind(skip_fold);
     a.push(Inst::LdpX {
         rt: x(10),
@@ -788,6 +910,15 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
     let arm_fp = a.offset();
     let arm_fp_slow = a.label();
     let arm_fp_skip_msr = a.label();
+    // If currently in x87 mode (`OFF_X87_ARMED != 0`), bounce to `slow` so
+    // `glue::save` folds x87 FPSR.IOC into `x87_fsw.IE` and restores SSE FPSR.
+    a.push(ldr8(x(9), STATE, OFF_X87_ARMED));
+    a.push(Inst::Cbz {
+        nz: true,
+        sz: Sz::W,
+        rt: x(9),
+        target: arm_fp_slow,
+    });
     a.push(ldr32(x(16), STATE, state::MXCSR));
     a.push(Inst::LogImm {
         op: LogOp::And,
@@ -900,21 +1031,43 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
 /// the entry 8 mod 16), `+4: poll_entry` as above, `+24: entry`.
 ///
 /// `None` if `slow` is out of reach.
+/// Which lazy FP mode a region's prologue checks at `fp_entry`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpPrologue {
+    /// Pure integer / integer-NEON region (`COMPACT_PROLOGUE`).
+    None,
+    /// SSE / mixed FP region: checks `OFF_FP_ARMED` (byte `+4`).
+    Sse,
+    /// Pure x87 region (`Compiled::pure_x87`): checks `OFF_X87_ARMED` (byte `+5`).
+    X87,
+}
+
 pub fn prologue_for(at: u64, slow: u64, uses_fp: bool, arm_fp: Option<u64>) -> Option<Prologue> {
-    prologue_for_xpwl(at, slow, uses_fp, arm_fp, true)
+    prologue_for_mode(
+        at,
+        slow,
+        if uses_fp {
+            FpPrologue::Sse
+        } else {
+            FpPrologue::None
+        },
+        arm_fp,
+        true,
+    )
 }
 
 /// [`prologue_for`], omitting the 3-instruction `W_XPWL` poll when
-/// `has_xpwl` is `false` (leaving `poll_entry` at `entry - poll_back(uses_fp, false)`
-/// while keeping the fixed 24/40-byte layout and `prologue_uses_fp` tag).
-pub fn prologue_for_xpwl(
+/// `has_xpwl` is `false` and selecting SSE vs pure-x87 `fp_entry` check
+/// while keeping the fixed 24/40-byte layout and `prologue_uses_fp` tag.
+pub fn prologue_for_mode(
     at: u64,
     slow: u64,
-    uses_fp: bool,
+    fp: FpPrologue,
     arm_fp: Option<u64>,
     has_xpwl: bool,
 ) -> Option<Prologue> {
-    let arm_bl = if uses_fp {
+    let uses_fp = fp != FpPrologue::None;
+    let arm_bl = if fp == FpPrologue::Sse {
         arm_fp.and_then(|target| branch_like(0x9400_0000, at + ARM_FP_STUB as u64, target))
     } else {
         None
@@ -969,12 +1122,17 @@ pub fn prologue_for_xpwl(
             },
         ]);
     }
-    // fp_entry: if this region uses FP/MXCSR and FPCR is not yet armed for
-    // this run, arm FPCR in-register (live-FPSR mode) or bounce to the
-    // dispatcher once (§5b).
+    // fp_entry: if this region uses SSE or pure-x87 FP and the matching mode
+    // is not yet armed for this run, arm FPCR in-register (SSE live-FPSR mode)
+    // or bounce to the dispatcher once (§5b).
     if uses_fp {
+        let armed_off = if fp == FpPrologue::X87 {
+            OFF_X87_ARMED
+        } else {
+            OFF_FP_ARMED
+        };
         words.extend([
-            ldr32(SCRATCH0, STATE, OFF_FP_ARMED),
+            ldr8(SCRATCH0, STATE, armed_off),
             Inst::Cbz {
                 nz: false,
                 sz: Sz::W,

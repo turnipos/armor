@@ -21,12 +21,17 @@ pub const W_INEXACT: usize = 9;
 /// Bit in `rt[W_INEXACT]` set on an inexact fault.
 pub const INEXACT_BIT: u64 = 1;
 /// Bit in `rt[W_INEXACT]` set while FPCR/FPSR are armed for translated FP code
-/// (`1 << 32` = save/clear/restore FPSR; `2 << 32` = Wine live-FPSR mode where
-/// hardware FPSR holds cumulative guest+EC status flags continuously, §5b).
+/// (`1 << 32` = SSE save/clear/restore FPSR; `2 << 32` = Wine live-FPSR SSE mode
+/// where hardware FPSR holds cumulative guest+EC status flags continuously, §5b;
+/// `1 << 40` = lazy x87 FP mode with `AH` and no `NEP`, hardware FPSR isolated
+/// for x87 and folded into `x87_fsw.IE` on exit).
 pub const FP_ARMED_BIT: u64 = 1 << 32;
 pub const FP_ARMED_LIVE: u64 = 2 << 32;
-/// Byte offset of the 32-bit `fp_armed` flag from x28 (`ldr w, [x28, #OFF_FP_ARMED]`).
+pub const FP_ARMED_X87: u64 = 1 << 40;
+/// Byte offset of the 32-bit `fp_armed` word from x28 (`ldr w, [x28, #OFF_FP_ARMED]`);
+/// byte `+4` is non-zero when SSE is armed, byte `+5` (`OFF_X87_ARMED`) when x87 is armed.
 pub const OFF_FP_ARMED: u32 = off(W_INEXACT) + 4;
+pub const OFF_X87_ARMED: u32 = off(W_INEXACT) + 5;
 /// Pointer to a readable `AtomicU32` that is non-zero when cross-process work
 /// needs draining (`xpwl->work_list.first | flush<<31`, §4.4), or `&ZERO_XPWL`.
 pub const W_XPWL: usize = 10;

@@ -148,6 +148,11 @@ pub(super) struct Lowered {
     pub reserved: Vec<(PReg, usize)>,
     /// True when lowered as an in-region inner loop (`Options.in_region_loops`).
     pub is_loop: bool,
+    /// True when pure x87 compiled with `CompileOpts::x87_fp_armed`.
+    pub pure_x87: bool,
+    /// True when the region reads/mutates `X87_FCW` or `X87_FSW.IE` and must
+    /// leave lazy x87 FP mode before entering.
+    pub x87_sync: bool,
     /// End-of-code label targeted by deferred preheader alignment checks (`None` when unused).
     pub unaligned_fallback: Option<Label>,
     /// Index in `code` where the out-of-line stubs start (exit, continuation,
@@ -162,6 +167,8 @@ pub(super) enum UpperSrc {
     InvariantXmm(u8),
     /// Loop-carried scalar XMM `x` whose entry upper lanes live in a preheader scratch reg.
     SavedLoopXmm(u8),
+    /// Dominating entry `GetXmm(x)` SSA value in a non-loop modified-XMM scalar chain.
+    Value(Value),
 }
 
 const LANE_NONE: u8 = 0;
@@ -360,6 +367,11 @@ pub(super) struct Lower<'a> {
     /// `Mode::X86` with a dynamic `TOP` touching `CpuState.x87_st`: the x87
     /// homes go to `CpuState` on entry and come back at every exit.
     pub(super) x87_mem: bool,
+    /// Pure-x87 region with runtime-managed lazy x87 FP mode (`CompileOpts::x87_fp_armed`):
+    /// omits per-region `enter_x87_fp`/`leave_x87_fp`.
+    pub(super) pure_x87: bool,
+    /// Region inspects `X87_FSW.IE` or mutates `X87_FCW`/`X87_FSW.IE`.
+    x87_sync: bool,
     /// Active in-region inner-loop metadata (`Options.in_region_loops`).
     pub(super) loop_info: Option<LoopInfo>,
     /// True while lowering inside `in_loop` blocks (fuel & loop x87_fp still active).
@@ -503,6 +515,8 @@ impl<'a> Lower<'a> {
                         .any(|&v| matches!(f.op(v), Op::GetX87St(_) | Op::SetX87St { .. }))
                 }) || f.x87_exits.iter().any(|(_, xs)| !xs.st.is_empty())
                     || f.x87_snapshots.iter().any(|(_, xs)| !xs.st.is_empty())),
+            pure_x87: opts.x87_fp_armed && Self::is_pure_x87(f),
+            x87_sync: Self::needs_x87_sync(f),
             loop_info: None,
             in_loop_active: false,
             in_loop_cold_exit: false,
@@ -624,6 +638,8 @@ pub(super) fn lower(
         vec: l.vec,
         reserved: l.reserved,
         is_loop,
+        pure_x87: l.pure_x87,
+        x87_sync: l.x87_sync,
         unaligned_fallback,
         cold_at,
     })
@@ -852,11 +868,6 @@ fn unsupported(what: &str) -> Error {
 /// Home of physical x87 slot `p` in [`crate::Mode::X86`] (`d8..d15`).
 pub(super) fn x87_home(p: u8) -> PReg {
     PReg::v(8 + p)
-}
-
-/// `CpuState.x87_st[p]`.
-fn x87_st_off(p: u8) -> i32 {
-    (state::X87_ST + 8 * p as u32) as i32
 }
 
 fn x87_ctrl_off(c: X87Ctrl) -> i32 {
@@ -1172,6 +1183,21 @@ impl<'a> Lower<'a> {
                         } =>
                     {
                         self.fold[x.0 as usize] = true;
+                    }
+                    Op::VBin(VOp::Or, a, b)
+                        if self.uses[a.0 as usize] == 1 && self.uses[b.0 as usize] == 1 =>
+                    {
+                        let bsl_pair = match (f.op(a), f.op(b)) {
+                            (Op::VBin(VOp::AndNot, m1, _), Op::VBin(VOp::And, m2, _))
+                            | (Op::VBin(VOp::And, m2, _), Op::VBin(VOp::AndNot, m1, _)) => {
+                                m1 == m2
+                            }
+                            _ => false,
+                        };
+                        if bsl_pair {
+                            self.fold[a.0 as usize] = true;
+                            self.fold[b.0 as usize] = true;
+                        }
                     }
                     _ => {}
                 }
@@ -1657,6 +1683,9 @@ impl<'a> Lower<'a> {
                 .loop_saved_scalar_xmm(x)
                 .map(|(_, r)| r)
                 .expect("SavedLoopXmm missing preheader reg"),
+            UpperSrc::Value(v) => self
+                .vreg[v.0 as usize]
+                .expect("UpperSrc::Value must be lowered in Block(0)"),
         }
     }
 
@@ -2085,6 +2114,36 @@ impl<'a> Lower<'a> {
             }
         }
 
+        // For non-loop regions, modified XMMs with a single dominating `GetXmm(x)` in
+        // Block(0) and a chain of >= 2 scalar ops can defer `InsLane0` until exit/snapshot,
+        // collapsing N-1 intermediate `mov + ins` pairs into a single `InsLane0` at exit.
+        let mut chain_counts = [0u16; 16];
+        let mut get_xmm_in_b0 = [false; 16];
+        if !is_loop {
+            for &v in &f.blocks[0].insts {
+                if let Op::GetXmm(x) = f.op(v)
+                    && self.hot_live[v.0 as usize]
+                {
+                    get_xmm_in_b0[x as usize] = true;
+                }
+            }
+            for b in &f.blocks {
+                for &v in &b.insts {
+                    if let Some((esz, x)) = root[v.0 as usize]
+                        && esz != 0
+                        && !invariant_xmm[x as usize]
+                        && !get_xmm_multi[x as usize]
+                        && get_xmm_in_b0[x as usize]
+                    {
+                        chain_counts[x as usize] = chain_counts[x as usize].saturating_add(1);
+                    }
+                }
+            }
+        }
+        let non_loop_defer = |x: u8| -> bool {
+            !is_loop && !invariant_xmm[x as usize] && chain_counts[x as usize] >= 2
+        };
+
         // Helper: run Pass B (`inst_demand`) given the accepted `loop_saved` set.
         let run_pass_b = |loop_saved: &[Option<u8>; 16]| -> Vec<u8> {
             let is_eligible_root = |r: Option<(u8, u8)>| -> Option<(u8, u8)> {
@@ -2092,7 +2151,10 @@ impl<'a> Lower<'a> {
                 if esz == 0 {
                     return None;
                 }
-                if invariant_xmm[x as usize] || loop_saved[x as usize] == Some(esz) {
+                if invariant_xmm[x as usize]
+                    || loop_saved[x as usize] == Some(esz)
+                    || non_loop_defer(x)
+                {
                     Some((esz, x))
                 } else {
                     None
@@ -2260,6 +2322,10 @@ impl<'a> Lower<'a> {
                         self.deferred_upper[v.0 as usize] = Some((esz, UpperSrc::InvariantXmm(x)));
                     } else if loop_saved[x as usize] == Some(esz) {
                         self.deferred_upper[v.0 as usize] = Some((esz, UpperSrc::SavedLoopXmm(x)));
+                    } else if non_loop_defer(x)
+                        && let Some(gx) = get_xmm_val[x as usize]
+                    {
+                        self.deferred_upper[v.0 as usize] = Some((esz, UpperSrc::Value(gx)));
                     }
                 }
             }
@@ -2985,6 +3051,46 @@ impl<'a> Lower<'a> {
             Op::X87Un { op, .. } => !matches!(op, X87UnOp::Abs | X87UnOp::Neg),
             _ => false,
         }
+    }
+
+    /// True when the entire region is pure x87 FP (at least one x87 FP op and
+    /// zero SSE FP ops, `fldcw`, `fnclex`/`fninit`/`fnstsw`-before-x87,
+    /// `X87LeaveFp`, or `SetX87Assist`), eligible for runtime-managed lazy x87
+    /// FP mode (`Options::x87_fp_armed`). `Op::GetX87Ioc` (used by multi-block
+    /// `x87_merge` and post-x87 `fnstsw`) reads `FPSR.IOC` directly in x87 mode.
+    fn is_pure_x87(f: &Func) -> bool {
+        let mut any = false;
+        for b in &f.blocks {
+            for &v in &b.insts {
+                let op = f.op(v);
+                if Self::leaves_x87_fp(op)
+                    || matches!(
+                        op,
+                        Op::SetX87Assist { .. } | Op::SetX87Ctrl(X87Ctrl::Fsw, _)
+                    )
+                {
+                    return false;
+                }
+                if Self::needs_x87_fp(op) {
+                    any = true;
+                }
+            }
+        }
+        any
+    }
+
+    /// True when the region observes `X87_FSW.IE` without prior x87 ops or
+    /// overwrites `X87_FCW`/`X87_FSW.IE` and therefore must flush/exit lazy
+    /// x87 FP mode (`OFF_X87_ARMED`) on entry.
+    fn needs_x87_sync(f: &Func) -> bool {
+        f.blocks.iter().any(|b| {
+            b.insts.iter().any(|&v| {
+                matches!(
+                    f.op(v),
+                    Op::X87LeaveFp | Op::SetX87Ctrl(X87Ctrl::Fcw | X87Ctrl::Fsw, _)
+                )
+            })
+        })
     }
 
     /// True for a multi-block region whose x87 FP environment can stay set
@@ -4171,7 +4277,7 @@ impl<'a> Lower<'a> {
                     let op = if rsqrt { V2Op::Frsqrte } else { V2Op::Frecpe };
                     self.v2(op, 2, true, rs)
                 } else {
-                    self.recip_exact(rsqrt, rs)
+                    self.recip_exact(rsqrt, scalar, rs)
                 };
                 let d = if scalar {
                     if self.skip_upper_lane(v, 2) {
@@ -4381,7 +4487,7 @@ impl<'a> Lower<'a> {
             }
             Op::GetX87Ioc => {
                 let raw = self.new_v();
-                if self.x87_fp.is_some() {
+                if self.x87_fp.is_some() || self.pure_x87 {
                     self.emit(Inst::MrsFp {
                         reg: FpReg::Fpsr,
                         rd: raw,
@@ -5177,6 +5283,14 @@ impl<'a> Lower<'a> {
     /// `v` is the all-zero V128 constant ([`Op::VFromInt`] of 0).
     pub(super) fn is_zero_v128(&self, v: Value) -> bool {
         matches!(self.f.op(v), Op::VFromInt(z) if self.f.op(z) == Op::Const(0))
+            || matches!(
+                self.f.op(v),
+                Op::VBin(
+                    VOp::Xor | VOp::AndNot | VOp::Sub(_) | VOp::SubSat { .. },
+                    a,
+                    b
+                ) if a == b
+            )
     }
 
     /// `strb wzr, [x28, #YMM_CLEAN]`: a possibly nonzero `ymm_hi` was stored.
@@ -5196,7 +5310,7 @@ impl<'a> Lower<'a> {
     /// `mask` covers all 16, mark the state clean. Only x16/x17 and `xzr`,
     /// so nothing the register allocator places sits behind the branch; NZCV
     /// is untouched.
-    fn zero_ymm_hi(&mut self, mask: u16, lazy: bool) {
+    pub(super) fn zero_ymm_hi(&mut self, mask: u16, lazy: bool) {
         let x16 = Reg::P(SCRATCH0);
         let x17 = Reg::P(SCRATCH1);
         let skip = lazy.then(|| self.label());
@@ -5252,9 +5366,10 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// Exact `1/x` or `1/sqrt(x)` (`.4s`) with FPSR put back: x86 raises no
-    /// flags for RCP*/RSQRT*. The fallback without RPRES + AFP.
-    fn recip_exact(&mut self, rsqrt: bool, rs: Reg) -> Reg {
+    /// Exact `1/x` or `1/sqrt(x)` (scalar `s` when `scalar`, else `.4s`) with
+    /// FPSR put back: x86 raises no flags for RCP*/RSQRT*. Guards `msr fpsr`
+    /// with `mrs; eor; cbz` so unchanged FPSR avoids pipeline serialization.
+    fn recip_exact(&mut self, rsqrt: bool, scalar: bool, rs: Reg) -> Reg {
         let save = self.new_v();
         self.emit(Inst::MrsFp {
             reg: FpReg::Fpsr,
@@ -5262,21 +5377,67 @@ impl<'a> Lower<'a> {
         });
         let k = self.mov_const(0x3f80_0000, Sz::W);
         let one = self.new_q();
-        self.emit(Inst::DupGpr {
-            esz: 2,
-            rd: one,
-            rn: k,
-        });
-        let t = if rsqrt {
-            self.v2(V2Op::Fsqrt, 2, true, rs)
+        let q = if scalar {
+            self.emit(Inst::FmovToV {
+                sz: Sz::W,
+                rd: one,
+                rn: k,
+            });
+            let t = if rsqrt {
+                let s = self.new_q();
+                self.emit(Inst::FScalar1 {
+                    op: FS1::Sqrt,
+                    esz: 2,
+                    merge: false,
+                    rd: s,
+                    rn: rs,
+                });
+                s
+            } else {
+                rs
+            };
+            let d = self.new_q();
+            self.emit(Inst::FScalar2 {
+                op: FS2::Div,
+                esz: 2,
+                rd: d,
+                rn: one,
+                rm: t,
+            });
+            d
         } else {
-            rs
+            self.emit(Inst::DupGpr {
+                esz: 2,
+                rd: one,
+                rn: k,
+            });
+            let t = if rsqrt {
+                self.v2(V2Op::Fsqrt, 2, true, rs)
+            } else {
+                rs
+            };
+            self.v3(V3Op::Fdiv, 2, one, t)
         };
-        let q = self.v3(V3Op::Fdiv, 2, one, t);
+        let cur = self.new_v();
+        self.emit(Inst::MrsFp {
+            reg: FpReg::Fpsr,
+            rd: cur,
+        });
+        let diff = self.alu(AluOp::Eor, Sz::X, cur, save);
+        let skip = self.label();
+        self.emit(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: diff,
+            target: skip,
+        });
+        self.out.push(MInst::SkipBegin);
         self.emit(Inst::MsrFp {
             reg: FpReg::Fpsr,
             rn: save,
         });
+        self.out.push(MInst::SkipEnd);
+        self.out.push(MInst::Label(skip));
         q
     }
 
@@ -5816,6 +5977,21 @@ impl<'a> Lower<'a> {
         if ord != Ordering::Plain {
             self.emit(Inst::Dmb(Barrier::IshSt));
         }
+        if off % 16 == 0 && (-1024..=1008).contains(&off) {
+            let fl = snap.map(|_| self.label());
+            self.fault = fl;
+            self.emit_access(Inst::StpQ {
+                rt: rlo,
+                rt2: rhi,
+                rn,
+                off: off as i16,
+            });
+            self.fault = None;
+            if let (Some(fl), Some(si)) = (fl, snap) {
+                self.fault_stub_idx(fl, si)?;
+            }
+            return Ok(());
+        }
         let fl_lo = snap.map(|_| self.label());
         self.fault = fl_lo;
         self.emit_access(Inst::StQ { rt: rlo, rn, off });
@@ -6153,6 +6329,39 @@ impl<'a> Lower<'a> {
 
     /// SSE2 integer and bitwise vector ops.
     fn vbin(&mut self, op: VOp, a: Value, b: Value) -> Result<Reg, Error> {
+        if a == b
+            && matches!(
+                op,
+                VOp::Xor | VOp::AndNot | VOp::Sub(_) | VOp::SubSat { .. }
+            )
+        {
+            return Ok(self.movi(0, true));
+        }
+        if op == VOp::Or
+            && self.fold[a.0 as usize]
+            && self.fold[b.0 as usize]
+            && self.vreg[a.0 as usize].is_none()
+            && self.vreg[b.0 as usize].is_none()
+            && let Some((m, y, x)) = match (self.f.op(a), self.f.op(b)) {
+                (Op::VBin(VOp::AndNot, m1, x), Op::VBin(VOp::And, m2, y))
+                | (Op::VBin(VOp::And, m2, y), Op::VBin(VOp::AndNot, m1, x))
+                    if m1 == m2 =>
+                {
+                    Some((m1, y, x))
+                }
+                _ => None,
+            }
+        {
+            let rm = self.copy_q(m)?;
+            let ry = self.val(y)?;
+            let rx = self.val(x)?;
+            self.emit(Inst::Bsl {
+                rd: rm,
+                rn: ry,
+                rm: rx,
+            });
+            return Ok(rm);
+        }
         let (ra, rb) = (self.val(a)?, self.val(b)?);
         Ok(match op {
             VOp::And => self.vlog(VLog::And, ra, rb),
@@ -7727,9 +7936,10 @@ impl<'a> Lower<'a> {
 
     /// Enter hoisted x87 FP mode (once across a contiguous run of x87 ops):
     /// save hardware `FPCR`/`FPSR` and switch `FPCR` to `x87_fcw.RC` with
-    /// `FTZ=0, DAZ=0` (keeping `AH|NEP` on AFP hosts) if it differs.
+    /// `FTZ=0, DAZ=0` (keeping `AH` on AFP hosts; omitting `NEP` in loops so
+    /// scalar `d` ops never suffer false WAW dependencies on `vd[127:64]`).
     pub(super) fn enter_x87_fp(&mut self) {
-        if self.x87_fp.is_some() {
+        if self.pure_x87 || self.x87_fp.is_some() {
             return;
         }
         let old_fpcr = self.new_v();
@@ -7760,8 +7970,11 @@ impl<'a> Lower<'a> {
         });
         self.out.push(MInst::SkipEnd);
         self.out.push(MInst::Label(skip_ioc));
+        // Clear FPCR.NEP (keep AH only): x87 ops are 64-bit scalars that never
+        // preserve upper XMM lanes, and NEP=1 turns every `fdiv`/`fmul`/`scvtf`
+        // into a read-modify-write of `vd[127:64]` that serializes iterations.
         let base_fpcr = if self.feat.afp {
-            self.mov_const(fpenv::AH | fpenv::NEP, Sz::W)
+            self.mov_const(fpenv::AH, Sz::W)
         } else {
             ZR
         };
@@ -9470,7 +9683,13 @@ impl<'a> Lower<'a> {
         let mut n_unwritten = 0;
         // Zero halves (VEX.128 writes, `vzeroupper`/`vzeroall`) go last, lazily.
         let mut zeros = 0u16;
+        let mut iter_gt0_zeros = 0u16;
         let mut dirty = false;
+        let loop_zero_mask = if self.in_loop_active {
+            self.loop_info.as_ref().map_or(0, |li| li.ymm_zero_mask)
+        } else {
+            0
+        };
         for (i, &y) in state.ymm_hi.iter().enumerate() {
             let idx = i as u8;
             let loop_home = self.loop_ymm_home(idx);
@@ -9505,6 +9724,8 @@ impl<'a> Lower<'a> {
                             unwritten[n_unwritten] = home;
                             n_unwritten += 1;
                         }
+                    } else if loop_zero_mask & (1 << i) != 0 {
+                        iter_gt0_zeros |= 1 << i;
                     }
                 }
             }
@@ -9514,6 +9735,9 @@ impl<'a> Lower<'a> {
         }
         if zeros != 0 {
             self.zero_ymm_hi(zeros, !dirty);
+        }
+        if iter_gt0_zeros != 0 {
+            self.emit_loop_iter_gt0_zero_ymm(iter_gt0_zeros, !dirty);
         }
         let mut moves = Vec::with_capacity(16);
         for (i, &g) in state.gpr.iter().enumerate() {
@@ -9612,12 +9836,31 @@ impl<'a> Lower<'a> {
     /// exit, so `CpuState` is the only copy in between and the homes are
     /// scratch. Fixed registers only: no allocated value is live here.
     pub(super) fn x87_homes_mem(&mut self, store: bool) {
-        for p in 0..8u8 {
-            let (rt, rn, off) = (Reg::P(x87_home(p)), Reg::P(STATE), x87_st_off(p));
+        let base = Reg::P(SCRATCH0);
+        self.out.push(MInst::I(Inst::AddImm {
+            op: AddOp::Add,
+            sz: Sz::X,
+            rd: base,
+            rn: Reg::P(STATE),
+            imm12: state::X87_ST as u16,
+            lsl12: false,
+        }));
+        for k in 0..4u8 {
+            let (d1, d2, off) = (8 + 2 * k, 9 + 2 * k, 16 * k as i16);
             self.out.push(MInst::I(if store {
-                Inst::StD { rt, rn, off }
+                Inst::StpD {
+                    d1,
+                    d2,
+                    rn: base,
+                    off,
+                }
             } else {
-                Inst::LdD { rt, rn, off }
+                Inst::LdpD {
+                    d1,
+                    d2,
+                    rn: base,
+                    off,
+                }
             }));
         }
     }

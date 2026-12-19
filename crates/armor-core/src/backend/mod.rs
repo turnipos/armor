@@ -169,6 +169,8 @@ pub struct CompileOpts {
     pub inline_ras: bool,
     /// i386 `[x + d]` without the 32-bit wrap (`Options.wrap_guard`).
     pub wrap_guard: bool,
+    /// Runtime manages lazy x87 FP mode (`Options.x87_fp_armed`).
+    pub x87_fp_armed: bool,
 }
 
 impl Default for CompileOpts {
@@ -181,6 +183,7 @@ impl Default for CompileOpts {
             inline_l1: false,
             inline_ras: false,
             wrap_guard: false,
+            x87_fp_armed: false,
         }
     }
 }
@@ -224,6 +227,14 @@ pub struct Compiled {
     /// changing guest `MXCSR` exception masks. Hoisted x87 `FPCR` saves/restores
     /// keep `MXCSR` unchanged and leave this `false`.
     pub sets_mxcsr: bool,
+    /// True iff the region is pure x87 compiled with `Options::x87_fp_armed`
+    /// (omits per-region `enter_x87_fp`/`leave_x87_fp` and expects the runtime
+    /// to arm x87 FPCR/FPSR once via `OFF_X87_ARMED`).
+    pub pure_x87: bool,
+    /// True iff the region reads or modifies `X87_FCW`/`X87_FSW.IE` (`fnstsw`,
+    /// `fnclex`, `fninit`, `fldcw`, `fxsave`/`fnsave`/`frstor`/MMX) and must
+    /// therefore leave lazy x87 FP mode (`OFF_X87_ARMED`) before executing.
+    pub x87_sync: bool,
 }
 
 impl Compiled {
@@ -576,6 +587,8 @@ fn assemble(
         relaxed,
         faults,
         sets_mxcsr,
+        pure_x87: low.pure_x87,
+        x87_sync: low.x87_sync,
     })
 }
 

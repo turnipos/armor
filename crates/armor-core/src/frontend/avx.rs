@@ -1295,19 +1295,20 @@ impl Tr {
     }
 
     /// VADDSUBPS/PD on one 128-bit lane: even lanes `a - b`, odd lanes `a + b`,
-    /// preserving exact NaN sign bits and FP flags.
+    /// preserving exact NaN sign bits and FP flags. Using `(x, x)` with `Uzp1`/`Uzp2`
+    /// duplicates the active lanes into the discarded upper half (identical sticky FP
+    /// exceptions), replacing 4 `tbl`/`ins` shuffles with 4 single-cycle `uzp1`/`uzp2`.
     pub(super) fn avx_addsub_128(&mut self, esz: u8, a: Value, b: Value) -> (Value, Option<Value>) {
-        let zero = self.vzero();
         let (ev_sel, od_sel) = if esz == 2 {
-            ([0, 2, 4, 4, 0, 0, 0, 0], [1, 3, 4, 4, 0, 0, 0, 0])
+            ([0, 2, 4, 6, 0, 0, 0, 0], [1, 3, 5, 7, 0, 0, 0, 0])
         } else {
-            ([0, 2, 0, 0, 0, 0, 0, 0], [1, 2, 0, 0, 0, 0, 0, 0])
+            ([0, 2, 0, 0, 0, 0, 0, 0], [1, 3, 0, 0, 0, 0, 0, 0])
         };
         let a_ev = self.push(
             Op::VShuffle {
                 esz,
                 a,
-                b: zero,
+                b: a,
                 sel: ev_sel,
             },
             Ty::V128,
@@ -1316,7 +1317,7 @@ impl Tr {
             Op::VShuffle {
                 esz,
                 a: b,
-                b: zero,
+                b,
                 sel: ev_sel,
             },
             Ty::V128,
@@ -1325,7 +1326,7 @@ impl Tr {
             Op::VShuffle {
                 esz,
                 a,
-                b: zero,
+                b: a,
                 sel: od_sel,
             },
             Ty::V128,
@@ -1334,7 +1335,7 @@ impl Tr {
             Op::VShuffle {
                 esz,
                 a: b,
-                b: zero,
+                b,
                 sel: od_sel,
             },
             Ty::V128,
@@ -1580,6 +1581,27 @@ impl Tr {
     fn avx_vbin_3op(&mut self, i: &Instruction, op: VOp) -> Result<(), Error> {
         let (d, is256) = Self::vec_reg(i, i.op0_register())?;
         let (s1, _) = Self::vec_reg(i, i.op1_register())?;
+        // Short-circuit `vxorps/vpxor/vpandn/vpsub* reg, reg, reg` before reading
+        // `xmm_val`/`ymm_hi_val` so 256-bit zero idioms don't trigger dead `GetYmmHi` loads.
+        if i.op2_kind() == OpKind::Register
+            && let Ok((s2, _)) = Self::vec_reg(i, i.op2_register())
+            && s1 == s2
+        {
+            if matches!(
+                op,
+                VOp::Xor | VOp::AndNot | VOp::Sub(_) | VOp::SubSat { .. }
+            ) {
+                let z = self.vzero();
+                self.write_vec(d, z, is256.then_some(z));
+                return Ok(());
+            }
+            if matches!(op, VOp::And | VOp::Or) {
+                let lo = self.xmm_val(s1);
+                let hi = is256.then(|| self.ymm_hi_val(s1));
+                self.write_vec(d, lo, hi);
+                return Ok(());
+            }
+        }
         let a_lo = self.xmm_val(s1);
         let a_hi = is256.then(|| self.ymm_hi_val(s1));
         let (b_lo, b_hi) = self.read_vec(i, 2, is256, false)?;
