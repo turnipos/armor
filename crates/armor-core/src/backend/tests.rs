@@ -3147,3 +3147,36 @@ fn vzeroupper_exit_skips_zeroing_when_clean() {
     assert_eq!(l.matches("xzr, xzr, [x17").count(), 16, "{l}");
     assert!(!l.contains("str\tq") && !l.contains("str q"), "{l}");
 }
+
+/// Regression (Wave 3 `x87_homes_mem` `LdpD` on 32-bit `Mode::X86` dynamic-TOP
+/// x87 regions): `write_back_regs` places the indirect/ret target RIP in
+/// `SCRATCH0` (`x16`) via `ParMove` and reloads `x87_st` afterwards. Reloading
+/// via `add x16, x28, #X87_ST` clobbered the return/indirect target RIP.
+#[test]
+fn x87_homes_mem_preserves_ret_target_in_x16() {
+    let Some(_) = super::a64::tests::llvm_mc() else {
+        return;
+    };
+    let opts = Options {
+        mode: crate::Mode::X86,
+        x87_top: None, // dynamic TOP => x87_mem == true
+        ..Options::default()
+    };
+    // 32-bit `fldz; ret` (touches x87_st with dynamic TOP and exits via Ret -> x16).
+    let c = translate(&[0xd9, 0xee, 0xc3], 0x0040_1000, &opts).unwrap();
+    let hot_words: Vec<u32> = c.code[..c.hot_len as usize]
+        .chunks(4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .collect();
+    let l = disassemble(&hot_words).unwrap().join("\n");
+    // Entry stores use x16; the hot `ret` exit reload must use x17 so x16
+    // keeps the popped guest return address.
+    assert!(
+        l.contains("ldp\td8, d9, [x17]") || l.contains("ldp d8, d9, [x17]"),
+        "expected hot exit x87_homes_mem reload via x17:\n{l}"
+    );
+    assert!(
+        !l.contains("ldp\td8, d9, [x16]") && !l.contains("ldp d8, d9, [x16]"),
+        "hot exit x87_homes_mem must not clobber x16:\n{l}"
+    );
+}

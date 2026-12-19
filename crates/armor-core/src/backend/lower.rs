@@ -648,7 +648,7 @@ pub(super) fn lower(
     }
     l.emit_x87_top_guard();
     if l.x87_mem {
-        l.x87_homes_mem(true);
+        l.x87_homes_mem(true, SCRATCH0);
     }
     if is_loop {
         l.emit_loop_preheader()?;
@@ -11089,7 +11089,12 @@ impl<'a> Lower<'a> {
         }
         self.push_par_move(&moves[..n_moves]);
         if self.x87_mem {
-            self.x87_homes_mem(false);
+            let base = if matches!(target, Some((r, _)) if r == SCRATCH0) {
+                SCRATCH1
+            } else {
+                SCRATCH0
+            };
+            self.x87_homes_mem(false, base);
         }
         Ok(())
     }
@@ -11098,8 +11103,10 @@ impl<'a> Lower<'a> {
     /// store the x87 homes there on entry (`store`), load them back at every
     /// exit, so `CpuState` is the only copy in between and the homes are
     /// scratch. Fixed registers only: no allocated value is live here.
-    pub(super) fn x87_homes_mem(&mut self, store: bool) {
-        let base = Reg::P(SCRATCH0);
+    /// `base_reg` must not alias a live exit `target` register (`SCRATCH0` or
+    /// `SCRATCH1`) written by `ParMove`.
+    pub(super) fn x87_homes_mem(&mut self, store: bool, base_reg: PReg) {
+        let base = Reg::P(base_reg);
         self.out.push(MInst::I(Inst::AddImm {
             op: AddOp::Add,
             sz: Sz::X,

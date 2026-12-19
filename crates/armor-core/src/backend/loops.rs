@@ -4096,7 +4096,7 @@ impl Lower<'_> {
             self.flush_loop_x87_homes_cold();
             if self.x87_mem {
                 // `write_back_regs` reloads them on every other way out.
-                self.x87_homes_mem(false);
+                self.x87_homes_mem(false, SCRATCH0);
             }
             for &(y, home) in &ymm_homes {
                 self.out.push(MInst::I(Inst::StQ {
