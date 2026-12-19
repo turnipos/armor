@@ -17,7 +17,7 @@
 //! - Lock order: `ThreadLock → CodeLock` (I11). Every spin is an ack-only
 //!   wait (§5.5).
 
-use crate::glue::{self, FP_ENTRY, Glue, POLL_BACK, PROLOGUE, prologue_len, prologue_uses_fp};
+use crate::glue::{self, FP_ENTRY, Glue, PROLOGUE, poll_back, prologue_len, prologue_uses_fp};
 use crate::host::{BarrierMode, CodeMem, Host, HostError, MemInfo, Prot};
 use crate::l2::{EMPTY, Table};
 use crate::rt::{
@@ -249,6 +249,7 @@ const RI_USES_FP: u8 = 1 << 2;
 const RI_SETS_MXCSR: u8 = 1 << 3;
 const RI_WIDE_TABLES: u8 = 1 << 4;
 const RI_INLINE_CHECK: u8 = 1 << 5;
+const RI_NO_XPWL: u8 = 1 << 6;
 
 /// What a published region looks like; immutable until its arena is reused.
 ///
@@ -451,8 +452,12 @@ impl RegionInfo {
         (hdr & !(1 << 63), hdr >> 63 != 0)
     }
 
+    pub fn has_xpwl(&self) -> bool {
+        self.flags & RI_NO_XPWL == 0
+    }
+
     pub fn poll_entry(&self) -> u64 {
-        self.entry - POLL_BACK[usize::from(self.uses_fp())] as u64
+        self.entry - poll_back(self.uses_fp(), self.has_xpwl()) as u64
     }
 
     /// Prologue entry that checks `OFF_FP_ARMED` before entering `entry`
@@ -542,6 +547,7 @@ struct RegionSpec<'a> {
     inline_check: bool,
     has_call: bool,
     uses_fp: bool,
+    has_xpwl: bool,
     sets_mxcsr: bool,
     mxcsr_masks: u8,
     guest_bytes: &'a [u8],
@@ -608,7 +614,8 @@ impl MetaSlab {
             | (u8::from(spec.uses_fp) * RI_USES_FP)
             | (u8::from(spec.sets_mxcsr) * RI_SETS_MXCSR)
             | (u8::from(wide) * RI_WIDE_TABLES)
-            | (u8::from(spec.inline_check) * RI_INLINE_CHECK);
+            | (u8::from(spec.inline_check) * RI_INLINE_CHECK)
+            | (u8::from(!spec.has_xpwl) * RI_NO_XPWL);
 
         // SAFETY: `base_words..base_words + need_words` is an exclusive,
         // 8-byte-aligned range inside `chunk`. `tail_ptr` is derived from
@@ -1216,7 +1223,9 @@ impl CodeIndex {
     }
 }
 
-/// Counters for tests and logs.
+/// Counters for tests and logs. Cache-line aligned to avoid false sharing
+/// with the runtime's hot locks and read-only metadata.
+#[repr(C, align(64))]
 #[derive(Debug, Default)]
 pub struct Stats {
     pub compiles: AtomicU64,
@@ -1381,14 +1390,26 @@ impl Stats {
     }
 }
 
+/// Cache-line-isolated wrapper to prevent false sharing between hot locks
+/// and concurrently mutated atomics in [`Cache`].
+#[repr(C, align(64))]
+struct CachePadded<T>(T);
+
+impl<T> core::ops::Deref for CachePadded<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 pub struct Cache<H: Host> {
     pub host: H,
     mem: CodeMem,
     glue: Glue,
     cfg: Config,
     index: Box<CodeIndex>,
-    code: SpinLock<Box<Inner>>,
-    thread_lock: SpinLock<()>,
+    code: CachePadded<SpinLock<Box<Inner>>>,
+    thread_lock: CachePadded<SpinLock<()>>,
     threads: Box<[AtomicPtr<CpuState>]>,
     /// One past the highest occupied index in `threads`, so `each_thread` only
     /// scans active slots instead of all `max_threads` entries.
@@ -1430,7 +1451,10 @@ pub struct Cache<H: Host> {
     has_x87_top_misses: AtomicBool,
     /// The SMC page tracker (`PageLock`, §4.1), by page address. Order:
     /// CodeLock before PageLock.
-    pages: SpinLock<BTreeMap<u64, PageRec>>,
+    pages: CachePadded<SpinLock<BTreeMap<u64, PageRec>>>,
+    /// Preallocated 2-page snapshot buffer for [`Self::on_patch_fault`], avoiding
+    /// heap allocation inside signal/exception handlers (locked only under `PageLock`).
+    patch_buf: SpinLock<Box<[u8]>>,
     /// Monotonic generation seed for fresh `PageRec`s so evicting a page in
     /// `release_pages` and later re-inserting it never collides with an
     /// in-flight `pages_unchanged` snapshot (ABA-free).
@@ -1459,7 +1483,7 @@ pub struct Cache<H: Host> {
     /// Small pool of reusable `armor_core::Scratch` + fetch buffers so compiles
     /// avoid heap churn and keep `Cache::compile`'s stack frame tiny (`0 __chkstk`).
     #[allow(clippy::vec_box)]
-    scratch_pool: SpinLock<Vec<Box<CompileSlot>>>,
+    scratch_pool: CachePadded<SpinLock<Vec<Box<CompileSlot>>>>,
     pub stats: Stats,
 }
 
@@ -1533,7 +1557,7 @@ const CHECKED_COOLDOWN_NS: u64 = 100_000_000;
 const CHECKED_DEMOTE_HITS: u32 = 64;
 /// A demoted page that then stays clean in `Protected` this long forgets its
 /// demotion history at its next write fault (see [`PageRec::demotions`]).
-const DEMOTION_DECAY_NS: u64 = 10_000_000_000;
+const DEMOTION_DECAY_NS: u64 = 30_000_000_000;
 
 /// A guest page the SMC tracker has seen (spec §4.1).
 #[derive(Clone, Copy, Debug, Default)]
@@ -1569,6 +1593,11 @@ struct PageRec {
     /// `Config::patch_burst`.
     patch_window_ns: u64,
     patch_count: u32,
+    /// Bitmask of 1/64-page buckets on this page previously patched by
+    /// `on_patch_fault` (cleared on full page invalidation/release), so repeated
+    /// plain-`mov` patches to the same site stay on the patch path while fresh
+    /// JIT bump-allocator writes fall through to `on_write_fault`.
+    patched_lines: u64,
     /// An Armor `protect` of this page runs outside `PageLock` (`track_pages`
     /// holding it read-only, `on_write_fault` giving it back). The claimant
     /// owns `guest` until it clears this under `PageLock`: every path that
@@ -1579,9 +1608,10 @@ struct PageRec {
 
 impl PageRec {
     /// Quiet period before this Checked page may demote:
-    /// 100 ms, 200 ms, 400 ms, 800 ms, then 1.6 s.
+    /// 100 ms, 200 ms, 400 ms, 800 ms, 1.6 s, 3.2 s, 6.4 s, then 12.8 s
+    /// (prevents thrashing on periodic 4–10 s heartbeat/anti-cheat writers).
     fn cooldown_ns(&self) -> u64 {
-        CHECKED_COOLDOWN_NS << self.demotions.min(4)
+        CHECKED_COOLDOWN_NS << self.demotions.min(7)
     }
 
     /// Add `weight` to this page's write-fault score, restarting the window
@@ -1638,6 +1668,9 @@ fn is_pure_load(w: u32) -> bool {
         // ldur q / ldr q
         || w & 0x3fe0_0c00 == 0x3cc0_0000
         || w & 0x3fc0_0000 == 0x3dc0_0000
+        // ldp x / ldp q (signed offset)
+        || w & 0xffc0_0000 == 0xa940_0000
+        || w & 0xffc0_0000 == 0xad40_0000
         // ldaxp
         || w & 0xffff_8000 == 0xc87f_8000
 }
@@ -1984,6 +2017,7 @@ impl<H: Host> Cache<H> {
             limbo_slabs: Vec::new(),
             limbo_threads: Vec::new(),
         };
+        let patch_buf = alloc::vec![0u8; 2 * host.page_size()].into_boxed_slice();
         let cache = Cache {
             barrier: host.barrier_mode(),
             host,
@@ -1991,8 +2025,8 @@ impl<H: Host> Cache<H> {
             glue: g.at(mem.exec as u64),
             cfg,
             index,
-            code: SpinLock::new(Box::new(inner)),
-            thread_lock: SpinLock::new(()),
+            code: CachePadded(SpinLock::new(Box::new(inner))),
+            thread_lock: CachePadded(SpinLock::new(())),
             threads: (0..cfg.max_threads)
                 .map(|_| AtomicPtr::new(core::ptr::null_mut()))
                 .collect(),
@@ -2014,7 +2048,8 @@ impl<H: Host> Cache<H> {
             has_verified: AtomicBool::new(false),
             x87_top_misses: SpinLock::new(BTreeMap::new()),
             has_x87_top_misses: AtomicBool::new(false),
-            pages: SpinLock::new(BTreeMap::new()),
+            pages: CachePadded(SpinLock::new(BTreeMap::new())),
+            patch_buf: SpinLock::new(patch_buf),
             page_gen_seed: AtomicU64::new(1),
             single: SpinLock::new(BTreeSet::new()),
             has_single: AtomicBool::new(false),
@@ -2024,7 +2059,7 @@ impl<H: Host> Cache<H> {
             disk_io: SpinLock::new(()),
             disk_checkpoint_ns: AtomicU64::new(0),
             disk_inval_seq: AtomicU64::new(0),
-            scratch_pool: SpinLock::new(Vec::new()),
+            scratch_pool: CachePadded(SpinLock::new(Vec::new())),
             stats: Stats::default(),
         };
         Ok(cache)
@@ -2449,10 +2484,16 @@ impl<H: Host> Cache<H> {
         buf[0..4].copy_from_slice(&0x5800_0050u32.to_le_bytes());
         buf[4..8].copy_from_slice(&0xd61f_0200u32.to_le_bytes());
         buf[8..16].copy_from_slice(&self.glue.arm_fp.to_le_bytes());
-        // +16: indirect_exit trampoline: ldr x30, .+8; br x30; .quad glue.indirect_exit (preserves x16 & NZCV)
+        // +16: IC slow exit trampoline: routes to `glue.poll` when inline L1 already
+        //      probed (avoiding a double L1 probe), else `glue.indirect_exit` (preserves x16 & NZCV).
+        let ic_slow_target = if self.cfg.opts.inline_l1_indirect {
+            self.glue.poll
+        } else {
+            self.glue.indirect_exit
+        };
         buf[16..20].copy_from_slice(&0x5800_005eu32.to_le_bytes());
         buf[20..24].copy_from_slice(&0xd61f_03c0u32.to_le_bytes());
-        buf[24..32].copy_from_slice(&self.glue.indirect_exit.to_le_bytes());
+        buf[24..32].copy_from_slice(&ic_slow_target.to_le_bytes());
         let arena_base = self.arena_base(k);
         let (start, _) = island_range(idx, self.cfg.arena_size);
         let addr = arena_base + start as u64;
@@ -2720,12 +2761,18 @@ impl<H: Host> Cache<H> {
     }
 
     /// Once an `IcSite` has a non-zero literal (patched or `IC_DISABLED`),
-    /// retarget `slow_offset + 4` from `b ic_miss_stub` straight to
-    /// `b glue.indirect_exit` (`B → B`, CMODX-safe) so polymorphic misses skip
-    /// `ic_miss_stub`, `mov x17, #0`, `ldr GLUE_EXIT`, `br`, and `cbnz x17`.
+    /// retarget `slow_offset + 4` from `b ic_miss_stub` straight to `b glue.poll`
+    /// (when `inline_l1_indirect` already probed L1!) or `b glue.indirect_exit`
+    /// (`B → B`, CMODX-safe) so polymorphic misses skip `ic_miss_stub`, `mov x17, #0`,
+    /// `ldr GLUE_EXIT`, `br`, and any redundant second L1 probe.
     fn route_ic_slow_to_l1(&self, slow_site: u64) {
-        let target = if glue::branch(slow_site, self.glue.indirect_exit).is_some() {
+        let direct_target = if self.cfg.opts.inline_l1_indirect {
+            self.glue.poll
+        } else {
             self.glue.indirect_exit
+        };
+        let target = if glue::branch(slow_site, direct_target).is_some() {
+            direct_target
         } else {
             let rel = slow_site.wrapping_sub(self.index.lo);
             let k = (rel / self.index.arena_size) as usize;
@@ -3869,8 +3916,11 @@ impl<H: Host> Cache<H> {
             ) else {
                 continue;
             };
+            let has_xpwl = self.host.has_xpwl();
             let arm_fp = self.cfg.live_fpsr.then(|| self.arm_fp_for(k, block));
-            let Some(pro) = glue::prologue_for(block + HEADER as u64, slow, uses_fp, arm_fp) else {
+            let Some(pro) =
+                glue::prologue_for_xpwl(block + HEADER as u64, slow, uses_fp, arm_fp, has_xpwl)
+            else {
                 g.arenas[k].ic_pool.truncate(ic_pool_len);
                 continue;
             };
@@ -3911,6 +3961,7 @@ impl<H: Host> Cache<H> {
                 inline_check: false,
                 has_call: false,
                 uses_fp,
+                has_xpwl,
                 sets_mxcsr,
                 mxcsr_masks: MXCSR_ALL_MASKED,
                 guest_bytes: &[],
@@ -4110,11 +4161,10 @@ impl<H: Host> Cache<H> {
             if masks != MXCSR_ALL_MASKED || pre_checked || opts.max_insts == 1 {
                 // A Checked region keeps its in-region loop when it can get
                 // an inline check: each yield re-enters that check.
-                if !(pre_checked
-                    && checked_inline
-                    && masks == MXCSR_ALL_MASKED
-                    && opts.max_insts != 1)
+                if pre_checked && checked_inline && masks == MXCSR_ALL_MASKED && opts.max_insts != 1
                 {
+                    opts.checked_loop = opts.in_region_loops;
+                } else {
                     opts.in_region_loops = false;
                 }
                 opts.indirect_ic = false;
@@ -4292,10 +4342,12 @@ impl<H: Host> Cache<H> {
                     // follows, so the next bytes are verified before they run.
                     let loops = opts.in_region_loops && checked_inline;
                     let mut retranslate = opts.in_region_loops != loops
+                        || (loops && !opts.checked_loop)
                         || opts.indirect_ic
                         || opts.inline_l1_indirect
                         || opts.inline_ras;
                     opts.in_region_loops = loops;
+                    opts.checked_loop = loops;
                     opts.indirect_ic = false;
                     opts.inline_l1_indirect = false;
                     opts.inline_ras = false;
@@ -4570,11 +4622,12 @@ impl<H: Host> Cache<H> {
         let ic = !checked && !sets_mxcsr && mxcsr_masks == MXCSR_ALL_MASKED;
         let ic_pool_len = g.arenas[k].ic_pool.len();
         let (ic_len, slow) = lay_out(&mut c, rip, place, ic, uses_fp, &mut g.arenas[k].ic_pool)?;
+        let has_xpwl = self.host.has_xpwl();
         if inline_check {
             // The inline byte check goes last (`RegionInfo::check_entry`),
             // in the room `checked_stub_max_len` reserved.
             let at = place.cold + (c.code.len() - c.hot()) as u64;
-            let poll = entry - POLL_BACK[usize::from(uses_fp)] as u64;
+            let poll = entry - poll_back(uses_fp, has_xpwl) as u64;
             let Some(stub) = glue::checked_stub(at, rip, guest_src, slow, poll) else {
                 g.arenas[k].ic_pool.truncate(ic_pool_len);
                 return None;
@@ -4587,7 +4640,9 @@ impl<H: Host> Cache<H> {
         }
         let arm_fp = (self.cfg.live_fpsr && mxcsr_masks == MXCSR_ALL_MASKED && !checked)
             .then(|| self.arm_fp_for(k, block));
-        let Some(pro) = glue::prologue_for(block + HEADER as u64, slow, uses_fp, arm_fp) else {
+        let Some(pro) =
+            glue::prologue_for_xpwl(block + HEADER as u64, slow, uses_fp, arm_fp, has_xpwl)
+        else {
             g.arenas[k].ic_pool.truncate(ic_pool_len);
             return None;
         };
@@ -4617,6 +4672,7 @@ impl<H: Host> Cache<H> {
             inline_check,
             has_call,
             uses_fp,
+            has_xpwl,
             sets_mxcsr,
             mxcsr_masks,
             guest_bytes,
@@ -4816,7 +4872,12 @@ impl<H: Host> Cache<H> {
         };
         // SAFETY: `site` is a patchable `b` or `bl` inside a live region of
         // this epoch; B→B and BL→BL are CMODX-safe single-word patches.
+        // Skip duplicate patch + icache flush + incoming entry if another thread
+        // already linked this exact site to the same target.
         unsafe {
+            if *(site as *const u32) == word {
+                return;
+            }
             self.host.write_code(site as *const u8, &word.to_le_bytes());
             self.host.flush_icache(site as *const u8, 4);
         }
@@ -5379,6 +5440,7 @@ impl<H: Host> Cache<H> {
                         self.stats.checked_pages.fetch_add(1, Ordering::Relaxed);
                     }
                     rec.busy = true;
+                    rec.patched_lines = 0;
                     break (rec.generation, prot);
                 }
                 // Another thread's fault (or a protect or free) got here first.
@@ -5473,6 +5535,42 @@ impl<H: Host> Cache<H> {
         {
             return None;
         }
+        let bucket = 1u64 << (((ea - p) >> (ps.trailing_zeros().saturating_sub(6))) & 63);
+        let is_plain_store = a.kind == crate::unaligned::Kind::Store;
+        // Fast exit for JIT bump-allocators writing plain stores into fresh
+        // untranslated bytes on a page holding older regions: fall through to
+        // `on_write_fault`, which unlocks the page in 1 fault instead of taking
+        // 2× `mprotect` + 2× page copies per store. Atomic patches (`xchg`,
+        // `cmpxchg`, RMW) and plain stores into live/previously-patched code
+        // stay on the patch path.
+        let need_live_check = is_plain_store && {
+            let g = self.pages.lock_with(|| {});
+            match g.get(&p) {
+                Some(rec) if rec.patched_lines & bucket != 0 => false,
+                Some(_) => true,
+                None => return None,
+            }
+        };
+        if need_live_check {
+            let g = self.lock_code(None);
+            let k = g.active;
+            let overlaps_live = g
+                .by_guest
+                .range((ea.saturating_sub(MAX_GUEST), 0)..(end, 0))
+                .any(|&(_, slot)| {
+                    g.arenas[k].metas.get(slot as usize).is_some_and(|m| {
+                        if m.is_dead() {
+                            return false;
+                        }
+                        let info = m.info();
+                        let r_end = info.guest + info.guest_len.max(1);
+                        info.guest < end && r_end > ea
+                    })
+                });
+            if !overlaps_live {
+                return None;
+            }
+        }
         let generation = {
             let mut g = self.pages.lock_with(|| {});
             let rec = g.get_mut(&p)?;
@@ -5495,6 +5593,7 @@ impl<H: Host> Cache<H> {
                 return None;
             }
             rec.patch_count += 1;
+            rec.patched_lines |= bucket;
             rec.protect_pending += 1;
             rec.generation += 1;
             rec.generation
@@ -5503,11 +5602,10 @@ impl<H: Host> Cache<H> {
             self.disk_invalidate(ea, end, |d| d.taint_writable_range(ea, end));
         }
         self.invalidate_st(None, ea, end);
-        // Allocated outside `PageLock`.
-        let mut snap = alloc::vec![0u8; 2 * ps as usize];
-        let (before, after) = snap.split_at_mut(ps as usize);
         let clean = {
             let mut g = self.pages.lock_with(|| {});
+            let mut snap = self.patch_buf.lock_with(|| {});
+            let (before, after) = snap[..2 * ps as usize].split_at_mut(ps as usize);
             let rec = g.get_mut(&p)?;
             rec.protect_pending = rec.protect_pending.saturating_sub(1);
             rec.generation += 1;
@@ -6106,8 +6204,10 @@ impl<H: Host> Cache<H> {
                 }
             }
             // 2. L2 (or unmasked side map), only while it still maps to this region.
+            //    Batch L2 tombstones without per-entry fences; the single SeqCst
+            //    fence after the loop orders all tombstones before L1 clear / insert.
             if mxcsr_masks == MXCSR_ALL_MASKED {
-                self.l2().remove(guest, entry);
+                self.l2().remove_no_fence(guest, entry);
             } else if g.unmasked.get(&(guest, mxcsr_masks)) == Some(&entry) {
                 g.unmasked.remove(&(guest, mxcsr_masks));
             }
@@ -6151,6 +6251,8 @@ impl<H: Host> Cache<H> {
                     word(p, W_RAS_EPOCH).fetch_max(ras, Ordering::AcqRel);
                 }
             });
+        } else if unlinked != 0 {
+            fence(Ordering::SeqCst);
         }
         if unlinked != 0 {
             self.stats
@@ -6293,7 +6395,10 @@ impl<H: Host> Cache<H> {
             for &(_, base) in &to_discard {
                 // SAFETY: all threads acked past the flush epoch; arena `k` is not
                 // yet in `g.free` so no thread can execute or allocate from it.
-                unsafe { self.host.discard_code(base as *const u8, self.cfg.arena_size) };
+                unsafe {
+                    self.host
+                        .discard_code(base as *const u8, self.cfg.arena_size)
+                };
             }
             if !to_discard.is_empty() {
                 let mut g = self.lock_code(st);
@@ -6454,6 +6559,7 @@ mod tests {
             inline_check: false,
             has_call: false,
             uses_fp: false,
+            has_xpwl: true,
             sets_mxcsr: false,
             mxcsr_masks: MXCSR_ALL_MASKED,
             guest_bytes: &[],
@@ -6489,6 +6595,7 @@ mod tests {
             inline_check: false,
             has_call: true,
             uses_fp: true,
+            has_xpwl: true,
             sets_mxcsr: false,
             mxcsr_masks: MXCSR_ALL_MASKED,
             guest_bytes: &src_bytes,
@@ -6525,6 +6632,7 @@ mod tests {
             inline_check: false,
             has_call: false,
             uses_fp: false,
+            has_xpwl: true,
             sets_mxcsr: true,
             mxcsr_masks: 0x15,
             guest_bytes: &wide_bytes,
@@ -6567,6 +6675,7 @@ mod tests {
                 inline_check: false,
                 has_call: false,
                 uses_fp: false,
+                has_xpwl: true,
                 sets_mxcsr: false,
                 mxcsr_masks: MXCSR_ALL_MASKED,
                 guest_bytes: &[],
@@ -7262,6 +7371,7 @@ mod tests {
                 cool(2),
                 cool(3),
                 cool(4),
+                cool(7),
                 cool(9),
                 cool(255)
             ],
@@ -7271,8 +7381,9 @@ mod tests {
                 400 * MS,
                 800 * MS,
                 1600 * MS,
-                1600 * MS,
-                1600 * MS
+                12800 * MS,
+                12800 * MS,
+                12800 * MS
             ]
         );
 
@@ -7303,10 +7414,7 @@ mod tests {
         // Freeing the page forgets its history (evicting its PageRec).
         c.release_pages(p, p + 0x1000);
         assert_eq!(
-            c.pages
-                .lock_with(|| {})
-                .get(&p)
-                .map_or(0, |r| r.demotions),
+            c.pages.lock_with(|| {}).get(&p).map_or(0, |r| r.demotions),
             0
         );
         promote(&c, st, p, t0);

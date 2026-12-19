@@ -520,6 +520,10 @@ impl Host for LinuxHost {
         self.page
     }
 
+    fn has_xpwl(&self) -> bool {
+        false
+    }
+
     fn yield_now(&self) {
         // SAFETY: no arguments.
         unsafe { libc::sched_yield() };

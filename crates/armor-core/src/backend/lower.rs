@@ -285,6 +285,7 @@ pub(super) struct Lower<'a> {
     cur_sp: Option<SpState>,
     feat: Features,
     pub(super) fuel_poll: bool,
+    pub(super) checked_loop: bool,
     indirect_ic: bool,
     /// Inline L1 probe at `Indirect`/`CallIndirect` exits (`Options.inline_l1_indirect`).
     inline_l1: bool,
@@ -460,6 +461,7 @@ impl<'a> Lower<'a> {
             cur_sp: Some(SpState::Entry),
             feat: *feat,
             fuel_poll: opts.fuel_poll,
+            checked_loop: opts.checked_loop,
             indirect_ic: opts.indirect_ic,
             inline_l1: opts.inline_l1,
             inline_ras: opts.inline_ras,
@@ -4723,7 +4725,10 @@ impl<'a> Lower<'a> {
                 let plain = matches!(ord, Ordering::Plain | Ordering::TsoSplit);
                 let (rn, off) = self.addr_mode(addr, self.f.ty(x).bits() / 8, plain)?;
                 if ord == Ordering::TsoSplit {
-                    self.emit(Inst::Dmb(Barrier::Ish));
+                    // Every ordered guest load already emits LDAPR/LDAR or DMB ISHLD
+                    // (ordering LD->ST), so DMB ISHST suffices for ST->ST before a
+                    // plain store (matching store_v128/store_f64/rep_string).
+                    self.emit(Inst::Dmb(Barrier::IshSt));
                 }
                 self.emit_access(Inst::St {
                     sz: msz(self.f.ty(x)),
@@ -5393,7 +5398,7 @@ impl<'a> Lower<'a> {
     }
 
     /// A [`Ordering::TsoChecked`] scalar store: `stlur` when it can't fault
-    /// ([`Self::align_bits`]), else (out of line) `dmb ish; stur`. The value goes
+    /// ([`Self::align_bits`]), else (out of line) `dmb ishst; stur`. The value goes
     /// to x17 before the branch (in a register on both paths); both stores
     /// share the instruction's recovery stub, as nothing is defined here.
     fn store_checked(&mut self, addr: Value, x: Value) -> Result<(), Error> {
@@ -5415,7 +5420,7 @@ impl<'a> Lower<'a> {
         });
         self.out.push(MInst::TrapBegin);
         self.out.push(MInst::Label(slow));
-        self.emit(Inst::Dmb(Barrier::Ish));
+        self.emit(Inst::Dmb(Barrier::IshSt));
         self.emit_access(Inst::St {
             sz: msz(ty),
             rt: x17,

@@ -117,6 +117,18 @@ impl Table {
 
     /// Tombstone `guest` only while it still maps to `host` (§3.3 unlink step 2).
     pub fn remove(&self, guest: u64, host: u64) -> bool {
+        if self.remove_no_fence(guest, host) {
+            fence(Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Tombstone `guest` without issuing a per-entry `SeqCst` fence. Callers
+    /// removing a batch under `CodeLock` must issue a single `fence(SeqCst)`
+    /// after the batch before releasing `CodeLock` or clearing thread L1s.
+    pub fn remove_no_fence(&self, guest: u64, host: u64) -> bool {
         let mut i = hash(guest) & self.mask;
         for _ in 0..=self.mask {
             let s = &self.slots[i];
@@ -127,7 +139,6 @@ impl Table {
             if g == guest {
                 if s.host.load(Ordering::Relaxed) == host {
                     s.guest.store(TOMB, Ordering::Release);
-                    fence(Ordering::SeqCst);
                     return true;
                 }
                 return false;

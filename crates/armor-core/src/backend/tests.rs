@@ -1814,6 +1814,7 @@ fn tb_x87_fp64_and_atomic_loops_compile_with_zero_hot_spills_and_back_cbnz() {
             let copts = crate::backend::CompileOpts {
                 fuel_poll,
                 in_region_loops: true,
+                checked_loop: false,
                 indirect_ic: false,
                 inline_l1: false,
                 inline_ras: false,

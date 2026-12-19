@@ -919,6 +919,7 @@ fn fex_forward(quiet: bool) -> NTSTATUS {
 
 /// `fast` mode: point ntdll's own CHPE dispatch slots (the globals Wine copies into every module it loads later)
 /// straight at FEX's labels.
+#[inline(never)]
 fn patch_ntdll_dispatch(quiet: bool) {
     let name = ustr(w!("ntdll.dll"));
     let mut h: HANDLE = core::ptr::null_mut();
@@ -1389,6 +1390,7 @@ static ARMOR: AtomicBool = AtomicBool::new(false);
 /// `ARMOR_SHIM=armor` (or `default-armor` build): probe the host and self-test
 /// the translator. Below the baseline or on a failed self-test, FEX runs the
 /// guest (spec §6.2).
+#[inline(never)]
 fn armor_boot(quiet: bool) -> Option<armor::WineHost> {
     let f = armor::features();
     let mut b = line("armor: lse=");

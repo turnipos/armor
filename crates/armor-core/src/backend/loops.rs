@@ -26,8 +26,13 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// Maximum in-region loop iterations before yielding to `region_pc`'s poll entry.
+/// Maximum in-region loop iterations before yielding when `fuel_poll` or
+/// `checked_loop` (Checked SMC page) is active.
 pub(super) const LOOP_CHUNK: u16 = 64;
+/// Maximum in-region loop iterations before yielding when `fuel_poll` and
+/// `checked_loop` are both off: 4096 = `1 << 12`, encoding in one `movz` and
+/// one `sub w, w, #1, lsl #12` while amortizing preheader/x87/yield cost 64x.
+pub(super) const LOOP_CHUNK_FAST: u16 = 4096;
 
 /// How cold `FaultStub` / `Trap` / yield sites reconstruct `PF`/`AF` from
 /// post-iteration guest `HOMES` without clobbering `NZCV`.
@@ -2071,6 +2076,16 @@ impl Lower<'_> {
         out
     }
 
+    /// Active in-region loop yield chunk `(movz_imm16, sub_imm12, sub_lsl12)`:
+    /// `64` when `fuel_poll` or `checked_loop` is set; `4096` (`1 << 12`) otherwise.
+    pub(super) fn loop_chunk(&self) -> (u16, u16, bool) {
+        if self.fuel_poll || self.checked_loop {
+            (LOOP_CHUNK, LOOP_CHUNK, false)
+        } else {
+            (LOOP_CHUNK_FAST, 1, true)
+        }
+    }
+
     /// Emit the loop preheader (before `MInst::LoopHeader; Label(loop_top)`).
     /// Preserves hardware `NZCV` (0 flag-setting instructions) and all guest homes.
     pub(super) fn emit_loop_preheader(&mut self) -> Result<(), Error> {
@@ -2174,12 +2189,13 @@ impl Lower<'_> {
             info.trip = trip_id;
             info.fuel_base = Some(fuel_base);
         } else {
+            let (chunk_val, _, _) = self.loop_chunk();
             let trip_reg = self.new_v();
             self.emit(Inst::MovWide {
                 op: MovOp::Z,
                 sz: Sz::W,
                 rd: trip_reg,
-                imm16: LOOP_CHUNK,
+                imm16: chunk_val,
                 hw: 0,
             });
             let Reg::V(trip_id) = trip_reg else {
@@ -2919,13 +2935,14 @@ impl Lower<'_> {
                     target: skip_ctrl,
                 }));
             } else {
+                let (_, sub_imm12, sub_lsl12) = self.loop_chunk();
                 self.out.push(MInst::I(Inst::AddImm {
                     op: AddOp::Sub,
                     sz: Sz::W,
                     rd: x16,
                     rn: trip,
-                    imm12: LOOP_CHUNK,
-                    lsl12: false,
+                    imm12: sub_imm12,
+                    lsl12: sub_lsl12,
                 }));
                 self.out.push(MInst::I(Inst::Cbz {
                     nz: false,
@@ -3159,13 +3176,14 @@ impl Lower<'_> {
                         target: iter0_ok,
                     });
                 } else {
+                    let (_, sub_imm12, sub_lsl12) = self.loop_chunk();
                     self.emit(Inst::AddImm {
                         op: AddOp::Sub,
                         sz: Sz::W,
                         rd: x16,
                         rn: trip,
-                        imm12: LOOP_CHUNK,
-                        lsl12: false,
+                        imm12: sub_imm12,
+                        lsl12: sub_lsl12,
                     });
                     self.emit(Inst::Cbz {
                         nz: false,

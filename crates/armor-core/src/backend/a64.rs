@@ -722,6 +722,19 @@ pub enum Inst<R> {
         rn: R,
         off: i16,
     },
+    /// Pair of 128-bit SIMD registers `q<rt>`, `q<rt2>` (signed 16-byte scaled offset `-1024..=1008`).
+    LdpQ {
+        rt: R,
+        rt2: R,
+        rn: R,
+        off: i16,
+    },
+    StpQ {
+        rt: R,
+        rt2: R,
+        rn: R,
+        off: i16,
+    },
     /// `ld<op>al`/`swpal rs, rt, [rn]`: memory = `old <op> rs`; `rt` = old.
     /// `rt` must not be ZR (the acquire would be dropped).
     Atomic {
@@ -1421,6 +1434,21 @@ impl<R: Copy> Inst<R> {
             StpD { d1, d2, rn, off } => StpD {
                 d1,
                 d2,
+                rn: f(rn, Use),
+                off,
+            },
+            LdpQ { rt, rt2, rn, off } => {
+                let rn = f(rn, Use);
+                LdpQ {
+                    rt: f(rt, Def),
+                    rt2: f(rt2, Def),
+                    rn,
+                    off,
+                }
+            }
+            StpQ { rt, rt2, rn, off } => StpQ {
+                rt: f(rt, Use),
+                rt2: f(rt2, Use),
                 rn: f(rn, Use),
                 off,
             },
@@ -2448,6 +2476,12 @@ impl Inst<PReg> {
             StpD { d1, d2, rn, off } => {
                 check(d1 < 32 && d2 < 32)?;
                 pair(0x6D00_0000, off, 8)? | (d2 as u32) << 10 | s(rn)? << 5 | d1 as u32
+            }
+            LdpQ { rt, rt2, rn, off } => {
+                pair(0xAD40_0000, off, 16)? | q(rt2)? << 10 | s(rn)? << 5 | q(rt)?
+            }
+            StpQ { rt, rt2, rn, off } => {
+                pair(0xAD00_0000, off, 16)? | q(rt2)? << 10 | s(rn)? << 5 | q(rt)?
             }
             Atomic { op, sz, rs, rt, rn } => {
                 check(rt != PReg::ZR)?;

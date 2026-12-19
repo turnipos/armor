@@ -183,6 +183,13 @@ pub trait Host: Sync {
     fn xpwl_word(&self) -> Option<*const core::sync::atomic::AtomicU32> {
         None
     }
+    /// Whether this host ever uses a cross-process work list (`xpwl_word`).
+    /// Defaults to `true` (Wine initializes the list after `ProcessInit`); hosts
+    /// without cross-process work lists (such as `armor-linux`) return `false` so
+    /// region `poll_entry` skips the dead 3-instruction `W_XPWL` check.
+    fn has_xpwl(&self) -> bool {
+        true
+    }
     /// Fast direct read of guest bytes on Checked pages (§4.1), avoiding a
     /// `VirtualQuery` syscall when the host shares the guest address space and
     /// the caller holds `PageLock` confirming every page in `[addr, addr+len)`

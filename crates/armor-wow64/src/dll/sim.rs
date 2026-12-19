@@ -99,6 +99,7 @@ fn log_fail(what: &'static str) -> Result<(), &'static str> {
 }
 
 /// Bring Armor up for this process. `Err(why)`: the caller proxies to FEX (or, standalone, dies).
+#[inline(never)]
 pub fn process_init() -> Result<(), &'static str> {
     // Nothing may allocate until `HEAP.init()`: before it only stack-buffer
     // environment reads (`rt::env`, `rt::env_raw`) and logging.
@@ -275,6 +276,7 @@ pub fn register_module_hints(base: u64) {
 }
 
 /// Scan `PEB32->ImageBaseAddress` and `PEB32->Ldr->InLoadOrderModuleList` at `ProcessInit`.
+#[inline(never)]
 fn scan_loaded_modules() {
     // SAFETY: our own TEB64; `wow_teb` returns TEB32 in the low 4 GiB.
     let teb32 = unsafe { rt::wow_teb(teb()) };

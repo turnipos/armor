@@ -562,6 +562,7 @@ pub struct Entries {
 }
 
 /// Create the shared code cache and the x64 `ret` page.
+#[inline(never)]
 pub fn process_init(host: WineHost) -> Result<Entries, &'static str> {
     if HOMES != ASM_HOMES {
         return Err("register homes changed: update ec.rs");
@@ -2296,6 +2297,7 @@ pub fn register_module_hints(base: u64) {
 
 /// Register hints for the main `.exe` (`PEB->ImageBaseAddress`) and any DLLs
 /// already present in `PEB->Ldr->InLoadOrderModuleList` at `ProcessInit`.
+#[inline(never)]
 fn scan_loaded_modules() {
     let peb = unsafe { *((teb() + TEB_PEB) as *const u64) };
     if peb == 0 {

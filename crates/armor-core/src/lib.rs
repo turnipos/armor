@@ -216,9 +216,14 @@ pub struct Options {
     /// `WineHost` to elide the 4-instruction `FUEL` check).
     pub fuel_poll: bool,
     /// Keep tight inner loops targeting `region_pc` inside the compiled region
-    /// for up to 64 iterations per poll, hoisting loop-invariant setup into a
-    /// preheader (default: `false`; runtime must disable for `Checked` SMC regions).
+    /// between polls, hoisting loop-invariant setup into a preheader
+    /// (default: `false`; runtime must disable or set `checked_loop` for
+    /// `Checked` SMC regions).
     pub in_region_loops: bool,
+    /// When `in_region_loops` is set on a `Checked` SMC page, keep the tighter
+    /// 64-iteration yield chunk so byte checks run frequently (default: `false`,
+    /// using 4096 iterations when `fuel_poll` is off).
+    pub checked_loop: bool,
     /// Emit a 4-instruction, zero-`NZCV`-clobber patchable monomorphic inline
     /// cache (`Compiled.ic_sites`) for `Indirect` and `CallIndirect` exits
     /// (default: `false`).
@@ -301,6 +306,7 @@ impl Default for Options {
             features: Features::MODERN,
             fuel_poll: true,
             in_region_loops: false,
+            checked_loop: false,
             indirect_ic: false,
             inline_l1_indirect: false,
             inline_ras: false,
@@ -501,6 +507,7 @@ pub fn translate_probed(
             backend::CompileOpts {
                 fuel_poll: opts.fuel_poll,
                 in_region_loops: opts.in_region_loops,
+                checked_loop: opts.checked_loop,
                 indirect_ic: opts.indirect_ic,
                 inline_l1: opts.inline_l1_indirect && opts.mxcsr_masks == MXCSR_ALL_MASKED,
                 inline_ras: opts.inline_ras && opts.mxcsr_masks == MXCSR_ALL_MASKED,

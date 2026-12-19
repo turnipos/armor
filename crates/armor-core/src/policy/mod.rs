@@ -1318,7 +1318,7 @@ mod tests {
 
     /// A `TsoChecked` load is `ldapur` behind a `cbnz` on the low address
     /// bits, with the split form (`ldur; dmb ishld`) out of line; a store is
-    /// `stlur`, with `dmb ish; stur` out of line.
+    /// `stlur`, with `dmb ishst; stur` out of line.
     #[test]
     fn unwindless_accesses_lower_to_checked_acquire_release() {
         let opts = Options::default();
@@ -1338,13 +1338,13 @@ mod tests {
                 .iter()
                 .filter(|w| u32::from_le_bytes(**w) & 0x7f00_0000 == 0x3500_0000)
                 .count();
-            let dmb_ish = out
+            let dmb_ishst = out
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .filter(|w| u32::from_le_bytes(**w) == 0xd503_3bbf)
+                .filter(|w| u32::from_le_bytes(**w) == 0xd503_3abf)
                 .count();
-            (census(&out), cbnz, dmb_ish)
+            (census(&out), cbnz, dmb_ishst)
         };
         let all = [AddrRange::new(0x1000, 0x2000)];
         let ((ld0, st0, ldmb0), cb0, dmb0) = at(&[], &all);

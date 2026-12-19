@@ -161,6 +161,7 @@ pub struct IcSite {
 pub struct CompileOpts {
     pub fuel_poll: bool,
     pub in_region_loops: bool,
+    pub checked_loop: bool,
     pub indirect_ic: bool,
     /// Inline L1 probe at indirect exits (`Options.inline_l1_indirect`).
     pub inline_l1: bool,
@@ -175,6 +176,7 @@ impl Default for CompileOpts {
         CompileOpts {
             fuel_poll: true,
             in_region_loops: false,
+            checked_loop: false,
             indirect_ic: false,
             inline_l1: false,
             inline_ras: false,

@@ -98,7 +98,7 @@ pub enum Ordering {
     Release,
     Tso,
     /// `Tso` through a plain access and a barrier (load: `ldur; dmb ishld`,
-    /// store: `dmb ish; stur`), for guest instructions whose access crossed
+    /// store: `dmb ishst; stur`), for guest instructions whose access crossed
     /// 16 bytes, where `ldapur`/`stlur` fault (runtime spec §5.4).
     TsoSplit,
     /// `Tso` that must never take an alignment fault: `ldapur`/`stlur` when

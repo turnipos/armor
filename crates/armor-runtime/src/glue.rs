@@ -87,8 +87,20 @@ pub const FP_ENTRY: usize = 32;
 /// `poll_entry` at 4, `entry` at 24 (still 8 mod 16 after the header). No
 /// `arm_fp_stub` or `fp_entry`: nothing enters it to arm FPCR.
 pub const COMPACT_PROLOGUE: usize = 24;
-/// `entry - poll_entry` in either prologue.
+/// `entry - poll_entry` in either prologue when the host polls `W_XPWL`.
 pub const POLL_BACK: [usize; 2] = [COMPACT_PROLOGUE - 4, PROLOGUE - POLL_ENTRY];
+/// `entry - poll_entry` when the host has no cross-process work list
+/// (`Host::has_xpwl == false`), skipping the 3 dead `W_XPWL` instructions.
+pub const POLL_BACK_NO_XPWL: [usize; 2] = [COMPACT_PROLOGUE - 16, PROLOGUE - 24];
+
+/// `entry - poll_entry` for a region prologue.
+pub const fn poll_back(uses_fp: bool, has_xpwl: bool) -> usize {
+    if has_xpwl {
+        POLL_BACK[uses_fp as usize]
+    } else {
+        POLL_BACK_NO_XPWL[uses_fp as usize]
+    }
+}
 
 /// Prologue bytes in front of a region's entry (see [`prologue_for`]).
 pub const fn prologue_len(uses_fp: bool) -> usize {
@@ -385,22 +397,35 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
     a.push(str(SCRATCH0, STATE, state::HOST_SP));
     a.push(ldr(SCRATCH0, STATE, state::NZCV));
     a.push(Inst::MsrNzcv { rn: SCRATCH0 });
-    for (i, &h) in HOMES.iter().enumerate() {
-        if h != PReg::SP {
-            a.push(ldr(h, STATE, gpr(i)));
+    for k in 0..8usize {
+        if k == 2 {
+            // Pair (4=RSP, 5=RBP) loaded right before `mov sp, SCRATCH0` below.
+            continue;
         }
-    }
-    for n in 0..xmms {
-        a.push(Inst::LdQ {
-            rt: PReg::v(n),
+        a.push(Inst::LdpX {
+            rt: HOMES[2 * k],
+            rt2: HOMES[2 * k + 1],
             rn: STATE,
-            off: (state::XMM + 16 * n as u32) as i32,
+            off: gpr(2 * k) as i16,
+        });
+    }
+    for k in 0..(xmms / 2) {
+        a.push(Inst::LdpQ {
+            rt: PReg::v(2 * k),
+            rt2: PReg::v(2 * k + 1),
+            rn: STATE,
+            off: (state::XMM + 32 * k as u32) as i16,
         });
     }
     if x87_homes {
         x87_homes_io(&mut a, false);
     }
-    a.push(ldr(SCRATCH0, STATE, gpr(4)));
+    a.push(Inst::LdpX {
+        rt: SCRATCH0,
+        rt2: HOMES[5],
+        rn: STATE,
+        off: gpr(4) as i16,
+    });
     a.push(mov_sp(sp, SCRATCH0));
     a.push(ldr(SCRATCH0, STATE, state::ENTRY));
     a.push(Inst::Br(SCRATCH0));
@@ -503,23 +528,27 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
     a.push(str(SCRATCH1, STATE, state::REASON));
     a.push(str(PReg::ZR, STATE, state::EXIT_SITE));
     a.bind(save);
-    for (i, &h) in HOMES.iter().enumerate() {
-        if h != PReg::SP {
-            a.push(str(h, STATE, gpr(i)));
-        }
-    }
-    for n in 0..xmms {
-        a.push(Inst::StQ {
-            rt: PReg::v(n),
+    a.push(mov_sp(SCRATCH0, sp));
+    for k in 0..8usize {
+        let rt = if k == 2 { SCRATCH0 } else { HOMES[2 * k] };
+        a.push(Inst::StpX {
+            rt,
+            rt2: HOMES[2 * k + 1],
             rn: STATE,
-            off: (state::XMM + 16 * n as u32) as i32,
+            off: gpr(2 * k) as i16,
+        });
+    }
+    for k in 0..(xmms / 2) {
+        a.push(Inst::StpQ {
+            rt: PReg::v(2 * k),
+            rt2: PReg::v(2 * k + 1),
+            rn: STATE,
+            off: (state::XMM + 32 * k as u32) as i16,
         });
     }
     if x87_homes {
         x87_homes_io(&mut a, true);
     }
-    a.push(mov_sp(SCRATCH0, sp));
-    a.push(str(SCRATCH0, STATE, gpr(4)));
     a.push(Inst::MrsNzcv { rd: SCRATCH0 });
     a.push(str(SCRATCH0, STATE, state::NZCV));
     a.push(ldr(SCRATCH0, STATE, state::HOST_SP));
@@ -872,6 +901,19 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
 ///
 /// `None` if `slow` is out of reach.
 pub fn prologue_for(at: u64, slow: u64, uses_fp: bool, arm_fp: Option<u64>) -> Option<Prologue> {
+    prologue_for_xpwl(at, slow, uses_fp, arm_fp, true)
+}
+
+/// [`prologue_for`], omitting the 3-instruction `W_XPWL` poll when
+/// `has_xpwl` is `false` (leaving `poll_entry` at `entry - poll_back(uses_fp, false)`
+/// while keeping the fixed 24/40-byte layout and `prologue_uses_fp` tag).
+pub fn prologue_for_xpwl(
+    at: u64,
+    slow: u64,
+    uses_fp: bool,
+    arm_fp: Option<u64>,
+    has_xpwl: bool,
+) -> Option<Prologue> {
     let arm_bl = if uses_fp {
         arm_fp.and_then(|target| branch_like(0x9400_0000, at + ARM_FP_STUB as u64, target))
     } else {
@@ -890,28 +932,43 @@ pub fn prologue_for(at: u64, slow: u64, uses_fp: bool, arm_fp: Option<u64>) -> O
     } else {
         [Inst::B(slow_l)].to_vec()
     };
-    // poll_entry: check both the thread poll word and the host's
-    // cross-process work-list header without touching flags (§4.4, §5.5).
-    words.extend([
-        ldr(SCRATCH0, STATE, off(W_POLL)),
-        ldr(SCRATCH1, STATE, off(W_XPWL)),
-        ldr32(SCRATCH1, SCRATCH1, 0),
-        Inst::Alu {
-            op: AluOp::Orr,
-            sz: Sz::X,
-            rd: SCRATCH0,
-            rn: SCRATCH0,
-            rm: SCRATCH1,
-            shift: Shift::Lsl,
-            amt: 0,
-        },
-        Inst::Cbz {
-            nz: true,
-            sz: Sz::X,
-            rt: SCRATCH0,
-            target: slow_l,
-        },
-    ]);
+    // poll_entry: check the thread poll word (and the host's cross-process
+    // work-list header when `has_xpwl`) without touching flags (§4.4, §5.5).
+    if has_xpwl {
+        words.extend([
+            ldr(SCRATCH0, STATE, off(W_POLL)),
+            ldr(SCRATCH1, STATE, off(W_XPWL)),
+            ldr32(SCRATCH1, SCRATCH1, 0),
+            Inst::Alu {
+                op: AluOp::Orr,
+                sz: Sz::X,
+                rd: SCRATCH0,
+                rn: SCRATCH0,
+                rm: SCRATCH1,
+                shift: Shift::Lsl,
+                amt: 0,
+            },
+            Inst::Cbz {
+                nz: true,
+                sz: Sz::X,
+                rt: SCRATCH0,
+                target: slow_l,
+            },
+        ]);
+    } else {
+        words.extend([
+            Inst::Nop,
+            Inst::Nop,
+            Inst::Nop,
+            ldr(SCRATCH0, STATE, off(W_POLL)),
+            Inst::Cbz {
+                nz: true,
+                sz: Sz::X,
+                rt: SCRATCH0,
+                target: slow_l,
+            },
+        ]);
+    }
     // fp_entry: if this region uses FP/MXCSR and FPCR is not yet armed for
     // this run, arm FPCR in-register (live-FPSR mode) or bounce to the
     // dispatcher once (§5b).
@@ -965,7 +1022,7 @@ pub const CHECK_MAX_BYTES: usize = 256;
 /// A thread leaves an inline check for the dispatcher once per this many
 /// entries (`CpuState::chk_count`), so its Rust check keeps counting hits
 /// and quiet Checked pages still demote (§4.1).
-pub const CHECK_BUDGET: u32 = 1024;
+pub const CHECK_BUDGET: u32 = 16384;
 /// Bytes of a [`checked_stub`]'s fault-recovery trap.
 const CHECK_TRAP: usize = 28;
 

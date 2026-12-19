@@ -1217,6 +1217,7 @@ pub(super) fn allocate_loop(
                             Inst::Ld { .. }
                                 | Inst::LdAcq { .. }
                                 | Inst::LdQ { .. }
+                                | Inst::LdpQ { .. }
                                 | Inst::LdD { .. }
                                 | Inst::LdS { .. }
                                 | Inst::Atomic { .. }

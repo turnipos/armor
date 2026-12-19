@@ -883,6 +883,26 @@ fn encodings_match_llvm_mc() {
             "ldp d14, d15, [sp, #-16]"
         ),
         (
+            StpQ {
+                rt: v(0),
+                rt2: v(1),
+                rn: x(28),
+                off: 224
+            },
+            0,
+            "stp q0, q1, [x28, #224]"
+        ),
+        (
+            LdpQ {
+                rt: v(14),
+                rt2: v(15),
+                rn: x(28),
+                off: 448
+            },
+            0,
+            "ldp q14, q15, [x28, #448]"
+        ),
+        (
             Atomic {
                 op: AtOp::Swp,
                 sz: MSz::X,
