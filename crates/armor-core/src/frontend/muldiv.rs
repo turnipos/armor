@@ -69,10 +69,12 @@ impl Tr {
             let sign = self.bin(BinOp::Ashr, lo, sh);
             (lo, self.icmp(IntCc::Ne, hi, sign))
         } else {
+            // Compute the truncated product directly so DCE drops the 64-bit
+            // overflow check when flags are dead (32-bit `imul` -> 1 `mul w`).
+            let lo = self.bin(BinOp::Mul, a, b);
             let wa = self.cast(Cast::Sext, a, Ty::I64);
             let wb = self.cast(Cast::Sext, b, Ty::I64);
             let p = self.bin(BinOp::Mul, wa, wb);
-            let lo = self.cast(Cast::Trunc, p, ty);
             let back = self.cast(Cast::Sext, lo, Ty::I64);
             (lo, self.icmp(IntCc::Ne, back, p))
         };
@@ -131,6 +133,84 @@ impl Tr {
         self.write_reg(i, hi_r, hi)
     }
 
+    /// Unwrap redundant `Trunc(Zext(x))` pairs back to the underlying value.
+    fn strip_tz(&self, mut v: Value) -> Value {
+        while let Op::Cast(Cast::Trunc, z) = self.f.op(v) {
+            if let Op::Cast(Cast::Zext, inner) = self.f.op(z)
+                && self.f.ty(inner) == self.f.ty(v)
+            {
+                v = inner;
+                continue;
+            }
+            break;
+        }
+        v
+    }
+
+    /// Structural equality across duplicated sub-register casts (`xor edx, edx`, `cdq`).
+    fn same_expr(&self, a: Value, b: Value) -> bool {
+        let (a, b) = (self.strip_tz(a), self.strip_tz(b));
+        if a == b {
+            return true;
+        }
+        match (self.f.op(a), self.f.op(b)) {
+            (Op::Cast(ca, xa), Op::Cast(cb, xb)) if ca == cb && self.f.ty(a) == self.f.ty(b) => {
+                self.same_expr(xa, xb)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_zero_val(&self, v: Value) -> bool {
+        match self.f.op(v) {
+            Op::Const(0) => true,
+            Op::Cast(Cast::Zext | Cast::Sext | Cast::Trunc, x) => self.is_zero_val(x),
+            Op::Bin(BinOp::Xor | BinOp::Sub, a, b) => self.same_expr(a, b),
+            _ => false,
+        }
+    }
+
+    /// True if `hi` is the sign extension of `lo` (`cdq`/`cqo`/`sar rdx, bits-1`).
+    fn is_sign_of(&self, hi: Value, lo: Value, bits: u64) -> bool {
+        let h = self.strip_tz(hi);
+        if let Op::Bin(BinOp::Ashr, s, k) = self.f.op(h)
+            && let Op::Const(sh) = self.f.op(k)
+            && sh == bits - 1
+        {
+            return self.same_expr(s, lo);
+        }
+        false
+    }
+
+    /// Native 32/32 or 64/64 division when the upper dividend half is statically
+    /// zero (`xor edx,edx; div`) or sign-extended (`cdq`/`cqo; idiv`).
+    fn div_narrow_fast(
+        &mut self,
+        i: &Instruction,
+        signed: bool,
+        lo: Value,
+        d: Value,
+        ty: Ty,
+    ) -> (Value, Value) {
+        let z = self.konst(ty, 0);
+        let zero = self.icmp(IntCc::Eq, d, z);
+        self.trap_if(i, zero, TrapKind::Divide);
+        if signed {
+            // Only INT_MIN / -1 overflows: `(lo ^ INT_MIN) | (d + 1) == 0`.
+            let int_min = self.konst(ty, 1u64 << (ty.bits() - 1));
+            let one = self.konst(ty, 1);
+            let t1 = self.bin(BinOp::Xor, lo, int_min);
+            let t2 = self.bin(BinOp::Add, d, one);
+            let both = self.bin(BinOp::Or, t1, t2);
+            let over = self.icmp(IntCc::Eq, both, z);
+            self.trap_if(i, over, TrapKind::Overflow);
+        }
+        let q = self.bin(if signed { BinOp::Sdiv } else { BinOp::Udiv }, lo, d);
+        let p = self.bin(BinOp::Mul, q, d);
+        let r = self.bin(BinOp::Sub, lo, p);
+        (q, r)
+    }
+
     pub(super) fn div(&mut self, i: &Instruction, m: M) -> Result<(), Error> {
         let signed = m == M::Idiv;
         let s = self.loc(i, 0)?;
@@ -140,7 +220,11 @@ impl Tr {
         let (q, r) = if ty == Ty::I64 {
             let lo = self.read_reg(i, lo_r)?;
             let hi = self.read_reg(i, hi_r)?;
-            if signed {
+            if !signed && self.is_zero_val(hi) {
+                self.div_narrow_fast(i, false, lo, src, Ty::I64)
+            } else if signed && self.is_sign_of(hi, lo, 64) {
+                self.div_narrow_fast(i, true, lo, src, Ty::I64)
+            } else if signed {
                 self.idiv128(i, hi, lo, src)?
             } else {
                 let z = self.k64(0);
@@ -149,6 +233,32 @@ impl Tr {
                 let big = self.icmp(IntCc::Uge, hi, src);
                 self.trap_if(i, big, TrapKind::Overflow);
                 self.udiv128(hi, lo, src)
+            }
+        } else if ty == Ty::I32 {
+            let lo = self.read_reg(i, lo_r)?;
+            let hi = self.read_reg(i, hi_r)?;
+            if !signed && self.is_zero_val(hi) {
+                self.div_narrow_fast(i, false, lo, src, Ty::I32)
+            } else if signed && self.is_sign_of(hi, lo, 32) {
+                self.div_narrow_fast(i, true, lo, src, Ty::I32)
+            } else {
+                let lo64 = self.cast(Cast::Zext, lo, Ty::I64);
+                let hi64 = self.cast(Cast::Zext, hi, Ty::I64);
+                let k = self.k64(32);
+                let hi64 = self.bin(BinOp::Shl, hi64, k);
+                let n = self.bin(BinOp::Or, hi64, lo64);
+                let d = self.cast(if signed { Cast::Sext } else { Cast::Zext }, src, Ty::I64);
+                let z = self.k64(0);
+                let zero = self.icmp(IntCc::Eq, d, z);
+                self.trap_if(i, zero, TrapKind::Divide);
+                let q = self.bin(if signed { BinOp::Sdiv } else { BinOp::Udiv }, n, d);
+                let qn = self.cast(Cast::Trunc, q, ty);
+                let back = self.cast(if signed { Cast::Sext } else { Cast::Zext }, qn, Ty::I64);
+                let big = self.icmp(IntCc::Ne, back, q);
+                self.trap_if(i, big, TrapKind::Overflow);
+                let p = self.bin(BinOp::Mul, q, d);
+                let r = self.bin(BinOp::Sub, n, p);
+                (qn, self.cast(Cast::Trunc, r, ty))
             }
         } else {
             // The dividend fits in 64 bits: one ARM division.

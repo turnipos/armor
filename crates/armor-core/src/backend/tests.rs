@@ -2413,6 +2413,8 @@ fn pc_rel(w: u32) -> Option<i64> {
         || w & 0x3b00_0000 == 0x1800_0000
     {
         Some(sext((w >> 5) & 0x7_ffff, 19) * 4)
+    } else if w & 0x7e00_0000 == 0x3600_0000 {
+        Some(sext((w >> 5) & 0x3fff, 14) * 4)
     } else if w & 0x9f00_0000 == 0x1000_0000 {
         Some(sext((((w >> 5) & 0x7_ffff) << 2) | ((w >> 29) & 3), 21))
     } else {
@@ -2443,6 +2445,15 @@ fn retarget_moves_every_pc_relative_form_and_refuses_out_of_range() {
             },
             1 << 20,
         ),
+        (
+            Inst::Tbz {
+                nz: true,
+                rt: x,
+                bit: 35,
+                target: l,
+            },
+            1 << 15,
+        ),
         (Inst::Adr { rd: x, target: l }, 1 << 20),
         (Inst::LdrLit { rd: x, target: l }, 1 << 20),
     ];
@@ -2452,6 +2463,9 @@ fn retarget_moves_every_pc_relative_form_and_refuses_out_of_range() {
         let w = enc(i, AT, AT + 0x100);
         assert_eq!(pc_rel(w), Some(0x100), "{i:?}");
         for d in [4i64, -0x104, 0x4_0000, -0x4_0000] {
+            if d.abs() + 0x100 >= range {
+                continue;
+            }
             let t = (AT as i64 + 0x100 + d) as u32;
             assert_eq!(retarget(w, d), Some(enc(i, AT, t)), "{i:?} by {d:#x}");
         }
@@ -2467,8 +2481,8 @@ fn retarget_moves_every_pc_relative_form_and_refuses_out_of_range() {
             assert_eq!(retarget(w, 2), None, "{i:?} misaligned");
         }
     }
-    // Not PC-relative: `nop`, `ret`, `tbz`, `adrp`, a data word.
-    for w in [0xd503_201f, 0xd65f_03c0, 0x3600_0000, 0x9000_0000, 0] {
+    // Not PC-relative: `nop`, `ret`, `adrp`, a data word.
+    for w in [0xd503_201f, 0xd65f_03c0, 0x9000_0000, 0] {
         assert_eq!(retarget(w, 8), None, "{w:#x}");
     }
 }

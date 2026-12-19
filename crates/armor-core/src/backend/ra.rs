@@ -414,10 +414,11 @@ impl Alloc {
         to_rb: usize,
         moves: &[(u32, Reg)],
         block_entry: &mut [Option<Box<State>>],
+        saved: &mut Saved,
     ) -> Result<(), Error> {
         let n = self.st.loc.len();
         let mut bufs = core::mem::take(&mut self.edge_bufs);
-        let r = self.alloc_edge_in(to_rb, moves, block_entry, n, &mut bufs);
+        let r = self.alloc_edge_in(to_rb, moves, block_entry, n, &mut bufs, saved);
         self.edge_bufs = bufs;
         r
     }
@@ -430,6 +431,7 @@ impl Alloc {
         block_entry: &mut [Option<Box<State>>],
         n: usize,
         b: &mut EdgeBufs,
+        saved: &mut Saved,
     ) -> Result<(), Error> {
         let outer_live = &mut b.outer_live;
         outer_live.clear();
@@ -449,12 +451,7 @@ impl Alloc {
 
         // First incoming edge defines `block_entry[to_rb]`.
         if block_entry[to_rb].is_none() {
-            let mut target = State {
-                loc: vec![None; n],
-                occ: [None; NREGS],
-                stored: vec![false; n],
-                held: Vec::new(),
-            };
+            let mut target = saved.take_empty(n);
             let is_merge = self.block_preds[to_rb] > 1;
             for &w in outer_live.iter() {
                 let wi = w as usize;
@@ -526,7 +523,7 @@ impl Alloc {
                 }
             }
             target.rebuild_held();
-            block_entry[to_rb] = Some(Box::new(target));
+            block_entry[to_rb] = Some(target);
         }
 
         // Reconcile current `self.st` to `target = block_entry[to_rb]`.
@@ -753,6 +750,24 @@ impl Saved {
         self.stack.pop()
     }
 
+    fn take_empty(&mut self, n: usize) -> Box<State> {
+        let mut s = self.spare.pop().unwrap_or_else(|| Box::new(State::new()));
+        s.loc.clear();
+        s.loc.resize(n, None);
+        s.occ.fill(None);
+        s.stored.clear();
+        s.stored.resize(n, false);
+        s.held.clear();
+        s
+    }
+
+    fn take_pruned(&mut self, st: &State, live: &[bool]) -> Box<State> {
+        let mut b = self.spare.pop().unwrap_or_else(|| Box::new(State::new()));
+        b.copy_from(st);
+        prune_in_place(&mut b, live);
+        b
+    }
+
     fn recycle(&mut self, s: Box<State>) {
         self.spare.push(s);
     }
@@ -773,15 +788,6 @@ fn prune_in_place(st: &mut State, live: &[bool]) {
         }
     }
     st.rebuild_held();
-}
-
-/// A pruned copy of `st`, boxed.
-#[inline(never)]
-fn prune_boxed(st: &State, live: &[bool]) -> Box<State> {
-    let mut b = Box::new(State::new());
-    b.copy_from(st);
-    prune_in_place(&mut b, live);
-    b
 }
 
 /// An empty `Vec` with `v`'s capacity.
@@ -817,6 +823,9 @@ pub(super) struct RaBufs {
     alloc: Option<Box<Alloc>>,
     ir_to_ra: Vec<usize>,
     ra_succs: Vec<Vec<usize>>,
+    ra_preds: Vec<Vec<usize>>,
+    loop_work: Vec<usize>,
+    pin_home: Vec<Option<PReg>>,
     dead: Vec<bool>,
     raw_uses: Vec<(u32, u32)>,
     live: Vec<bool>,
@@ -950,19 +959,24 @@ pub(super) fn allocate_loop(
 
     let mut in_loop_ra = filled(&mut a.in_loop_ra, nrb, false);
     if has_loop {
-        let mut ra_preds: Vec<Vec<usize>> = vec![Vec::new(); nrb];
+        let mut ra_preds = core::mem::take(&mut bufs.ra_preds);
+        ra_preds.truncate(nrb);
+        ra_preds.iter_mut().for_each(Vec::clear);
+        ra_preds.resize_with(nrb, Vec::new);
         for (rb, succs) in ra_succs.iter().enumerate() {
             for &s in succs {
                 ra_preds[s].push(rb);
             }
         }
-        let mut work: Vec<usize> = (1..nrb)
-            .filter(|&rb| {
-                code[block_starts[rb]..block_ends[rb]]
-                    .iter()
-                    .any(|m| matches!(m, MInst::LoopBack))
-            })
-            .collect();
+        let mut work = empty(&mut bufs.loop_work);
+        for rb in 1..nrb {
+            if code[block_starts[rb]..block_ends[rb]]
+                .iter()
+                .any(|m| matches!(m, MInst::LoopBack))
+            {
+                work.push(rb);
+            }
+        }
         while let Some(rb) = work.pop() {
             if rb == 0 || core::mem::replace(&mut in_loop_ra[rb], true) {
                 continue;
@@ -973,6 +987,8 @@ pub(super) fn allocate_loop(
                 }
             }
         }
+        bufs.ra_preds = ra_preds;
+        bufs.loop_work = work;
     }
 
     // Backward pass: dead pure instructions, CFG liveness, use positions, exit-home hints.
@@ -1039,7 +1055,9 @@ pub(super) fn allocate_loop(
                             raw_uses.push((u, i as u32));
                         }
                     }
-                    MInst::ParMove(moves) => {
+                    MInst::ParMove(start, len) => {
+                        let moves =
+                            &low.par_moves[*start as usize..*start as usize + *len as usize];
                         for &(dst, src) in moves {
                             if let Reg::V(v) = src {
                                 live[v as usize] = true;
@@ -1092,7 +1110,7 @@ pub(super) fn allocate_loop(
     // if an incoming edge passes a pinned guest home (e.g. skip edge of `if`),
     // prefer that home for the param and its sibling edges to keep skip edges empty.
     if is_multi && !low.pinned.is_empty() {
-        let mut pin_home: Vec<Option<PReg>> = vec![None; n];
+        let mut pin_home = filled(&mut bufs.pin_home, n, None);
         for &(v, p) in &low.pinned {
             pin_home[v as usize] = Some(p);
         }
@@ -1119,6 +1137,7 @@ pub(super) fn allocate_loop(
                 }
             }
         }
+        bufs.pin_home = pin_home;
     }
 
     a.uses.build(n, &raw_uses);
@@ -1166,7 +1185,9 @@ pub(super) fn allocate_loop(
         saved.recycle(st);
     }
     let mut block_entry: Vec<Option<Box<State>>> = core::mem::take(&mut bufs.block_entry);
-    block_entry.clear();
+    for st in block_entry.drain(..).flatten() {
+        saved.recycle(st);
+    }
     block_entry.resize_with(nrb, || None);
     let mut cur_rb = 0usize;
     // Side-exit traps go after exit stubs; fault-recovery stubs go last.
@@ -1215,9 +1236,11 @@ pub(super) fn allocate_loop(
                         matches!(
                             inst,
                             Inst::Ld { .. }
+                                | Inst::LdSigned { .. }
+                                | Inst::LdReg { .. }
                                 | Inst::LdAcq { .. }
                                 | Inst::LdQ { .. }
-                                | Inst::LdpQ { .. }
+                                | Inst::LdRegQ { .. }
                                 | Inst::LdD { .. }
                                 | Inst::LdS { .. }
                                 | Inst::Atomic { .. }
@@ -1232,6 +1255,23 @@ pub(super) fn allocate_loop(
                         rn: Reg::V(s),
                         rm: Reg::V(s2),
                     } if s == s2 => regs.iter().find(|r| r.0 == s).map(|r| r.1),
+                    Inst::Alu {
+                        op: AluOp::Orr,
+                        sz: Sz::X,
+                        rd: Reg::V(_),
+                        rn: Reg::P(PReg::ZR),
+                        rm: Reg::V(s),
+                        amt: 0,
+                        ..
+                    }
+                    | Inst::AddImm {
+                        op: AddOp::Add,
+                        sz: Sz::X,
+                        rd: Reg::V(_),
+                        rn: Reg::V(s),
+                        imm12: 0,
+                        ..
+                    } => regs.iter().find(|r| r.0 == s).map(|r| r.1),
                     _ => None,
                 };
                 for &d in defs.iter() {
@@ -1265,7 +1305,8 @@ pub(super) fn allocate_loop(
                 }
             }
             MInst::I(_) => {}
-            MInst::ParMove(moves) => {
+            MInst::ParMove(start, len) => {
+                let moves = &low.par_moves[*start as usize..*start as usize + *len as usize];
                 regs.clear();
                 loads.clear();
                 for &(dst, src) in moves {
@@ -1367,12 +1408,12 @@ pub(super) fn allocate_loop(
             MInst::Fork { targets } => {
                 for &t in targets {
                     let t_rb = ir_to_ra[t as usize];
-                    block_entry[t_rb] = Some(prune_boxed(&a.st, &a.live_in[t_rb]));
+                    block_entry[t_rb] = Some(saved.take_pruned(&a.st, &a.live_in[t_rb]));
                 }
             }
             MInst::Edge { to, moves } => {
                 let to_rb = ir_to_ra[*to as usize];
-                a.alloc_edge(to_rb, moves, &mut block_entry)?;
+                a.alloc_edge(to_rb, moves, &mut block_entry, &mut saved)?;
             }
             MInst::Label(l) => a.out.push(AInst::Label(*l)),
             MInst::GuestPc(pc) => a.out.push(AInst::GuestPc(*pc)),
@@ -1534,6 +1575,14 @@ fn is_self_move(i: &Inst<PReg>) -> bool {
             amt: 0,
             ..
         } => rd == rm,
+        Inst::AddImm {
+            op: AddOp::Add,
+            sz: Sz::X,
+            rd,
+            rn,
+            imm12: 0,
+            ..
+        } => rd == rn,
         Inst::VLogic {
             op: VLog::Orr,
             rd,
@@ -1672,6 +1721,7 @@ mod tests {
         let cold_at = code.len();
         let low = Lowered {
             code,
+            par_moves: Vec::new(),
             nvregs: nv,
             pinned: Vec::new(),
             labels: 1,

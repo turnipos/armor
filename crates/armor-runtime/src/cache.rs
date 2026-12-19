@@ -1666,18 +1666,24 @@ struct PreScan {
 /// True for pure ARM64 loads `armor-core` emits at fault points; anything else
 /// (stores, atomics) is treated conservatively as a write.
 fn is_pure_load(w: u32) -> bool {
-    // ldapur (LRCPC2, opc = 01)
-    w & 0x3fe0_0c00 == 0x1940_0000
-        // ldur (unscaled)
-        || w & 0x3fe0_0c00 == 0x3840_0000
-        // ldr (unsigned immediate)
-        || w & 0x3fc0_0000 == 0x3940_0000
+    // ldapur / ldapurs* (LRCPC2, opc = 01/10/11)
+    (w & 0x3f20_0c00 == 0x1900_0000 && ((w >> 22) & 3) != 0)
+        // ldur / ldurs* (unscaled, opc != 00)
+        || (w & 0x3f20_0c00 == 0x3800_0000 && ((w >> 22) & 3) != 0)
+        // ldr / ldrs* (unsigned immediate, opc != 00)
+        || (w & 0x3f00_0000 == 0x3900_0000 && ((w >> 22) & 3) != 0)
+        // ldr / ldrs* (register offset, opc != 00)
+        || (w & 0x3f20_0c00 == 0x3820_0800 && ((w >> 22) & 3) != 0)
         // ldapr / ldar
         || w & 0x3fff_fc00 == 0x38bf_c000
         || w & 0x3fff_fc00 == 0x08df_fc00
-        // ldur q / ldr q
+        // ldur q / ldr q / ldr q (reg offset)
         || w & 0x3fe0_0c00 == 0x3cc0_0000
         || w & 0x3fc0_0000 == 0x3dc0_0000
+        || w & 0xffe0_0c00 == 0x3ce0_0800
+        // ldur s/d / ldr s/d
+        || w & 0xbfe0_0c00 == 0xbc40_0000
+        || w & 0xbfc0_0000 == 0xbd40_0000
         // ldp x / ldp q (signed offset)
         || w & 0xffc0_0000 == 0xa940_0000
         || w & 0xffc0_0000 == 0xad40_0000

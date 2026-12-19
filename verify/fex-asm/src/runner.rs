@@ -456,7 +456,7 @@ extern "C" fn fault_handler(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *m
             let ea = regs[a.rn].wrapping_add(a.offset as u64);
             let sz = 1u64 << a.size;
             if in_guest_ranges(ea, sz) {
-                if a.kind != unaligned::Kind::Load {
+                if !a.kind.is_load() {
                     cache.on_write_fault(ea);
                     cache.on_write_fault(ea + sz - 1);
                 }

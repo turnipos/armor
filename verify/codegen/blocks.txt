@@ -78,13 +78,7 @@ MSVC epilogue: mov rbx,[rsp+40h]; mov rsi,[rsp+48h]; add rsp,30h; pop rdi; ret |
     br x30
 switch jump table: cmp ecx,7; ja short 000000800000001Ah; mov eax,ecx; lea rdx,[800000100Eh]; mov ecx,[rdx+rax*4+2000h]; add rcx,rdx; jmp rcx | 7 guest → 27 host insts (+10 in fault stubs) | 0 spill accesses
     subs w9, w0, #7
-    b.ls #28
-    strb w9, [x28, #200]
-    eor x10, x0, #0x7
-    eor x10, x10, x9
-    strb w10, [x28, #201]
-    cfinv
-    b #60
+    b.hi #80
     mov w8, w0
     mov x1, #4110
     movk x1, #128, lsl #32
@@ -99,14 +93,19 @@ switch jump table: cmp ecx,7; ja short 000000800000001Ah; mov eax,ecx; lea rdx,[
     mov x16, x0
     mov x17, #0
     b #16
-    adr x17, #-60
+    adr x17, #40
     mov x16, #26
     movk x16, #128, lsl #32
     ldr x30, [x28, #184]
     br x30
-memcpy loop: movdqu xmm0,[rdx+rax]; movdqu [rcx+rax],xmm0; add rax,10h; cmp rax,r8; jb short 0000008000000000h | 5 guest → 39 host insts (+7 in fault stubs) | 0 spill accesses
-    add x9, x1, x8
-    ldr q0, [x9]
+    strb w9, [x28, #200]
+    eor x10, x0, #0x7
+    eor x10, x10, x9
+    strb w10, [x28, #201]
+    cfinv
+    b #-40
+memcpy loop: movdqu xmm0,[rdx+rax]; movdqu [rcx+rax],xmm0; add rax,10h; cmp rax,r8; jb short 0000008000000000h | 5 guest → 38 host insts (+7 in fault stubs) | 0 spill accesses
+    ldr q0, [x1, x8]
     dmb ishld
     add x9, x0, x8
     fmov x17, d0
@@ -249,8 +248,7 @@ vector push_back: mov eax,[rcx+10h]; cmp eax,[rcx+14h]; jae short 00000080000000
     eor x9, x10, x9
     strb w9, [x28, #201]
     cfinv
-    b.hs #8
-    b #32
+    b.lo #60
     add w1, w8, #1
     stlur w1, [x0, #16]
     ldapur x9, [x0, #8]
@@ -258,13 +256,14 @@ vector push_back: mov eax,[rcx+10h]; cmp eax,[rcx+14h]; jae short 00000080000000
     stlur x2, [x10]
     mov x8, x9
     b #12
-    adr x17, #-32
+    adr x17, #28
     b #8
     adr x17, #-12
     mov x16, #22
     movk x16, #128, lsl #32
     ldr x30, [x28, #184]
     br x30
+    b #-28
 refcount release: mov eax,0FFFFFFFFh; lock xadd [rcx+8],eax; cmp eax,1; jne short 000000800000000Fh | 4 guest → 19 host insts (+7 in fault stubs) | 0 spill accesses
     add x9, x0, #8
     mov w10, #-1
@@ -286,4 +285,4 @@ refcount release: mov eax,0FFFFFFFFh; lock xadd [rcx+8],eax; cmp eax,1; jne shor
     ldr x30, [x28, #184]
     br x30
 
-total 273 host insts over 11 blocks
+total 272 host insts over 11 blocks

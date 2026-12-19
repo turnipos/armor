@@ -40,7 +40,7 @@ pub fn decode(insn: u32) -> Option<Access> {
             kind: Kind::Store,
         });
     }
-    crate::unaligned::decode(insn).filter(|a| a.kind != Kind::Load)
+    crate::unaligned::decode(insn).filter(|a| !a.kind.is_load())
 }
 
 /// Bytes `a` writes.
@@ -154,7 +154,7 @@ pub unsafe fn run(a: &Access, ea: u64, regs: &mut [u64; 32]) -> (u64, u64) {
             let old = p.cas(expect, v);
             (old, if old == expect { v } else { old }, rs)
         }
-        Kind::Load => unreachable!("decode never yields loads"),
+        Kind::Load | Kind::LoadSigned { .. } => unreachable!("decode never yields loads"),
     };
     let old = old & mask;
     if dst != 31 {

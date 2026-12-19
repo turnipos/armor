@@ -27,6 +27,8 @@ pub struct Access {
 pub enum Kind {
     /// Zero-extending load into `rt`.
     Load,
+    /// Sign-extending load (`ldapursb`/`ldapursh`/`ldapursw`) into `rt` (64-bit if `wide64`, else 32-bit zero-extended).
+    LoadSigned { wide64: bool },
     /// Store of `rt`.
     Store,
     /// Swap: store `rs`, load the old value into `rt`.
@@ -37,12 +39,24 @@ pub enum Kind {
     Cas { rs: usize },
 }
 
+impl Kind {
+    /// True for a read-only load (zero- or sign-extending).
+    pub fn is_load(self) -> bool {
+        matches!(self, Kind::Load | Kind::LoadSigned { .. })
+    }
+
+    /// True for a plain (non-RMW) load or store.
+    pub fn is_plain(self) -> bool {
+        matches!(self, Kind::Load | Kind::LoadSigned { .. } | Kind::Store)
+    }
+}
+
 /// Decode `insn` if it is an access [`emulate`] handles.
 pub fn decode(insn: u32) -> Option<Access> {
     let size = insn >> 30;
     let rn = ((insn >> 5) & 31) as usize;
     let rt = (insn & 31) as usize;
-    // ldapur/stlur: size 011001 opc 0 imm9 00 Rn Rt (zero-extending forms only)
+    // ldapur/stlur/ldapurs*: size 011001 opc 0 imm9 00 Rn Rt
     if insn & 0x3f20_0c00 == 0x1900_0000 {
         let opc = (insn >> 22) & 3;
         let imm9 = ((insn >> 12) & 0x1ff) as i64;
@@ -50,6 +64,8 @@ pub fn decode(insn: u32) -> Option<Access> {
         let kind = match opc {
             0 => Kind::Store,
             1 => Kind::Load,
+            2 if size < 3 => Kind::LoadSigned { wide64: true },
+            3 if size < 2 => Kind::LoadSigned { wide64: false },
             _ => return None,
         };
         return Some(Access {
@@ -100,7 +116,7 @@ pub unsafe fn emulate(a: Access, regs: &mut [u64; 32]) {
     let addr = regs[a.rn].wrapping_add(a.offset as u64) as *mut u8;
     let n = 1usize << a.size;
     let data = |r: usize, regs: &[u64; 32]| if r == 31 { 0 } else { regs[r] };
-    let rmw = !matches!(a.kind, Kind::Load | Kind::Store);
+    let rmw = !a.kind.is_plain();
     if rmw {
         while SPLIT
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -130,7 +146,7 @@ pub unsafe fn emulate(a: Access, regs: &mut [u64; 32]) {
             })
         }
         Kind::Cas { rs } => (old == data(rs, regs) & mask).then(|| data(a.rt, regs)),
-        Kind::Load => None,
+        Kind::Load | Kind::LoadSigned { .. } => None,
     };
     if let Some(v) = store {
         // SAFETY: as above.
@@ -146,7 +162,14 @@ pub unsafe fn emulate(a: Access, regs: &mut [u64; 32]) {
         _ => a.rt,
     };
     if dst != 31 {
-        regs[dst] = old;
+        regs[dst] = match a.kind {
+            Kind::LoadSigned { wide64 } => {
+                let sh = 64 - 8 * n;
+                let sx = ((old << sh) as i64 >> sh) as u64;
+                if wide64 { sx } else { sx as u32 as u64 }
+            }
+            _ => old,
+        };
     }
 }
 
@@ -287,7 +310,7 @@ mod tests {
                 }
             }
         }
-        // Reject near-miss encodings (ldaxp, stlxp, ldapur signed, plain ldr).
+        // Reject near-miss encodings (ldaxp, stlxp, ldxr, stxr).
         assert_eq!(
             decode(enc(Inst::Ldaxp {
                 rt: PReg::x(0),
@@ -373,6 +396,90 @@ mod tests {
                 emulate(ld_zr, &mut regs);
                 assert_eq!(regs[31], base + 15);
             }
+        }
+    }
+
+    #[test]
+    fn decodes_and_emulates_signed_ldapur() {
+        use armor_core::backend::a64::{Inst, MSz, PReg, Sz};
+        let enc = |i: Inst<PReg>| i.encode(0, &|_| 0).unwrap();
+        let mut mem = [0u8; 32];
+        // Bytes 14..18 straddle the 16-byte boundary with negative values.
+        mem[14] = 0x80;
+        mem[15] = 0xfe;
+        mem[16] = 0x01;
+        mem[17] = 0x80;
+        let base = mem.as_mut_ptr() as u64;
+        let mut regs = [0u64; 32];
+        regs[2] = base + 16;
+        // SAFETY: all accesses stay within `mem[14..18]`.
+        unsafe {
+            // ldapursb x3, [x2, #-2] -> 0x80 sign-extended to i64
+            let a = decode(enc(Inst::LdSigned {
+                sz: MSz::B,
+                wide: Sz::X,
+                rt: PReg::x(3),
+                rn: PReg::x(2),
+                off: -2,
+                acq: true,
+            }))
+            .unwrap();
+            assert_eq!(a.kind, Kind::LoadSigned { wide64: true });
+            emulate(a, &mut regs);
+            assert_eq!(regs[3], (-128i64) as u64);
+
+            // ldapursb w3, [x2, #-2] -> 0x80 sign-extended to i32, zero-extended to u64
+            let a = decode(enc(Inst::LdSigned {
+                sz: MSz::B,
+                wide: Sz::W,
+                rt: PReg::x(3),
+                rn: PReg::x(2),
+                off: -2,
+                acq: true,
+            }))
+            .unwrap();
+            assert_eq!(a.kind, Kind::LoadSigned { wide64: false });
+            emulate(a, &mut regs);
+            assert_eq!(regs[3], 0xffff_ff80);
+
+            // ldapursh x3, [x2, #-1] -> 0x01fe (positive i16)
+            let a = decode(enc(Inst::LdSigned {
+                sz: MSz::H,
+                wide: Sz::X,
+                rt: PReg::x(3),
+                rn: PReg::x(2),
+                off: -1,
+                acq: true,
+            }))
+            .unwrap();
+            emulate(a, &mut regs);
+            assert_eq!(regs[3], 0x01fe);
+
+            // ldapursh w3, [x2, #-2] -> 0xfe80 (negative i16 -> 0xffff_fe80)
+            let a = decode(enc(Inst::LdSigned {
+                sz: MSz::H,
+                wide: Sz::W,
+                rt: PReg::x(3),
+                rn: PReg::x(2),
+                off: -2,
+                acq: true,
+            }))
+            .unwrap();
+            emulate(a, &mut regs);
+            assert_eq!(regs[3], 0xffff_fe80);
+
+            // ldapursw x3, [x2, #-2] -> 0x8001_fe80 sign-extended to i64
+            let a = decode(enc(Inst::LdSigned {
+                sz: MSz::W,
+                wide: Sz::X,
+                rt: PReg::x(3),
+                rn: PReg::x(2),
+                off: -2,
+                acq: true,
+            }))
+            .unwrap();
+            emulate(a, &mut regs);
+            assert_eq!(regs[3], 0xffff_ffff_8001_fe80);
         }
     }
 }

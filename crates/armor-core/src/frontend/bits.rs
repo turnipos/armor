@@ -24,8 +24,10 @@ impl Tr {
             M::Bsr | M::Lzcnt => {
                 let clz = self.push(Op::Un(UnOp::Clz, x), w);
                 if m == M::Bsr {
+                    // `w.bits() - 1 - clz == clz ^ (w.bits() - 1)` for `clz in 0..w.bits()`;
+                    // `eor` encodes `#31`/`#63` as a 1-instruction logical immediate (no `mov`).
                     let top = k(self, w.bits() as u64 - 1);
-                    self.bin(BinOp::Sub, top, clz)
+                    self.bin(BinOp::Xor, clz, top)
                 } else {
                     let extra = k(self, w.bits() as u64 - bits);
                     self.bin(BinOp::Sub, clz, extra)
@@ -42,7 +44,7 @@ impl Tr {
                     ctz
                 }
             }
-            _ => self.popcount(x),
+            _ => self.push(Op::Un(UnOp::Popcnt, x), w),
         };
         let r = self.cast(Cast::Trunc, r, ty);
         let is0_64 = self.cast(Cast::Zext, is0, Ty::I64);
@@ -79,32 +81,6 @@ impl Tr {
             }
         }
         self.write_reg(i, i.op0_register(), r)
-    }
-
-    /// Set bits of an I32/I64 (SWAR: no scalar CNT before CSSC).
-    fn popcount(&mut self, x: Value) -> Value {
-        let ty = self.f.ty(x);
-        let k = |t: &mut Tr, v: u64| t.konst(ty, v);
-        let (m1, m2, m4, h01) = (
-            k(self, 0x5555_5555_5555_5555),
-            k(self, 0x3333_3333_3333_3333),
-            k(self, 0x0f0f_0f0f_0f0f_0f0f),
-            k(self, 0x0101_0101_0101_0101),
-        );
-        let (one, two, four) = (k(self, 1), k(self, 2), k(self, 4));
-        let t = self.bin(BinOp::Lshr, x, one);
-        let t = self.bin(BinOp::And, t, m1);
-        let x = self.bin(BinOp::Sub, x, t);
-        let a = self.bin(BinOp::And, x, m2);
-        let t = self.bin(BinOp::Lshr, x, two);
-        let t = self.bin(BinOp::And, t, m2);
-        let x = self.bin(BinOp::Add, a, t);
-        let t = self.bin(BinOp::Lshr, x, four);
-        let x = self.bin(BinOp::Add, x, t);
-        let x = self.bin(BinOp::And, x, m4);
-        let x = self.bin(BinOp::Mul, x, h01);
-        let sh = k(self, ty.bits() as u64 - 8);
-        self.bin(BinOp::Lshr, x, sh)
     }
 
     /// MOVBE: a load or store with the bytes reversed.

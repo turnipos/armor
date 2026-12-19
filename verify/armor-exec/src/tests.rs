@@ -4454,9 +4454,9 @@ fn rep_string_erms_codegen_is_barrier_bracketed_in_both_modes() {
                 counts.push((name, count_dmb_ish(&c.code)));
             }
             for (name, n) in counts {
-                // Hot path: 1 entry barrier per bulk tier (64 B, 16 B) + 1 per exit
-                // (tail, fuel chunk); the cold fault stub adds a fifth.
-                assert_eq!(n, 5, "{name} {mode:?} afp={}: dmb ish count", features.afp);
+                // Hot path: 1 entry barrier per bulk tier (aligned 64B/16B, unaligned 64B/16B)
+                // + 1 per exit (tail, fuel chunk, unaligned page-bridge); the cold fault stub adds an 8th.
+                assert_eq!(n, 8, "{name} {mode:?} afp={}: dmb ish count", features.afp);
             }
         }
     }

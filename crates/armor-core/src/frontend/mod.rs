@@ -977,9 +977,9 @@ fn build_dag(
 /// SMC-safe direct-exit flag lookahead: for any `ExitKind::Direct { target, .. }`
 /// inside `[region_pc, region_pc + f.guest_len)`, inspect up to 4 non-branching,
 /// strictly non-faulting register-only instructions starting at `target` (all
-/// bytes strictly within `[region_pc, region_pc + f.guest_len)`). If they
-/// overwrite all 6 arithmetic flags (`CF|PF|AF|ZF|SF|OF`) before any instruction
-/// reads flags or can fault, mark `state.flags = None` on that exit edge.
+/// Narrow `state.flags` / `state.flags_live` on direct exits whose target's
+/// first instructions (strictly within `[region_pc, region_pc + f.guest_len)`)
+/// overwrite some or all of the 6 status flags before any flag read or fault.
 #[inline(never)]
 fn kill_dead_exit_flags(f: &mut Func, code: &[u8], region_pc: u64, bitness: u32) {
     let guest_len = f.guest_len;
@@ -988,40 +988,64 @@ fn kill_dead_exit_flags(f: &mut Func, code: &[u8], region_pc: u64, bitness: u32)
             kind: ExitKind::Direct { target, .. },
             state,
         }) = &mut b.term
-            && target_kills_all_flags(code, region_pc, guest_len, *target, bitness)
+            && state.flags.is_some()
         {
-            state.flags = None;
+            let live = target_live_flags(code, region_pc, guest_len, *target, bitness);
+            if live.0 == 0 {
+                state.flags = None;
+                state.flags_live = FlagSet(0);
+            } else {
+                state.flags_live = live;
+            }
         }
     }
 }
 
-fn target_kills_all_flags(
+fn target_live_flags(
     code: &[u8],
     region_pc: u64,
     guest_len: u64,
-    target: u64,
+    mut target: u64,
     bitness: u32,
-) -> bool {
+) -> FlagSet {
     let limit = (guest_len as usize).min(code.len());
-    if target < region_pc {
-        return false;
+    if target < region_pc || (target - region_pc) as usize >= limit {
+        return FlagSet::ALL;
     }
-    let off = (target - region_pc) as usize;
-    if off >= limit {
-        return false;
-    }
+    let mut off = (target - region_pc) as usize;
     let mut dec = Decoder::with_ip(bitness, &code[off..limit], target, DecoderOptions::NONE);
     let mut ins = Instruction::default();
     let mut killed = FlagSet(0);
+    let mut read = FlagSet(0);
+    let mut jumps = 0u8;
     for _ in 0..FLAG_LOOKAHEAD_INSTS {
         if !dec.can_decode() {
-            return false;
+            break;
         }
         dec.decode_out(&mut ins);
         if ins.is_invalid() || ins.has_lock_prefix() {
-            return false;
+            break;
         }
         let m = ins.mnemonic();
+        // Follow unconditional direct jumps inside the same region bytes.
+        if m == Mnemonic::Jmp
+            && ins.op_count() == 1
+            && matches!(
+                ins.op0_kind(),
+                OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+            )
+            && jumps < 2
+        {
+            let dst = ins.near_branch_target();
+            if dst >= region_pc && (dst - region_pc) as usize <= limit {
+                target = dst;
+                off = (target - region_pc) as usize;
+                dec = Decoder::with_ip(bitness, &code[off..limit], target, DecoderOptions::NONE);
+                jumps += 1;
+                continue;
+            }
+            break;
+        }
         // LEA has OpKind::Memory on op1 without accessing memory; every other
         // instruction with a memory operand can fault (I3) and stops lookahead.
         if m == Mnemonic::Lea {
@@ -1031,14 +1055,17 @@ fn target_kills_all_flags(
             {
                 continue;
             }
-            return false;
+            break;
         }
         if (0..ins.op_count()).any(|k| ins.op_kind(k) == OpKind::Memory) {
-            return false;
+            break;
         }
         let gpr0 = ins.op_count() >= 1
             && ins.op0_kind() == OpKind::Register
             && ins.op0_register().is_gpr();
+        let gpr1 = ins.op_count() >= 2
+            && ins.op1_kind() == OpKind::Register
+            && ins.op1_register().is_gpr();
         let gpr_or_imm1 = ins.op_count() == 2
             && match ins.op1_kind() {
                 OpKind::Register => ins.op1_register().is_gpr(),
@@ -1052,12 +1079,27 @@ fn target_kills_all_flags(
                 | OpKind::Immediate32to64 => true,
                 _ => false,
             };
-        let xmm0 = ins.op_count() >= 1
+        let vec0 = ins.op_count() >= 1
             && ins.op0_kind() == OpKind::Register
-            && ins.op0_register().is_xmm();
-        let xmm1 = ins.op_count() == 2
+            && (ins.op0_register().is_xmm() || ins.op0_register().is_ymm());
+        let vec1 = ins.op_count() >= 2
             && ins.op1_kind() == OpKind::Register
-            && ins.op1_register().is_xmm();
+            && (ins.op1_register().is_xmm() || ins.op1_register().is_ymm());
+        let vec2_ok = ins.op_count() == 2
+            || (ins.op_count() == 3
+                && ins.op2_kind() == OpKind::Register
+                && (ins.op2_register().is_xmm() || ins.op2_register().is_ymm()));
+
+        if let Some(cc) = cc_of(ins.condition_code()) {
+            // Reg-only `setcc`/`cmovcc` reads `cc` without faulting or changing flags.
+            let is_reg_cc = (ins.op_count() == 1 && gpr0) || (ins.op_count() == 2 && gpr0 && gpr1);
+            if is_reg_cc && !matches!(ins.flow_control(), iced_x86::FlowControl::ConditionalBranch)
+            {
+                read = read.union(cc.reads().minus(killed));
+                continue;
+            }
+            break;
+        }
 
         match m {
             // Overwrite all 6 status flags (CF/PF/AF/ZF/SF/OF) without reading any
@@ -1071,45 +1113,60 @@ fn target_kills_all_flags(
             | Mnemonic::Test
                 if gpr0 && gpr_or_imm1 =>
             {
-                return true;
+                return read;
             }
             Mnemonic::Neg if ins.op_count() == 1 && gpr0 => {
-                return true;
+                return read;
+            }
+            Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar
+                if gpr0 && ins.op_count() == 2 && ins.op1_kind() == OpKind::Immediate8 && ins.immediate8() == 1 =>
+            {
+                return read;
+            }
+            Mnemonic::Adc | Mnemonic::Sbb if gpr0 && gpr_or_imm1 => {
+                return read.union(FlagSet::CF.minus(killed));
             }
             // INC/DEC overwrite PF/AF/ZF/SF/OF without reading any flag or faulting.
             Mnemonic::Inc | Mnemonic::Dec if ins.op_count() == 1 && gpr0 => {
                 killed = killed.union(FlagSet::ALL.minus(FlagSet::CF));
                 if killed == FlagSet::ALL {
-                    return true;
+                    return read;
                 }
             }
             // CLC/STC overwrite CF without reading any flag or faulting.
             Mnemonic::Clc | Mnemonic::Stc => {
                 killed = killed.union(FlagSet::CF);
                 if killed == FlagSet::ALL {
-                    return true;
+                    return read;
+                }
+            }
+            Mnemonic::Cmc => {
+                read = read.union(FlagSet::CF.minus(killed));
+                killed = killed.union(FlagSet::CF);
+                if killed == FlagSet::ALL {
+                    return read;
                 }
             }
             // Pure register/immediate ops that neither read/write flags nor fault.
             Mnemonic::Mov if gpr0 && gpr_or_imm1 => {}
             Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd | Mnemonic::Xchg
-                if gpr0
-                    && ins.op_count() == 2
-                    && ins.op1_kind() == OpKind::Register
-                    && ins.op1_register().is_gpr() => {}
+                if ins.op_count() == 2 && gpr0 && gpr1 => {}
             Mnemonic::Not | Mnemonic::Bswap if ins.op_count() == 1 && gpr0 => {}
             Mnemonic::Nop
             | Mnemonic::Reservednop
             | Mnemonic::Pause
             | Mnemonic::Endbr64
             | Mnemonic::Endbr32
+            | Mnemonic::Vzeroupper
             | Mnemonic::Cbw
             | Mnemonic::Cwde
             | Mnemonic::Cdqe
             | Mnemonic::Cwd
             | Mnemonic::Cdq
             | Mnemonic::Cqo => {}
-            // Non-FP-exception reg-reg SSE moves and integer SIMD ops.
+            Mnemonic::Movd | Mnemonic::Movq | Mnemonic::Vmovd | Mnemonic::Vmovq
+                if ins.op_count() == 2 && ((vec0 && (vec1 || gpr1)) || (gpr0 && vec1)) => {}
+            // Non-FP-exception reg-reg SSE/VEX moves and integer SIMD ops.
             Mnemonic::Movaps
             | Mnemonic::Movapd
             | Mnemonic::Movups
@@ -1130,11 +1187,31 @@ fn target_kills_all_flags(
             | Mnemonic::Psubw
             | Mnemonic::Psubd
             | Mnemonic::Psubq
-                if xmm0 && xmm1 => {}
-            _ => return false,
+            | Mnemonic::Vmovaps
+            | Mnemonic::Vmovapd
+            | Mnemonic::Vmovups
+            | Mnemonic::Vmovupd
+            | Mnemonic::Vmovdqa
+            | Mnemonic::Vmovdqu
+            | Mnemonic::Vmovss
+            | Mnemonic::Vmovsd
+            | Mnemonic::Vpxor
+            | Mnemonic::Vpor
+            | Mnemonic::Vpand
+            | Mnemonic::Vpandn
+            | Mnemonic::Vpaddb
+            | Mnemonic::Vpaddw
+            | Mnemonic::Vpaddd
+            | Mnemonic::Vpaddq
+            | Mnemonic::Vpsubb
+            | Mnemonic::Vpsubw
+            | Mnemonic::Vpsubd
+            | Mnemonic::Vpsubq
+                if vec0 && vec1 && vec2_ok => {}
+            _ => break,
         }
     }
-    false
+    read.union(FlagSet::ALL.minus(killed))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1177,7 +1254,7 @@ struct Checkpoint {
     ymm_hi: [Option<Value>; 16],
     seg_sel: [Option<Value>; 6],
     flags: Option<Value>,
-    x87: x87::X87Cache,
+    x87: Option<x87::X87Cache>,
     x87_exits: usize,
     prologue: usize,
 }
@@ -1388,17 +1465,22 @@ impl Tr {
             {
                 self.f.x86_esp_after.push((ip, after));
             }
-            let ins_wrote_fsw = self.f.insts[arena..].iter().any(|d| {
-                matches!(
-                    d.op,
-                    Op::SetX87Ctrl(crate::ir::X87Ctrl::Fsw | crate::ir::X87Ctrl::FswSticky, _)
-                )
-            });
-            let ins_wrote_ftw = self.f.insts[arena..]
-                .iter()
-                .any(|d| matches!(d.op, Op::SetX87Ctrl(crate::ir::X87Ctrl::Ftw, _)));
-            if let Some(xs) = self.x87_snapshot_at(cp, ins_wrote_fsw, ins_wrote_ftw) {
-                self.f.x87_snapshots.push((ip, xs));
+            if cp.x87.as_ref().is_some_and(|c| c.is_dirty()) {
+                let ins_wrote_fsw = self.f.insts[arena..].iter().any(|d| {
+                    matches!(
+                        d.op,
+                        Op::SetX87Ctrl(
+                            crate::ir::X87Ctrl::Fsw | crate::ir::X87Ctrl::FswSticky,
+                            _
+                        )
+                    )
+                });
+                let ins_wrote_ftw = self.f.insts[arena..]
+                    .iter()
+                    .any(|d| matches!(d.op, Op::SetX87Ctrl(crate::ir::X87Ctrl::Ftw, _)));
+                if let Some(xs) = self.x87_snapshot_at(cp, ins_wrote_fsw, ins_wrote_ftw) {
+                    self.f.x87_snapshots.push((ip, xs));
+                }
             }
         }
     }
@@ -1413,7 +1495,11 @@ impl Tr {
             ymm_hi: self.ymm_hi,
             seg_sel: self.seg_sel,
             flags: self.flags,
-            x87: self.x87.clone(),
+            x87: if self.x87.is_pristine() {
+                None
+            } else {
+                Some(self.x87.clone())
+            },
             x87_exits: self.f.x87_exits.len(),
             prologue: self.prologue,
         }
@@ -1437,7 +1523,9 @@ impl Tr {
         self.ymm_hi = cp.ymm_hi;
         self.seg_sel = cp.seg_sel;
         self.flags = cp.flags;
-        self.x87 = cp.x87;
+        self.x87 = cp
+            .x87
+            .unwrap_or_else(|| self.x87_fresh(self.f.x87_top));
         self.f.x87_exits.truncate(cp.x87_exits);
         self.x87_exit_srcs.truncate(cp.x87_exits);
     }
@@ -1635,6 +1723,7 @@ impl Tr {
             xmm: self.xmm,
             ymm_hi: self.ymm_hi,
             flags: Some(self.cur_flags()),
+            flags_live: FlagSet::ALL,
             x87,
         }
     }
@@ -1647,12 +1736,16 @@ impl Tr {
             Some(f) => f,
             None => self.flags_entry(),
         };
-        let x87 = self.x87_exit_homes(Some(&cp.x87));
+        let x87 = match &cp.x87 {
+            Some(c) => self.x87_exit_homes(Some(c)),
+            None => [None; 8],
+        };
         ExitState {
             gpr,
             xmm,
             ymm_hi,
             flags: Some(flags),
+            flags_live: FlagSet::ALL,
             x87,
         }
     }

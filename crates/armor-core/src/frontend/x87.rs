@@ -148,6 +148,33 @@ impl X87Cache {
         self.fsw_dirty || self.top_delta != 0
     }
 
+    #[inline]
+    pub(super) fn is_pristine(&self) -> bool {
+        !self.fsw_dirty
+            && !self.ftw_dirty
+            && !self.mmx_dirty
+            && !self.fsw_ie_pending
+            && !self.fsw_overwrite_ie
+            && !self.mmx_all_zero
+            && self.top_delta == 0
+            && self.fsw_clear_mask == 0
+            && self.fsw_set_mask == 0
+            && self.mmx_clear_mask == 0
+            && self.fip == X87Fip::Clean
+            && self.fcw.is_none()
+            && self.fsw_base.is_none()
+            && self.fsw_set_val.is_none()
+            && self.fsw_cc.is_none()
+            && self.base_top_val.is_none()
+            && self.ftw_base.is_none()
+            && self.ftw_all_const.is_none()
+            && self.mmx_base.is_none()
+            && self.st == [None; 8]
+            && self.st_dirty == [false; 8]
+            && self.home == [None; 8]
+            && self.tag == [X87Tag::Clean; 8]
+    }
+
     pub(super) fn ftw_needs_flush(&self) -> bool {
         self.ftw_dirty
             || self.ftw_all_const.is_some()
@@ -500,10 +527,13 @@ impl Tr {
         ins_wrote_fsw: bool,
         ins_wrote_ftw: bool,
     ) -> Option<X87Snapshot> {
-        if !cp.x87.is_dirty() {
+        let Some(cp_x87) = cp.x87.as_ref() else {
+            return None;
+        };
+        if !cp_x87.is_dirty() {
             return None;
         }
-        let mut snap_cache = cp.x87.clone();
+        let mut snap_cache = cp_x87.clone();
         let had_fsw = snap_cache.fsw_base.is_some();
         let had_ftw = snap_cache.ftw_base.is_some();
         let had_mmx = snap_cache.mmx_base.is_some();

@@ -150,7 +150,7 @@ pub fn should_retry_split(
     query: impl Fn(u64) -> Option<(u64, u64, u32, u32)>,
     linux_mapped: impl Fn(u64) -> bool,
 ) -> bool {
-    matches!(kind, Kind::Load | Kind::Store)
+    kind.is_plain()
         && fault_code == STATUS_ACCESS_VIOLATION
         && untracked_mapped_with(fault_addr, query, linux_mapped)
 }
@@ -184,7 +184,7 @@ pub unsafe fn try_emulate_native_unaligned(
     if check_access_with(
         at,
         end,
-        acc.kind != Kind::Load,
+        !acc.kind.is_load(),
         query,
         clear_guard,
         linux_mapped,

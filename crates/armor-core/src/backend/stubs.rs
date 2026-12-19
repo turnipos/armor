@@ -79,7 +79,7 @@ struct CanonBufs<'a> {
 fn target_label<T>(i: &Inst<T>) -> Option<Label> {
     match i {
         Inst::B(l) | Inst::Bcond(_, l) => Some(*l),
-        Inst::Cbz { target, .. } => Some(*target),
+        Inst::Cbz { target, .. } | Inst::Tbz { target, .. } => Some(*target),
         _ => None,
     }
 }
@@ -92,6 +92,12 @@ fn with_label<T: Copy>(i: Inst<T>, l: Label) -> Inst<T> {
             nz,
             sz,
             rt,
+            target: l,
+        },
+        Inst::Tbz { nz, rt, bit, .. } => Inst::Tbz {
+            nz,
+            rt,
+            bit,
             target: l,
         },
         i => i,

@@ -926,7 +926,7 @@ unsafe fn handle_unaligned(arm: *mut u8, pc: u64) -> Unaligned {
     // SAFETY: x0..x30 and Sp are 32 consecutive words of ARM64_NT_CONTEXT.
     let mut r = unsafe { regs.read_unaligned() };
     let at = r[acc.rn].wrapping_add(acc.offset as u64);
-    let write = acc.kind != Kind::Load;
+    let write = !acc.kind.is_load();
     let Some(end) = at.checked_add(1 << acc.size) else {
         return Unaligned::AccessFault {
             fault_code: bridge::STATUS_ACCESS_VIOLATION,
@@ -972,7 +972,7 @@ unsafe fn handle_unaligned(arm: *mut u8, pc: u64) -> Unaligned {
         regs.write_unaligned(r);
         (arm.add(ARM_PC) as *mut u64).write_unaligned(pc + 4);
     }
-    if matches!(acc.kind, Kind::Load | Kind::Store)
+    if acc.kind.is_plain()
         && let Some(rip) = c.index().guest_pc_at(pc)
     {
         c.mark_unaligned(rip);

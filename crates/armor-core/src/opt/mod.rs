@@ -14,8 +14,8 @@
 //! 3. Dead fault-snapshot pruning & final DCE.
 
 use crate::ir::{
-    BinOp, Cast, Cc, ExitKind, ExitState, FlagOp, Func, HostReg, IntCc, Op, Ordering, Term, Ty,
-    UnOp, VOp, VShift, Value, X87Snapshot,
+    BinOp, Cast, Cc, ExitKind, ExitState, FlagOp, Func, Gpr, HostReg, IntCc, Op, Ordering, Term,
+    Ty, UnOp, VOp, VShift, Value, X87Snapshot,
 };
 use crate::policy::{
     PROOF_FRAME_DERIVED, PROOF_FRAME_SLOT, PROOF_LOCAL_STACK, PROOF_READONLY_PAGE, Provenance,
@@ -42,11 +42,13 @@ pub struct Scratch {
     subst: Vec<Value>,
     live: Vec<bool>,
     work: Vec<u32>,
-    flags: [Vec<bool>; 5],
+    flags: [Vec<bool>; 6],
     preds: Vec<u32>,
+    dom_children: Vec<u32>,
     unique_pred: Vec<Option<usize>>,
     gvn: Option<FxMap<GvnKey, (Value, u32)>>,
     mem: Option<VecMap<(MemAddr, u8), MemEntry>>,
+    dom_snaps: Vec<(usize, FxMap<GvnKey, (Value, u32)>, VecMap<(MemAddr, u8), MemEntry>, u32)>,
     active: Vec<u64>,
 }
 
@@ -145,7 +147,12 @@ const DEFER_MARGIN: u32 = 0;
 fn defer_join_flags(f: &mut Func) {
     let nb = f.blocks.len();
     let n = f.insts.len();
-    if nb < 3 {
+    if nb < 3
+        || !f
+            .blocks
+            .iter()
+            .any(|b| b.params.iter().any(|&p| f.ty(p) == Ty::Flags))
+    {
         return;
     }
     // Predecessors; the frontend numbers blocks so every edge goes forward.
@@ -469,7 +476,12 @@ fn reads_flags(f: &Func, v: Value, p: Value) -> bool {
 /// Integer ops a recovery stub can recompute without touching NZCV or memory.
 fn pure_int(op: Op) -> bool {
     match op {
-        Op::Const(_) | Op::Un(..) | Op::Cast(..) | Op::Extract(..) | Op::Insert { .. } => true,
+        Op::Const(_)
+        | Op::Cast(..)
+        | Op::Extract(..)
+        | Op::Extr { .. }
+        | Op::Insert { .. } => true,
+        Op::Un(u, _) => !matches!(u, UnOp::Popcnt),
         Op::Bin(b, ..) => !matches!(b, BinOp::Udiv | BinOp::Sdiv | BinOp::Urem | BinOp::Srem),
         _ => false,
     }
@@ -750,6 +762,7 @@ enum GvnKey {
     Un(u8, u8, KeyArg),
     Cast(u8, u8, KeyArg),
     Extract(u8, KeyArg, u8),
+    Extr(u8, KeyArg, KeyArg, u8),
     /// The inserted value's width too: `insert x, 0:i8` != `insert x, 0:i16`.
     Insert(u8, KeyArg, KeyArg, u8, u8),
     Icmp(u8, u8, KeyArg, KeyArg),
@@ -785,6 +798,8 @@ struct MemEntry {
     /// (`PROOF_LOCAL_STACK` or `PROOF_READONLY_PAGE`; with [`Cfg::tso_forward`]
     /// also `PROOF_FRAME_SLOT`/`PROOF_FRAME_DERIVED`).
     proven_private: bool,
+    /// True iff `PROOF_READONLY_PAGE`: immutable across stores, atomics, and fences.
+    readonly: bool,
     /// A `Tso` load may reuse it: it comes from a `Tso` access or a proven-private
     /// one. A relaxed (unproven `Plain`) access may have read or written out of
     /// order, so a `Tso` load can't take its value.
@@ -993,6 +1008,10 @@ fn eval_un(op: UnOp, x: u64, ty: Ty) -> u64 {
             Ty::I32 => (x as u32).reverse_bits() as u64,
             _ => x.reverse_bits(),
         },
+        UnOp::Popcnt => match ty {
+            Ty::I32 => (x as u32).count_ones() as u64,
+            _ => x.count_ones() as u64,
+        },
     };
     res & mask
 }
@@ -1044,7 +1063,12 @@ fn hi32_zero(f: &Func, v: Value, depth: u32) -> bool {
     }
     match f.insts[v.0 as usize].op {
         Op::Const(c) => c <= u64::from(u32::MAX),
+        Op::GetReg(Gpr(r)) if f.x86 && r != 4 => true,
         Op::Cast(Cast::Zext, x) => f.insts[x.0 as usize].ty.bits() <= 32,
+        Op::Insert { base, v: x, lsb } if depth > 0 => {
+            f.insts[x.0 as usize].ty.bits() + u32::from(lsb) <= 32
+                && hi32_zero(f, base, depth - 1)
+        }
         Op::Bin(BinOp::And, x, y) => {
             konst(f, y).is_some_and(|c| c <= u64::from(u32::MAX))
                 || konst(f, x).is_some_and(|c| c <= u64::from(u32::MAX))
@@ -1272,6 +1296,18 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
             }
             Simp::Keep
         }
+        Op::Extr { hi, lo, lsb } => {
+            if lsb == 0 {
+                return Simp::Replace(lo);
+            }
+            if let (Some(ch), Some(cl)) = (konst(f, hi), konst(f, lo)) {
+                let m = ty.mask();
+                let bits = ty.bits();
+                let r = (((cl & m) >> lsb) | ((ch & m) << (bits - lsb as u32))) & m;
+                return Simp::SetOp(Op::Const(r));
+            }
+            Simp::Keep
+        }
         Op::Insert { base, v: val, lsb } => {
             if let (Some(b), Some(x)) = (konst(f, base), konst(f, val)) {
                 let vt = f.insts[val.0 as usize].ty;
@@ -1344,12 +1380,141 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
             }
         }
         Op::VBin(VOp::And | VOp::Or, a, b) if a == b => Simp::Replace(a),
+        Op::VBin(VOp::UnpackLo(e) | VOp::UnpackHi(e), a, b) if (1..=3).contains(&e) => {
+            // Compose `punpck{l,h}*(pshuf*(x), pshuf*(y))` into a single `VShuffle`
+            // (e.g. `punpckldq(pshufd $0x08(a), pshufd $0x08(b))` -> `trn1.4s`).
+            let n = 16u8 >> e;
+            let half = n / 2;
+            let hi = matches!(op, Op::VBin(VOp::UnpackHi(_), ..));
+            let single = |v: Value| match f.insts[v.0 as usize].op {
+                Op::VShuffle {
+                    esz,
+                    a: x,
+                    b: y,
+                    sel,
+                } if esz == e && x == y => Some((x, sel)),
+                _ => None,
+            };
+            let sa = single(a);
+            let sb = single(b);
+            if sa.is_some() || sb.is_some() {
+                let (xa, sela) = sa.unwrap_or((a, [0, 1, 2, 3, 4, 5, 6, 7]));
+                let (xb, selb) = sb.unwrap_or((b, [0, 1, 2, 3, 4, 5, 6, 7]));
+                let mut sel = [0u8; 8];
+                let base = if hi { half } else { 0 };
+                for i in 0..half as usize {
+                    sel[2 * i] = sela[base as usize + i] % n;
+                    sel[2 * i + 1] = n + (selb[base as usize + i] % n);
+                }
+                // Only rewrite if both sides were shuffles or the composed form is a
+                // 1-instruction NEON permute (never turn a 1-insn zip into multi-ins).
+                if (sa.is_some() && sb.is_some()) || is_fast_vshuffle(e, xa == xb, &sel) {
+                    return Simp::SetOp(Op::VShuffle {
+                        esz: e,
+                        a: xa,
+                        b: xb,
+                        sel,
+                    });
+                }
+            }
+            Simp::Keep
+        }
+        Op::VShuffle { esz, a, b, sel } => {
+            let n = 16u8 >> esz;
+            if (0..n as usize).all(|i| sel[i] == i as u8 || (a == b && sel[i] == n + i as u8)) {
+                return Simp::Replace(a);
+            }
+            if (0..n as usize).all(|i| sel[i] == n + i as u8) {
+                return Simp::Replace(b);
+            }
+            let single = |v: Value| match f.insts[v.0 as usize].op {
+                Op::VShuffle {
+                    esz: e2,
+                    a: x,
+                    b: y,
+                    sel: s2,
+                } if e2 == esz && x == y => Some((x, s2)),
+                _ => None,
+            };
+            let sa = single(a);
+            let sb = if a == b { sa } else { single(b) };
+            if sa.is_some() || sb.is_some() {
+                let (xa, sela) = sa.unwrap_or((a, [0, 1, 2, 3, 4, 5, 6, 7]));
+                let (xb, selb) = sb.unwrap_or((b, [0, 1, 2, 3, 4, 5, 6, 7]));
+                let mut out = [0u8; 8];
+                for i in 0..n as usize {
+                    let s = sel[i];
+                    out[i] = if s < n {
+                        sela[s as usize] % n
+                    } else {
+                        n + (selb[(s - n) as usize] % n)
+                    };
+                }
+                if a == b || (sa.is_some() && sb.is_some()) || is_fast_vshuffle(esz, xa == xb, &out)
+                {
+                    return Simp::SetOp(Op::VShuffle {
+                        esz,
+                        a: xa,
+                        b: xb,
+                        sel: out,
+                    });
+                }
+            }
+            Simp::Keep
+        }
         Op::VByteShift { a, amt: 0, .. }
         | Op::VShiftImm { a, amt: 0, .. }
         | Op::VAlign { lo: a, amt: 0, .. }
         | Op::VAlign { hi: a, amt: 16, .. } => Simp::Replace(a),
         _ => Simp::Keep,
     }
+}
+
+/// True if `VShuffle` lowers to a single NEON permute (`DUP`/`EXT`/`ZIP`/`UZP`/`TRN`).
+fn is_fast_vshuffle(esz: u8, same: bool, sel: &[u8; 8]) -> bool {
+    let n = 16u8 >> esz;
+    let mut s = [0u8; 8];
+    for i in 0..n as usize {
+        s[i] = if same { sel[i] % n } else { sel[i] };
+    }
+    if (0..n).all(|i| s[i as usize] == i)
+        || (0..n).all(|i| s[i as usize] == n + i)
+        || (0..n).all(|i| s[i as usize] == s[0])
+    {
+        return true;
+    }
+    let half = n / 2;
+    let pairs: &[(u8, u8)] = if same {
+        &[(0, 0)]
+    } else {
+        &[(0, 0), (n, n), (0, n), (n, 0)]
+    };
+    for &(x, y) in pairs {
+        if (1..n).any(|j| {
+            (0..n).all(|i| {
+                let want = if j + i < n { x + j + i } else { y + j + i - n };
+                s[i as usize] == want
+            })
+        }) {
+            return true;
+        }
+        if (0..n).all(|i| s[i as usize] == if i & 1 == 0 { x + i / 2 } else { y + i / 2 })
+            || (0..n).all(|i| {
+                s[i as usize] == if i & 1 == 0 { x + half + i / 2 } else { y + half + i / 2 }
+            })
+            || (0..n).all(|i| {
+                s[i as usize] == if i < half { x + 2 * i } else { y + 2 * (i - half) }
+            })
+            || (0..n).all(|i| {
+                s[i as usize] == if i < half { x + 2 * i + 1 } else { y + 2 * (i - half) + 1 }
+            })
+            || (0..n).all(|i| s[i as usize] == if i & 1 == 0 { x + i } else { y + i - 1 })
+            || (0..n).all(|i| s[i as usize] == if i & 1 == 0 { x + i + 1 } else { y + i })
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn karg(f: &Func, v: Value) -> KeyArg {
@@ -1390,6 +1555,10 @@ fn gvn_key(f: &Func, vi: usize, fused_flag: bool) -> Option<(GvnKey, u32)> {
         }
         Op::Un(un, a) => Some((GvnKey::Un(un as u8, tid, karg(f, a)), GVN_WINDOW)),
         Op::Extract(a, lsb) => Some((GvnKey::Extract(tid, karg(f, a), lsb), GVN_WINDOW)),
+        Op::Extr { hi, lo, lsb } => Some((
+            GvnKey::Extr(tid, karg(f, hi), karg(f, lo), lsb),
+            GVN_WINDOW,
+        )),
         Op::Insert { base, v, lsb } => Some((
             GvnKey::Insert(
                 tid,
@@ -1647,6 +1816,7 @@ fn map_op_args(op: &mut Op, mut f: impl FnMut(Value) -> Value) {
         | Op::VInsLow { base: a, v: b, .. }
         | Op::Bin(_, a, b)
         | Op::Icmp(_, a, b)
+        | Op::Extr { hi: a, lo: b, .. }
         | Op::Insert { base: a, v: b, .. }
         | Op::Store { addr: a, v: b, .. }
         | Op::Rmw { addr: a, v: b, .. }
@@ -1798,7 +1968,14 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
     if n == 0 || nb == 0 {
         return;
     }
-    let [cold_trap, hot_live, fused_flag, proven_private, eliminated] = &mut s.flags;
+    let [
+        cold_trap,
+        hot_live,
+        fused_flag,
+        proven_private,
+        proven_readonly,
+        eliminated,
+    ] = &mut s.flags;
 
     // Compute hot liveness (excluding cold fault snapshots and cold trap side exits)
     // so cold-only `Op::Flags` never block constant folding / simplification of hot ops.
@@ -1879,19 +2056,28 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
     // Provenance lookup for `PROOF_LOCAL_STACK` / `PROOF_READONLY_PAGE` accesses
     // (and, with `tso_forward`, the frame proofs: slots no other thread sees).
     let mut proven_private = filled(proven_private, n, false);
+    let mut proven_readonly = filled(proven_readonly, n, false);
     for r in &f.provenance {
-        let private = match r.why {
-            Provenance::Proof(PROOF_LOCAL_STACK | PROOF_READONLY_PAGE) => true,
-            Provenance::Proof(PROOF_FRAME_SLOT | PROOF_FRAME_DERIVED) => fwd,
-            _ => false,
-        };
-        if private && (r.value.0 as usize) < n {
-            proven_private[r.value.0 as usize] = true;
+        if (r.value.0 as usize) >= n {
+            continue;
+        }
+        match r.why {
+            Provenance::Proof(PROOF_READONLY_PAGE) => {
+                proven_private[r.value.0 as usize] = true;
+                proven_readonly[r.value.0 as usize] = true;
+            }
+            Provenance::Proof(PROOF_LOCAL_STACK) => {
+                proven_private[r.value.0 as usize] = true;
+            }
+            Provenance::Proof(PROOF_FRAME_SLOT | PROOF_FRAME_DERIVED) if fwd => {
+                proven_private[r.value.0 as usize] = true;
+            }
+            _ => {}
         }
     }
 
-    // Track single-predecessor trace chains so GVN and forwarding tables only
-    // persist across strictly dominating continuations.
+    // Track single-predecessor trace chains so GVN and forwarding tables persist
+    // across strictly dominating continuations AND diamond sibling arms.
     let mut preds = filled(&mut s.preds, nb, 0u32);
     let mut unique_pred: Vec<Option<usize>> = filled(&mut s.unique_pred, nb, None);
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -1905,6 +2091,19 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
             }
         }
     }
+    let mut dom_children = filled(&mut s.dom_children, nb, 0u32);
+    if nb > 1 {
+        for bi in 1..nb {
+            if preds[bi] == 1
+                && f.blocks[bi].params.is_empty()
+                && let Some(p) = unique_pred[bi]
+                && p < bi
+            {
+                dom_children[p] += 1;
+            }
+        }
+    }
+    let mut dom_snaps = empty(&mut s.dom_snaps);
 
     let mut subst: Vec<Value> = identity(&mut s.subst, n);
     let mut eliminated = filled(eliminated, n, false);
@@ -1921,13 +2120,32 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
         if bi == 0 {
             last_state_block = Some(0);
         } else {
-            let inherits = preds[bi] == 1
-                && f.blocks[bi].params.is_empty()
-                && unique_pred[bi].is_some()
-                && unique_pred[bi] == last_state_block;
+            let single_dom = preds[bi] == 1 && f.blocks[bi].params.is_empty();
+            let inherits =
+                single_dom && unique_pred[bi].is_some() && unique_pred[bi] == last_state_block;
             if !inherits {
-                gvn.clear();
-                mem.clear();
+                if single_dom
+                    && let Some(p) = unique_pred[bi]
+                    && let Some(pos) = dom_snaps.iter().position(|e| e.0 == p)
+                {
+                    dom_children[p] = dom_children[p].saturating_sub(1);
+                    if dom_children[p] == 0 {
+                        let (_, sg, sm, se) = dom_snaps.swap_remove(pos);
+                        gvn = sg;
+                        mem = sm;
+                        epoch = se;
+                    } else {
+                        let (_, ref sg, ref sm, se) = dom_snaps[pos];
+                        gvn = sg.clone();
+                        mem = sm.clone();
+                        epoch = se;
+                    }
+                } else {
+                    gvn.clear();
+                    mem.clear();
+                }
+            } else if let Some(p) = unique_pred[bi] {
+                dom_children[p] = dom_children[p].saturating_sub(1);
             }
         }
 
@@ -1977,7 +2195,9 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
                     let s_addr = canon_addr_in(f, addr, wrap32);
                     let s_ty = f.insts[val.0 as usize].ty;
                     let s_sz = (s_ty.bits() / 8) as i64;
-                    mem.retain(|&(k_addr, _), e| proven_disjoint(s_addr, s_sz, k_addr, e.size));
+                    mem.retain(|&(k_addr, _), e| {
+                        e.readonly || proven_disjoint(s_addr, s_sz, k_addr, e.size)
+                    });
                     if fwd && matches!(ord, Ordering::TsoSplit | Ordering::TsoChecked) {
                         // `dmb ish; stur`: a full barrier ends every reuse.
                         epoch = epoch.wrapping_add(1);
@@ -1990,6 +2210,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
                                 val,
                                 size: s_sz,
                                 proven_private: proven_private[vi],
+                                readonly: false,
                                 tso_ok: ord == Ordering::Tso || proven_private[vi],
                                 epoch,
                                 guest_idx,
@@ -2024,6 +2245,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
                                 val: v,
                                 size: l_sz,
                                 proven_private: proven_private[vi],
+                                readonly: proven_readonly[vi],
                                 tso_ok: proven_private[vi],
                                 epoch,
                                 guest_idx,
@@ -2049,6 +2271,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
                                 val: v,
                                 size: l_sz,
                                 proven_private: false,
+                                readonly: false,
                                 tso_ok: true,
                                 epoch,
                                 guest_idx,
@@ -2064,7 +2287,9 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
                 }
                 Op::Store256 { addr, lo, hi, ord } => {
                     let s_addr = canon_addr_in(f, addr, wrap32);
-                    mem.retain(|&(k_addr, _), e| proven_disjoint(s_addr, 32, k_addr, e.size));
+                    mem.retain(|&(k_addr, _), e| {
+                        e.readonly || proven_disjoint(s_addr, 32, k_addr, e.size)
+                    });
                     if fwd && matches!(ord, Ordering::TsoSplit | Ordering::TsoChecked) {
                         epoch = epoch.wrapping_add(1);
                         mem.retain(|_, e| e.proven_private);
@@ -2075,6 +2300,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
                             val,
                             size: 16,
                             proven_private: proven_private[vi],
+                            readonly: false,
                             tso_ok: ord == Ordering::Tso || proven_private[vi],
                             epoch,
                             guest_idx,
@@ -2106,7 +2332,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
                 | Op::Cas128 { .. }
                 | Op::Fence(_) => {
                     epoch = epoch.wrapping_add(1);
-                    mem.clear();
+                    mem.retain(|_, e| e.readonly);
                     continue;
                 }
                 _ => {}
@@ -2131,6 +2357,9 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
         if let Some(term) = &mut f.blocks[bi].term {
             map_term_uses(term, |a| subst[a.0 as usize]);
         }
+        if dom_children[bi] > 1 {
+            dom_snaps.push((bi, gvn.clone(), mem.clone(), epoch));
+        }
 
         // Only advance `last_state_block` for blocks that carry control forward
         // (empty side-exit blocks leave `last_state_block` at their predecessor
@@ -2152,13 +2381,22 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
     for b in &mut f.blocks {
         b.insts.retain(|v| !eliminated[v.0 as usize]);
     }
-    s.flags = [cold_trap, hot_live, fused_flag, proven_private, eliminated];
+    s.flags = [
+        cold_trap,
+        hot_live,
+        fused_flag,
+        proven_private,
+        proven_readonly,
+        eliminated,
+    ];
     s.work = work;
     s.preds = preds;
+    s.dom_children = dom_children;
     s.unique_pred = unique_pred;
     s.subst = subst;
     s.gvn = Some(gvn);
     s.mem = Some(mem);
+    s.dom_snaps = dom_snaps;
 }
 
 fn map_x87_snapshot(xs: &mut X87Snapshot, mut f: impl FnMut(Value) -> Value) {

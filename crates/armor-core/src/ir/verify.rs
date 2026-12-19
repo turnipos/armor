@@ -581,10 +581,10 @@ fn check_types(f: &Func, v: Value) -> Result<(), String> {
         Op::Un(op, a) => {
             same(a, ty)?;
             int(a)?;
-            if matches!(op, UnOp::Bswap | UnOp::Clz | UnOp::Rbit)
+            if matches!(op, UnOp::Bswap | UnOp::Clz | UnOp::Rbit | UnOp::Popcnt)
                 && !matches!(ty, Ty::I32 | Ty::I64)
             {
-                return Err("bswap/clz are i32/i64 only".into());
+                return Err("bswap/clz/rbit/popcnt are i32/i64 only".into());
             }
         }
         Op::Cast(c, a) => {
@@ -604,6 +604,13 @@ fn check_types(f: &Func, v: Value) -> Result<(), String> {
             if !ty.is_int() || lsb as u32 + ty.bits() > from.bits() {
                 return Err("extract out of range".into());
             }
+        }
+        Op::Extr { hi, lo, lsb } => {
+            if !matches!(ty, Ty::I32 | Ty::I64) || lsb as u32 >= ty.bits() {
+                return Err("extr width/lsb out of range".into());
+            }
+            same(hi, ty)?;
+            same(lo, ty)?;
         }
         Op::Insert { base, v: x, lsb } => {
             same(base, ty)?;
@@ -895,7 +902,7 @@ fn dominators(preds: &[Vec<usize>]) -> Result<Vec<Vec<bool>>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{ExitState, Gpr};
+    use crate::ir::{ExitState, FlagSet, Gpr};
 
     fn exit_all(f: &mut Func, b: Block) {
         let gpr: [Option<Value>; 16] =
@@ -913,6 +920,7 @@ mod tests {
                 xmm,
                 ymm_hi: [None; 16],
                 flags: Some(flags),
+                flags_live: FlagSet::ALL,
                 x87: [None; 8],
             },
         });
@@ -998,6 +1006,7 @@ mod tests {
                 xmm: [None; 16],
                 ymm_hi: [None; 16],
                 flags: None,
+                flags_live: FlagSet(0),
                 x87: [None; 8],
             },
         });

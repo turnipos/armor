@@ -179,7 +179,7 @@ extern "C" fn handler(sig: c_int, info: *mut siginfo_t, uc: *mut c_void) {
             {
                 // A 16-byte-crossing store into SMC-held pages: give them
                 // back first (the software store below must not fault).
-                if a.kind != unaligned::Kind::Load
+                if !a.kind.is_load()
                     && let Some(cache) = smc
                 {
                     cache.on_write_fault(addr);
@@ -208,7 +208,7 @@ extern "C" fn handler(sig: c_int, info: *mut siginfo_t, uc: *mut c_void) {
             // store reruns split from its recovery stub.
             if crosses
                 && RERUN_ON.with(Cell::get)
-                && matches!(a.kind, unaligned::Kind::Load | unaligned::Kind::Store)
+                && a.kind.is_plain()
                 && mapped(addr)
                 // SAFETY: `smc` and `index` are null or live (see `arm`).
                 && let (Some(cache), Some(ix)) = (smc, unsafe { c.index.as_ref() })

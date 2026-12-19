@@ -424,11 +424,11 @@ impl Lower<'_> {
     /// One flag of `f` as 0/1 in a register (ZR for a constant 0).
     pub(super) fn bit(&mut self, f: Value, flag: Flag) -> Result<Reg, Error> {
         let s = self.src(f, flag);
-        if let Some(&r) = self.bits.get(&(s.0, flag as u8)) {
+        if let Some(r) = self.bits_get((s.0, flag as u8)) {
             return Ok(r);
         }
         let r = self.bit_of(s, flag)?;
-        self.bits.insert((s.0, flag as u8), r);
+        self.bits_insert((s.0, flag as u8), r);
         Ok(r)
     }
 
@@ -768,11 +768,6 @@ impl Lower<'_> {
         Ok(acc)
     }
 
-    /// Store PF and AF bytes for flags `f` (when not already stored early).
-    pub(super) fn flags_pf_af(&mut self, f: Value) -> Result<(), Error> {
-        self.flags_pf_af_for_demand(f, FlagSet::ALL)
-    }
-
     /// Store whichever of PF/AF `demand` requires for flags `f`.
     pub(super) fn flags_pf_af_for_demand(
         &mut self,
@@ -910,8 +905,10 @@ impl Lower<'_> {
                 match self.nzcv {
                     Some((x, Form::Add)) if x == f => {}
                     Some((x, Form::Sub)) if x == f => {
-                        self.emit(Inst::Cfinv);
-                        self.nzcv = Some((f, Form::Add));
+                        if demand.has(Flag::Cf) {
+                            self.emit(Inst::Cfinv);
+                            self.nzcv = Some((f, Form::Add));
+                        }
                     }
                     _ => {
                         self.ensure_nzcv(f)?;
@@ -925,8 +922,8 @@ impl Lower<'_> {
         }
         self.flags_pf_af_for_demand(f, demand)?;
         if need_nzcv {
-            self.edge_nzcv(f)?;
-            self.nzcv = Some((f, Form::Add));
+            let form = self.edge_nzcv(f, demand)?;
+            self.nzcv = (demand == FlagSet::ALL).then_some((f, form));
         }
         Ok(())
     }
@@ -977,13 +974,7 @@ impl Lower<'_> {
             rt: rc,
             target: skip,
         });
-        let saved = (
-            self.saved_nzcv.clone(),
-            self.vreg.clone(),
-            self.zx.clone(),
-            self.bits.clone(),
-            self.stored.clone(),
-        );
+        let mark = self.undo_begin();
         self.out.push(MInst::SkipBegin);
         if let Some(b) = keep_pf {
             self.store_byte(b, state::PF);
@@ -1008,14 +999,16 @@ impl Lower<'_> {
             if kept.iter().all(|&k| k) {
                 // All four NZCV bits already match `old`.
             } else if kept.iter().any(|&k| k) {
-                let mut patches = Vec::new();
+                let mut patches = [(Flag::Zf, ZR); 4];
+                let mut n_patches = 0usize;
                 for (i, &fl) in order.iter().enumerate() {
                     if !kept[i] {
-                        patches.push((fl, self.bit(new, fl)?));
+                        patches[n_patches] = (fl, self.bit(new, fl)?);
+                        n_patches += 1;
                     }
                 }
                 if self.nzcv == Some((old, Form::Add)) {
-                    for (fl, r) in patches {
+                    for &(fl, r) in &patches[..n_patches] {
                         let (rot, mask) = match fl {
                             Flag::Sf => (61, 8),
                             Flag::Zf => (62, 4),
@@ -1025,15 +1018,15 @@ impl Lower<'_> {
                         self.emit(Inst::Rmif { rn: r, rot, mask });
                     }
                 } else {
-                    self.edge_nzcv(new)?;
+                    self.edge_nzcv(new, demand)?;
                 }
             } else {
-                self.edge_nzcv(new)?;
+                self.edge_nzcv(new, demand)?;
             }
         }
         self.out.push(MInst::SkipEnd);
         self.out.push(MInst::Label(skip));
-        (self.saved_nzcv, self.vreg, self.zx, self.bits, self.stored) = saved;
+        self.undo_restore(mark);
         if need_nzcv {
             self.nzcv = Some((f, Form::Add));
         }
@@ -1097,10 +1090,11 @@ impl Lower<'_> {
         self.cmp0 = Some(count);
     }
 
-    /// NZCV in the edge format (C = x86 CF) for flags `f`.
-    fn edge_nzcv(&mut self, f: Value) -> Result<(), Error> {
+    /// NZCV in the edge format (C = x86 CF when `CF` is demanded) for flags `f`.
+    fn edge_nzcv(&mut self, f: Value, demand: FlagSet) -> Result<Form, Error> {
         let order = [Flag::Zf, Flag::Sf, Flag::Cf, Flag::Of];
         let srcs = order.map(|fl| self.src(f, fl));
+        let need_cf = demand.has(Flag::Cf);
         // A shift by CL: the new flags, then one CSEL of all of NZCV
         // against the old ones when the count is 0.
         if srcs.iter().all(|&x| x == srcs[0])
@@ -1108,18 +1102,18 @@ impl Lower<'_> {
         {
             let rc = self.val(count)?;
             if rc == ZR {
-                return self.edge_nzcv(old);
+                return self.edge_nzcv(old, demand);
             }
             let old_r = match self.f.op(old) {
                 Op::GetFlags | Op::Param(..) => self.ensure_saved_nzcv(old)?,
                 _ => {
-                    self.edge_nzcv(old)?;
+                    self.edge_nzcv(old, FlagSet::ALL)?;
                     let d = self.new_v();
                     self.emit(Inst::MrsNzcv { rd: d });
                     d
                 }
             };
-            self.edge_nzcv(new)?;
+            self.edge_nzcv(new, FlagSet::ALL)?;
             let new_r = self.new_v();
             self.emit(Inst::MrsNzcv { rd: new_r });
             self.cmp0(count, rc);
@@ -1134,17 +1128,24 @@ impl Lower<'_> {
             });
             self.emit(Inst::MsrNzcv { rn: d });
             self.nzcv = None;
-            return Ok(());
+            return Ok(Form::Add);
         }
         // NZCV: one producer when possible, else patch single flags in with RMIF.
-        // ADCS/SBCS flags can't be recomputed, so they are the base only when
-        // no other patch (which may clobber NZCV) is needed.
-        let base = Some(srcs[0]).filter(|&s| {
+        // Pick the base from the first demanded flag in `order`.
+        let first_dem = order
+            .iter()
+            .enumerate()
+            .find(|&(_, &fl)| demand.has(fl))
+            .map(|(i, _)| srcs[i])
+            .unwrap_or(srcs[0]);
+        let base = Some(first_dem).filter(|&s| {
             self.direct(s)
                 && (!self.held_only(s)
-                    || srcs
-                        .iter()
-                        .all(|&x| x == s || matches!(self.f.op(x), Op::GetFlags | Op::Param(..))))
+                    || order.iter().enumerate().all(|(i, &fl)| {
+                        !demand.has(fl)
+                            || srcs[i] == s
+                            || matches!(self.f.op(srcs[i]), Op::GetFlags | Op::Param(..))
+                    }))
         });
         // A shift's SF/ZF come from its result: TST it, patch CF/OF.
         let tst = match (base, self.f.op(srcs[0])) {
@@ -1155,14 +1156,16 @@ impl Lower<'_> {
                     r,
                     ..
                 },
-            ) if srcs[1] == srcs[0] => Some(r),
+            ) if (demand.has(Flag::Zf) || demand.has(Flag::Sf)) && srcs[1] == srcs[0] => Some(r),
             _ => None,
         };
-        let mut patches = Vec::new();
+        let mut patches = [(Flag::Zf, ZR); 4];
+        let mut npatches = 0usize;
         // Flags kept from region entry or a Flags block param: one RMIF per source.
-        let mut saved_masks: Vec<(Value, u8)> = Vec::new();
+        let mut saved_masks = [(Value(0), 0u8); 4];
+        let mut nsaved = 0usize;
         for (i, &fl) in order.iter().enumerate() {
-            if Some(srcs[i]) == base || (tst.is_some() && i < 2) {
+            if !demand.has(fl) || Some(srcs[i]) == base || (tst.is_some() && i < 2) {
                 continue;
             }
             if matches!(self.f.op(srcs[i]), Op::GetFlags | Op::Param(..)) {
@@ -1172,22 +1175,36 @@ impl Lower<'_> {
                     Flag::Cf => 2,
                     _ => 1,
                 };
-                if let Some((_, m)) = saved_masks.iter_mut().find(|(v, _)| *v == srcs[i]) {
+                if let Some((_, m)) = saved_masks[..nsaved].iter_mut().find(|(v, _)| *v == srcs[i])
+                {
                     *m |= bit;
                 } else {
-                    saved_masks.push((srcs[i], bit));
+                    saved_masks[nsaved] = (srcs[i], bit);
+                    nsaved += 1;
                 }
             } else {
-                patches.push((fl, self.bit(f, fl)?));
+                patches[npatches] = (fl, self.bit(f, fl)?);
+                npatches += 1;
             }
         }
+        let mut out_form = Form::Add;
         if let Some(b) = base {
             match self.ensure_nzcv(b)? {
                 Form::Add => {}
-                Form::Sub => self.emit(Inst::Cfinv),
+                Form::Sub => {
+                    if need_cf {
+                        self.emit(Inst::Cfinv);
+                    } else {
+                        out_form = Form::Sub;
+                    }
+                }
                 Form::Fcmp => {
                     self.fcmp_axflag(b)?;
-                    self.emit(Inst::Cfinv);
+                    if need_cf {
+                        self.emit(Inst::Cfinv);
+                    } else {
+                        out_form = Form::Sub;
+                    }
                 }
             }
         }
@@ -1208,7 +1225,7 @@ impl Lower<'_> {
                 );
             }
         }
-        for (sv, mask) in saved_masks {
+        for &(sv, mask) in &saved_masks[..nsaved] {
             let e = self.ensure_saved_nzcv(sv)?;
             self.emit(Inst::Rmif {
                 rn: e,
@@ -1216,7 +1233,7 @@ impl Lower<'_> {
                 mask,
             });
         }
-        for (fl, r) in patches {
+        for &(fl, r) in &patches[..npatches] {
             let (rot, mask) = match fl {
                 Flag::Sf => (61, 8),
                 Flag::Zf => (62, 4),
@@ -1225,6 +1242,6 @@ impl Lower<'_> {
             };
             self.emit(Inst::Rmif { rn: r, rot, mask });
         }
-        Ok(())
+        Ok(out_form)
     }
 }

@@ -100,8 +100,8 @@ pub(super) enum LoopFlags {
 pub(super) struct PreheaderAlignCheck {
     pub trap_pc: u64,
     pub mask: u8,
-    pub key: (u8, Vec<(u32, u8)>),
-    pub key16: (u8, Vec<(u32, u8)>),
+    pub key: super::lower::AlignKey,
+    pub key16: super::lower::AlignKey,
     pub gpr_terms: Vec<(u8, u8)>,
 }
 
@@ -1868,11 +1868,11 @@ impl Lower<'_> {
         let Some(key16) = self.align_key(addr, 15) else {
             return Vec::new();
         };
-        if key.1.is_empty() {
+        if key.is_empty() {
             return Vec::new();
         }
-        let mut gpr_terms = Vec::with_capacity(key.1.len());
-        for &(val_id, coeff) in &key.1 {
+        let mut gpr_terms = Vec::with_capacity(key.terms().len());
+        for &(val_id, coeff) in key.terms() {
             let Op::GetReg(Gpr(g)) = f.op(Value(val_id)) else {
                 return Vec::new();
             };
@@ -1885,10 +1885,10 @@ impl Lower<'_> {
                     match st.gpr[g as usize] {
                         None => {}
                         Some(next_v) => {
-                            let Some((nc, nterms)) = self.align_key(next_v, mask) else {
+                            let Some(nk) = self.align_key(next_v, mask) else {
                                 return Vec::new();
                             };
-                            if nc != 0 || nterms.as_slice() != [(val_id, 1)] {
+                            if nk.c != 0 || nk.terms() != [(val_id, 1)] {
                                 return Vec::new();
                             }
                         }
@@ -1942,16 +1942,16 @@ impl Lower<'_> {
                     if let Some((addr, mask)) = self.aligned_check_addr(*cond)
                         && let Some(key) = self.align_key(addr, mask)
                         && let Some(key16) = self.align_key(addr, 15)
-                        && !key.1.is_empty()
+                        && !key.is_empty()
                     {
                         let already = preheader_align.iter().chain(out.iter()).any(|c| {
                             (mask == 15 && c.key16 == key16)
                                 || (mask == 31 && c.mask == 31 && c.key == key)
                         });
                         if !already {
-                            let mut gpr_terms = Vec::with_capacity(key.1.len());
+                            let mut gpr_terms = Vec::with_capacity(key.terms().len());
                             let mut inv = true;
-                            for &(val_id, coeff) in &key.1 {
+                            for &(val_id, coeff) in key.terms() {
                                 let Op::GetReg(Gpr(g)) = f.op(Value(val_id)) else {
                                     inv = false;
                                     break;
@@ -1964,9 +1964,7 @@ impl Lower<'_> {
                                     for (_, st) in backedges {
                                         if let Some(next_v) = st.gpr[g as usize] {
                                             let ok = self.align_key(next_v, mask).is_some_and(
-                                                |(nc, nterms)| {
-                                                    nc == 0 && nterms.as_slice() == [(val_id, 1)]
-                                                },
+                                                |nk| nk.c == 0 && nk.terms() == [(val_id, 1)],
                                             );
                                             if !ok {
                                                 inv = false;
@@ -2004,12 +2002,12 @@ impl Lower<'_> {
         let x16 = Reg::P(SCRATCH0);
         let x17 = Reg::P(SCRATCH1);
         let mut acc_set = false;
-        if chk.key.0 != 0 {
+        if chk.key.c != 0 {
             self.emit(Inst::MovWide {
                 op: MovOp::Z,
                 sz: Sz::X,
                 rd: x16,
-                imm16: chk.key.0 as u16,
+                imm16: chk.key.c as u16,
                 hw: 0,
             });
             acc_set = true;
@@ -2278,11 +2276,11 @@ impl Lower<'_> {
             self.out.push(MInst::Label(trap_lbl));
             push_trap(&mut self.out, chk.trap_pc, Reason::Protection);
             self.out.push(MInst::TrapEnd);
-            if !chk.key16.1.is_empty() && !self.aligned16_keys.contains(&chk.key16) {
-                self.aligned16_keys.push(chk.key16.clone());
+            if !chk.key16.is_empty() && !self.aligned16_keys.contains(&chk.key16) {
+                self.aligned16_keys.push(chk.key16);
             }
             if chk.mask == 31 && !self.aligned32_keys.contains(&chk.key) {
-                self.aligned32_keys.push(chk.key.clone());
+                self.aligned32_keys.push(chk.key);
             }
         }
         if !info.deferred_align.is_empty() {
@@ -2296,11 +2294,11 @@ impl Lower<'_> {
                     rt: Reg::P(SCRATCH0),
                     target: fb_lbl,
                 });
-                if !chk.key16.1.is_empty() && !self.aligned16_keys.contains(&chk.key16) {
-                    self.aligned16_keys.push(chk.key16.clone());
+                if !chk.key16.is_empty() && !self.aligned16_keys.contains(&chk.key16) {
+                    self.aligned16_keys.push(chk.key16);
                 }
                 if chk.mask == 31 && !self.aligned32_keys.contains(&chk.key) {
-                    self.aligned32_keys.push(chk.key.clone());
+                    self.aligned32_keys.push(chk.key);
                 }
             }
         }
@@ -3207,11 +3205,11 @@ impl Lower<'_> {
     pub(super) fn restore_preheader_align_keys(&mut self) {
         if let Some(li) = &self.loop_info {
             for chk in li.preheader_align.iter().chain(li.deferred_align.iter()) {
-                if !chk.key16.1.is_empty() && !self.aligned16_keys.contains(&chk.key16) {
-                    self.aligned16_keys.push(chk.key16.clone());
+                if !chk.key16.is_empty() && !self.aligned16_keys.contains(&chk.key16) {
+                    self.aligned16_keys.push(chk.key16);
                 }
                 if chk.mask == 31 && !self.aligned32_keys.contains(&chk.key) {
-                    self.aligned32_keys.push(chk.key.clone());
+                    self.aligned32_keys.push(chk.key);
                 }
             }
         }
@@ -3954,7 +3952,7 @@ impl Lower<'_> {
         for home in unwritten {
             self.reserve_home(home, at);
         }
-        self.out.push(MInst::ParMove(moves));
+        self.push_par_move(&moves);
         Ok(())
     }
 

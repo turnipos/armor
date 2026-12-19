@@ -147,6 +147,8 @@ pub enum UnOp {
     Clz,
     /// Reverse the bits (I32, I64).
     Rbit,
+    /// Population count (number of 1 bits; I32, I64).
+    Popcnt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -696,6 +698,8 @@ pub struct ExitState {
     pub xmm: [Option<Value>; 16],
     pub ymm_hi: [Option<Value>; 16],
     pub flags: Option<Value>,
+    /// Subset of status flags live on this exit (`FlagSet::ALL` unless lookahead proved fewer).
+    pub flags_live: FlagSet,
     /// [`Func::x87_top`] regions only: physical x87 slot `p` (`I64` `f64`
     /// bits) for its home `v(8 + p)`; `None` = still the entry value.
     pub x87: [Option<Value>; 8],
@@ -908,6 +912,12 @@ pub enum Op {
     Cast(Cast, Value),
     /// Bits `[lsb, lsb + width(result))` of the operand, zero-extended.
     Extract(Value, u8),
+    /// Concatenate `hi:lo` (both `I32` or both `I64`) and extract bits `[lsb, lsb + width)`.
+    Extr {
+        hi: Value,
+        lo: Value,
+        lsb: u8,
+    },
     /// `base` with bits `[lsb, lsb + width(v))` replaced by `v`.
     Insert {
         base: Value,
@@ -1310,7 +1320,9 @@ impl Op {
             }
             Op::FlagsBits(a) => [Some(a), None, None, None],
             Op::Load { addr, .. } => [Some(addr), None, None, None],
-            Op::Bin(_, a, b) | Op::Icmp(_, a, b) => [Some(a), Some(b), None, None],
+            Op::Bin(_, a, b) | Op::Icmp(_, a, b) | Op::Extr { hi: a, lo: b, .. } => {
+                [Some(a), Some(b), None, None]
+            }
             Op::Insert { base, v, .. } => [Some(base), Some(v), None, None],
             Op::Store { addr, v, .. }
             | Op::Rmw { addr, v, .. }
@@ -1812,6 +1824,7 @@ impl fmt::Display for Func {
                         write!(f, ".{ty} {a}")?
                     }
                     Op::Extract(a, lsb) => write!(f, "extract.{ty} {a}, {lsb}")?,
+                    Op::Extr { hi, lo, lsb } => write!(f, "extr.{ty} {hi}, {lo}, {lsb}")?,
                     Op::Insert { base, v, lsb } => write!(f, "insert.{ty} {base}, {v}, {lsb}")?,
                     Op::Icmp(c, a, b) => {
                         write!(f, "icmp.")?;

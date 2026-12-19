@@ -36,6 +36,7 @@ impl Hasher for Fx {
 }
 
 /// Open-addressing hash map (linear probing, power-of-two table, ≤ 50 % full).
+#[derive(Clone)]
 pub(crate) struct FxMap<K, V> {
     slots: Vec<Option<(K, V)>>,
     len: usize,

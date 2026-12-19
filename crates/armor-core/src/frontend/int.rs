@@ -767,7 +767,18 @@ impl Tr {
         }
         let left = m == M::Shld;
         let k = |t: &mut Tr, v: u64| t.konst(Ty::I64, v);
-        let r = if bits < 64 {
+        let r = if matches!(ty, Ty::I32 | Ty::I64)
+            && let Op::Const(c) = self.f.op(cnt)
+            && c > 0
+            && c < bits
+        {
+            let (hi, lo, lsb) = if left {
+                (a, s, (bits - c) as u8)
+            } else {
+                (s, a, c as u8)
+            };
+            self.push(Op::Extr { hi, lo, lsb }, ty)
+        } else if bits < 64 {
             let za = self.cast(Cast::Zext, a, Ty::I64);
             let zs = self.cast(Cast::Zext, s, Ty::I64);
             let kb = k(self, bits);

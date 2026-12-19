@@ -7,8 +7,8 @@
 
 use super::a64::{
     AddOp, AluOp, AtOp, Barrier, BfOp, CarryOp, Cond, CsOp, FMulAddOp, FS1, FS2, FpReg, Inst,
-    Label, LogOp, MSz, MovOp, PReg, Shift, SysReg, Sz, Un1, V2Op, V3Op, VLog, VSh, bitmask,
-    mov_imm_seq,
+    Label, LogOp, MSz, MemExt, MovOp, PReg, Shift, SysReg, Sz, Un1, V2Op, V3Op, VLog, VSh,
+    bitmask, mov_imm_seq,
 };
 use super::loops::LoopInfo;
 use super::{CompileOpts, HOMES, IcKind, MInst, Reg, SCRATCH0, SCRATCH1, STATE, ZR, fpenv};
@@ -19,10 +19,47 @@ use crate::ir::{
 };
 use crate::state::{self, Reason};
 use crate::{Error, Features};
-use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::vec;
 use alloc::vec::Vec;
+
+/// Inline zero-allocation key for [`Lower::align_key`] (at most 12 additive terms).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AlignKey {
+    pub c: u8,
+    len: u8,
+    terms: [(u32, u8); 12],
+}
+
+impl AlignKey {
+    #[inline]
+    pub fn terms(&self) -> &[(u32, u8)] {
+        &self.terms[..self.len as usize]
+    }
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl PartialEq for AlignKey {
+    fn eq(&self, o: &Self) -> bool {
+        self.c == o.c && self.len == o.len && self.terms() == o.terms()
+    }
+}
+impl Eq for AlignKey {}
+
+/// Lightweight undo marker for `fault_stub_sp` and `FlagsSel` skips.
+pub(super) struct UndoMark {
+    prev_active: bool,
+    vreg_len: usize,
+    x87_len: usize,
+    nzcv_len: usize,
+    stored_len: usize,
+    bits_len: usize,
+    nzcv: Option<(Value, Form)>,
+    cmp0: Option<Value>,
+    cur_sp: Option<SpState>,
+}
 
 /// How far [`Lower::gapped`] moves SP below guest RSP around a store or atomic
 /// of code without unwind info: more than such code was seen to keep below
@@ -34,6 +71,7 @@ pub(crate) const UNWINDLESS_SP_GAP: u32 = 0x2000;
 #[derive(Default)]
 pub(super) struct LowerBufs {
     out: Vec<MInst>,
+    par_moves: Vec<(PReg, Reg)>,
     stubs: Vec<MInst>,
     vreg: Vec<Option<Reg>>,
     zx: Vec<bool>,
@@ -46,9 +84,11 @@ pub(super) struct LowerBufs {
     saved_nzcv: Vec<Option<Reg>>,
     flags_of: Vec<Option<Value>>,
     fold: Vec<bool>,
+    sext_load: Vec<Option<Sz>>,
     narrow32: Vec<bool>,
     below4g: Vec<bool>,
     carry: Vec<Option<(Value, Option<Value>)>>,
+    bits: Vec<((u32, u8), Reg)>,
     exit_flags: Vec<bool>,
     eager_flags: Vec<bool>,
     needs_result: Vec<bool>,
@@ -60,9 +100,9 @@ pub(super) struct LowerBufs {
     reserved: Vec<(PReg, usize)>,
     late_fault: Vec<bool>,
     aligned16: Vec<bool>,
-    aligned16_keys: Vec<(u8, Vec<(u32, u8)>)>,
+    aligned16_keys: Vec<AlignKey>,
     aligned32: Vec<bool>,
-    aligned32_keys: Vec<(u8, Vec<(u32, u8)>)>,
+    aligned32_keys: Vec<AlignKey>,
     uz_s: Vec<bool>,
     uz_d: Vec<bool>,
     br_if_only: Vec<bool>,
@@ -73,6 +113,15 @@ pub(super) struct LowerBufs {
     x87_dreg: Vec<Option<Reg>>,
     x87_fp_use: Vec<bool>,
     path_pool: Vec<PathState>,
+    undo_vreg: Vec<(u32, Option<Reg>, bool)>,
+    undo_x87: Vec<(u32, Option<Reg>)>,
+    undo_nzcv: Vec<(u32, Option<Reg>)>,
+    undo_stored: Vec<(u32, bool)>,
+    dag_idom: Vec<usize>,
+    dag_param_vreg: Vec<Option<Reg>>,
+    dag_block_out: Vec<Option<PathState>>,
+    upper_root: Vec<Option<(u8, u8)>>,
+    upper_dem: Vec<u8>,
     uses: Vec<u32>,
     block_labels: Vec<Label>,
     preds: Vec<u32>,
@@ -123,6 +172,7 @@ impl LowerBufs {
     /// Take back the buffers of a [`Lowered`] nobody needs any more.
     pub(super) fn recycle(&mut self, low: Lowered) {
         self.out = low.code;
+        self.par_moves = low.par_moves;
         self.pinned = low.pinned;
         self.exits = low.exits;
         self.ic_sites = low.ic_sites;
@@ -133,6 +183,7 @@ impl LowerBufs {
 
 pub(super) struct Lowered {
     pub code: Vec<MInst>,
+    pub par_moves: Vec<(PReg, Reg)>,
     pub nvregs: u32,
     /// Virtual registers that start in a fixed register (guest entry values).
     pub pinned: Vec<(u32, PReg)>,
@@ -218,19 +269,20 @@ pub(super) struct PathState {
     nzcv: Option<(Value, Form)>,
     cmp0: Option<Value>,
     saved_nzcv: Vec<Option<Reg>>,
-    bits: BTreeMap<(u32, u8), Reg>,
+    bits: Vec<((u32, u8), Reg)>,
     stored: Vec<bool>,
     cur_sp: Option<SpState>,
     aligned16: Vec<bool>,
-    aligned16_keys: Vec<(u8, Vec<(u32, u8)>)>,
+    aligned16_keys: Vec<AlignKey>,
     aligned32: Vec<bool>,
-    aligned32_keys: Vec<(u8, Vec<(u32, u8)>)>,
+    aligned32_keys: Vec<AlignKey>,
     x87_dreg: Vec<Option<Reg>>,
 }
 
 pub(super) struct Lower<'a> {
     pub f: &'a Func,
     pub out: Vec<MInst>,
+    par_moves: Vec<(PReg, Reg)>,
     stubs: Vec<MInst>,
     pub(super) vreg: Vec<Option<Reg>>,
     /// Per IR value: its register holds the value zero-extended to 64 bits.
@@ -262,6 +314,8 @@ pub(super) struct Lower<'a> {
     /// Values folded into their single user (constant left shifts into
     /// add/sub; ADC/SBB's inner add/sub and carry-in into ADCS/SBCS).
     fold: Vec<bool>,
+    /// `Load` whose sole consumer is `Cast::Sext`: lower directly as `LdSigned` / `LdReg`.
+    sext_load: Vec<Option<Sz>>,
     /// 64-bit Add/Sub whose sole user is `Cast::Trunc` to I32: compute in W.
     narrow32: Vec<bool>,
     /// i386 regions: I64 values provably below 2³² ([`Self::below_4g_values`]):
@@ -271,7 +325,7 @@ pub(super) struct Lower<'a> {
     /// flags value computed from them, if any.
     carry: Vec<Option<(Value, Option<Value>)>>,
     /// Flag bits already computed on this path, by (flags value, flag).
-    pub bits: BTreeMap<(u32, u8), Reg>,
+    pub bits: Vec<((u32, u8), Reg)>,
     /// Flags values some hot exit writes back directly.
     pub exit_flags: Vec<bool>,
     /// Flags values safe to store PF/AF (and eager `cfinv`) at their producer:
@@ -315,13 +369,12 @@ pub(super) struct Lower<'a> {
     late_fault: Vec<bool>,
     /// Values proven 16-byte aligned on the current path (e.g. after `m128` #GP check).
     aligned16: Vec<bool>,
-    /// Canonical mod-16 additive keys `(const_mod16, sorted (value, coeff_mod16))`
-    /// proven 0 mod 16 on the current path (matches `[base+idx+0x10]` after `[base+idx]`).
-    pub(super) aligned16_keys: Vec<(u8, Vec<(u32, u8)>)>,
+    /// Canonical mod-16 additive keys proven 0 mod 16 on the current path (matches `[base+idx+0x10]` after `[base+idx]`).
+    pub(super) aligned16_keys: Vec<AlignKey>,
     /// Values proven 32-byte aligned on the current path (e.g. after `m256` #GP check).
     aligned32: Vec<bool>,
     /// Canonical mod-32 additive keys proven 0 mod 32 on the current path.
-    pub(super) aligned32_keys: Vec<(u8, Vec<(u32, u8)>)>,
+    pub(super) aligned32_keys: Vec<AlignKey>,
     /// Pinned vreg per loop-carried `GetYmmHi(n)` in `Block(0)`.
     loop_ymm_pinned: [Option<Reg>; 16],
     /// Pinned vreg per loop-carried x87 `ST(s)` home in `Block(0)`.
@@ -382,6 +435,16 @@ pub(super) struct Lower<'a> {
     pub(super) in_loop_cold_exit: bool,
     /// Recycled [`PathState`] buffers.
     path_pool: Vec<PathState>,
+    undo_active: bool,
+    undo_vreg: Vec<(u32, Option<Reg>, bool)>,
+    undo_x87: Vec<(u32, Option<Reg>)>,
+    undo_nzcv: Vec<(u32, Option<Reg>)>,
+    undo_stored: Vec<(u32, bool)>,
+    dag_idom: Vec<usize>,
+    dag_param_vreg: Vec<Option<Reg>>,
+    dag_block_out: Vec<Option<PathState>>,
+    upper_root: Vec<Option<(u8, u8)>>,
+    upper_dem: Vec<u8>,
     ab: AnalyseBufs,
     mark_stack: Vec<(Value, FlagSet)>,
 }
@@ -436,6 +499,7 @@ impl<'a> Lower<'a> {
         Lower {
             f,
             out: empty(&mut bufs.out),
+            par_moves: empty(&mut bufs.par_moves),
             stubs: empty(&mut bufs.stubs),
             vreg: filled(&mut bufs.vreg, n, None),
             zx: filled(&mut bufs.zx, n, false),
@@ -456,10 +520,11 @@ impl<'a> Lower<'a> {
             saved_nzcv: filled(&mut bufs.saved_nzcv, n, None),
             flags_of: filled(&mut bufs.flags_of, n, None),
             fold: filled(&mut bufs.fold, n, false),
+            sext_load: filled(&mut bufs.sext_load, n, None),
             narrow32: filled(&mut bufs.narrow32, n, false),
             below4g: filled(&mut bufs.below4g, n, false),
             carry: filled(&mut bufs.carry, n, None),
-            bits: BTreeMap::new(),
+            bits: empty(&mut bufs.bits),
             exit_flags: filled(&mut bufs.exit_flags, n, false),
             eager_flags: filled(&mut bufs.eager_flags, n, false),
             needs_result: filled(&mut bufs.needs_result, n, false),
@@ -521,6 +586,16 @@ impl<'a> Lower<'a> {
             in_loop_active: false,
             in_loop_cold_exit: false,
             path_pool: empty(&mut bufs.path_pool),
+            undo_active: false,
+            undo_vreg: empty(&mut bufs.undo_vreg),
+            undo_x87: empty(&mut bufs.undo_x87),
+            undo_nzcv: empty(&mut bufs.undo_nzcv),
+            undo_stored: empty(&mut bufs.undo_stored),
+            dag_idom: empty(&mut bufs.dag_idom),
+            dag_param_vreg: empty(&mut bufs.dag_param_vreg),
+            dag_block_out: empty(&mut bufs.dag_block_out),
+            upper_root: empty(&mut bufs.upper_root),
+            upper_dem: empty(&mut bufs.upper_dem),
             ab: core::mem::take(&mut bufs.ab),
             mark_stack: empty(&mut bufs.mark_stack),
         }
@@ -598,9 +673,11 @@ pub(super) fn lower(
     bufs.saved_nzcv = l.saved_nzcv;
     bufs.flags_of = l.flags_of;
     bufs.fold = l.fold;
+    bufs.sext_load = l.sext_load;
     bufs.narrow32 = l.narrow32;
     bufs.below4g = l.below4g;
     bufs.carry = l.carry;
+    bufs.bits = l.bits;
     bufs.exit_flags = l.exit_flags;
     bufs.eager_flags = l.eager_flags;
     bufs.needs_result = l.needs_result;
@@ -622,6 +699,15 @@ pub(super) fn lower(
     bufs.x87_dreg = l.x87_dreg;
     bufs.x87_fp_use = l.x87_fp_use;
     bufs.path_pool = l.path_pool;
+    bufs.undo_vreg = l.undo_vreg;
+    bufs.undo_x87 = l.undo_x87;
+    bufs.undo_nzcv = l.undo_nzcv;
+    bufs.undo_stored = l.undo_stored;
+    bufs.dag_idom = l.dag_idom;
+    bufs.dag_param_vreg = l.dag_param_vreg;
+    bufs.dag_block_out = l.dag_block_out;
+    bufs.upper_root = l.upper_root;
+    bufs.upper_dem = l.upper_dem;
     bufs.uses = l.uses;
     bufs.ab = l.ab;
     bufs.mark_stack = l.mark_stack;
@@ -630,6 +716,7 @@ pub(super) fn lower(
     bufs.preds_list = preds_list;
     Ok(Lowered {
         code,
+        par_moves: l.par_moves,
         nvregs: l.nv,
         pinned: l.pinned,
         labels: l.labels,
@@ -678,9 +765,10 @@ fn is_single_trace(f: &Func, preds: &[u32]) -> bool {
 }
 
 /// Immediate dominators on a topological forward DAG (`u < v` for every edge `u -> v`).
-fn compute_idom(preds_list: &[Vec<usize>]) -> Vec<usize> {
+fn compute_idom_into(preds_list: &[Vec<usize>], idom: &mut Vec<usize>) {
     let nb = preds_list.len();
-    let mut idom = vec![0usize; nb];
+    idom.clear();
+    idom.resize(nb, 0);
     let intersect = |idom: &[usize], mut a: usize, mut b: usize| {
         while a != b {
             while a > b {
@@ -698,11 +786,10 @@ fn compute_idom(preds_list: &[Vec<usize>]) -> Vec<usize> {
         }
         let mut d = preds_list[bi][0];
         for &p in &preds_list[bi][1..] {
-            d = intersect(&idom, d, p);
+            d = intersect(idom, d, p);
         }
         idom[bi] = d;
     }
-    idom
 }
 
 /// `ldr x30, [x28, #off]; br x30`: jump to a glue routine.
@@ -1213,10 +1300,15 @@ impl<'a> Lower<'a> {
                 if !cold_trap_block[bi]
                     && let Some(fl) = state.flags
                 {
-                    self.exit_flags[fl.0 as usize] = true;
-                    let zf_src = self.src(fl, Flag::Zf);
-                    self.hot_direct_flag[zf_src.0 as usize] = true;
-                    self.mark_flag_results(fl, FlagSet::ALL);
+                    let live = state.flags_live;
+                    if live.0 != 0 {
+                        self.exit_flags[fl.0 as usize] = true;
+                        let zf_src = self.src(fl, Flag::Zf);
+                        if live.has(Flag::Zf) {
+                            self.hot_direct_flag[zf_src.0 as usize] = true;
+                        }
+                        self.mark_flag_results(fl, live);
+                    }
                 }
                 if matches!(
                     kind,
@@ -1256,7 +1348,8 @@ impl<'a> Lower<'a> {
             if let Some(Term::Exit { state, .. }) = &b.term
                 && let Some(fl) = state.flags
             {
-                self.flag_demand[fl.0 as usize] = FlagSet::ALL;
+                self.flag_demand[fl.0 as usize] =
+                    self.flag_demand[fl.0 as usize].union(state.flags_live);
             }
             for &v in b.insts.iter().rev() {
                 match f.op(v) {
@@ -1328,7 +1421,12 @@ impl<'a> Lower<'a> {
                     return r;
                 }
                 let r = match &f.blocks[bi].term {
-                    Some(Term::Exit { state, .. }) => state.flags == Some(fl),
+                    Some(Term::Exit { state, .. }) => {
+                        state.flags == Some(fl)
+                            && state.flags_live.has(Flag::Pf)
+                            && state.flags_live.has(Flag::Af)
+                            && state.flags_live.has(Flag::Cf)
+                    }
                     Some(Term::Br(t, _)) => all_exits_need(f, cold_trap, memo, t.0 as usize, fl),
                     Some(Term::BrIf { then, els, .. }) => {
                         all_exits_need(f, cold_trap, memo, then.0 as usize, fl)
@@ -1384,6 +1482,232 @@ impl<'a> Lower<'a> {
         ab.low32 = low32;
         if f.x86 {
             self.below_4g_values();
+        }
+        // Wave 4B folds: Sext(Load), Madd/Msub, indexed LdReg/StReg, VMovMask zero/all-1s, Tbz.
+        let can_tbz_region = f.insts.len() < 2048;
+        let fl_refs = |fl: Value, x: Value| -> u32 {
+            let mut cnt = 0u32;
+            f.op(fl).for_each_arg(|u| {
+                if u == x {
+                    cnt += 1;
+                }
+            });
+            cnt
+        };
+        let fits_reg_idx = |side: Value, bytes: u32, fold: &[bool]| -> bool {
+            if let Op::Bin(BinOp::Shl, _, k) = f.op(side)
+                && fold[side.0 as usize]
+            {
+                return bytes > 1
+                    && matches!(f.op(k), Op::Const(c) if c == bytes.trailing_zeros() as u64);
+            }
+            true
+        };
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for &v in &b.insts {
+                match f.op(v) {
+                    // `Sext(Load)` -> `ldrsb`/`ldrsh`/`ldrsw`/`ldapurs*`.
+                    Op::Cast(Cast::Sext, a)
+                        if matches!(f.ty(v), Ty::I32 | Ty::I64)
+                            && matches!(f.ty(a), Ty::I8 | Ty::I16 | Ty::I32)
+                            && self.uses[a.0 as usize] == 1
+                            && def_block[a.0 as usize] == bi
+                            && !self.x87_fp_use[a.0 as usize]
+                            && let Op::Load { ord, fp: false, .. } = f.op(a)
+                            && (matches!(ord, Ordering::Plain | Ordering::TsoSplit)
+                                || (ord == Ordering::Tso && self.feat.lrcpc2)) =>
+                    {
+                        self.sext_load[a.0 as usize] = Some(sz_of(f.ty(v)));
+                    }
+                    // `Add(Mul(x,y), c)` / `Sub(c, Mul(x,y))` -> `madd` / `msub`.
+                    Op::Bin(op @ (BinOp::Add | BinOp::Sub), a, b_arg)
+                        if matches!(f.ty(v), Ty::I32 | Ty::I64)
+                            && self.flags_of[v.0 as usize].is_none()
+                            && self.carry[v.0 as usize].is_none()
+                            && !self.narrow32[v.0 as usize]
+                            && !self.fold[v.0 as usize] =>
+                    {
+                        let ty = f.ty(v);
+                        let try_mul = |m: Value, fold: &[bool]| -> bool {
+                            matches!(f.op(m), Op::Bin(BinOp::Mul, ..))
+                                && f.ty(m) == ty
+                                && def_block[m.0 as usize] == bi
+                                && self.uses[m.0 as usize] == 1
+                                && self.flags_of[m.0 as usize].is_none()
+                                && !fold[m.0 as usize]
+                        };
+                        if op == BinOp::Add && try_mul(a, &self.fold) {
+                            self.fold[a.0 as usize] = true;
+                        } else if try_mul(b_arg, &self.fold) {
+                            self.fold[b_arg.0 as usize] = true;
+                        }
+                    }
+                    // Indexed `[base + idx<<s]` -> `LdReg`/`StReg`/`LdRegQ`/`StRegQ`.
+                    Op::Load { addr, ord, .. }
+                        if !f.x86
+                            && (f.ty(v) == Ty::V128
+                                || (matches!(ord, Ordering::Plain | Ordering::TsoSplit)
+                                    && !self.x87_fp_use[v.0 as usize])) =>
+                    {
+                        let bytes = if f.ty(v) == Ty::V128 {
+                            16
+                        } else {
+                            f.ty(v).bits() / 8
+                        };
+                        if f.ty(addr) == Ty::I64
+                            && self.uses[addr.0 as usize] == 1
+                            && def_block[addr.0 as usize] == bi
+                            && self.flags_of[addr.0 as usize].is_none()
+                            && self.carry[addr.0 as usize].is_none()
+                            && !self.narrow32[addr.0 as usize]
+                            && !self.fold[addr.0 as usize]
+                            && let Op::Bin(BinOp::Add, lhs, rhs) = f.op(addr)
+                            && self.konst(lhs).is_none()
+                            && self.konst(rhs).is_none()
+                            && fits_reg_idx(lhs, bytes, &self.fold)
+                            && fits_reg_idx(rhs, bytes, &self.fold)
+                        {
+                            self.fold[addr.0 as usize] = true;
+                        }
+                    }
+                    Op::Store {
+                        addr, v: x, ord, ..
+                    } if !f.x86
+                        && ((f.ty(x) == Ty::V128
+                            && (ord == Ordering::Plain
+                                || ord == Ordering::TsoSplit
+                                || !self.feat.lrcpc2))
+                            || (f.ty(x) != Ty::V128
+                                && matches!(ord, Ordering::Plain | Ordering::TsoSplit)
+                                && !self.fold[x.0 as usize]
+                                && !(f.ty(x) == Ty::I64 && self.x87_fp_use[x.0 as usize]))) =>
+                    {
+                        let bytes = if f.ty(x) == Ty::V128 {
+                            16
+                        } else {
+                            f.ty(x).bits() / 8
+                        };
+                        if f.ty(addr) == Ty::I64
+                            && self.uses[addr.0 as usize] == 1
+                            && def_block[addr.0 as usize] == bi
+                            && self.flags_of[addr.0 as usize].is_none()
+                            && self.carry[addr.0 as usize].is_none()
+                            && !self.narrow32[addr.0 as usize]
+                            && !self.fold[addr.0 as usize]
+                            && let Op::Bin(BinOp::Add, lhs, rhs) = f.op(addr)
+                            && self.konst(lhs).is_none()
+                            && self.konst(rhs).is_none()
+                            && fits_reg_idx(lhs, bytes, &self.fold)
+                            && fits_reg_idx(rhs, bytes, &self.fold)
+                        {
+                            self.fold[addr.0 as usize] = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(Term::BrIf { cond, then, .. }) = b.term
+                && self.uses[cond.0 as usize] == 1
+            {
+                let hot_br = can_tbz_region
+                    && !self.is_trap_exit(then)
+                    && !self.is_exit_only(then)
+                    && f.x87_exit(then).is_none();
+                match f.op(cond) {
+                    Op::Cond(fl, Cc::E | Cc::Ne) if self.uses[fl.0 as usize] == 1 => {
+                        match f.op(fl) {
+                            Op::Flags {
+                                op: FlagOp::Logic,
+                                r,
+                                ..
+                            } if self.uses[r.0 as usize] == fl_refs(fl, r) => {
+                                if let Some((_, _, v_fold)) = self.match_vmovmask_chain(r) {
+                                    for u in v_fold.into_iter().flatten() {
+                                        self.fold[u.0 as usize] = true;
+                                        self.flags_of[u.0 as usize] = None;
+                                    }
+                                    self.fold[r.0 as usize] = true;
+                                    self.flags_of[r.0 as usize] = None;
+                                } else if hot_br
+                                    && let Op::Bin(BinOp::And, x, k) = f.op(r)
+                                    && let Some(c) = self.konst(k)
+                                    && c.is_power_of_two()
+                                    && c.trailing_zeros() < f.ty(x).bits()
+                                {
+                                    self.fold[r.0 as usize] = true;
+                                    self.flags_of[r.0 as usize] = None;
+                                }
+                            }
+                            Op::Flags {
+                                op: FlagOp::Add,
+                                a: m,
+                                b: k1,
+                                r,
+                            } if f.ty(m) == Ty::I32
+                                && self.konst(k1) == Some(1)
+                                && self.uses[r.0 as usize] == fl_refs(fl, r)
+                                && self.uses[m.0 as usize] == 1 + fl_refs(fl, m)
+                                && let Some((0, Some(_), v_fold)) = self.match_vmovmask_chain(m) =>
+                            {
+                                for u in v_fold.into_iter().flatten() {
+                                    self.fold[u.0 as usize] = true;
+                                    self.flags_of[u.0 as usize] = None;
+                                }
+                                self.fold[m.0 as usize] = true;
+                                self.fold[r.0 as usize] = true;
+                                self.flags_of[r.0 as usize] = None;
+                            }
+                            Op::Flags {
+                                op: FlagOp::Sub,
+                                a: m,
+                                b: k,
+                                r,
+                            } if self.konst(k) == Some(0xffff)
+                                && self.uses[r.0 as usize] == fl_refs(fl, r)
+                                && self.uses[m.0 as usize] == 1 + fl_refs(fl, m)
+                                && let Some((0, None, v_fold)) = self.match_vmovmask_chain(m) =>
+                            {
+                                for u in v_fold.into_iter().flatten() {
+                                    self.fold[u.0 as usize] = true;
+                                    self.flags_of[u.0 as usize] = None;
+                                }
+                                self.fold[m.0 as usize] = true;
+                                self.fold[r.0 as usize] = true;
+                                self.flags_of[r.0 as usize] = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Op::Icmp(IntCc::Eq | IntCc::Ne, a, b_arg) => {
+                        let r = match (f.op(a), f.op(b_arg)) {
+                            (_, Op::Const(0)) => Some(a),
+                            (Op::Const(0), _) => Some(b_arg),
+                            _ => None,
+                        };
+                        if let Some(r) = r
+                            && self.uses[r.0 as usize] == 1
+                        {
+                            if let Some((_, _, v_fold)) = self.match_vmovmask_chain(r) {
+                                for u in v_fold.into_iter().flatten() {
+                                    self.fold[u.0 as usize] = true;
+                                    self.flags_of[u.0 as usize] = None;
+                                }
+                                self.fold[r.0 as usize] = true;
+                                self.flags_of[r.0 as usize] = None;
+                            } else if hot_br
+                                && let Op::Bin(BinOp::And, x, k) = f.op(r)
+                                && let Some(c) = self.konst(k)
+                                && c.is_power_of_two()
+                                && c.trailing_zeros() < f.ty(x).bits()
+                            {
+                                self.fold[r.0 as usize] = true;
+                                self.flags_of[r.0 as usize] = None;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         // Zero-test `Icmp(Eq|Ne, x, 0)` used exclusively as `Term::BrIf` conditions:
         // keep unfused so `branch_cond` emits `cbz`/`cbnz` without clobbering NZCV.
@@ -2014,7 +2338,7 @@ impl<'a> Lower<'a> {
 
         // Forward pass: map each uniform-width scalar chain to its root `(esz, GetXmm(x))`.
         // `(0, x)` marks `Op::GetXmm(x)` itself (wildcard width).
-        let mut root: Vec<Option<(u8, u8)>> = vec![None; n];
+        let mut root = filled(&mut self.upper_root, n, None);
         let mut get_xmm_val: [Option<Value>; 16] = [None; 16];
         let mut get_xmm_multi = [false; 16];
         for b in &f.blocks {
@@ -2145,7 +2469,8 @@ impl<'a> Lower<'a> {
         };
 
         // Helper: run Pass B (`inst_demand`) given the accepted `loop_saved` set.
-        let run_pass_b = |loop_saved: &[Option<u8>; 16]| -> Vec<u8> {
+        let mut dem = core::mem::take(&mut self.upper_dem);
+        let run_pass_b = |loop_saved: &[Option<u8>; 16], dem: &mut Vec<u8>| {
             let is_eligible_root = |r: Option<(u8, u8)>| -> Option<(u8, u8)> {
                 let (esz, x) = r?;
                 if esz == 0 {
@@ -2160,7 +2485,8 @@ impl<'a> Lower<'a> {
                     None
                 }
             };
-            let mut dem = vec![LANE_NONE; n];
+            dem.clear();
+            dem.resize(n, LANE_NONE);
             // Seed non-reconstructible ExitState entries.
             for (bi, b) in f.blocks.iter().enumerate() {
                 let is_be = self.loop_info.as_ref().is_some_and(|li| li.is_backedge[bi]);
@@ -2243,14 +2569,13 @@ impl<'a> Lower<'a> {
                     for &v in b.insts.iter().rev() {
                         let d = dem[v.0 as usize];
                         let skip_base = is_eligible_root(root[v.0 as usize]).is_some();
-                        propagate_op(v, d, &mut dem, skip_base);
+                        propagate_op(v, d, dem, skip_base);
                     }
                 }
             }
-            dem
         };
 
-        let mut inst_demand = run_pass_b(&loop_cand);
+        run_pass_b(&loop_cand, &mut dem);
 
         // Filter `loop_cand` to those actually scalar-only inside the loop & within NEON reg budget.
         let mut loop_saved = [None; 16];
@@ -2272,7 +2597,7 @@ impl<'a> Lower<'a> {
                     changed = true;
                     continue;
                 };
-                let mut ok = inst_demand[gx.0 as usize] <= lim && count < budget;
+                let mut ok = dem[gx.0 as usize] <= lim && count < budget;
                 if ok {
                     for (bi, b) in f.blocks.iter().enumerate() {
                         if !li.is_backedge[bi] {
@@ -2280,7 +2605,7 @@ impl<'a> Lower<'a> {
                         }
                         if let Some(Term::Exit { state, .. }) = &b.term
                             && let Some(v) = state.xmm[x as usize]
-                            && inst_demand[v.0 as usize] > lim
+                            && dem[v.0 as usize] > lim
                         {
                             ok = false;
                             break;
@@ -2297,14 +2622,14 @@ impl<'a> Lower<'a> {
             }
         }
         if changed {
-            inst_demand = run_pass_b(&loop_saved);
+            run_pass_b(&loop_saved, &mut dem);
         }
         if let Some(li) = &mut self.loop_info {
             li.saved_scalar_xmm = saved_entries;
         }
 
         // Populate `deferred_upper[v]` for scalar ops whose upper lanes are dead in hot
-        // instructions (`inst_demand <= esz_lane`) yet needed in cold exits/snapshots.
+        // instructions (`dem <= esz_lane`) yet needed in cold exits/snapshots.
         self.deferred_upper.fill(None);
         for b in &f.blocks {
             for &v in &b.insts {
@@ -2314,7 +2639,7 @@ impl<'a> Lower<'a> {
                 if self.upper_zero(base, esz) || self.lane_demand[v.0 as usize] <= esz_lane(esz) {
                     continue;
                 }
-                if inst_demand[v.0 as usize] <= esz_lane(esz)
+                if dem[v.0 as usize] <= esz_lane(esz)
                     && let Some((r_esz, x)) = root[v.0 as usize]
                     && r_esz == esz
                 {
@@ -2330,6 +2655,8 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        self.upper_root = root;
+        self.upper_dem = dem;
     }
 
     /// Two operands of the same binary op represent the same value (including
@@ -2472,7 +2799,7 @@ impl<'a> Lower<'a> {
             if !x87_exit && self.is_proven_false_trap(cond) {
                 return Ok((els.0 as usize, true));
             }
-            self.branch_if(cond, block_labels[then.0 as usize])?;
+            self.branch_if_cold(cond, block_labels[then.0 as usize])?;
             let saved = (self.save_path_state(), self.x87_fp, self.in_loop_active);
             self.out.push(MInst::TrapBegin);
             self.out.push(MInst::Label(block_labels[then.0 as usize]));
@@ -2493,13 +2820,36 @@ impl<'a> Lower<'a> {
             )?
         {
             Ok((els.0 as usize + 1, false))
-        } else {
+        } else if matches!(
+            self.f.block(then).term,
+            Some(Term::Exit {
+                kind: ExitKind::Direct { backedge: true, .. },
+                ..
+            })
+        ) {
+            // Hot back-edge exit (when compiled without in-region loops): keep inline
+            // so the hot loop iteration falls through without jumping to cold code.
             self.branch_unless(cond, block_labels[els.0 as usize])?;
             let saved = (self.save_path_state(), self.x87_fp, self.in_loop_active);
             self.out.push(MInst::SideExitBegin);
             self.out.push(MInst::Label(block_labels[then.0 as usize]));
             self.terminate(then)?;
             self.out.push(MInst::SideExitEnd);
+            self.restore_saved_path_state(saved.0);
+            self.x87_fp = saved.1;
+            self.in_loop_active = saved.2;
+            Ok((els.0 as usize, true))
+        } else {
+            // Early side-exit out of the trace (`then` exits the region while `els`
+            // continues straight on): drain `then` out of line into `traps` (cold slab)
+            // so the straight-line continuation `els` falls through with zero jump-over
+            // branch and compact hot I-cache.
+            self.branch_if_cold(cond, block_labels[then.0 as usize])?;
+            let saved = (self.save_path_state(), self.x87_fp, self.in_loop_active);
+            self.out.push(MInst::TrapBegin);
+            self.out.push(MInst::Label(block_labels[then.0 as usize]));
+            self.terminate(then)?;
+            self.out.push(MInst::TrapEnd);
             self.restore_saved_path_state(saved.0);
             self.x87_fp = saved.1;
             self.in_loop_active = saved.2;
@@ -2599,11 +2949,12 @@ impl<'a> Lower<'a> {
         let f = self.f;
         let nb = f.blocks.len();
         let n = f.insts.len();
-        let idom = compute_idom(preds_list);
+        let mut idom = core::mem::take(&mut self.dag_idom);
+        compute_idom_into(preds_list, &mut idom);
 
         // Pre-allocate virtual registers for all non-Flags block parameters so
         // predecessor `Term::Br` edges can bind them before visiting the merge block.
-        let mut param_vreg: Vec<Option<Reg>> = vec![None; n];
+        let mut param_vreg = filled(&mut self.dag_param_vreg, n, None);
         for b in &f.blocks {
             for &p in &b.params {
                 match f.ty(p) {
@@ -2615,7 +2966,11 @@ impl<'a> Lower<'a> {
             }
         }
 
-        let mut block_out: Vec<Option<PathState>> = vec![None; nb];
+        let mut block_out = core::mem::take(&mut self.dag_block_out);
+        for ps in block_out.drain(..).flatten() {
+            self.path_pool.push(ps);
+        }
+        block_out.resize_with(nb, || None);
         let mut bi = 0;
         let mut inline_cont = false;
         let mut max_loop_out = self.out.len();
@@ -2805,6 +3160,9 @@ impl<'a> Lower<'a> {
             }
         }
         self.finalize_loop_reservations(max_loop_out);
+        self.dag_idom = idom;
+        self.dag_param_vreg = param_vreg;
+        self.dag_block_out = block_out;
         Ok(())
     }
 
@@ -2841,14 +3199,19 @@ impl<'a> Lower<'a> {
             return Ok(false);
         };
         let (k_then, k_els) = (*k_then, *k_els);
-        if s_then != s_els
+        if s_then.gpr != s_els.gpr
+            || s_then.xmm != s_els.xmm
+            || s_then.ymm_hi != s_els.ymm_hi
+            || s_then.flags != s_els.flags
+            || s_then.x87 != s_els.x87
             || !matches!(k_then, ExitKind::Direct { .. } | ExitKind::Trap { .. })
             || !matches!(k_els, ExitKind::Direct { .. } | ExitKind::Trap { .. })
         {
             return Ok(false);
         }
+        let flags_live = s_then.flags_live.union(s_els.flags_live);
         // Both exits have dead flags: share write-back directly with zero flag fixup!
-        if s_then.flags.is_none() {
+        if s_then.flags.is_none() || flags_live.0 == 0 {
             self.leave_x87_fp();
             let arm_cc = self.cond_of(cond)?;
             self.write_back_regs(s_then, None, None)?;
@@ -2862,11 +3225,24 @@ impl<'a> Lower<'a> {
         let Op::Cond(fl, cc) = self.f.op(cond) else {
             return Ok(false);
         };
-        if s_then.flags != Some(fl) || !self.direct(fl) {
+        if s_then.flags != Some(fl) {
             return Ok(false);
         }
+        // Allow direct producers OR `inc`/`dec` (`FlagsMerge(ALL-CF, new, _)`) when `CF` is dead.
+        let eff_fl = if self.direct(fl) {
+            fl
+        } else if let Op::FlagsMerge { mask, new, .. } = self.f.op(fl)
+            && !flags_live.has(Flag::Cf)
+            && !cc.reads().has(Flag::Cf)
+            && (flags_live.0 & !mask.0) == 0
+            && self.direct(new)
+        {
+            new
+        } else {
+            return Ok(false);
+        };
         let is_fcmp = matches!(
-            self.f.op(fl),
+            self.f.op(eff_fl),
             Op::Flags {
                 op: FlagOp::FCmp { .. },
                 ..
@@ -2879,26 +3255,31 @@ impl<'a> Lower<'a> {
         }
         self.leave_x87_fp();
         // Materialise PF/AF and prepare NZCV before ParMove writes guest homes.
-        if !matches!(self.f.op(fl), Op::GetFlags | Op::Param(..)) {
-            self.flags_pf_af(fl)?;
+        if !matches!(self.f.op(eff_fl), Op::GetFlags | Op::Param(..)) {
+            self.flags_pf_af_for_demand(eff_fl, flags_live)?;
         }
-        let mut form = self.ensure_nzcv(fl)?;
+        let mut form = self.ensure_nzcv(eff_fl)?;
         if form == Form::Fcmp && !matches!(cc, Cc::P | Cc::Np) {
-            form = self.fcmp_axflag(fl)?;
+            form = self.fcmp_axflag(eff_fl)?;
         }
-        if form == Form::Sub && !matches!(cc, Cc::Be | Cc::A) {
+        if form == Form::Sub && !matches!(cc, Cc::Be | Cc::A) && flags_live.has(Flag::Cf) {
             self.emit(Inst::Cfinv);
             form = Form::Add;
-            self.nzcv = Some((fl, form));
+            self.nzcv = Some((eff_fl, form));
         }
-        let arm_cc = self.cond_flags(fl, cc)?;
+        let arm_cc = self.cond_flags(eff_fl, cc)?;
         // `cond_flags` may have inverted C (Form::Add -> Form::Sub for Be/A).
-        let final_form = self.held(fl).unwrap_or(form);
+        let final_form = self.held(eff_fl).unwrap_or(form);
         self.write_back_regs(s_then, None, None)?;
         self.emit(Inst::Bcond(arm_cc.invert(), els_label));
+        let need_cf = flags_live.has(Flag::Cf);
         let finish_nzcv = |l: &mut Self| match final_form {
             Form::Add => {}
-            Form::Sub => l.emit(Inst::Cfinv),
+            Form::Sub => {
+                if need_cf {
+                    l.emit(Inst::Cfinv);
+                }
+            }
             Form::Fcmp => {
                 l.emit(Inst::Axflag);
                 l.emit(Inst::Cfinv);
@@ -2959,8 +3340,82 @@ impl<'a> Lower<'a> {
         {
             let d = self.new_v();
             self.out.push(MInst::I(Inst::MrsNzcv { rd: d }));
+            if self.undo_active {
+                self.undo_nzcv.push((cur.0, self.saved_nzcv[cur.0 as usize]));
+            }
             self.saved_nzcv[cur.0 as usize] = Some(d);
         }
+    }
+
+    pub(super) fn bits_get(&self, key: (u32, u8)) -> Option<Reg> {
+        self.bits
+            .iter()
+            .rev()
+            .find_map(|&(k, r)| (k == key).then_some(r))
+    }
+
+    pub(super) fn bits_insert(&mut self, key: (u32, u8), r: Reg) {
+        self.bits.push((key, r));
+    }
+
+    pub(super) fn push_par_move(&mut self, moves: &[(PReg, Reg)]) {
+        let start = self.par_moves.len() as u32;
+        self.par_moves.extend_from_slice(moves);
+        self.out.push(MInst::ParMove(start, moves.len() as u16));
+    }
+
+    pub(super) fn undo_begin(&mut self) -> UndoMark {
+        let prev_active = core::mem::replace(&mut self.undo_active, true);
+        UndoMark {
+            prev_active,
+            vreg_len: self.undo_vreg.len(),
+            x87_len: self.undo_x87.len(),
+            nzcv_len: self.undo_nzcv.len(),
+            stored_len: self.undo_stored.len(),
+            bits_len: self.bits.len(),
+            nzcv: self.nzcv,
+            cmp0: self.cmp0,
+            cur_sp: self.cur_sp,
+        }
+    }
+
+    pub(super) fn undo_restore(&mut self, m: UndoMark) {
+        for (i, r, z) in self.undo_vreg.drain(m.vreg_len..).rev() {
+            self.vreg[i as usize] = r;
+            self.zx[i as usize] = z;
+        }
+        for (i, d) in self.undo_x87.drain(m.x87_len..).rev() {
+            self.x87_dreg[i as usize] = d;
+        }
+        for (i, r) in self.undo_nzcv.drain(m.nzcv_len..).rev() {
+            self.saved_nzcv[i as usize] = r;
+        }
+        for (i, b) in self.undo_stored.drain(m.stored_len..).rev() {
+            self.stored[i as usize] = b;
+        }
+        self.bits.truncate(m.bits_len);
+        self.nzcv = m.nzcv;
+        self.cmp0 = m.cmp0;
+        self.cur_sp = m.cur_sp;
+        self.undo_active = m.prev_active;
+    }
+
+    #[inline]
+    fn set_x87_dreg(&mut self, v: Value, d: Reg) {
+        let idx = v.0 as usize;
+        if self.undo_active {
+            self.undo_x87.push((v.0, self.x87_dreg[idx]));
+        }
+        self.x87_dreg[idx] = Some(d);
+    }
+
+    #[inline]
+    fn mark_stored(&mut self, v: Value) {
+        let idx = v.0 as usize;
+        if self.undo_active && !self.stored[idx] {
+            self.undo_stored.push((v.0, false));
+        }
+        self.stored[idx] = true;
     }
 
     /// Return the register holding saved `NZCV` for `Op::GetFlags` or a `Flags`
@@ -2985,8 +3440,12 @@ impl<'a> Lower<'a> {
     }
 
     fn set(&mut self, v: Value, r: Reg, zx: bool) {
-        self.vreg[v.0 as usize] = Some(r);
-        self.zx[v.0 as usize] = zx;
+        let idx = v.0 as usize;
+        if self.undo_active {
+            self.undo_vreg.push((v.0, self.vreg[idx], self.zx[idx]));
+        }
+        self.vreg[idx] = Some(r);
+        self.zx[idx] = zx;
     }
 
     pub(super) fn set_vreg(&mut self, v: Value, r: Reg, zx: bool) {
@@ -3124,9 +3583,10 @@ impl<'a> Lower<'a> {
     pub(super) fn is_deferrable_pure(op: Op) -> bool {
         match op {
             Op::Bin(b, ..) => !matches!(b, BinOp::Udiv | BinOp::Sdiv | BinOp::Urem | BinOp::Srem),
-            Op::Un(..)
-            | Op::Cast(..)
+            Op::Un(u, _) => !matches!(u, UnOp::Popcnt),
+            Op::Cast(..)
             | Op::Extract(..)
+            | Op::Extr { .. }
             | Op::Insert { .. }
             | Op::Icmp(..)
             | Op::Cond(..) => true,
@@ -3181,12 +3641,21 @@ impl<'a> Lower<'a> {
                 self.lower_extract(v, a, lsb, ty)?;
                 self.vreg[v.0 as usize].ok_or_else(|| Error::Internal(format!("{v} unlowered")))
             }
+            Op::Extr { hi, lo, lsb } => {
+                self.lower_extr(v, hi, lo, lsb, ty)?;
+                self.vreg[v.0 as usize].ok_or_else(|| Error::Internal(format!("{v} unlowered")))
+            }
             Op::Insert { base, v: x, lsb } => {
                 self.lower_insert(v, base, x, lsb, ty)?;
                 self.vreg[v.0 as usize].ok_or_else(|| Error::Internal(format!("{v} unlowered")))
             }
             // Folded into an `str s/d` but needed in a GPR elsewhere (cold paths).
             Op::VToInt(a) => self.lower_vtoint(v, a, ty),
+            Op::VMovMask { esz, a } => {
+                let d = self.movmask(esz, a)?;
+                self.set(v, d, true);
+                Ok(d)
+            }
             Op::GetX87Ctrl(c) => {
                 let d = self.new_v();
                 self.emit(Inst::Ld {
@@ -3370,6 +3839,198 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Find a second `Ty::V128` load under the same `GuestPc` at `addr + 16`
+    /// (with no intervening effects or uses of `v`) to pair into `LdpQ`.
+    fn find_paired_v128_load<'b>(
+        &self,
+        v: Value,
+        addr: Value,
+        ord: Ordering,
+        rest: &'b [Value],
+    ) -> Option<(Value, &'b [Value])> {
+        let split_add = |a: Value| -> (Value, i64) {
+            match self.f.op(a) {
+                Op::Bin(BinOp::Add, x, k) if let Some(c) = self.konst(k) => (x, c as i64),
+                Op::Bin(BinOp::Sub, x, k) if let Some(c) = self.konst(k) => {
+                    (x, (c as i64).wrapping_neg())
+                }
+                _ => (a, 0),
+            }
+        };
+        let (base1, off1) = split_add(addr);
+        for (idx, &u) in rest.iter().enumerate() {
+            let op = self.f.op(u);
+            match op {
+                Op::GuestPc(_) => return None,
+                Op::Load {
+                    addr: addr2,
+                    ord: ord2,
+                    ..
+                } if self.f.ty(u) == Ty::V128
+                    && ord2 == ord
+                    && self.vreg[u.0 as usize].is_none() =>
+                {
+                    let (base2, off2) = split_add(addr2);
+                    let adjacent = (addr2 == addr && false)
+                        || (base2 == addr && off2 == 16)
+                        || (base2 == base1 && off2 == off1.wrapping_add(16));
+                    return adjacent.then_some((u, &rest[idx + 1..]));
+                }
+                _ if op.has_effect() => return None,
+                _ => {
+                    let mut uses_v = false;
+                    op.for_each_arg(|a| {
+                        if a == v {
+                            uses_v = true;
+                        }
+                    });
+                    if uses_v {
+                        return None;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Match a 128-bit `VMovMask(0|2, lo)` or 256-bit `Or(VMovMask(0|2, lo), Shl(VMovMask(0|2, hi), 16>>e))`
+    /// whose inner nodes are single-use. Returns `(esz, Option<hi_vec>, inner_nodes_to_fold)`.
+    fn match_vmovmask_chain(&self, v: Value) -> Option<(u8, Option<Value>, [Option<Value>; 3])> {
+        match self.f.op(v) {
+            Op::VMovMask {
+                esz: e @ (0 | 2), ..
+            } => Some((e, None, [None, None, None])),
+            Op::Bin(BinOp::Or, x, y) => {
+                for (lo_n, sh_n) in [(x, y), (y, x)] {
+                    if let Op::VMovMask {
+                        esz: e @ (0 | 2), ..
+                    } = self.f.op(lo_n)
+                        && self.uses[lo_n.0 as usize] == 1
+                        && self.uses[sh_n.0 as usize] == 1
+                        && let Op::Bin(BinOp::Shl, hi_n, k) = self.f.op(sh_n)
+                        && self.konst(k) == Some(16u64 >> e)
+                        && self.uses[hi_n.0 as usize] == 1
+                        && let Op::VMovMask { esz: e2, a: hi } = self.f.op(hi_n)
+                        && e2 == e
+                    {
+                        return Some((e, Some(hi), [Some(lo_n), Some(sh_n), Some(hi_n)]));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Lower a zero or all-ones branch directly on a folded `VMovMask` chain via
+    /// `umaxv`/`uminv` + `fmov` + `tbz`/`cbz` (4 instructions instead of 15–17).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_vmovmask_branch(
+        &mut self,
+        v: Value,
+        esz: u8,
+        hi: Option<Value>,
+        all_ones: bool,
+        branch_if_bit_set: bool,
+        target: Label,
+        can_tbz: bool,
+    ) -> Result<(), Error> {
+        let lo = match self.f.op(v) {
+            Op::VMovMask { a, .. } => a,
+            Op::Bin(BinOp::Or, x, y) => match (self.f.op(x), self.f.op(y)) {
+                (Op::VMovMask { a, .. }, _) => a,
+                (_, Op::VMovMask { a, .. }) => a,
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        };
+        let rlo = self.val(lo)?;
+        let vec = if let Some(hi) = hi {
+            let rhi = self.val(hi)?;
+            self.vlog(if all_ones { VLog::And } else { VLog::Orr }, rlo, rhi)
+        } else {
+            rlo
+        };
+        let red = self.v2(
+            if all_ones { V2Op::Uminv } else { V2Op::Umaxv },
+            esz,
+            true,
+            vec,
+        );
+        let w = self.new_v();
+        self.emit(Inst::FmovFromV {
+            sz: Sz::W,
+            rd: w,
+            rn: red,
+        });
+        let bit = if esz == 0 { 7u8 } else { 31u8 };
+        if can_tbz {
+            self.emit(Inst::Tbz {
+                nz: branch_if_bit_set,
+                rt: w,
+                bit,
+                target,
+            });
+        } else {
+            let m = self.new_v();
+            self.emit(Inst::LogImm {
+                op: LogOp::And,
+                sz: Sz::W,
+                rd: m,
+                rn: w,
+                imm: 1u64 << bit,
+            });
+            self.emit(Inst::Cbz {
+                nz: branch_if_bit_set,
+                sz: Sz::W,
+                rt: m,
+                target,
+            });
+        }
+        Ok(())
+    }
+
+    /// Lower a folded `[base + idx<<s]` address into register-offset operands for
+    /// `LdReg`/`StReg`/`LdRegQ`/`StRegQ`.
+    fn addr_reg_mode(
+        &mut self,
+        addr: Value,
+        bytes: u32,
+    ) -> Result<Option<(Reg, Reg, MemExt, bool)>, Error> {
+        if !self.fold[addr.0 as usize] || self.vreg[addr.0 as usize].is_some() {
+            return Ok(None);
+        }
+        let Op::Bin(BinOp::Add, lhs, rhs) = self.f.op(addr) else {
+            return Ok(None);
+        };
+        let inspect = |side: Value| -> Option<(Value, MemExt, bool)> {
+            if let Op::Bin(BinOp::Shl, inner, k) = self.f.op(side)
+                && self.fold[side.0 as usize]
+                && self.vreg[side.0 as usize].is_none()
+                && bytes > 1
+                && self.konst(k) == Some(bytes.trailing_zeros() as u64)
+            {
+                return Some((inner, MemExt::Lsl, true));
+            }
+            None
+        };
+        let (base, idx, ext, scaled) = if let Some((ix, e, s)) = inspect(rhs) {
+            (lhs, ix, e, s)
+        } else if let Some((ix, e, s)) = inspect(lhs) {
+            (rhs, ix, e, s)
+        } else {
+            (lhs, rhs, MemExt::Lsl, false)
+        };
+        let rn = self.val(base)?;
+        let rm = self.val(idx)?;
+        let (rn, rm) = if rn == ZR && ext == MemExt::Lsl && !scaled && rm != ZR {
+            (rm, rn)
+        } else {
+            (self.not_zr(rn), rm)
+        };
+        Ok(Some((rn, rm, ext, scaled)))
+    }
+
     /// True if a `Ty::V128` TSO load is followed within the same `GuestPc` (with
     /// no intervening stores/atomics/fences) by another `Ty::V128` TSO load that
     /// emits `dmb ishld` (e.g. the two 128-bit halves of a 256-bit AVX load).
@@ -3431,7 +4092,37 @@ impl<'a> Lower<'a> {
                 self.vmask_store(addr, mask, data, esz, ord, snap)
             }
             Op::Load { addr, ord, .. } if self.f.ty(v) == Ty::V128 => {
+                if self.vreg[v.0 as usize].is_some() {
+                    return Ok(());
+                }
                 self.sync_sp_for_snap(snap)?;
+                if let Some((u, rest_after_u)) = self.find_paired_v128_load(v, addr, ord, rest) {
+                    let (rn, off) = self.addr_mode(addr, 16, true)?;
+                    if off % 16 == 0 && (-1024..=1008).contains(&off) {
+                        let fl = snap.map(|_| self.label());
+                        self.fault = fl;
+                        let d1 = self.new_q();
+                        let d2 = self.new_q();
+                        self.emit_access(Inst::LdpQ {
+                            rt: d1,
+                            rt2: d2,
+                            rn,
+                            off: off as i16,
+                        });
+                        self.fault = None;
+                        let need_dmb = ord != Ordering::Plain
+                            && !self.has_later_same_pc_v128_tso_load(rest_after_u);
+                        if need_dmb {
+                            self.emit(Inst::Dmb(Barrier::IshLd));
+                        }
+                        if let (Some(fl), Some(si)) = (fl, snap) {
+                            self.fault_stub_idx(fl, si)?;
+                        }
+                        self.set(v, d1, false);
+                        self.set(u, d2, false);
+                        return Ok(());
+                    }
+                }
                 let eff_ord =
                     if ord != Ordering::Plain && self.has_later_same_pc_v128_tso_load(rest) {
                         Ordering::Plain
@@ -3501,12 +4192,8 @@ impl<'a> Lower<'a> {
         state: &ExitState,
         sp_gap: u32,
     ) -> Result<(), Error> {
-        let saved = (
-            self.save_path_state(),
-            self.x87_fp,
-            self.in_loop_active,
-            self.in_loop_cold_exit,
-        );
+        let mark = self.undo_begin();
+        let saved = (self.x87_fp, self.in_loop_active, self.in_loop_cold_exit);
         self.in_loop_cold_exit = self.in_loop_active;
         self.out.push(MInst::FaultBegin);
         self.out.push(MInst::Label(l));
@@ -3527,10 +4214,10 @@ impl<'a> Lower<'a> {
         }
         push_trap(&mut self.out, pc, Reason::Access);
         self.out.push(MInst::FaultEnd);
-        self.restore_saved_path_state(saved.0);
-        self.x87_fp = saved.1;
-        self.in_loop_active = saved.2;
-        self.in_loop_cold_exit = saved.3;
+        self.undo_restore(mark);
+        self.x87_fp = saved.0;
+        self.in_loop_active = saved.1;
+        self.in_loop_cold_exit = saved.2;
         Ok(())
     }
 
@@ -3762,6 +4449,7 @@ impl<'a> Lower<'a> {
                 let d = self.shuffle(esz, a, b, sel)?;
                 self.set(v, d, false);
             }
+            Op::VMovMask { .. } if self.fold[v.0 as usize] => {}
             Op::VMovMask { esz, a } => {
                 let d = self.movmask(esz, a)?;
                 self.set(v, d, true);
@@ -3978,6 +4666,7 @@ impl<'a> Lower<'a> {
             }
             Op::Cast(c, a) => self.cast(v, c, a, ty)?,
             Op::Extract(a, lsb) => self.lower_extract(v, a, lsb, ty)?,
+            Op::Extr { hi, lo, lsb } => self.lower_extr(v, hi, lo, lsb, ty)?,
             Op::Insert { base, v: x, lsb } => self.lower_insert(v, base, x, lsb, ty)?,
             Op::Icmp(..) | Op::Cond(..) => {
                 if self.hot_uses[v.0 as usize] != 1 && !self.br_if_only[v.0 as usize] {
@@ -4010,7 +4699,7 @@ impl<'a> Lower<'a> {
                 self.fcmp(v)?;
                 if self.eager_flags[v.0 as usize] {
                     self.store_fcmp_pf_af(v)?;
-                    self.stored[v.0 as usize] = true;
+                    self.mark_stored(v);
                 }
             }
             Op::Flags {
@@ -4022,7 +4711,7 @@ impl<'a> Lower<'a> {
                 // store PF once before any branch instead of in each exit.
                 let rr = self.val(r)?;
                 self.store_pf(rr);
-                self.stored[v.0 as usize] = true;
+                self.mark_stored(v);
             }
             Op::Flags { .. } | Op::FlagsMerge { .. } | Op::FlagsSel { .. } => {}
             Op::FBin {
@@ -4810,15 +5499,40 @@ impl<'a> Lower<'a> {
             } => self.store_checked(addr, x)?,
             Op::Load { addr, ord, .. } => {
                 let plain = matches!(ord, Ordering::Plain | Ordering::TsoSplit);
-                let (rn, off) = self.addr_mode(addr, ty.bits() / 8, plain)?;
+                let signed = self.sext_load[v.0 as usize];
+                let bytes = ty.bits() / 8;
                 let d = self.new_v();
-                self.emit_access(Inst::Ld {
-                    sz: msz(ty),
-                    rt: d,
-                    rn,
-                    off,
-                    acq: !matches!(ord, Ordering::Plain | Ordering::TsoSplit),
-                });
+                if plain && let Some((rn, rm, ext, scaled)) = self.addr_reg_mode(addr, bytes)? {
+                    self.emit_access(Inst::LdReg {
+                        sz: msz(ty),
+                        signed,
+                        rt: d,
+                        rn,
+                        rm,
+                        ext,
+                        scaled,
+                    });
+                } else {
+                    let (rn, off) = self.addr_mode(addr, bytes, plain)?;
+                    if let Some(wide) = signed {
+                        self.emit_access(Inst::LdSigned {
+                            sz: msz(ty),
+                            wide,
+                            rt: d,
+                            rn,
+                            off,
+                            acq: !plain,
+                        });
+                    } else {
+                        self.emit_access(Inst::Ld {
+                            sz: msz(ty),
+                            rt: d,
+                            rn,
+                            off,
+                            acq: !plain,
+                        });
+                    }
+                }
                 if ord == Ordering::TsoSplit {
                     self.emit(Inst::Dmb(Barrier::IshLd));
                 }
@@ -4829,20 +5543,35 @@ impl<'a> Lower<'a> {
             } => {
                 let rt = self.val(x)?;
                 let plain = matches!(ord, Ordering::Plain | Ordering::TsoSplit);
-                let (rn, off) = self.addr_mode(addr, self.f.ty(x).bits() / 8, plain)?;
-                if ord == Ordering::TsoSplit {
-                    // Every ordered guest load already emits LDAPR/LDAR or DMB ISHLD
-                    // (ordering LD->ST), so DMB ISHST suffices for ST->ST before a
-                    // plain store (matching store_v128/store_f64/rep_string).
-                    self.emit(Inst::Dmb(Barrier::IshSt));
+                let bytes = self.f.ty(x).bits() / 8;
+                if plain && let Some((rn, rm, ext, scaled)) = self.addr_reg_mode(addr, bytes)? {
+                    if ord == Ordering::TsoSplit {
+                        self.emit(Inst::Dmb(Barrier::IshSt));
+                    }
+                    self.emit_access(Inst::StReg {
+                        sz: msz(self.f.ty(x)),
+                        rt,
+                        rn,
+                        rm,
+                        ext,
+                        scaled,
+                    });
+                } else {
+                    let (rn, off) = self.addr_mode(addr, bytes, plain)?;
+                    if ord == Ordering::TsoSplit {
+                        // Every ordered guest load already emits LDAPR/LDAR or DMB ISHLD
+                        // (ordering LD->ST), so DMB ISHST suffices for ST->ST before a
+                        // plain store (matching store_v128/store_f64/rep_string).
+                        self.emit(Inst::Dmb(Barrier::IshSt));
+                    }
+                    self.emit_access(Inst::St {
+                        sz: msz(self.f.ty(x)),
+                        rt,
+                        rn,
+                        off,
+                        rel: !plain,
+                    });
                 }
-                self.emit_access(Inst::St {
-                    sz: msz(self.f.ty(x)),
-                    rt,
-                    rn,
-                    off,
-                    rel: !matches!(ord, Ordering::Plain | Ordering::TsoSplit),
-                });
             }
             Op::MaskMovQ { .. }
             | Op::Store256 { .. }
@@ -5034,18 +5763,23 @@ impl<'a> Lower<'a> {
 
     /// Canonical mod-`(mask+1)` (`mask = 15` or `31`) additive decomposition
     /// `(const_mod, sorted (value_id, coeff_mod))` of integer expression `v`.
-    pub(super) fn align_key(&self, v: Value, mask: u8) -> Option<(u8, Vec<(u32, u8)>)> {
+    pub(super) fn align_key(&self, v: Value, mask: u8) -> Option<AlignKey> {
         let modulus = mask + 1;
         let bits = modulus.trailing_zeros();
         let mut c_acc = 0u8;
-        let mut terms: Vec<(u32, u8)> = Vec::new();
-        let mut stack = vec![(v, 1u8, 0u8)];
-        while let Some((cur, scale, depth)) = stack.pop() {
+        let mut terms = [(0u32, 0u8); 12];
+        let mut n_terms = 0usize;
+        let mut stack = [(Value(0), 0u8, 0u8); 32];
+        stack[0] = (v, 1u8, 0u8);
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let (cur, scale, depth) = stack[sp];
             let scale = scale & mask;
             if scale == 0 {
                 continue;
             }
-            if depth >= 12 || terms.len() >= 12 {
+            if depth >= 12 || n_terms >= 12 || sp + 2 > stack.len() {
                 return None;
             }
             match self.f.op(cur) {
@@ -5053,23 +5787,28 @@ impl<'a> Lower<'a> {
                     c_acc = c_acc.wrapping_add(((k as u8) & mask).wrapping_mul(scale)) & mask
                 }
                 Op::Bin(BinOp::Add, x, y) => {
-                    stack.push((x, scale, depth + 1));
-                    stack.push((y, scale, depth + 1));
+                    stack[sp] = (x, scale, depth + 1);
+                    stack[sp + 1] = (y, scale, depth + 1);
+                    sp += 2;
                 }
                 Op::Bin(BinOp::Sub, x, y) => {
-                    stack.push((x, scale, depth + 1));
-                    stack.push((y, modulus.wrapping_sub(scale) & mask, depth + 1));
+                    stack[sp] = (x, scale, depth + 1);
+                    stack[sp + 1] = (y, modulus.wrapping_sub(scale) & mask, depth + 1);
+                    sp += 2;
                 }
                 Op::Bin(BinOp::Shl, x, k) if let Some(s) = self.konst(k) => {
                     if s < bits as u64 {
-                        stack.push((x, (scale << s) & mask, depth + 1));
+                        stack[sp] = (x, (scale << s) & mask, depth + 1);
+                        sp += 1;
                     }
                 }
                 Op::Bin(BinOp::Mul, x, k) if let Some(c) = self.konst(k) => {
-                    stack.push((x, scale.wrapping_mul((c as u8) & mask) & mask, depth + 1));
+                    stack[sp] = (x, scale.wrapping_mul((c as u8) & mask) & mask, depth + 1);
+                    sp += 1;
                 }
                 Op::Bin(BinOp::Mul, k, x) if let Some(c) = self.konst(k) => {
-                    stack.push((x, scale.wrapping_mul((c as u8) & mask) & mask, depth + 1));
+                    stack[sp] = (x, scale.wrapping_mul((c as u8) & mask) & mask, depth + 1);
+                    sp += 1;
                 }
                 Op::Bin(BinOp::And, a, b)
                     if self
@@ -5077,27 +5816,42 @@ impl<'a> Lower<'a> {
                         .or_else(|| self.konst(b))
                         .is_some_and(|k| (k as u8) & mask == 0) => {}
                 Op::Cast(Cast::Zext | Cast::Sext, x) if self.f.ty(x).bits() >= bits => {
-                    stack.push((x, scale, depth + 1));
+                    stack[sp] = (x, scale, depth + 1);
+                    sp += 1;
                 }
                 Op::Cast(Cast::Trunc, x) if self.f.ty(cur).bits() >= bits => {
-                    stack.push((x, scale, depth + 1));
+                    stack[sp] = (x, scale, depth + 1);
+                    sp += 1;
                 }
-                _ => terms.push((cur.0, scale)),
+                _ => {
+                    terms[n_terms] = (cur.0, scale);
+                    n_terms += 1;
+                }
             }
         }
-        terms.sort_unstable_by_key(|t| t.0);
-        let mut merged: Vec<(u32, u8)> = Vec::with_capacity(terms.len());
-        for (id, coeff) in terms {
-            if let Some(last) = merged.last_mut()
-                && last.0 == id
-            {
-                last.1 = (last.1 + coeff) & mask;
+        terms[..n_terms].sort_unstable_by_key(|t| t.0);
+        let mut merged = [(0u32, 0u8); 12];
+        let mut n_merged = 0usize;
+        for &(id, coeff) in &terms[..n_terms] {
+            if n_merged > 0 && merged[n_merged - 1].0 == id {
+                merged[n_merged - 1].1 = (merged[n_merged - 1].1 + coeff) & mask;
             } else {
-                merged.push((id, coeff));
+                merged[n_merged] = (id, coeff);
+                n_merged += 1;
             }
         }
-        merged.retain(|&(_, coeff)| coeff != 0);
-        Some((c_acc & mask, merged))
+        let mut out_len = 0usize;
+        for i in 0..n_merged {
+            if merged[i].1 != 0 {
+                merged[out_len] = merged[i];
+                out_len += 1;
+            }
+        }
+        Some(AlignKey {
+            c: c_acc & mask,
+            len: out_len as u8,
+            terms: merged,
+        })
     }
 
     /// Record that `cond` was NOT taken, marking any `a & 15 != 0` or `a & 31 != 0`
@@ -5105,14 +5859,14 @@ impl<'a> Lower<'a> {
     fn note_not_taken_aligned16(&mut self, cond: Value) {
         if let Some((a, mask)) = self.aligned_check_addr(cond) {
             if let Some(key) = self.align_key(a, 15)
-                && !key.1.is_empty()
+                && !key.is_empty()
                 && !self.aligned16_keys.contains(&key)
             {
                 self.aligned16_keys.push(key);
             }
             if mask == 31
                 && let Some(key) = self.align_key(a, 31)
-                && !key.1.is_empty()
+                && !key.is_empty()
                 && !self.aligned32_keys.contains(&key)
             {
                 self.aligned32_keys.push(key);
@@ -5154,7 +5908,7 @@ impl<'a> Lower<'a> {
 
     fn is_aligned16(&self, v: Value) -> bool {
         if let Some(key) = self.align_key(v, 15) {
-            if key.0 == 0 && key.1.is_empty() {
+            if key.c == 0 && key.is_empty() {
                 return true;
             }
             if self.aligned16_keys.contains(&key) {
@@ -5166,7 +5920,7 @@ impl<'a> Lower<'a> {
 
     fn is_aligned32(&self, v: Value) -> bool {
         if let Some(key) = self.align_key(v, 31) {
-            if key.0 == 0 && key.1.is_empty() {
+            if key.c == 0 && key.is_empty() {
                 return true;
             }
             if self.aligned32_keys.contains(&key) {
@@ -5607,11 +6361,26 @@ impl<'a> Lower<'a> {
     /// by ~42% on M4 Pro (no GPR→NEON cross-domain hop or runtime alignment check)
     /// and saves 11 instructions in the code-size gate.
     fn load_v128(&mut self, addr: Value, ord: Ordering, snap: Option<usize>) -> Result<Reg, Error> {
-        let (rn, off) = self.addr_mode(addr, 16, true)?;
+        let reg_mode = self.addr_reg_mode(addr, 16)?;
+        let (rn, off) = if reg_mode.is_none() {
+            self.addr_mode(addr, 16, true)?
+        } else {
+            (ZR, 0)
+        };
         let fl = snap.map(|_| self.label());
         self.fault = fl;
         let d = self.new_q();
-        self.emit_access(Inst::LdQ { rt: d, rn, off });
+        if let Some((rn, rm, ext, scaled)) = reg_mode {
+            self.emit_access(Inst::LdRegQ {
+                rt: d,
+                rn,
+                rm,
+                ext,
+                scaled,
+            });
+        } else {
+            self.emit_access(Inst::LdQ { rt: d, rn, off });
+        }
         self.fault = None;
         if ord != Ordering::Plain {
             self.emit(Inst::Dmb(Barrier::IshLd));
@@ -5624,12 +6393,26 @@ impl<'a> Lower<'a> {
 
     /// Lower a 128-bit vector store. Under TSO with LRCPC2, 16-byte-aligned stores
     /// use two pipelined 64-bit `stlur` release stores (avoiding store-queue-draining
-    /// `dmb`, and safe for I3 since a 16B-aligned access cannot cross a 4 KiB page or
-    /// 16B LSE2 granule); unaligned stores take a cold out-of-line `dmb ishst; str q`.
+    /// `dmb ishst`, which stalls streaming DRAM stores >10× on Apple Silicon, and safe
+    /// for I3 since a 16B-aligned access cannot cross a 4 KiB page or 16B LSE2 granule);
+    /// unaligned stores take a cold out-of-line `dmb ishst; str q`.
     fn store_v128(&mut self, addr: Value, x: Value, ord: Ordering) -> Result<(), Error> {
         let rt = self.val(x)?;
         // `str q`, or two `stlur x` at `off` and `off + 8` (below).
         let q = ord == Ordering::Plain || ord == Ordering::TsoSplit || !self.feat.lrcpc2;
+        if q && let Some((rn, rm, ext, scaled)) = self.addr_reg_mode(addr, 16)? {
+            if ord != Ordering::Plain {
+                self.emit(Inst::Dmb(Barrier::IshSt));
+            }
+            self.emit_access(Inst::StRegQ {
+                rt,
+                rn,
+                rm,
+                ext,
+                scaled,
+            });
+            return Ok(());
+        }
         let (mut rn, mut off) = self.addr_mode(addr, 16, q)?;
         if ord == Ordering::Plain {
             self.emit_access(Inst::StQ { rt, rn, off });
@@ -5901,7 +6684,9 @@ impl<'a> Lower<'a> {
         let rlo = self.val(lo)?;
         let rhi = self.val(hi)?;
         let (mut rn, mut off) = self.addr_mode(addr, 32, false)?;
-        if off > 239 {
+        let use_stlur = ord == Ordering::Tso && self.feat.lrcpc2;
+        let max_off = if use_stlur { 231 } else { 239 };
+        if off > max_off {
             let r = self.val(addr)?;
             rn = self.not_zr(r);
             off = 0;
@@ -5973,6 +6758,196 @@ impl<'a> Lower<'a> {
                 self.fault_stub_idx(fl, si)?;
             }
             self.out.push(MInst::Label(resume));
+        }
+        if use_stlur {
+            // Under TSO with LRCPC2, 16-byte-aligned 256-bit stores use four pipelined
+            // 64-bit `stlur` release stores (avoiding store-queue-draining `dmb ishst`,
+            // which stalls streaming AVX2 DRAM stores ~5-10× on Apple Silicon). Unaligned
+            // stores take a cold out-of-line `dmb ishst; stp q / 2×str q`.
+            let x16 = Reg::P(SCRATCH0);
+            let x17 = Reg::P(SCRATCH1);
+            let fl_fast = snap.map(|_| self.label());
+            if self.is_aligned16(addr) || self.is_aligned32(addr) {
+                self.emit(Inst::FmovFromV {
+                    sz: Sz::X,
+                    rd: x17,
+                    rn: rlo,
+                });
+                self.emit(Inst::Umov {
+                    esz: 3,
+                    rd: x16,
+                    rn: rlo,
+                    si: 1,
+                });
+                self.fault = fl_fast;
+                self.emit_access(Inst::St {
+                    sz: MSz::X,
+                    rt: x17,
+                    rn,
+                    off,
+                    rel: true,
+                });
+                self.emit_access(Inst::St {
+                    sz: MSz::X,
+                    rt: x16,
+                    rn,
+                    off: off + 8,
+                    rel: true,
+                });
+                self.fault = None;
+                self.emit(Inst::FmovFromV {
+                    sz: Sz::X,
+                    rd: x17,
+                    rn: rhi,
+                });
+                self.emit(Inst::Umov {
+                    esz: 3,
+                    rd: x16,
+                    rn: rhi,
+                    si: 1,
+                });
+                self.fault = fl_fast;
+                self.emit_access(Inst::St {
+                    sz: MSz::X,
+                    rt: x17,
+                    rn,
+                    off: off + 16,
+                    rel: true,
+                });
+                self.emit_access(Inst::St {
+                    sz: MSz::X,
+                    rt: x16,
+                    rn,
+                    off: off + 24,
+                    rel: true,
+                });
+                self.fault = None;
+                if let (Some(fl), Some(si)) = (fl_fast, snap) {
+                    self.fault_stub_idx(fl, si)?;
+                }
+                return Ok(());
+            }
+            // Use `rhi`, `rlo`, and `rn` BEFORE `cbnz` so all three live in physical
+            // registers at `TrapBegin`, keeping RA state identical at `done`.
+            let slow = self.label();
+            let done = self.label();
+            let fl_slow = snap.map(|_| self.label());
+            let rhi_lo = self.new_v();
+            self.emit(Inst::FmovFromV {
+                sz: Sz::X,
+                rd: rhi_lo,
+                rn: rhi,
+            });
+            self.emit(Inst::FmovFromV {
+                sz: Sz::X,
+                rd: x17,
+                rn: rlo,
+            });
+            let check_reg = if off & 15 == 0 {
+                rn
+            } else {
+                let (op, imm12) = if off >= 0 {
+                    (AddOp::Add, off as u16)
+                } else {
+                    (AddOp::Sub, (-off) as u16)
+                };
+                self.emit(Inst::AddImm {
+                    op,
+                    sz: Sz::X,
+                    rd: x16,
+                    rn,
+                    imm12,
+                    lsl12: false,
+                });
+                x16
+            };
+            self.emit(Inst::LogImm {
+                op: LogOp::And,
+                sz: Sz::X,
+                rd: x16,
+                rn: check_reg,
+                imm: 15,
+            });
+            self.emit(Inst::Cbz {
+                nz: true,
+                sz: Sz::X,
+                rt: x16,
+                target: slow,
+            });
+            self.out.push(MInst::TrapBegin);
+            self.out.push(MInst::Label(slow));
+            self.emit(Inst::Dmb(Barrier::IshSt));
+            self.fault = fl_slow;
+            if off % 16 == 0 && (-1024..=1008).contains(&off) {
+                self.emit_access(Inst::StpQ {
+                    rt: rlo,
+                    rt2: rhi,
+                    rn,
+                    off: off as i16,
+                });
+            } else {
+                self.emit_access(Inst::StQ { rt: rlo, rn, off });
+                self.emit_access(Inst::StQ {
+                    rt: rhi,
+                    rn,
+                    off: off + 16,
+                });
+            }
+            self.fault = None;
+            self.emit(Inst::B(done));
+            self.out.push(MInst::TrapEnd);
+            if let (Some(fl), Some(si)) = (fl_slow, snap) {
+                self.fault_stub_idx(fl, si)?;
+            }
+            self.emit(Inst::Umov {
+                esz: 3,
+                rd: x16,
+                rn: rlo,
+                si: 1,
+            });
+            self.fault = fl_fast;
+            self.emit_access(Inst::St {
+                sz: MSz::X,
+                rt: x17,
+                rn,
+                off,
+                rel: true,
+            });
+            self.emit_access(Inst::St {
+                sz: MSz::X,
+                rt: x16,
+                rn,
+                off: off + 8,
+                rel: true,
+            });
+            self.fault = None;
+            self.emit(Inst::Umov {
+                esz: 3,
+                rd: x16,
+                rn: rhi,
+                si: 1,
+            });
+            self.fault = fl_fast;
+            self.emit_access(Inst::St {
+                sz: MSz::X,
+                rt: rhi_lo,
+                rn,
+                off: off + 16,
+                rel: true,
+            });
+            self.emit_access(Inst::St {
+                sz: MSz::X,
+                rt: x16,
+                rn,
+                off: off + 24,
+                rel: true,
+            });
+            self.fault = None;
+            if let (Some(fl), Some(si)) = (fl_fast, snap) {
+                self.fault_stub_idx(fl, si)?;
+            }
+            self.out.push(MInst::Label(done));
+            return Ok(());
         }
         if ord != Ordering::Plain {
             self.emit(Inst::Dmb(Barrier::IshSt));
@@ -6427,13 +7402,8 @@ impl<'a> Lower<'a> {
             }
             VOp::Shufb => {
                 // TBL gives 0 for indices ≥ 16; `& 0x8f` keeps bit 7 for that.
-                let k = self.mov_const(0x8f, Sz::W);
                 let m = self.new_q();
-                self.emit(Inst::DupGpr {
-                    esz: 0,
-                    rd: m,
-                    rn: k,
-                });
+                self.emit(Inst::Movi8 { rd: m, imm: 0x8f });
                 let idx = self.vlog(VLog::And, rb, m);
                 let d = self.new_q();
                 self.emit(Inst::Tbl {
@@ -6956,10 +7926,11 @@ impl<'a> Lower<'a> {
         let n = 16u8 >> esz;
         let (ra, rb) = (self.val(a)?, self.val(b)?);
         // With a == b, lane k of b is lane k of a.
-        let sel: Vec<u8> = sel[..n as usize]
-            .iter()
-            .map(|&s| if a == b { s % n } else { s })
-            .collect();
+        let mut sbuf = [0u8; 8];
+        for i in 0..n as usize {
+            sbuf[i] = if a == b { sel[i] % n } else { sel[i] };
+        }
+        let sel = &sbuf[..n as usize];
         if (0..n).all(|i| sel[i as usize] == i) {
             return Ok(ra);
         }
@@ -8031,7 +9002,7 @@ impl<'a> Lower<'a> {
                 MInst::I(i) => !i.sets_nzcv(),
                 MInst::GuestPc(_)
                 | MInst::FaultPoint(_)
-                | MInst::ParMove(_)
+                | MInst::ParMove(..)
                 | MInst::SkipBegin
                 | MInst::SkipEnd
                 | MInst::TrapBegin
@@ -8280,7 +9251,7 @@ impl<'a> Lower<'a> {
             rd: qd,
             rn: rv,
         });
-        self.x87_dreg[v.0 as usize] = Some(qd);
+        self.set_x87_dreg(v, qd);
         Ok(qd)
     }
 
@@ -8612,16 +9583,31 @@ impl<'a> Lower<'a> {
         let Op::Cast(Cast::Zext, t) = self.f.op(inner) else {
             return Ok(None);
         };
-        let Op::Cast(Cast::Trunc, a) = self.f.op(t) else {
-            return Ok(None);
-        };
-        if self.f.ty(t) != Ty::I32 || self.f.ty(a) != Ty::I64 {
+        if self.f.ty(t) != Ty::I32 {
             return Ok(None);
         }
-        // `d` = the 32-bit displacement, signed.
-        let (x, d) = match self.f.op(a) {
-            Op::Bin(BinOp::Add, x, c) if let Some(k) = self.konst(c) => (x, k as u32 as i32),
-            Op::Bin(BinOp::Sub, x, c) if let Some(k) = self.konst(c) => {
+        // `d` = the 32-bit displacement, signed. Match both `Zext(Trunc(Add/Sub(x, k)))`
+        // (`ea_with_delta`) and `Zext(Add/Sub(Trunc(x), k))` (`esp_plus`).
+        let (x, d) = match self.f.op(t) {
+            Op::Cast(Cast::Trunc, a) if self.f.ty(a) == Ty::I64 => match self.f.op(a) {
+                Op::Bin(BinOp::Add, x, c) if let Some(k) = self.konst(c) => (x, k as u32 as i32),
+                Op::Bin(BinOp::Sub, x, c) if let Some(k) = self.konst(c) => {
+                    (x, (k as u32).wrapping_neg() as i32)
+                }
+                _ => return Ok(None),
+            },
+            Op::Bin(BinOp::Add, xt, c)
+                if let Op::Cast(Cast::Trunc, x) = self.f.op(xt)
+                    && self.f.ty(x) == Ty::I64
+                    && let Some(k) = self.konst(c) =>
+            {
+                (x, k as u32 as i32)
+            }
+            Op::Bin(BinOp::Sub, xt, c)
+                if let Op::Cast(Cast::Trunc, x) = self.f.op(xt)
+                    && self.f.ty(x) == Ty::I64
+                    && let Some(k) = self.konst(c) =>
+            {
                 (x, (k as u32).wrapping_neg() as i32)
             }
             _ => return Ok(None),
@@ -8736,8 +9722,45 @@ impl<'a> Lower<'a> {
                 });
                 d
             }
+            UnOp::Popcnt => {
+                // `fmov s/d` zeroes upper bits; `cnt.8b` + `addv b` sums all bytes
+                // (range 0..=64) and clears bits [127:8]; `fmov w, s` zero-extends.
+                let t = self.new_q();
+                self.emit(Inst::FmovToV { sz, rd: t, rn: ra });
+                let c = self.v2(V2Op::Cnt, 0, false, t);
+                let s = self.v2(V2Op::Addv, 0, false, c);
+                let d = self.new_v();
+                self.emit(Inst::FmovFromV {
+                    sz: Sz::W,
+                    rd: d,
+                    rn: s,
+                });
+                d
+            }
         };
         self.set(v, d, matches!(ty, Ty::I32 | Ty::I64));
+        Ok(())
+    }
+
+    fn lower_extr(
+        &mut self,
+        v: Value,
+        hi: Value,
+        lo: Value,
+        lsb: u8,
+        ty: Ty,
+    ) -> Result<(), Error> {
+        let rhi = self.val(hi)?;
+        let rlo = self.val(lo)?;
+        let d = self.new_v();
+        self.emit(Inst::Extr {
+            sz: sz_of(ty),
+            rd: d,
+            rn: rhi,
+            rm: rlo,
+            lsb,
+        });
+        self.set(v, d, true);
         Ok(())
     }
 
@@ -8807,6 +9830,11 @@ impl<'a> Lower<'a> {
                 self.set(v, d, true);
             }
             Cast::Sext => {
+                if self.sext_load[a.0 as usize] == Some(sz_of(ty)) {
+                    let r = self.val(a)?;
+                    self.set(v, r, true);
+                    return Ok(());
+                }
                 let r = self.val(a)?;
                 if r == ZR {
                     self.set(v, r, true);
@@ -8920,6 +9948,49 @@ impl<'a> Lower<'a> {
         };
         match op {
             BinOp::Add | BinOp::Sub => {
+                // Fuse single-use `Mul` into `madd` / `msub`.
+                if fl.is_none() && !narrow && matches!(ty, Ty::I32 | Ty::I64) {
+                    let mul_args = |m: Value| -> Option<(Value, Value)> {
+                        if self.fold[m.0 as usize]
+                            && self.vreg[m.0 as usize].is_none()
+                            && let Op::Bin(BinOp::Mul, x, y) = self.f.op(m)
+                        {
+                            Some((x, y))
+                        } else {
+                            None
+                        }
+                    };
+                    if op == BinOp::Add
+                        && let Some((x, y)) = mul_args(a)
+                    {
+                        let (rx, ry, rc) = (self.val(x)?, self.val(y)?, self.val(b)?);
+                        let d = self.new_v();
+                        self.emit(Inst::MulAdd {
+                            sub: false,
+                            sz,
+                            rd: d,
+                            rn: rx,
+                            rm: ry,
+                            ra: rc,
+                        });
+                        self.set(v, d, full);
+                        return Ok(());
+                    }
+                    if let Some((x, y)) = mul_args(b) {
+                        let (rx, ry) = (self.val(x)?, self.val(y)?);
+                        let d = self.new_v();
+                        self.emit(Inst::MulAdd {
+                            sub: op == BinOp::Sub,
+                            sz,
+                            rd: d,
+                            rn: rx,
+                            rm: ry,
+                            ra,
+                        });
+                        self.set(v, d, full);
+                        return Ok(());
+                    }
+                }
                 let pre = self.pre_store(fl, ra, b)?;
                 // Only the flags need the result: compute into ZR unless a hot exit reads PF/AF from it.
                 let only_flags = fl.is_some()
@@ -9063,7 +10134,7 @@ impl<'a> Lower<'a> {
                     self.nzcv = Some((f, Form::Add));
                     if self.eager_flags[f.0 as usize] {
                         self.store_pf(d);
-                        self.stored[f.0 as usize] = true;
+                        self.mark_stored(f);
                     }
                 }
                 Ok(())
@@ -9154,7 +10225,7 @@ impl<'a> Lower<'a> {
                 self.store_pf(d);
                 let t = self.alu(AluOp::Eor, Sz::X, x, d);
                 self.store_byte(t, state::AF);
-                self.stored[f.0 as usize] = true;
+                self.mark_stored(f);
             }
             if sub && self.eager_flags[f.0 as usize] && !self.needs_sub_form[f.0 as usize] {
                 self.emit(Inst::Cfinv);
@@ -9316,17 +10387,176 @@ impl<'a> Lower<'a> {
 
     /// Branch to `target` when `c` holds.
     fn branch_if(&mut self, c: Value, target: Label) -> Result<(), Error> {
-        self.branch_cond(c, target, true)
+        self.branch_cond(c, target, true, true)
+    }
+
+    /// Branch to a cold out-of-line stub (`TrapBegin..TrapEnd`): never uses ±32 KiB `tbz`/`tbnz`.
+    fn branch_if_cold(&mut self, c: Value, target: Label) -> Result<(), Error> {
+        self.branch_cond(c, target, true, false)
     }
 
     /// Branch to `target` unless `c` holds. A test against zero (or a
     /// boolean already in a register) becomes `cbz`/`cbnz`, which leaves
     /// NZCV alone; anything else is `b.cond`.
     pub(super) fn branch_unless(&mut self, c: Value, target: Label) -> Result<(), Error> {
-        self.branch_cond(c, target, false)
+        self.branch_cond(c, target, false, true)
     }
 
-    fn branch_cond(&mut self, c: Value, target: Label, on_true: bool) -> Result<(), Error> {
+    fn branch_cond(
+        &mut self,
+        c: Value,
+        target: Label,
+        on_true: bool,
+        hot_target: bool,
+    ) -> Result<(), Error> {
+        let can_tbz = hot_target && self.f.insts.len() < 2048;
+        if self.vreg[c.0 as usize].is_none() {
+            // Fast `VMovMask` zero / all-ones branch (`umaxv` / `uminv`) and `tbz`/`cbz`
+            // directly from single-use `Flags` or `Icmp(_, 0)`.
+            if let Op::Cond(fl, cc @ (Cc::E | Cc::Ne)) = self.f.op(c)
+                && self.uses[fl.0 as usize] == 1
+            {
+                let nonzero = cc == Cc::Ne;
+                match self.f.op(fl) {
+                    Op::Flags {
+                        op: FlagOp::Logic,
+                        r,
+                        ..
+                    } => {
+                        if self.fold[r.0 as usize]
+                            && self.vreg[r.0 as usize].is_none()
+                            && let Some((esz, hi, _)) = self.match_vmovmask_chain(r)
+                        {
+                            return self.emit_vmovmask_branch(
+                                r,
+                                esz,
+                                hi,
+                                false,
+                                nonzero == on_true,
+                                target,
+                                can_tbz,
+                            );
+                        }
+                        if can_tbz
+                            && self.fold[r.0 as usize]
+                            && self.vreg[r.0 as usize].is_none()
+                            && let Op::Bin(BinOp::And, x, k) = self.f.op(r)
+                            && let Some(mask) = self.konst(k)
+                            && mask.is_power_of_two()
+                            && mask.trailing_zeros() < self.f.ty(x).bits()
+                        {
+                            let rt = self.val(x)?;
+                            self.emit(Inst::Tbz {
+                                nz: nonzero == on_true,
+                                rt,
+                                bit: mask.trailing_zeros() as u8,
+                                target,
+                            });
+                            return Ok(());
+                        }
+                        // `test reg, reg; jz/jnz` -> single `cbz`/`cbnz` when NZCV doesn't
+                        // already hold `fl` and `r` wasn't fused into `ands`.
+                        if matches!(self.f.ty(r), Ty::I32 | Ty::I64)
+                            && self.nzcv.map(|(f, _)| f) != Some(fl)
+                            && self.flags_of[r.0 as usize] != Some(fl)
+                        {
+                            let rt = self.val(r)?;
+                            self.emit(Inst::Cbz {
+                                nz: nonzero == on_true,
+                                sz: sz_of(self.f.ty(r)),
+                                rt,
+                                target,
+                            });
+                            return Ok(());
+                        }
+                    }
+                    Op::Flags {
+                        op: FlagOp::Add,
+                        a: m,
+                        b: k1,
+                        r,
+                    } if self.fold[r.0 as usize]
+                        && self.fold[m.0 as usize]
+                        && self.vreg[m.0 as usize].is_none()
+                        && self.konst(k1) == Some(1)
+                        && let Some((0, Some(hi), _)) = self.match_vmovmask_chain(m) =>
+                    {
+                        // `incl m; je/jne`: `m + 1 == 0` iff all 32 bytes have bit 7 == 1.
+                        return self.emit_vmovmask_branch(
+                            m,
+                            0,
+                            Some(hi),
+                            true,
+                            !nonzero == on_true,
+                            target,
+                            can_tbz,
+                        );
+                    }
+                    Op::Flags {
+                        op: FlagOp::Sub,
+                        a: m,
+                        b: k,
+                        r,
+                    } if self.fold[r.0 as usize]
+                        && self.fold[m.0 as usize]
+                        && self.vreg[m.0 as usize].is_none()
+                        && self.konst(k) == Some(0xffff)
+                        && let Some((0, None, _)) = self.match_vmovmask_chain(m) =>
+                    {
+                        // `cmp m, #0xffff; je/jne`: `m == 0xffff` iff all 16 bytes have bit 7 == 1.
+                        return self.emit_vmovmask_branch(
+                            m,
+                            0,
+                            None,
+                            true,
+                            !nonzero == on_true,
+                            target,
+                            can_tbz,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if let Op::Icmp(cc @ (IntCc::Eq | IntCc::Ne), a, b) = self.f.op(c) {
+                let r = match (self.f.op(a), self.f.op(b)) {
+                    (_, Op::Const(0)) => Some(a),
+                    (Op::Const(0), _) => Some(b),
+                    _ => None,
+                };
+                if let Some(r) = r
+                    && self.fold[r.0 as usize]
+                    && self.vreg[r.0 as usize].is_none()
+                {
+                    let nonzero = cc == IntCc::Ne;
+                    if let Some((esz, hi, _)) = self.match_vmovmask_chain(r) {
+                        return self.emit_vmovmask_branch(
+                            r,
+                            esz,
+                            hi,
+                            false,
+                            nonzero == on_true,
+                            target,
+                            can_tbz,
+                        );
+                    }
+                    if can_tbz
+                        && let Op::Bin(BinOp::And, x, k) = self.f.op(r)
+                        && let Some(mask) = self.konst(k)
+                        && mask.is_power_of_two()
+                        && mask.trailing_zeros() < self.f.ty(x).bits()
+                    {
+                        let rt = self.val(x)?;
+                        self.emit(Inst::Tbz {
+                            nz: nonzero == on_true,
+                            rt,
+                            bit: mask.trailing_zeros() as u8,
+                            target,
+                        });
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let zero_test = match self.f.op(c) {
             _ if self.vreg[c.0 as usize].is_some() => Some((c, true)),
             Op::Icmp(cc @ (IntCc::Eq | IntCc::Ne), a, b)
@@ -9519,7 +10749,7 @@ impl<'a> Lower<'a> {
             self.val(r)?;
         }
         if let Some(fl) = state.flags {
-            self.flags_edge(fl)?;
+            self.flags_edge_for_demand(fl, state.flags_live)?;
         }
         self.write_back_regs(state, target, ret)
     }
@@ -9739,11 +10969,15 @@ impl<'a> Lower<'a> {
         if iter_gt0_zeros != 0 {
             self.emit_loop_iter_gt0_zero_ymm(iter_gt0_zeros, !dirty);
         }
-        let mut moves = Vec::with_capacity(16);
+        let mut moves = [(PReg::ZR, ZR); 44];
+        let mut n_moves = 0usize;
         for (i, &g) in state.gpr.iter().enumerate() {
             match g {
                 _ if i == Gpr::RSP.0 as usize => {}
-                Some(g) => moves.push((HOMES[i], self.val(g)?)),
+                Some(g) => {
+                    moves[n_moves] = (HOMES[i], self.val(g)?);
+                    n_moves += 1;
+                }
                 None if super::dead_gpr(self.f, i) => {}
                 None => {
                     unwritten[n_unwritten] = HOMES[i];
@@ -9765,9 +10999,11 @@ impl<'a> Lower<'a> {
                             rm: rs,
                         });
                         self.emit(Inst::InsLane0 { esz, rd: d, rn: rx });
-                        moves.push((PReg::v(i as u8), d));
+                        moves[n_moves] = (PReg::v(i as u8), d);
+                        n_moves += 1;
                     } else {
-                        moves.push((PReg::v(i as u8), self.val(x)?));
+                        moves[n_moves] = (PReg::v(i as u8), self.val(x)?);
+                        n_moves += 1;
                     }
                 }
                 None => {
@@ -9787,7 +11023,8 @@ impl<'a> Lower<'a> {
                             rd: d,
                             rn: Reg::P(home),
                         });
-                        moves.push((home, d));
+                        moves[n_moves] = (home, d);
+                        n_moves += 1;
                     } else if !super::dead_xmm(self.f, i) {
                         unwritten[n_unwritten] = PReg::v(i as u8);
                         n_unwritten += 1;
@@ -9796,14 +11033,16 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some((reg, t)) = target {
-            moves.push((reg, self.val(t)?));
+            moves[n_moves] = (reg, self.val(t)?);
+            n_moves += 1;
         }
         if let Some(r) = ret {
             let rr = match self.ret_twin(r) {
                 Some(t) => t,
                 None => self.val(r)?,
             };
-            moves.push((PReg::x(15), rr));
+            moves[n_moves] = (PReg::x(15), rr);
+            n_moves += 1;
         }
         // x87 homes (`Mode::X86`): written slots move in, the rest must hold
         // their entry value, unless `CpuState` holds them (reloaded below).
@@ -9811,7 +11050,10 @@ impl<'a> Lower<'a> {
             for (p, &x) in state.x87.iter().enumerate() {
                 let home = x87_home(p as u8);
                 match x {
-                    Some(x) => moves.push((home, self.val_d(x)?)),
+                    Some(x) => {
+                        moves[n_moves] = (home, self.val_d(x)?);
+                        n_moves += 1;
+                    }
                     None => {
                         unwritten[n_unwritten] = home;
                         n_unwritten += 1;
@@ -9824,7 +11066,7 @@ impl<'a> Lower<'a> {
         for &home in &unwritten[..n_unwritten] {
             self.reserve_home(home, at);
         }
-        self.out.push(MInst::ParMove(moves));
+        self.push_par_move(&moves[..n_moves]);
         if self.x87_mem {
             self.x87_homes_mem(false);
         }
@@ -10502,25 +11744,39 @@ impl<'a> Lower<'a> {
             }
         };
 
-        // 4. Bulk tiers (`DF == 0`, not `TsoSplit`): 64-byte then 16-byte NEON chunks.
+        // 4. Bulk tiers (`DF == 0`): 64-byte then 16-byte NEON chunks — both aligned
+        //    (zero per-iteration page checks) and unaligned (overlap + 4 KiB page-safe
+        //    checks with a 16-byte scalar bridge across page boundaries). Works even
+        //    for `TsoSplit` because `ldr q`/`str q` never alignment-fault.
         //    `w9` still holds DF here.
         let eight_lbl = self.label();
-        let bulk = ord != Ordering::TsoSplit;
+        let bulk = true;
         // TSO needs LRCPC2's `ldapur`/`stlur`; `Plain` uses plain `ldr x`/`str x`.
-        let eight = bulk && ty == Ty::I8 && (self.feat.lrcpc2 || ord == Ordering::Plain);
+        let eight = ord != Ordering::TsoSplit
+            && ty == Ty::I8
+            && (self.feat.lrcpc2 || ord == Ordering::Plain);
         // Where the bulk tiers hand over: the 8-byte loop or the element loop.
         let scalar_lbl = if eight { eight_lbl } else { loop_lbl };
         // Bracket the bulk tiers with full barriers unless the accesses are `Plain`.
-        let fence = bulk && ord != Ordering::Plain;
+        let fence = ord != Ordering::Plain;
         if bulk {
             let e64 = 64 / size;
             let e16 = 16 / size;
             let k64 = e64.trailing_zeros() as u8;
             let k16 = e16.trailing_zeros() as u8;
+            let x11 = Reg::P(PReg::x(11));
             let try16 = self.label();
             let loop64 = self.label();
             let mid16 = self.label();
             let loop16 = self.label();
+            let unaligned_entry = self.label();
+            let unaligned_reenter = self.label();
+            let unaligned_try16 = self.label();
+            let unaligned_loop64 = self.label();
+            let unaligned_mid16 = self.label();
+            let unaligned_loop16 = self.label();
+            let unaligned_bridge = self.label();
+            let unaligned_bridge_loop = self.label();
             let exhaust = self.label();
             let tail = self.label();
             let v28 = Reg::P(PReg::v(28));
@@ -10553,6 +11809,61 @@ impl<'a> Lower<'a> {
                     target,
                 });
             };
+            // Check 4 KiB page safety for a chunk of `chunk_bytes` (64 or 16) at `rdi`
+            // (and `rsi` for `Movs`): jumps to `fail` if any byte crosses a 4 KiB boundary.
+            // Leaves NZCV untouched.
+            let check_page_safe = |l: &mut Self, chunk_bytes: u16, fail: Label| {
+                let extra = chunk_bytes - 1;
+                l.emit(Inst::LogImm {
+                    op: LogOp::And,
+                    sz: Sz::X,
+                    rd: x9,
+                    rn: rdi,
+                    imm: 4095,
+                });
+                l.emit(Inst::AddImm {
+                    op: AddOp::Add,
+                    sz: Sz::X,
+                    rd: x9,
+                    rn: x9,
+                    imm12: extra,
+                    lsl12: false,
+                });
+                if op == RepStringOp::Movs {
+                    l.emit(Inst::LogImm {
+                        op: LogOp::And,
+                        sz: Sz::X,
+                        rd: x10,
+                        rn: rsi,
+                        imm: 4095,
+                    });
+                    l.emit(Inst::AddImm {
+                        op: AddOp::Add,
+                        sz: Sz::X,
+                        rd: x10,
+                        rn: x10,
+                        imm12: extra,
+                        lsl12: false,
+                    });
+                    l.emit(Inst::Alu {
+                        op: AluOp::Orr,
+                        sz: Sz::X,
+                        rd: x9,
+                        rn: x9,
+                        rm: x10,
+                        shift: Shift::Lsl,
+                        amt: 0,
+                    });
+                }
+                l.emit(Inst::LogImm {
+                    op: LogOp::And,
+                    sz: Sz::X,
+                    rd: x9,
+                    rn: x9,
+                    imm: 4096,
+                });
+                cbz(l, true, x9, fail);
+            };
             // DF != 0 -> element loop.
             self.emit(Inst::Cbz {
                 nz: true,
@@ -10575,7 +11886,7 @@ impl<'a> Lower<'a> {
             } else {
                 rdi
             };
-            for (mask, target) in [(15u64, scalar_lbl), (63, try16)] {
+            for (mask, target) in [(15u64, unaligned_entry), (63, try16)] {
                 self.emit(Inst::LogImm {
                     op: LogOp::And,
                     sz: Sz::X,
@@ -10585,7 +11896,7 @@ impl<'a> Lower<'a> {
                 });
                 cbz(self, true, x9, target);
             }
-            // 64-byte tier: needs RCX >= 64 / size.
+            // 64-byte aligned tier: needs RCX >= 64 / size.
             rcx_shr(self, k64);
             cbz(self, false, x9, try16);
             if fence {
@@ -10643,7 +11954,7 @@ impl<'a> Lower<'a> {
             rcx_shr(self, k16);
             cbz(self, false, x9, tail);
             self.emit(Inst::B(loop16));
-            // 16-byte tier entry (pointers are 16-byte aligned, 64-byte tier skipped).
+            // 16-byte aligned tier entry (pointers are 16-byte aligned, 64-byte tier skipped).
             self.out.push(MInst::Label(try16));
             rcx_shr(self, k16);
             cbz(self, false, x9, scalar_lbl);
@@ -10681,6 +11992,183 @@ impl<'a> Lower<'a> {
             cbz(self, false, x9, tail);
             add_imm(self, AddOp::Sub, x17, 1);
             cbz(self, true, x17, loop16);
+            self.emit(Inst::B(exhaust));
+
+            // Unaligned page-safe NEON tiers (`DF == 0`, `(rsi | rdi) & 15 != 0`).
+            // Exact I3: every 64B/16B access is verified to sit inside a single 4 KiB page;
+            // at page boundaries a 16-byte scalar bridge crosses safely then re-enters NEON.
+            self.out.push(MInst::Label(unaligned_entry));
+            rcx_shr(self, k16);
+            cbz(self, false, x9, scalar_lbl);
+            if op == RepStringOp::Movs {
+                // Reject forward overlap `0 <= rdi - rsi < 16` (unsigned) without touching NZCV.
+                self.emit(Inst::Alu {
+                    op: AluOp::Sub,
+                    sz: Sz::X,
+                    rd: x10,
+                    rn: rdi,
+                    rm: rsi,
+                    shift: Shift::Lsl,
+                    amt: 0,
+                });
+                self.emit(Inst::Bitfield {
+                    op: BfOp::Ubfm,
+                    sz: Sz::X,
+                    rd: x9,
+                    rn: x10,
+                    immr: 4,
+                    imms: 63,
+                });
+                cbz(self, false, x9, scalar_lbl);
+            } else {
+                self.emit(Inst::DupGpr {
+                    esz: size.trailing_zeros() as u8,
+                    rd: v28,
+                    rn: rax,
+                });
+            }
+            self.out.push(MInst::Label(unaligned_reenter));
+            // Check 64B eligibility: RCX >= e64, (Movs: rdi - rsi >= 64), and 4 KiB page-safe.
+            rcx_shr(self, k64);
+            cbz(self, false, x9, unaligned_try16);
+            if op == RepStringOp::Movs {
+                self.emit(Inst::Alu {
+                    op: AluOp::Sub,
+                    sz: Sz::X,
+                    rd: x10,
+                    rn: rdi,
+                    rm: rsi,
+                    shift: Shift::Lsl,
+                    amt: 0,
+                });
+                self.emit(Inst::Bitfield {
+                    op: BfOp::Ubfm,
+                    sz: Sz::X,
+                    rd: x9,
+                    rn: x10,
+                    immr: 6,
+                    imms: 63,
+                });
+                cbz(self, false, x9, unaligned_try16);
+            }
+            check_page_safe(self, 64, unaligned_try16);
+            if fence {
+                self.emit(Inst::Dmb(Barrier::Ish));
+            }
+            self.out.push(MInst::Label(unaligned_loop64));
+            match op {
+                RepStringOp::Movs => {
+                    for i in 0..4u8 {
+                        self.out.push(MInst::FaultPoint(fault_lbl));
+                        self.emit(Inst::LdQ {
+                            rt: q(i),
+                            rn: rsi,
+                            off: 16 * i32::from(i),
+                        });
+                    }
+                    for i in 0..4u8 {
+                        self.out.push(MInst::FaultPoint(fault_lbl));
+                        self.emit(Inst::StQ {
+                            rt: q(i),
+                            rn: rdi,
+                            off: 16 * i32::from(i),
+                        });
+                    }
+                    add_imm(self, AddOp::Add, rsi, 64);
+                }
+                RepStringOp::Stos => {
+                    for i in 0..4i32 {
+                        self.out.push(MInst::FaultPoint(fault_lbl));
+                        self.emit(Inst::StQ {
+                            rt: v28,
+                            rn: rdi,
+                            off: 16 * i,
+                        });
+                    }
+                }
+            }
+            add_imm(self, AddOp::Add, rdi, 64);
+            add_imm(self, AddOp::Sub, rcx, e64);
+            add_imm(self, AddOp::Sub, x17, 1);
+            cbz(self, false, x17, exhaust);
+            rcx_shr(self, k64);
+            cbz(self, false, x9, unaligned_mid16);
+            check_page_safe(self, 64, unaligned_mid16);
+            self.emit(Inst::B(unaligned_loop64));
+            // 64B unaligned done (inside fence): try 16B unaligned before crossing page or tail.
+            self.out.push(MInst::Label(unaligned_mid16));
+            rcx_shr(self, k16);
+            cbz(self, false, x9, tail);
+            check_page_safe(self, 16, unaligned_bridge);
+            self.emit(Inst::B(unaligned_loop16));
+            // 16B unaligned entry (outside fence).
+            self.out.push(MInst::Label(unaligned_try16));
+            rcx_shr(self, k16);
+            cbz(self, false, x9, scalar_lbl);
+            check_page_safe(self, 16, unaligned_bridge_loop);
+            if fence {
+                self.emit(Inst::Dmb(Barrier::Ish));
+            }
+            self.out.push(MInst::Label(unaligned_loop16));
+            if op == RepStringOp::Movs {
+                self.out.push(MInst::FaultPoint(fault_lbl));
+                self.emit(Inst::LdQ {
+                    rt: v28,
+                    rn: rsi,
+                    off: 0,
+                });
+            }
+            self.out.push(MInst::FaultPoint(fault_lbl));
+            self.emit(Inst::StQ {
+                rt: v28,
+                rn: rdi,
+                off: 0,
+            });
+            if op == RepStringOp::Movs {
+                add_imm(self, AddOp::Add, rsi, 16);
+            }
+            add_imm(self, AddOp::Add, rdi, 16);
+            add_imm(self, AddOp::Sub, rcx, e16);
+            add_imm(self, AddOp::Sub, x17, 1);
+            cbz(self, false, x17, exhaust);
+            rcx_shr(self, k16);
+            cbz(self, false, x9, tail);
+            check_page_safe(self, 16, unaligned_bridge);
+            self.emit(Inst::B(unaligned_loop16));
+            // Page-boundary scalar bridge: close NEON fence, copy `e16` elements (16 bytes)
+            // element-by-element so the page boundary is crossed with exact I3, then re-enter NEON.
+            self.out.push(MInst::Label(unaligned_bridge));
+            if fence {
+                self.emit(Inst::Dmb(Barrier::Ish));
+            }
+            self.out.push(MInst::Label(unaligned_bridge_loop));
+            self.emit(Inst::MovWide {
+                op: MovOp::Z,
+                sz: Sz::X,
+                rd: x11,
+                imm16: e16,
+                hw: 0,
+            });
+            let bridge_step = self.label();
+            self.out.push(MInst::Label(bridge_step));
+            match op {
+                RepStringOp::Movs => {
+                    emit_ld(self, sz, x9, rsi);
+                    emit_st(self, sz, x9, rdi);
+                    add_imm(self, AddOp::Add, rsi, size);
+                }
+                RepStringOp::Stos => {
+                    emit_st(self, sz, rax, rdi);
+                }
+            }
+            add_imm(self, AddOp::Add, rdi, size);
+            add_imm(self, AddOp::Sub, rcx, 1);
+            cbz(self, false, rcx, done);
+            add_imm(self, AddOp::Sub, x11, 1);
+            cbz(self, true, x11, bridge_step);
+            add_imm(self, AddOp::Sub, x17, 1);
+            cbz(self, false, x17, backedge);
+            self.emit(Inst::B(unaligned_reenter));
             // Chunk budget spent with RCX >= one chunk: fence, poll fuel, back-edge.
             self.out.push(MInst::Label(exhaust));
             if fence {

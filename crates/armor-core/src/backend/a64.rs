@@ -150,6 +150,17 @@ pub enum Un1 {
     Clz,
 }
 
+/// Index register extend/shift for register-offset loads and stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemExt {
+    /// 32-bit zero-extended index (`uxtw`).
+    Uxtw = 0b010,
+    /// 64-bit index (`lsl`).
+    Lsl = 0b011,
+    /// 32-bit sign-extended index (`sxtw`).
+    Sxtw = 0b110,
+}
+
 /// Memory access size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MSz {
@@ -369,6 +380,9 @@ pub enum V2Op {
     /// Unsigned add long pairwise; `esz` = source element size.
     Uaddlp,
     Umaxv,
+    Uminv,
+    Cnt,
+    Addv,
     Frintn,
     Frintm,
     Frintp,
@@ -423,7 +437,10 @@ impl V2Op {
             Sqxtun => int(1, 0b10010, esz < 3),
             Uqxtn => int(1, 0b10100, esz < 3),
             Uaddlp => int(1, 0b00010, esz < 3),
-            Umaxv => (esz < 3).then_some(0x0E30_A800 | q | 1 << 29 | sz << 22),
+            Umaxv => (esz < 3 && (q != 0 || esz < 2)).then_some(0x0E30_A800 | q | 1 << 29 | sz << 22),
+            Uminv => (esz < 3 && (q != 0 || esz < 2)).then_some(0x0E31_A800 | q | 1 << 29 | sz << 22),
+            Cnt => int(0, 0b00101, esz == 0),
+            Addv => (esz < 3 && (q != 0 || esz < 2)).then_some(0x0E31_B800 | q | sz << 22),
         }
     }
 
@@ -689,6 +706,25 @@ pub enum Inst<R> {
         off: i32,
         acq: bool,
     },
+    /// Sign-extending load: `ldrsb`/`ldrsh`/`ldrsw` (`ldurs*`), or `ldapurs*` when `acq`.
+    LdSigned {
+        sz: MSz,
+        wide: Sz,
+        rt: R,
+        rn: R,
+        off: i32,
+        acq: bool,
+    },
+    /// Register-offset scalar load: `ldr[b/h/sb/sh/sw] rt, [rn, rm, <ext> #s]`.
+    LdReg {
+        sz: MSz,
+        signed: Option<Sz>,
+        rt: R,
+        rn: R,
+        rm: R,
+        ext: MemExt,
+        scaled: bool,
+    },
     /// `str`/`stur`, or `stlur` when `rel`.
     St {
         sz: MSz,
@@ -696,6 +732,15 @@ pub enum Inst<R> {
         rn: R,
         off: i32,
         rel: bool,
+    },
+    /// Register-offset scalar store: `str[b/h] rt, [rn, rm, <ext> #s]`.
+    StReg {
+        sz: MSz,
+        rt: R,
+        rn: R,
+        rm: R,
+        ext: MemExt,
+        scaled: bool,
     },
     LdpX {
         rt: R,
@@ -790,6 +835,13 @@ pub enum Inst<R> {
         rt: R,
         target: Label,
     },
+    /// `tbz`/`tbnz rt, #bit, target` (±32 KiB).
+    Tbz {
+        nz: bool,
+        rt: R,
+        bit: u8,
+        target: Label,
+    },
     Br(R),
     Blr(R),
     Ret(R),
@@ -810,10 +862,26 @@ pub enum Inst<R> {
         rn: R,
         off: i32,
     },
+    /// Register-offset 128-bit load: `ldr qt, [rn, rm, <ext> #s]`.
+    LdRegQ {
+        rt: R,
+        rn: R,
+        rm: R,
+        ext: MemExt,
+        scaled: bool,
+    },
     StQ {
         rt: R,
         rn: R,
         off: i32,
+    },
+    /// Register-offset 128-bit store: `str qt, [rn, rm, <ext> #s]`.
+    StRegQ {
+        rt: R,
+        rn: R,
+        rm: R,
+        ext: MemExt,
+        scaled: bool,
     },
     /// `ldr/ldur d` (64-bit FP load/store, used for `CpuState.x87_st`).
     LdD {
@@ -944,6 +1012,11 @@ pub enum Inst<R> {
     },
     /// `movi vd.4s, #imm` (four 32-bit lanes, each `imm`).
     Movi32 {
+        rd: R,
+        imm: u8,
+    },
+    /// `movi vd.16b, #imm` (sixteen 8-bit lanes, each `imm`).
+    Movi8 {
         rd: R,
         imm: u8,
     },
@@ -1397,6 +1470,44 @@ impl<R: Copy> Inst<R> {
                     acq,
                 }
             }
+            LdSigned {
+                sz,
+                wide,
+                rt,
+                rn,
+                off,
+                acq,
+            } => {
+                let rn = f(rn, Use);
+                LdSigned {
+                    sz,
+                    wide,
+                    rt: f(rt, Def),
+                    rn,
+                    off,
+                    acq,
+                }
+            }
+            LdReg {
+                sz,
+                signed,
+                rt,
+                rn,
+                rm,
+                ext,
+                scaled,
+            } => {
+                let (rn, rm) = (f(rn, Use), f(rm, Use));
+                LdReg {
+                    sz,
+                    signed,
+                    rt: f(rt, Def),
+                    rn,
+                    rm,
+                    ext,
+                    scaled,
+                }
+            }
             St {
                 sz,
                 rt,
@@ -1409,6 +1520,21 @@ impl<R: Copy> Inst<R> {
                 rn: f(rn, Use),
                 off,
                 rel,
+            },
+            StReg {
+                sz,
+                rt,
+                rn,
+                rm,
+                ext,
+                scaled,
+            } => StReg {
+                sz,
+                rt: f(rt, Use),
+                rn: f(rn, Use),
+                rm: f(rm, Use),
+                ext,
+                scaled,
             },
             LdpX { rt, rt2, rn, off } => {
                 let rn = f(rn, Use);
@@ -1512,6 +1638,17 @@ impl<R: Copy> Inst<R> {
                 rt: f(rt, Use),
                 target,
             },
+            Tbz {
+                nz,
+                rt,
+                bit,
+                target,
+            } => Tbz {
+                nz,
+                rt: f(rt, Use),
+                bit,
+                target,
+            },
             Br(r) => Br(f(r, Use)),
             Blr(r) => Blr(f(r, Use)),
             Ret(r) => Ret(f(r, Use)),
@@ -1533,10 +1670,39 @@ impl<R: Copy> Inst<R> {
                     off,
                 }
             }
+            LdRegQ {
+                rt,
+                rn,
+                rm,
+                ext,
+                scaled,
+            } => {
+                let (rn, rm) = (f(rn, Use), f(rm, Use));
+                LdRegQ {
+                    rt: f(rt, Def),
+                    rn,
+                    rm,
+                    ext,
+                    scaled,
+                }
+            }
             StQ { rt, rn, off } => StQ {
                 rt: f(rt, Use),
                 rn: f(rn, Use),
                 off,
+            },
+            StRegQ {
+                rt,
+                rn,
+                rm,
+                ext,
+                scaled,
+            } => StRegQ {
+                rt: f(rt, Use),
+                rn: f(rn, Use),
+                rm: f(rm, Use),
+                ext,
+                scaled,
             },
             LdD { rt, rn, off } => {
                 let rn = f(rn, Use);
@@ -1725,6 +1891,10 @@ impl<R: Copy> Inst<R> {
                 q,
             },
             Movi32 { rd, imm } => Movi32 {
+                rd: f(rd, Def),
+                imm,
+            },
+            Movi8 { rd, imm } => Movi8 {
                 rd: f(rd, Def),
                 imm,
             },
@@ -2063,6 +2233,7 @@ impl<R: Copy> Inst<R> {
             | MulL { .. }
             | Movi { .. }
             | Movi32 { .. }
+            | Movi8 { .. }
             | InsElem { .. }
             | InsGpr { .. }
             | Umov { .. }
@@ -2448,6 +2619,58 @@ impl Inst<PReg> {
                     mem_plain(0x3940_0000, 0x3840_0000, sz, off)? | s(rn)? << 5 | z(rt)?
                 }
             }
+            LdSigned {
+                sz,
+                wide,
+                rt,
+                rn,
+                off,
+                acq,
+            } => {
+                let opc = match (sz, wide) {
+                    (MSz::B | MSz::H | MSz::W, Sz::X) => 2u32,
+                    (MSz::B | MSz::H, Sz::W) => 3u32,
+                    _ => return Err(EncodeError),
+                };
+                if acq {
+                    check((-256..256).contains(&off))?;
+                    0x1900_0000
+                        | sz.size() << 30
+                        | opc << 22
+                        | ((off as u32) & 0x1ff) << 12
+                        | s(rn)? << 5
+                        | z(rt)?
+                } else {
+                    mem_plain(0x3900_0000 | (opc << 22), 0x3800_0000 | (opc << 22), sz, off)?
+                        | s(rn)? << 5
+                        | z(rt)?
+                }
+            }
+            LdReg {
+                sz,
+                signed,
+                rt,
+                rn,
+                rm,
+                ext,
+                scaled,
+            } => {
+                check(!scaled || sz != MSz::B)?;
+                let opc = match (sz, signed) {
+                    (_, None) => 1u32,
+                    (MSz::B | MSz::H | MSz::W, Some(Sz::X)) => 2u32,
+                    (MSz::B | MSz::H, Some(Sz::W)) => 3u32,
+                    _ => return Err(EncodeError),
+                };
+                0x3820_0800
+                    | sz.size() << 30
+                    | opc << 22
+                    | z(rm)? << 16
+                    | (ext as u32) << 13
+                    | (scaled as u32) << 12
+                    | s(rn)? << 5
+                    | z(rt)?
+            }
             St {
                 sz,
                 rt,
@@ -2462,6 +2685,23 @@ impl Inst<PReg> {
                 } else {
                     mem_plain(0x3900_0000, 0x3800_0000, sz, off)? | s(rn)? << 5 | z(rt)?
                 }
+            }
+            StReg {
+                sz,
+                rt,
+                rn,
+                rm,
+                ext,
+                scaled,
+            } => {
+                check(!scaled || sz != MSz::B)?;
+                0x3820_0800
+                    | sz.size() << 30
+                    | z(rm)? << 16
+                    | (ext as u32) << 13
+                    | (scaled as u32) << 12
+                    | s(rn)? << 5
+                    | z(rt)?
             }
             LdpX { rt, rt2, rn, off } => {
                 pair(0xA940_0000, off, 8)? | z(rt2)? << 10 | s(rn)? << 5 | z(rt)?
@@ -2524,6 +2764,20 @@ impl Inst<PReg> {
             Cbz { nz, sz, rt, target } => {
                 0x3400_0000 | sz.sf() << 31 | (nz as u32) << 24 | rel(target, 19, 4)? << 5 | z(rt)?
             }
+            Tbz {
+                nz,
+                rt,
+                bit,
+                target,
+            } => {
+                check(bit < 64)?;
+                0x3600_0000
+                    | ((bit as u32) >> 5) << 31
+                    | (nz as u32) << 24
+                    | ((bit as u32) & 31) << 19
+                    | rel(target, 14, 4)? << 5
+                    | z(rt)?
+            }
             Br(r) => 0xD61F_0000 | z(r)? << 5,
             Blr(r) => 0xD63F_0000 | z(r)? << 5,
             Ret(r) => 0xD65F_0000 | z(r)? << 5,
@@ -2535,7 +2789,35 @@ impl Inst<PReg> {
             Brk(i) => 0xD420_0000 | (i as u32) << 5,
             Nop => 0xD503_201F,
             LdQ { rt, rn, off } => qmem(0x3DC0_0000, 0x3CC0_0000, off)? | s(rn)? << 5 | q(rt)?,
+            LdRegQ {
+                rt,
+                rn,
+                rm,
+                ext,
+                scaled,
+            } => {
+                0x3CE0_0800
+                    | z(rm)? << 16
+                    | (ext as u32) << 13
+                    | (scaled as u32) << 12
+                    | s(rn)? << 5
+                    | q(rt)?
+            }
             StQ { rt, rn, off } => qmem(0x3D80_0000, 0x3C80_0000, off)? | s(rn)? << 5 | q(rt)?,
+            StRegQ {
+                rt,
+                rn,
+                rm,
+                ext,
+                scaled,
+            } => {
+                0x3CA0_0800
+                    | z(rm)? << 16
+                    | (ext as u32) << 13
+                    | (scaled as u32) << 12
+                    | s(rn)? << 5
+                    | q(rt)?
+            }
             LdD { rt, rn, off } => dmem(0xFD40_0000, 0xFC40_0000, off)? | s(rn)? << 5 | q(rt)?,
             StD { rt, rn, off } => dmem(0xFD00_0000, 0xFC00_0000, off)? | s(rn)? << 5 | q(rt)?,
             LdS { rt, rn, off } => smem(0xBD40_0000, 0xBC40_0000, off)? | s(rn)? << 5 | q(rt)?,
@@ -2677,6 +2959,10 @@ impl Inst<PReg> {
             Movi32 { rd, imm } => {
                 let imm = imm as u32;
                 0x4F00_0400 | (imm >> 5) << 16 | (imm & 31) << 5 | q(rd)?
+            }
+            Movi8 { rd, imm } => {
+                let imm = imm as u32;
+                0x4F00_E400 | (imm >> 5) << 16 | (imm & 31) << 5 | q(rd)?
             }
             InsElem {
                 esz,
@@ -3120,6 +3406,8 @@ pub fn retarget(word: u32, delta: i64) -> Option<u32> {
     .any(|&(mask, op)| word & mask == op)
     {
         (5, 19, 4) // b.cond, cbz / cbnz, load (literal) GPR and SIMD&FP
+    } else if word & 0x7e00_0000 == 0x3600_0000 {
+        (5, 14, 4) // tbz / tbnz
     } else if word & 0x9f00_0000 == 0x1000_0000 {
         // adr: immhi:immlo, byte-scaled.
         let imm = (((word >> 5) & 0x7_ffff) << 2) | ((word >> 29) & 3);
@@ -3148,9 +3436,10 @@ pub fn retarget(word: u32, delta: i64) -> Option<u32> {
 fn branch_label<T>(i: &Inst<T>) -> Option<Label> {
     match i {
         Inst::B(l) | Inst::Bl(l) | Inst::Bcond(_, l) => Some(*l),
-        Inst::Cbz { target, .. } | Inst::Adr { target, .. } | Inst::LdrLit { target, .. } => {
-            Some(*target)
-        }
+        Inst::Cbz { target, .. }
+        | Inst::Tbz { target, .. }
+        | Inst::Adr { target, .. }
+        | Inst::LdrLit { target, .. } => Some(*target),
         _ => None,
     }
 }

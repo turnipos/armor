@@ -3156,7 +3156,7 @@ unsafe fn handle_unaligned(a: *mut CpuArea, arm: *mut u8, pc: u64, prev: u8) -> 
     // SAFETY: x0..x30 and Sp are 32 consecutive words of the context.
     let mut r = unsafe { regs.read_unaligned() };
     let at = r[acc.rn].wrapping_add(acc.offset as u64);
-    let write = acc.kind != Kind::Load;
+    let write = !acc.kind.is_load();
     // checked_add: a wild address near 2^64 must not wrap past the check.
     let Some(end) = at.checked_add(1 << acc.size) else {
         return Unaligned::AccessFault {
@@ -3220,7 +3220,7 @@ unsafe fn handle_unaligned(a: *mut CpuArea, arm: *mut u8, pc: u64, prev: u8) -> 
     }
     // Plain loads/stores retranslate with split accesses + barriers; RMWs keep
     // faulting into the split lock (§5.4).
-    if matches!(acc.kind, Kind::Load | Kind::Store)
+    if acc.kind.is_plain()
         && let Some(rip) = cache().index().guest_pc_at(pc)
     {
         cache().mark_unaligned(rip);

@@ -72,8 +72,8 @@ pub(crate) enum MInst {
     Label(Label),
     /// Start of a guest instruction (fault side table).
     GuestPc(u64),
-    /// Move values into fixed registers at once (exit edges).
-    ParMove(Vec<(PReg, Reg)>),
+    /// Move values into fixed registers at once (exit edges); indexes `Lowered::par_moves[start..start+len]`.
+    ParMove(u32, u16),
     /// A side exit's code follows; the allocator saves its state here…
     SideExitBegin,
     /// …and restores it here, where the main trace resumes.

@@ -241,7 +241,7 @@ fn emulate_unaligned(cache: &Cache<LinuxHost>, mc: &mut libc::mcontext_t) -> boo
     // SAFETY: the access lies in the guest window.
     unsafe { unaligned::emulate(a, &mut regs) };
     EMULATED.fetch_add(1, Ordering::Relaxed);
-    if matches!(a.kind, unaligned::Kind::Load | unaligned::Kind::Store)
+    if a.kind.is_plain()
         && let Some(rip) = cache.index().guest_pc_at(pc)
     {
         cache.mark_unaligned(rip);
