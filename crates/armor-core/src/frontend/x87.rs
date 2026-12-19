@@ -527,9 +527,7 @@ impl Tr {
         ins_wrote_fsw: bool,
         ins_wrote_ftw: bool,
     ) -> Option<X87Snapshot> {
-        let Some(cp_x87) = cp.x87.as_ref() else {
-            return None;
-        };
+        let cp_x87 = cp.x87.as_ref()?;
         if !cp_x87.is_dirty() {
             return None;
         }

@@ -146,13 +146,12 @@ pub fn process_init() -> Result<(), &'static str> {
         barrier: host::barrier_probe(),
         cache_dir,
     };
-    // 2 x 128 MiB arenas (as armor-arm64ec): fewer arena reuses and their
-    // flush rounds in big 32-bit games; reserved above 4 GiB, so the guest's
-    // address space is untouched, and pages commit only as code is written.
+    // 2 x 256 MiB arenas + 256K-entry L2: fewer arena reuses and L2 collisions
+    // in big 32-bit games (Fallout 3, BO2); reserved above 4 GiB, committed lazily.
     let cfg = Config {
-        arena_size: 128 << 20,
+        arena_size: 256 << 20,
         arenas: 2,
-        l2_log2: 17,
+        l2_log2: 18,
         max_threads: 512,
         opts,
         smc: true,
@@ -163,6 +162,7 @@ pub fn process_init() -> Result<(), &'static str> {
         disk_cache,
         pdata_hints: knobs.pdata(),
         pdata_whole: knobs.pdata_whole,
+        volatile_metadata: knobs.volatile_metadata,
         x87_pin: knobs.x87_pin,
         stats_log: knobs.stats,
         patch_smc: knobs.patch_smc,
@@ -917,7 +917,7 @@ fn check_access(lo: u64, hi: u64, write: bool) -> Result<(), (u32, u64)> {
 /// # Safety
 /// `arm` is the faulting native `ARM64_NT_CONTEXT` at `pc` inside the code cache.
 unsafe fn handle_unaligned(arm: *mut u8, pc: u64) -> Unaligned {
-    use armor_runtime::unaligned::{Kind, decode, emulate};
+    use armor_runtime::unaligned::{decode, emulate};
     // SAFETY: `pc` is inside our code cache.
     let Some(acc) = decode(unsafe { *(pc as *const u32) }) else {
         return Unaligned::NotOurs;

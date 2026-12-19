@@ -1,7 +1,7 @@
 //! VM metadata query cache, W^X/guard cacheability, view extent walk, and
 //! x64 `ntdll.dll` syscall stub matching.
 
-pub const VM_CACHE_CAP: usize = 512;
+pub const VM_CACHE_CAP: usize = 2048;
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const PAGE_NOACCESS: u32 = 0x01;
 pub const PAGE_READONLY: u32 = 0x02;
@@ -16,6 +16,7 @@ pub const PAGE_GUARD: u32 = 0x100;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VmEntry {
     pub base: u64,
+    pub alloc_base: u64,
     pub end: u64,
     pub state: u32,
     pub protect: u32,
@@ -24,6 +25,7 @@ pub struct VmEntry {
 impl VmEntry {
     pub const EMPTY: Self = Self {
         base: 0,
+        alloc_base: 0,
         end: 0,
         state: 0,
         protect: 0,
@@ -89,10 +91,39 @@ impl VmCache {
         }
     }
 
+    /// Drop every region belonging to the allocation based at `addr` (page-rounded),
+    /// plus any region overlapping that page. Used for `MEM_RELEASE` / `UnmapViewOfSection`
+    /// (`size == 0`) so freeing one allocation never wipes the entire cache.
+    pub fn remove_alloc(&mut self, addr: u64) {
+        let page = addr & !0xfff;
+        let mut dst = 0usize;
+        for src in 0..self.len {
+            let e = self.entries[src];
+            let matches =
+                (e.alloc_base != 0 && e.alloc_base == page) || (e.base <= page && page < e.end);
+            if !matches {
+                if dst != src {
+                    self.entries[dst] = e;
+                }
+                dst += 1;
+            }
+        }
+        self.len = dst;
+    }
+
     pub fn insert(&mut self, entry: VmEntry) {
         self.remove_overlap(entry.base, entry.end);
         if self.len == VM_CACHE_CAP {
-            self.len = 0;
+            // Retain every even-indexed entry across the address space instead
+            // of wiping the entire cache on capacity overflow.
+            let mut dst = 0usize;
+            let mut src = 0usize;
+            while src < self.len {
+                self.entries[dst] = self.entries[src];
+                dst += 1;
+                src += 2;
+            }
+            self.len = dst;
         }
         let pos = self.entries[..self.len].partition_point(|e| e.base < entry.base);
         if pos < self.len {
@@ -177,6 +208,7 @@ mod tests {
     fn entry(base: u64, size: u64, prot: u32) -> VmEntry {
         VmEntry {
             base,
+            alloc_base: base,
             end: base + size,
             state: MEM_COMMIT,
             protect: prot,
@@ -239,15 +271,42 @@ mod tests {
         }
         assert_eq!(c.len(), VM_CACHE_CAP);
         assert!(c.lookup(0x10000).is_some());
-        // Inserting one more clears and keeps only the new entry.
+        // Inserting one more evicts half evenly and inserts the new entry.
         let extra = (VM_CACHE_CAP as u64 + 10) * 0x10000;
         c.insert(entry(extra, 0x1000, PAGE_EXECUTE_READ));
-        assert_eq!(c.len(), 1);
-        assert_eq!(c.lookup(0x10000), None);
+        assert_eq!(c.len(), VM_CACHE_CAP / 2 + 1);
+        assert!(c.lookup(0x10000).is_some()); // even index 0 kept
+        assert_eq!(c.lookup(0x20000), None); // odd index 1 evicted
         assert_eq!(
             c.lookup(extra),
             Some((extra, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READ))
         );
+    }
+
+    #[test]
+    fn vm_cache_remove_alloc_drops_only_matching_allocation() {
+        let mut c = VmCache::new();
+        c.insert(VmEntry {
+            base: 0x20_0000,
+            alloc_base: 0x20_0000,
+            end: 0x20_2000,
+            state: MEM_COMMIT,
+            protect: PAGE_READONLY,
+        });
+        c.insert(VmEntry {
+            base: 0x20_2000,
+            alloc_base: 0x20_0000,
+            end: 0x20_6000,
+            state: MEM_COMMIT,
+            protect: PAGE_READWRITE,
+        });
+        c.insert(entry(0x30_0000, 0x1000, PAGE_EXECUTE_READ));
+        assert_eq!(c.len(), 3);
+        c.remove_alloc(0x20_0000);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c.lookup(0x20_0000), None);
+        assert_eq!(c.lookup(0x20_3000), None);
+        assert!(c.lookup(0x30_0000).is_some());
     }
 
     #[test]

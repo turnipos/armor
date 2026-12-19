@@ -7,8 +7,8 @@
 
 use super::a64::{
     AddOp, AluOp, AtOp, Barrier, BfOp, CarryOp, Cond, CsOp, FMulAddOp, FS1, FS2, FpReg, Inst,
-    Label, LogOp, MSz, MemExt, MovOp, PReg, Shift, SysReg, Sz, Un1, V2Op, V3Op, VLog, VSh,
-    bitmask, mov_imm_seq,
+    Label, LogOp, MSz, MemExt, MovOp, PReg, Shift, SysReg, Sz, Un1, V2Op, V3Op, VLog, VSh, bitmask,
+    mov_imm_seq,
 };
 use super::loops::LoopInfo;
 use super::{CompileOpts, HOMES, IcKind, MInst, Reg, SCRATCH0, SCRATCH1, STATE, ZR, fpenv};
@@ -363,6 +363,9 @@ pub(super) struct Lower<'a> {
     snap: Option<usize>,
     /// While lowering a guest access: its recovery stub's label.
     fault: Option<Label>,
+    /// True while hardware SP is lowered by [`UNWINDLESS_SP_GAP`] across a
+    /// contiguous run of unwindless gapped stores/atomics in one block.
+    sp_gapped: bool,
     /// Flags values computed before a later access of the same guest
     /// instruction: their PF/AF bytes must not be stored early, or a fault
     /// there would see them instead of the instruction's old flags.
@@ -548,6 +551,7 @@ impl<'a> Lower<'a> {
             reserved_at: [u8::MAX; 128],
             snap: None,
             fault: None,
+            sp_gapped: false,
             late_fault: filled(&mut bufs.late_fault, n, false),
             aligned16: filled(&mut bufs.aligned16, n, false),
             aligned16_keys: empty(&mut bufs.aligned16_keys),
@@ -1276,9 +1280,7 @@ impl<'a> Lower<'a> {
                     {
                         let bsl_pair = match (f.op(a), f.op(b)) {
                             (Op::VBin(VOp::AndNot, m1, _), Op::VBin(VOp::And, m2, _))
-                            | (Op::VBin(VOp::And, m2, _), Op::VBin(VOp::AndNot, m1, _)) => {
-                                m1 == m2
-                            }
+                            | (Op::VBin(VOp::And, m2, _), Op::VBin(VOp::AndNot, m1, _)) => m1 == m2,
                             _ => false,
                         };
                         if bsl_pair {
@@ -1647,7 +1649,8 @@ impl<'a> Lower<'a> {
                                 && self.konst(k1) == Some(1)
                                 && self.uses[r.0 as usize] == fl_refs(fl, r)
                                 && self.uses[m.0 as usize] == 1 + fl_refs(fl, m)
-                                && let Some((0, Some(_), v_fold)) = self.match_vmovmask_chain(m) =>
+                                && let Some((0, Some(_), v_fold)) =
+                                    self.match_vmovmask_chain(m) =>
                             {
                                 for u in v_fold.into_iter().flatten() {
                                     self.fold[u.0 as usize] = true;
@@ -2007,9 +2010,9 @@ impl<'a> Lower<'a> {
                 .loop_saved_scalar_xmm(x)
                 .map(|(_, r)| r)
                 .expect("SavedLoopXmm missing preheader reg"),
-            UpperSrc::Value(v) => self
-                .vreg[v.0 as usize]
-                .expect("UpperSrc::Value must be lowered in Block(0)"),
+            UpperSrc::Value(v) => {
+                self.vreg[v.0 as usize].expect("UpperSrc::Value must be lowered in Block(0)")
+            }
         }
     }
 
@@ -3341,7 +3344,8 @@ impl<'a> Lower<'a> {
             let d = self.new_v();
             self.out.push(MInst::I(Inst::MrsNzcv { rd: d }));
             if self.undo_active {
-                self.undo_nzcv.push((cur.0, self.saved_nzcv[cur.0 as usize]));
+                self.undo_nzcv
+                    .push((cur.0, self.saved_nzcv[cur.0 as usize]));
             }
             self.saved_nzcv[cur.0 as usize] = Some(d);
         }
@@ -4141,10 +4145,7 @@ impl<'a> Lower<'a> {
                 self.sync_sp_for_snap(snap)?;
                 self.load_checked(v, addr, snap)
             }
-            _ if self.f.unwindless_gapped.binary_search(&v).is_ok() => {
-                self.sync_sp_for_snap(snap)?;
-                self.gapped(v, snap)
-            }
+            _ if self.f.unwindless_gapped.binary_search(&v).is_ok() => self.gapped(v, snap, rest),
             _ if op.is_access() && snap.is_some() => {
                 // Invariant I2 (`docs/runtime.md` §1): host SP <= guest RSP
                 // (with at most 4 KiB lag on increments) at every faulting access.
@@ -6008,6 +6009,25 @@ impl<'a> Lower<'a> {
         });
     }
 
+    /// True if another [`Func::unwindless_gapped`] op follows in `rest` with
+    /// only pure non-SP instructions (`GuestPc`, ALU, constants, non-RSP
+    /// reads) in between, allowing [`gapped`] to coalesce `sub/add sp` pairs.
+    fn has_next_gapped_before_sp(&self, rest: &[Value]) -> bool {
+        for &u in rest {
+            if self.f.unwindless_gapped.binary_search(&u).is_ok() {
+                return true;
+            }
+            let op = self.f.op(u);
+            if matches!(op, Op::GuestPc(_)) {
+                continue;
+            }
+            if op.is_access() || op.has_effect() || matches!(op, Op::GetReg(Gpr(4))) {
+                return false;
+            }
+        }
+        false
+    }
+
     /// A store or atomic in [`Func::unwindless_gapped`], lowered as usual but
     /// with SP [`UNWINDLESS_SP_GAP`] below guest RSP. A fault x86 wouldn't take
     /// (a write to a code page the SMC tracker holds read-only, a misaligned
@@ -6017,15 +6037,23 @@ impl<'a> Lower<'a> {
     /// code byte by byte (`mov [r14], r8b`) and swaps with `[rax-0x574]`,
     /// `rax = rsp | k`. Its recovery stub moves SP back first. Safe because no
     /// operand reads SP: `GetReg(RSP)` copies it in program order and nothing
-    /// is rematerialized from it.
-    fn gapped(&mut self, v: Value, snap: Option<usize>) -> Result<(), Error> {
+    /// is rematerialized from it. Contiguous gapped ops in one basic block
+    /// share a single `sub/add sp` bracket.
+    fn gapped(&mut self, v: Value, snap: Option<usize>, rest: &[Value]) -> Result<(), Error> {
+        if !self.sp_gapped {
+            self.sync_sp_for_snap(snap)?;
+            self.sp_gap(AddOp::Sub, UNWINDLESS_SP_GAP);
+            self.sp_gapped = true;
+        }
         let l = snap.map(|_| self.label());
-        self.sp_gap(AddOp::Sub, UNWINDLESS_SP_GAP);
         self.fault = l;
         let r = self.inst_body(v);
         self.fault = None;
         r?;
-        self.sp_gap(AddOp::Add, UNWINDLESS_SP_GAP);
+        if !self.has_next_gapped_before_sp(rest) {
+            self.sp_gap(AddOp::Add, UNWINDLESS_SP_GAP);
+            self.sp_gapped = false;
+        }
         if let (Some(l), Some(si)) = (l, snap) {
             let f = self.f;
             let (pc, state) = &f.snapshots[si];
@@ -9742,14 +9770,7 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    fn lower_extr(
-        &mut self,
-        v: Value,
-        hi: Value,
-        lo: Value,
-        lsb: u8,
-        ty: Ty,
-    ) -> Result<(), Error> {
+    fn lower_extr(&mut self, v: Value, hi: Value, lo: Value, lsb: u8, ty: Ty) -> Result<(), Error> {
         let rhi = self.val(hi)?;
         let rlo = self.val(lo)?;
         let d = self.new_v();

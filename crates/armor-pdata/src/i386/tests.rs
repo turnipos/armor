@@ -4279,3 +4279,26 @@ fn boost_bench() {
         );
     }
 }
+
+#[test]
+fn pic_getpc_call_next_keeps_frame_private() {
+    // Classic i386 -fPIC prologue: push ebx; sub esp, 0x10; call $+5; pop ebx; mov [esp+4], eax; mov eax, [esp+4]; add esp, 0x10; pop ebx; ret
+    let code: &[u8] = &[
+        0x53, // push ebx
+        0x83, 0xec, 0x10, // sub esp, 0x10
+        0xe8, 0x00, 0x00, 0x00, 0x00, // call $+5
+        0x5b, // pop ebx
+        0x89, 0x44, 0x24, 0x04, // mov [esp+4], eax
+        0x8b, 0x44, 0x24, 0x04, // mov eax, [esp+4]
+        0x83, 0xc4, 0x10, // add esp, 0x10
+        0x5b, // pop ebx
+        0xc3, // ret
+    ];
+    for fixed_mode in [false, true] {
+        let img = switch_image(code, &[], fixed_mode, |_| {});
+        let ix = Index::parse(BASE, &img).unwrap();
+        let r = analyze_fn(&ix, &img, TEXT, None, &CFG);
+        assert_eq!(r.status, Status::Private, "fixed={fixed_mode}");
+        assert!(r.exact.len() >= 2, "expected proven stack accesses");
+    }
+}

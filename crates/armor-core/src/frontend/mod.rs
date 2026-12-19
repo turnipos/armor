@@ -214,10 +214,8 @@ const POST_LOOP_CAP: usize = 8;
 fn is_x87_assist_or_ctrl(ins: &Instruction) -> bool {
     use iced_x86::MemorySize;
     let m = ins.mnemonic();
-    if matches!(
-        m,
-        Mnemonic::Fld | Mnemonic::Fstp | Mnemonic::Fst
-    ) && ins.memory_size() == MemorySize::Float80
+    if matches!(m, Mnemonic::Fld | Mnemonic::Fstp | Mnemonic::Fst)
+        && ins.memory_size() == MemorySize::Float80
     {
         return true;
     }
@@ -660,6 +658,7 @@ fn push_edge(list: &mut Vec<IncomingEdge>, src: EdgeSource, t: &Tr) {
 /// constructing real SSA block parameters at merge blocks and splitting critical
 /// edges so every edge `u -> v` satisfies `u.0 < v.0`.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn build_dag(
     s: &mut Scratch,
     code: &[u8],
@@ -1119,7 +1118,10 @@ fn target_live_flags(
                 return read;
             }
             Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar
-                if gpr0 && ins.op_count() == 2 && ins.op1_kind() == OpKind::Immediate8 && ins.immediate8() == 1 =>
+                if gpr0
+                    && ins.op_count() == 2
+                    && ins.op1_kind() == OpKind::Immediate8
+                    && ins.immediate8() == 1 =>
             {
                 return read;
             }
@@ -1469,10 +1471,7 @@ impl Tr {
                 let ins_wrote_fsw = self.f.insts[arena..].iter().any(|d| {
                     matches!(
                         d.op,
-                        Op::SetX87Ctrl(
-                            crate::ir::X87Ctrl::Fsw | crate::ir::X87Ctrl::FswSticky,
-                            _
-                        )
+                        Op::SetX87Ctrl(crate::ir::X87Ctrl::Fsw | crate::ir::X87Ctrl::FswSticky, _)
                     )
                 });
                 let ins_wrote_ftw = self.f.insts[arena..]
@@ -1523,9 +1522,7 @@ impl Tr {
         self.ymm_hi = cp.ymm_hi;
         self.seg_sel = cp.seg_sel;
         self.flags = cp.flags;
-        self.x87 = cp
-            .x87
-            .unwrap_or_else(|| self.x87_fresh(self.f.x87_top));
+        self.x87 = cp.x87.unwrap_or_else(|| self.x87_fresh(self.f.x87_top));
         self.f.x87_exits.truncate(cp.x87_exits);
         self.x87_exit_srcs.truncate(cp.x87_exits);
     }

@@ -35,6 +35,13 @@ const VEC_GVN_WINDOW: u32 = 12;
 /// same-base disjointness checks (1 GiB).
 const MAX_DISJOINT_OFF: i64 = 1 << 30;
 
+type DomSnap = (
+    usize,
+    FxMap<GvnKey, (Value, u32)>,
+    VecMap<(MemAddr, u8), MemEntry>,
+    u32,
+);
+
 /// Buffers the optimiser reuses across compiles (part of [`crate::Scratch`]).
 #[derive(Default)]
 pub struct Scratch {
@@ -48,7 +55,7 @@ pub struct Scratch {
     unique_pred: Vec<Option<usize>>,
     gvn: Option<FxMap<GvnKey, (Value, u32)>>,
     mem: Option<VecMap<(MemAddr, u8), MemEntry>>,
-    dom_snaps: Vec<(usize, FxMap<GvnKey, (Value, u32)>, VecMap<(MemAddr, u8), MemEntry>, u32)>,
+    dom_snaps: Vec<DomSnap>,
     active: Vec<u64>,
 }
 
@@ -476,11 +483,7 @@ fn reads_flags(f: &Func, v: Value, p: Value) -> bool {
 /// Integer ops a recovery stub can recompute without touching NZCV or memory.
 fn pure_int(op: Op) -> bool {
     match op {
-        Op::Const(_)
-        | Op::Cast(..)
-        | Op::Extract(..)
-        | Op::Extr { .. }
-        | Op::Insert { .. } => true,
+        Op::Const(_) | Op::Cast(..) | Op::Extract(..) | Op::Extr { .. } | Op::Insert { .. } => true,
         Op::Un(u, _) => !matches!(u, UnOp::Popcnt),
         Op::Bin(b, ..) => !matches!(b, BinOp::Udiv | BinOp::Sdiv | BinOp::Urem | BinOp::Srem),
         _ => false,
@@ -1066,8 +1069,7 @@ fn hi32_zero(f: &Func, v: Value, depth: u32) -> bool {
         Op::GetReg(Gpr(r)) if f.x86 && r != 4 => true,
         Op::Cast(Cast::Zext, x) => f.insts[x.0 as usize].ty.bits() <= 32,
         Op::Insert { base, v: x, lsb } if depth > 0 => {
-            f.insts[x.0 as usize].ty.bits() + u32::from(lsb) <= 32
-                && hi32_zero(f, base, depth - 1)
+            f.insts[x.0 as usize].ty.bits() + u32::from(lsb) <= 32 && hi32_zero(f, base, depth - 1)
         }
         Op::Bin(BinOp::And, x, y) => {
             konst(f, y).is_some_and(|c| c <= u64::from(u32::MAX))
@@ -1500,13 +1502,28 @@ fn is_fast_vshuffle(esz: u8, same: bool, sel: &[u8; 8]) -> bool {
         }
         if (0..n).all(|i| s[i as usize] == if i & 1 == 0 { x + i / 2 } else { y + i / 2 })
             || (0..n).all(|i| {
-                s[i as usize] == if i & 1 == 0 { x + half + i / 2 } else { y + half + i / 2 }
+                s[i as usize]
+                    == if i & 1 == 0 {
+                        x + half + i / 2
+                    } else {
+                        y + half + i / 2
+                    }
             })
             || (0..n).all(|i| {
-                s[i as usize] == if i < half { x + 2 * i } else { y + 2 * (i - half) }
+                s[i as usize]
+                    == if i < half {
+                        x + 2 * i
+                    } else {
+                        y + 2 * (i - half)
+                    }
             })
             || (0..n).all(|i| {
-                s[i as usize] == if i < half { x + 2 * i + 1 } else { y + 2 * (i - half) + 1 }
+                s[i as usize]
+                    == if i < half {
+                        x + 2 * i + 1
+                    } else {
+                        y + 2 * (i - half) + 1
+                    }
             })
             || (0..n).all(|i| s[i as usize] == if i & 1 == 0 { x + i } else { y + i - 1 })
             || (0..n).all(|i| s[i as usize] == if i & 1 == 0 { x + i + 1 } else { y + i })
@@ -1555,10 +1572,9 @@ fn gvn_key(f: &Func, vi: usize, fused_flag: bool) -> Option<(GvnKey, u32)> {
         }
         Op::Un(un, a) => Some((GvnKey::Un(un as u8, tid, karg(f, a)), GVN_WINDOW)),
         Op::Extract(a, lsb) => Some((GvnKey::Extract(tid, karg(f, a), lsb), GVN_WINDOW)),
-        Op::Extr { hi, lo, lsb } => Some((
-            GvnKey::Extr(tid, karg(f, hi), karg(f, lo), lsb),
-            GVN_WINDOW,
-        )),
+        Op::Extr { hi, lo, lsb } => {
+            Some((GvnKey::Extr(tid, karg(f, hi), karg(f, lo), lsb), GVN_WINDOW))
+        }
         Op::Insert { base, v, lsb } => Some((
             GvnKey::Insert(
                 tid,

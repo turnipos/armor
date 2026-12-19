@@ -3962,9 +3962,8 @@ impl<H: Host> Cache<H> {
             let mut link_exits = Vec::new();
             for x in &c.exits {
                 let off_us = x.offset as usize;
-                let orig = u32::from_le_bytes(
-                    c.code[off_us..off_us + 4].try_into().unwrap_or([0; 4]),
-                );
+                let orig =
+                    u32::from_le_bytes(c.code[off_us..off_us + 4].try_into().unwrap_or([0; 4]));
                 g.arenas[k].sites_pool.push(Site {
                     off: x.offset,
                     orig,
@@ -4064,8 +4063,7 @@ impl<H: Host> Cache<H> {
                     continue;
                 };
                 let target_host = if target_rip > src_guest {
-                    if dst_uses_fp
-                        && (is_call_cont || !src_uses_fp || src_pure_x87 != dst_pure_x87)
+                    if dst_uses_fp && (is_call_cont || !src_uses_fp || src_pure_x87 != dst_pure_x87)
                     {
                         dst_fp_entry
                     } else {
@@ -4699,11 +4697,9 @@ impl<H: Host> Cache<H> {
         } else {
             FpPrologue::None
         };
-        let arm_fp = (self.cfg.live_fpsr
-            && !pure_x87
-            && mxcsr_masks == MXCSR_ALL_MASKED
-            && !checked)
-            .then(|| self.arm_fp_for(k, block));
+        let arm_fp =
+            (self.cfg.live_fpsr && !pure_x87 && mxcsr_masks == MXCSR_ALL_MASKED && !checked)
+                .then(|| self.arm_fp_for(k, block));
         let Some(pro) =
             glue::prologue_for_mode(block + HEADER as u64, slow, fp_mode, arm_fp, has_xpwl)
         else {

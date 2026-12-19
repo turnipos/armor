@@ -663,7 +663,9 @@ impl Index {
                         continue;
                     }
                 };
-                if let Some(d) = rd32(img, p + len - 4) {
+                if let Some(d) = rd32(img, p + len - 4)
+                    && !(is_call && d == 0)
+                {
                     let t = (p as u32).wrapping_add(len as u32).wrapping_add(d);
                     if in_exec(t) {
                         rel32.push((t, p as u32 | if is_call { CALL_BIT } else { 0 }));
@@ -1928,6 +1930,14 @@ impl Ctx<'_> {
                         }
                         pops = Some(n);
                     }
+                    FlowControl::Call | FlowControl::IndirectCall
+                        if m == Mnemonic::Call && self.callee(&i) == Callee::Local(next) =>
+                    {
+                        // PIC GetPC idiom (`call $+5`): pushes constant `next` and falls through.
+                        s.esp = s.esp.map(|e| e - 4);
+                        succ_buf[0] = Some((next, s));
+                        nsucc = 1;
+                    }
                     FlowControl::Call | FlowControl::IndirectCall => {
                         if m != Mnemonic::Call {
                             return None;
@@ -2621,14 +2631,29 @@ impl Ctx<'_> {
                         let n = if i.op_count() > 0 { i.immediate16() } else { 0 };
                         nc_exit(&mut out, n, &s.r, regs)?;
                     }
+                    FlowControl::Call | FlowControl::IndirectCall
+                        if m == Mnemonic::Call
+                            && !i.is_call_far()
+                            && !i.is_call_far_indirect()
+                            && self.callee(&i) == Callee::Local(next) =>
+                    {
+                        // PIC GetPC idiom (`call $+5`): pushes constant `next` and falls through.
+                        s.esp = own_add(s.esp, -4)?;
+                        while let Some(k) = s
+                            .slots()
+                            .iter()
+                            .position(|&(o, _)| o > s.esp - 4 && o < s.esp + 4)
+                        {
+                            s.remove(k);
+                        }
+                        succ_buf[0] = Some((next, s));
+                        nsucc = 1;
+                    }
                     FlowControl::Call | FlowControl::IndirectCall => {
                         if m != Mnemonic::Call || i.is_call_far() || i.is_call_far_indirect() {
                             return None;
                         }
                         let c = self.callee(&i);
-                        if c == Callee::Local(next) {
-                            return None; // GetPC (`call $+5`)
-                        }
                         let a = nc_args(&s, key, regs, s.esp);
                         s.cmp = None;
                         if s.nz.is_some_and(|n| matches!(n.0, 0..=2)) {
@@ -3782,7 +3807,12 @@ fn step(ctx: &mut Ctx<'_>, st: &mut St, x: &Ins, pc: u32) -> Result<Flow, Halt> 
             if let Callee::Local(t) = c
                 && t == pc + i.len() as u32
             {
-                return Err(Halt::Bail(Bail::Unsupported)); // call $+5 (GetPC)
+                // PIC GetPC idiom (`call $+5`): pushes the constant next PC onto the stack
+                // and falls through (never a frame pointer).
+                st.esp = shift(st.esp, -4);
+                st.pushed = st.pushed.saturating_add(4).min(1024);
+                set_mask(st, shift_by(st.arg_mask, Some(-4)), st.arg_lo);
+                return Ok(Flow::Next);
             }
             let nocap = c == Callee::Import(Import::NoCapture);
             if nocap && st.arg_mask != 0 {
@@ -4694,6 +4724,7 @@ pub fn analyze_fn(
                     if i.op0_kind() == OpKind::NearBranch32
                         && let Some(t) = ctx.rva(i.near_branch_target())
                         && ix.in_exec(t)
+                        && t != next
                     {
                         calls.push(t);
                     }

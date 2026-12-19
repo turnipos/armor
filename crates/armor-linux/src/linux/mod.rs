@@ -30,6 +30,7 @@ pub mod ptrace;
 pub mod signals;
 pub mod syscall;
 pub mod syscall32;
+pub mod vdso_fast;
 
 use crate::abi::x86_64 as x64;
 use crate::cli::Options;
@@ -235,7 +236,27 @@ fn run_thread(p: &'static Process, init: CpuState, ctx: ThreadCtx) -> i32 {
                 );
                 signals::die(p, crate::abi::signal::sig::SIGILL);
             }
-            Stop::Done | Stop::Native { .. } => {
+            Stop::Native { rip } => {
+                // SAFETY: `st` is this thread's registered `CpuState`.
+                match unsafe { vdso_fast::handle(p, cache, st, rip) } {
+                    Some(Ok(())) => continue,
+                    Some(Err(fa)) => {
+                        if let Some((info, trap)) =
+                            crate::signal::fault_signal(Reason::Access, rip, fa, st.mxcsr)
+                        {
+                            signals::deliver(p, c, st, info.signo(), info, trap, true);
+                            continue;
+                        }
+                        flog!("armor-linux: vDSO stack fault at {rip:#x} (addr {fa:#x})");
+                        break 128 + 11;
+                    }
+                    None => {
+                        flog!("armor-linux: unexpected native stop at {rip:#x}");
+                        break 128 + 6;
+                    }
+                }
+            }
+            Stop::Done => {
                 flog!("armor-linux: unexpected stop {stop:?}");
                 break 128 + 6;
             }
@@ -648,6 +669,7 @@ pub fn run(opts: &Options) -> i32 {
     };
     let _ = CACHE.set(cache);
     fault::install(cache);
+    vdso_fast::init(loaded.vdso, i386, opts.strace);
     for &(lo, hi) in &loaded.readonly {
         register_readonly_range(cache, lo, hi);
     }

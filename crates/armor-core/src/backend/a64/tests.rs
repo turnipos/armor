@@ -2161,7 +2161,14 @@ fn encodings_match_llvm_mc() {
         ),
         (Movi32 { rd: v(17), imm: 32 }, 0, "movi v17.4s, #32",),
         (Movi32 { rd: v(17), imm: 64 }, 0, "movi v17.4s, #64",),
-        (Movi8 { rd: v(17), imm: 0x8f }, 0, "movi v17.16b, #143"),
+        (
+            Movi8 {
+                rd: v(17),
+                imm: 0x8f
+            },
+            0,
+            "movi v17.16b, #143"
+        ),
         (
             Tbz {
                 nz: false,

@@ -174,6 +174,10 @@ extern "C" fn handler(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
         mc.pc = fix;
         return;
     }
+    if let Some(fix) = super::vdso_fast::fixup(pc) {
+        mc.pc = fix;
+        return;
+    }
     // SAFETY: set once in `install`, never freed.
     let Some(cache) = (unsafe { CACHE.load(Ordering::Acquire).as_ref() }) else {
         return default_action(sig);

@@ -1247,7 +1247,7 @@ pub unsafe extern "system" fn NotifyUnmapViewOfSection(a: PVOID, after: i32, st:
     let f = hit(F::NotifyUnmapViewOfSection);
     maybe_dump();
     if ARMOR.load(Relaxed) {
-        syscall::vm_cache_invalidate_all();
+        syscall::vm_cache_invalidate_alloc(a as u64);
         if !a.is_null() {
             if after == 0 {
                 // Measure the view before Wine unmaps it (no Armor lock held), PE or not: JIT and shared-memory
@@ -1329,7 +1329,8 @@ pub unsafe extern "system" fn BTCpu64NotifyReadFile(
 ) {
     let f = hit(F::BTCpu64NotifyReadFile);
     if ARMOR.load(Relaxed) {
-        syscall::vm_cache_invalidate_range_or_all(a as u64, s);
+        // ReadFile does not alter VM protections (if a page is SMC-held RO,
+        // `ec::release` calls `syscall::protect`, which invalidates VM_CACHE).
         if after == 0 {
             ec::release(a as u64, s);
         } else if st >= 0 {

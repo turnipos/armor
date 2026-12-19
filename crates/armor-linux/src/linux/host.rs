@@ -558,6 +558,10 @@ impl Host for LinuxHost {
         clear_fpsr();
     }
 
+    fn is_native(&self, rip: u64) -> bool {
+        super::vdso_fast::is_native(rip)
+    }
+
     fn cache_read(&self, name: &str, max_bytes: usize) -> Option<Vec<u8>> {
         let p = self.cache_dir.as_ref()?.join(name);
         let len = std::fs::metadata(&p).ok()?.len() as usize;

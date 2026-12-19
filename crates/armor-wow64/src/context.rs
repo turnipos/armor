@@ -422,8 +422,12 @@ pub fn load_fnsave(fs: &FloatingSaveArea, st: &mut CpuState, x: &mut X86Extra) {
             a
         }
     });
-    for i in 0..8 {
-        set_st_f80(st, i, &fs.register_area[i * 10..i * 10 + 10]);
+    if st.x87_ftw != 0xffff {
+        for i in 0..8 {
+            if (st.x87_ftw >> (2 * phys(st.x87_fsw, i))) & 3 != 3 {
+                set_st_f80(st, i, &fs.register_area[i * 10..i * 10 + 10]);
+            }
+        }
     }
     x.fpu_ip = fs.error_offset;
     x.fpu_cs = fs.error_selector as u16;
@@ -442,8 +446,17 @@ pub fn store_fnsave(st: &CpuState, x: &X86Extra, fs: &mut FloatingSaveArea) {
     fs.error_selector = x.fpu_cs as u32 | (x.fpu_op as u32) << 16;
     fs.data_offset = x.fpu_dp;
     fs.data_selector = x.fpu_ds as u32 | 0xffff_0000;
-    for i in 0..8 {
-        fs.register_area[i * 10..i * 10 + 10].copy_from_slice(&st_f80(st, i));
+    if st.x87_ftw == 0xffff {
+        fs.register_area.fill(0);
+    } else {
+        for i in 0..8 {
+            let slot = &mut fs.register_area[i * 10..i * 10 + 10];
+            if (st.x87_ftw >> (2 * phys(st.x87_fsw, i))) & 3 == 3 {
+                slot.fill(0);
+            } else {
+                slot.copy_from_slice(&st_f80(st, i));
+            }
+        }
     }
     fs.cr0_npx_state = x.cr0_npx;
 }
@@ -453,9 +466,13 @@ pub fn load_fxsave(b: &[u8; 512], st: &mut CpuState, x: &mut X86Extra) {
     st.x87_fcw = rd16(b, fx::FCW);
     st.x87_fsw = rd16(b, fx::FSW);
     st.x87_ftw = expand_tag(b[fx::FTW]);
-    for i in 0..8 {
-        let o = fx::ST0 + 16 * i;
-        set_st_f80(st, i, &b[o..o + 10]);
+    if st.x87_ftw != 0xffff {
+        for i in 0..8 {
+            if (st.x87_ftw >> (2 * phys(st.x87_fsw, i))) & 3 != 3 {
+                let o = fx::ST0 + 16 * i;
+                set_st_f80(st, i, &b[o..o + 10]);
+            }
+        }
     }
     x.fpu_op = rd16(b, fx::FOP);
     x.fpu_ip = rd32(b, fx::FIP);
@@ -489,10 +506,18 @@ pub fn store_fxsave(st: &CpuState, x: &X86Extra, b: &mut [u8; 512]) {
     wr16(b, fx::FDS + 2, 0);
     wr32(b, fx::MXCSR, st.mxcsr);
     wr32(b, fx::MXCSR_MASK, x.mxcsr_mask);
-    for i in 0..8 {
-        let o = fx::ST0 + 16 * i;
-        b[o..o + 10].copy_from_slice(&st_f80(st, i));
-        b[o + 10..o + 16].fill(0);
+    if st.x87_ftw == 0xffff {
+        b[fx::ST0..fx::ST0 + 128].fill(0);
+    } else {
+        for i in 0..8 {
+            let o = fx::ST0 + 16 * i;
+            if (st.x87_ftw >> (2 * phys(st.x87_fsw, i))) & 3 == 3 {
+                b[o..o + 16].fill(0);
+            } else {
+                b[o..o + 10].copy_from_slice(&st_f80(st, i));
+                b[o + 10..o + 16].fill(0);
+            }
+        }
     }
     for (i, r) in st.xmm.iter().take(8).enumerate() {
         let o = fx::XMM0 + 16 * i;

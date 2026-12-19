@@ -47,7 +47,7 @@ use armor_runtime::rt::{
 };
 use armor_runtime::sync::SpinLock;
 use armor_runtime::thread::{L1_ENTRIES, RAS_BITS};
-use armor_runtime::unaligned::{Kind, decode};
+use armor_runtime::unaligned::decode;
 use armor_runtime::{BarrierMode, Cache, Config, Stop, Thread};
 use core::arch::{asm, global_asm};
 use core::ffi::c_void;
@@ -112,15 +112,67 @@ pub fn data_counts() -> [u64; 4] {
     out
 }
 
-/// Read-only-after-init flags consulted by `armor_ec_fast_enter`.
+/// Read-only-after-init flags consulted by `armor_ec_fast_enter`:
+/// bit 0 = trace active, bit 1 = barrier fence mode.
 #[unsafe(no_mangle)]
-static ARMOR_BARRIER_FENCE: AtomicU32 = AtomicU32::new(0);
+static ARMOR_FAST_FLAGS: AtomicU32 = AtomicU32::new(0);
 #[unsafe(no_mangle)]
 static ARMOR_HAS_REUSED_PTR: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 static ARMOR_PUB_SEQ_PTR: AtomicUsize = AtomicUsize::new(0);
+
+/// 1024-entry write-once-until-ntdll-protect table mapping unpatched x64
+/// `ntdll.dll` syscall stub RIPs to their native ARM64EC `#Nt*$hp_target`
+/// entry points, consulted lock-free by `armor_ec_fast_exit`.
+const NTDLL_REDIR_CAP: usize = 1024;
+#[repr(C)]
+struct NtdllRedirSlot {
+    guest_rip: AtomicU64,
+    ec_dst: AtomicU64,
+}
+impl NtdllRedirSlot {
+    const EMPTY: Self = Self {
+        guest_rip: AtomicU64::new(0),
+        ec_dst: AtomicU64::new(0),
+    };
+}
 #[unsafe(no_mangle)]
-static ARMOR_TRACE_ACTIVE: AtomicU32 = AtomicU32::new(0);
+static ARMOR_NTDLL_REDIR: [NtdllRedirSlot; NTDLL_REDIR_CAP] =
+    [NtdllRedirSlot::EMPTY; NTDLL_REDIR_CAP];
+static NTDLL_REDIR_LOCK: SpinLock<()> = SpinLock::new(());
+
+fn ntdll_redir_insert(rip: u64, dst: u64) -> bool {
+    let _g = NTDLL_REDIR_LOCK.lock_with(|| {});
+    let idx = ((rip >> 5) & (NTDLL_REDIR_CAP as u64 - 1)) as usize;
+    let slot = &ARMOR_NTDLL_REDIR[idx];
+    let cur = slot.guest_rip.load(Ordering::Relaxed);
+    if cur == rip {
+        return true;
+    }
+    if cur != 0 {
+        return false;
+    }
+    slot.ec_dst.store(dst, Ordering::Relaxed);
+    slot.guest_rip.store(rip, Ordering::Release);
+    true
+}
+
+fn ntdll_redir_clear() {
+    let _g = NTDLL_REDIR_LOCK.lock_with(|| {});
+    for slot in &ARMOR_NTDLL_REDIR {
+        if slot.guest_rip.load(Ordering::Relaxed) != 0 {
+            slot.guest_rip.store(0, Ordering::Release);
+        }
+    }
+}
+
+fn ntdll_redir_clear_if_overlaps(lo: u64, hi: u64) {
+    let nlo = crate::syscall::ntdll_base() as u64;
+    let nhi = crate::syscall::ntdll_end() as u64;
+    if nlo != 0 && lo < nhi && hi > nlo {
+        ntdll_redir_clear();
+    }
+}
 
 /// `CHPE_V2_CPU_AREA_INFO` (Wine `include/winternl.h`).
 #[repr(C)]
@@ -639,13 +691,10 @@ pub fn process_init(host: WineHost) -> Result<Entries, &'static str> {
         ..Config::default()
     };
     let cache = Box::leak(Box::new(Cache::new(host, cfg).map_err(|_| "code cache")?));
-    ARMOR_BARRIER_FENCE.store(u32::from(fence_mode), Ordering::Release);
+    let fast_flags = u32::from(TRACE.load(Ordering::Relaxed) != 0) | (u32::from(fence_mode) << 1);
+    ARMOR_FAST_FLAGS.store(fast_flags, Ordering::Release);
     ARMOR_HAS_REUSED_PTR.store(cache.has_reused_ptr() as usize, Ordering::Release);
     ARMOR_PUB_SEQ_PTR.store(cache.pub_seq_ptr() as usize, Ordering::Release);
-    ARMOR_TRACE_ACTIVE.store(
-        u32::from(TRACE.load(Ordering::Relaxed) != 0),
-        Ordering::Release,
-    );
     CACHE.store(cache as *mut Cache<WineHost>, Ordering::Release);
     scan_loaded_modules();
     let ret = virt_alloc(4096, PAGE_EXECUTE_READWRITE, false).map_err(|_| "ret page")?;
@@ -1239,7 +1288,18 @@ unsafe fn armor_run_loop(
                 unsafe {
                     let site = core::mem::replace(&mut (*st).exit_site, 0);
                     if let Some(dst) = crate::syscall::redirect_ntdll_syscall(rip) {
-                        if site & 1 != 0 {
+                        if mxcsr_masks_of((*st).mxcsr) == MXCSR_ALL_MASKED
+                            && TRACE.load(Ordering::Relaxed) == 0
+                            && ntdll_redir_insert(rip, dst)
+                        {
+                            if site & 1 != 0 {
+                                cache().patch_ic_native(st, site & !1, rip, fast_exit);
+                            } else if site != 0 {
+                                cache().link_native(st, site, rip, fast_exit);
+                            } else {
+                                cache().fill_l1_native(st, rip, fast_exit);
+                            }
+                        } else if site & 1 != 0 {
                             cache().disable_ic(st, site & !1);
                         }
                         (*st).rip = dst;
@@ -1395,15 +1455,13 @@ global_asm!(
     "  ldr x17, [x18, #{teb_area}]",
     "  mov w16, #1",
     "  strb w16, [x17]",
-    "  adrp x11, ARMOR_TRACE_ACTIVE",
-    "  ldr w11, [x11, :lo12:ARMOR_TRACE_ACTIVE]",
-    "  cbnz w11, armor_enter_x64",
     "  ldr x28, [x17, #{area_state}]",
     "  mov x11, #1",
     "  str x11, [x28, #{w_in_sim}]",
-    "  adrp x11, ARMOR_BARRIER_FENCE",
-    "  ldr w11, [x11, :lo12:ARMOR_BARRIER_FENCE]",
+    "  adrp x11, ARMOR_FAST_FLAGS",
+    "  ldr w11, [x11, :lo12:ARMOR_FAST_FLAGS]",
     "  cbz w11, 21f",
+    "  tbnz w11, #0, 28f",
     "  dmb ish",
     "21:",
     "  adrp x11, ARMOR_HAS_REUSED_PTR",
@@ -1431,6 +1489,11 @@ global_asm!(
     "  cbnz w12, 28f",
     "  mrs x12, fpcr",
     "  mrs x13, fpsr",
+    "  orr x14, x12, x13",
+    "  cbnz x14, 290f",
+    "  mov w14, #0x1f80",
+    "  b 29f",
+    "290:",
     "  and w14, w13, #1",
     "  ubfx w15, w13, #1, #4",
     "  orr w14, w14, w15, lsl #2",
@@ -1558,7 +1621,8 @@ global_asm!(
     "  ldrb w17, [x17, x15]",
     "  ubfx x15, x16, #12, #3",
     "  lsr w17, w17, w15",
-    "  tbz w17, #0, 39f",
+    "  tbz w17, #0, 300f",
+    "301:",
     "  ldr w14, [x28, #{off_fp_armed}]",
     // If x87 lazy FP mode is armed (byte +5 = bit 8), leave via slow path so
     // `glue::save` folds x87 FPSR.IOC into `x87_fsw.IE` and restores SSE FPSR.
@@ -1624,6 +1688,16 @@ global_asm!(
     "39:",
     "  ldr x30, [x28, #{w_glue_poll}]",
     "  br x30",
+    "300:",
+    "  adrp x17, ARMOR_NTDLL_REDIR",
+    "  add x17, x17, :lo12:ARMOR_NTDLL_REDIR",
+    "  ubfx x15, x16, #5, #10",
+    "  add x17, x17, x15, lsl #4",
+    "  ldar x15, [x17]",
+    "  eor x15, x15, x16",
+    "  cbnz x15, 39b",
+    "  ldr x16, [x17, #8]",
+    "  b 301b",
     // From armor_dispatch (x16 = state): load the guest registers, x9 = rip.
     "armor_ec_exit:",
     "  ldr x17, [x16, #{rsp}]",
@@ -1792,11 +1866,13 @@ pub fn invalidate(a: u64, len: usize) {
     if a < end && hi > lo {
         return;
     }
+    ntdll_redir_clear_if_overlaps(a, hi);
     cache().invalidate(None, a, hi);
 }
 
 /// Drop every translation (`FlushInstructionCacheHeavy(NULL, 0)`, §4.3).
 pub fn flush_all() {
+    ntdll_redir_clear();
     if CACHE.load(Ordering::Acquire).is_null() {
         return;
     }
@@ -1830,6 +1906,7 @@ pub fn release(a: u64, len: usize) {
     if a < end && hi > lo {
         return;
     }
+    ntdll_redir_clear_if_overlaps(a, hi);
     pdata_bytes_changed(a, hi);
     if in_drain() {
         cache().drop_pages(a, hi);
@@ -2227,7 +2304,7 @@ pub fn pdata_hints(
     let read = |va: u64, dst: &mut [u8]| read_from_spans(&b.readable, va, dst);
     // Cap startup decode cost (larger functions bail as `TooBig`).
     let cfg = armor_pdata::Config {
-        max_insts: 2_048,
+        max_insts: 4_096,
         ..if PDATA_WHOLE.load(Ordering::Acquire) {
             armor_pdata::Config::WHOLE_FRAME
         } else {
@@ -2352,6 +2429,7 @@ pub fn begin_protect(a: u64, len: usize, prot: u32) {
     if a < end && hi > lo {
         return;
     }
+    ntdll_redir_clear_if_overlaps(a, hi);
     pdata_on_protect(a, hi, prot);
     let writable_new = matches!(prot & 0xff, 0x04 | 0x08 | 0x40 | 0x80);
     if writable_new {
@@ -2372,6 +2450,7 @@ pub fn end_protect(a: u64, len: usize, ok: bool, prot: u32) {
     }
     let writable_new = matches!(prot & 0xff, 0x04 | 0x08 | 0x40 | 0x80);
     if ok {
+        ntdll_redir_clear_if_overlaps(a, hi);
         pdata_on_protect(a, hi, prot);
         if writable_new {
             cache().invalidate_readonly_hints(a, hi);
@@ -2407,6 +2486,7 @@ pub fn end_commit(a: u64, len: usize, ok: bool, prot: u32) {
     }
     let writable_new = matches!(prot & 0xff, 0x04 | 0x08 | 0x40 | 0x80);
     if ok {
+        ntdll_redir_clear_if_overlaps(a, hi);
         pdata_on_protect(a, hi, prot);
         if writable_new {
             cache().invalidate_readonly_hints(a, hi);
@@ -2428,6 +2508,7 @@ pub fn flush_icache_range(a: u64, len: usize) {
     }
     // Another process may have written these bytes (no protect, no fault):
     // stale `.pdata` proofs go here, `.rdata`/metadata ones in the cache.
+    ntdll_redir_clear_if_overlaps(a, hi);
     pdata_bytes_changed(a, hi);
     cache().flush_icache_range(a, hi);
 }

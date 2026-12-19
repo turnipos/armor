@@ -1963,9 +1963,10 @@ impl Lower<'_> {
                                 if g != Gpr::RSP.0 {
                                     for (_, st) in backedges {
                                         if let Some(next_v) = st.gpr[g as usize] {
-                                            let ok = self.align_key(next_v, mask).is_some_and(
-                                                |nk| nk.c == 0 && nk.terms() == [(val_id, 1)],
-                                            );
+                                            let ok =
+                                                self.align_key(next_v, mask).is_some_and(|nk| {
+                                                    nk.c == 0 && nk.terms() == [(val_id, 1)]
+                                                });
                                             if !ok {
                                                 inv = false;
                                                 break;

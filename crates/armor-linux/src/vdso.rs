@@ -272,8 +272,16 @@ pub fn image() -> Vec<u8> {
     build(true, "linux-vdso.so.1", &[VERSION], &funcs)
 }
 
+/// Offset of x86-64 vDSO exports inside [`image`].
+pub const X64_CLOCK_GETTIME: u64 = TEXT as u64;
+pub const X64_GETTIMEOFDAY: u64 = (TEXT + STUB) as u64;
+pub const X64_TIME: u64 = (TEXT + STUB * 2) as u64;
+
 /// Offset of `__kernel_vsyscall` in [`image32`] (`AT_SYSINFO` = base + it).
 pub const KERNEL_VSYSCALL: u64 = TEXT as u64;
+/// Offset of i386 `__vdso_clock_gettime` and `__vdso_clock_gettime64` in [`image32`].
+pub const I386_CLOCK_GETTIME: u64 = (TEXT + STUB) as u64;
+pub const I386_CLOCK_GETTIME64: u64 = (TEXT + STUB * 2) as u64;
 
 /// Offset of `__kernel_rt_sigreturn` in [`image32`]: where an i386 signal
 /// handler without `SA_RESTORER` returns (Linux `ia32_setup_rt_frame`;

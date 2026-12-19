@@ -1175,7 +1175,9 @@ impl Lower<'_> {
                     Flag::Cf => 2,
                     _ => 1,
                 };
-                if let Some((_, m)) = saved_masks[..nsaved].iter_mut().find(|(v, _)| *v == srcs[i])
+                if let Some((_, m)) = saved_masks[..nsaved]
+                    .iter_mut()
+                    .find(|(v, _)| *v == srcs[i])
                 {
                     *m |= bit;
                 } else {

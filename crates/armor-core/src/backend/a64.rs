@@ -437,8 +437,12 @@ impl V2Op {
             Sqxtun => int(1, 0b10010, esz < 3),
             Uqxtn => int(1, 0b10100, esz < 3),
             Uaddlp => int(1, 0b00010, esz < 3),
-            Umaxv => (esz < 3 && (q != 0 || esz < 2)).then_some(0x0E30_A800 | q | 1 << 29 | sz << 22),
-            Uminv => (esz < 3 && (q != 0 || esz < 2)).then_some(0x0E31_A800 | q | 1 << 29 | sz << 22),
+            Umaxv => {
+                (esz < 3 && (q != 0 || esz < 2)).then_some(0x0E30_A800 | q | 1 << 29 | sz << 22)
+            }
+            Uminv => {
+                (esz < 3 && (q != 0 || esz < 2)).then_some(0x0E31_A800 | q | 1 << 29 | sz << 22)
+            }
             Cnt => int(0, 0b00101, esz == 0),
             Addv => (esz < 3 && (q != 0 || esz < 2)).then_some(0x0E31_B800 | q | sz << 22),
         }
@@ -2641,8 +2645,12 @@ impl Inst<PReg> {
                         | s(rn)? << 5
                         | z(rt)?
                 } else {
-                    mem_plain(0x3900_0000 | (opc << 22), 0x3800_0000 | (opc << 22), sz, off)?
-                        | s(rn)? << 5
+                    mem_plain(
+                        0x3900_0000 | (opc << 22),
+                        0x3800_0000 | (opc << 22),
+                        sz,
+                        off,
+                    )? | s(rn)? << 5
                         | z(rt)?
                 }
             }

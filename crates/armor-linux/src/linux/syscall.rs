@@ -1372,6 +1372,7 @@ impl Process {
     /// Record a new guest mapping in the map table (and, with the disk
     /// cache on, register immutable executable file mappings).
     pub(super) fn note_mmap(&self, addr: u64, len: u64, prot: u32, gflags: u32, fd: u64, off: u64) {
+        super::vdso_fast::on_map_change(addr, addr + len);
         let anon = gflags & flags::mmap::MAP_ANONYMOUS != 0;
         let shared = gflags & 3 != flags::mmap::MAP_PRIVATE;
         let mut m = Mapping::anon(addr, addr + len, prot, Name::Anon);
@@ -1405,6 +1406,7 @@ impl Process {
 
     /// Forget `[lo, hi)` in the map table, read-only proofs, and disk-cache modules.
     pub(super) fn note_unmap(&self, lo: u64, hi: u64) {
+        super::vdso_fast::on_map_change(lo, hi);
         self.maps
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1504,6 +1506,7 @@ impl Process {
         if prot & flags::mmap::PROT_WRITE != 0 && old_exec_or_ro.1 {
             cache.invalidate_readonly_hints(lo, rx_hi);
         }
+        super::vdso_fast::on_map_change(gstart.min(lo), rx_hi);
         if touches_code {
             cache.begin_protect(lo, hi, false);
         }

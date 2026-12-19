@@ -1170,7 +1170,11 @@ mod tests {
         let (ld, st, dmb) = census(&all.code);
         let split = translate_with(&code, 0x1000, &opts, &|pc| pc == 0x1000).unwrap();
         let (ld2, st2, dmb2) = census(&split.code);
-        assert_eq!((ld2, st2), (ld - 1, st), "known-unaligned site splits branchlessly");
+        assert_eq!(
+            (ld2, st2),
+            (ld - 1, st),
+            "known-unaligned site splits branchlessly"
+        );
         assert_eq!(dmb2, dmb + 1, "plus the inline ldr; dmb ishld");
     }
 

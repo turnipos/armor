@@ -126,7 +126,7 @@ pub fn fetch_len(pc: u64, region_end: u64, buf: usize) -> usize {
 }
 
 /// Regions the VM query cache (`dll/host.rs`) holds at once.
-pub const VM_CACHE_CAP: usize = 512;
+pub const VM_CACHE_CAP: usize = 2048;
 
 /// One `NtQueryVirtualMemory(MemoryBasicInformation)` answer: the region
 /// holding the queried address.
@@ -238,11 +238,18 @@ impl VmCache {
     }
 
     /// Cache `m` (a [`vm_cacheable`] answer), replacing what it overlaps.
-    /// A full cache starts over.
+    /// A full cache retains half the entries evenly across the address space.
     pub fn insert(&mut self, m: VmInfo) {
         self.remove_overlap(m.base, m.size);
         if self.len == VM_CACHE_CAP {
-            self.len = 0;
+            let mut dst = 0usize;
+            let mut src = 0usize;
+            while src < self.len {
+                self.entries[dst] = self.entries[src];
+                dst += 1;
+                src += 2;
+            }
+            self.len = dst;
         }
         let pos = self.entries[..self.len].partition_point(|e| e.base < m.base);
         self.entries.copy_within(pos..self.len, pos + 1);
@@ -394,8 +401,9 @@ mod tests {
         assert_eq!(c.len(), VM_CACHE_CAP);
         assert!(c.lookup(0x10_0000).is_some());
         c.insert(rw(0x1000, 0x1000));
-        assert_eq!(c.len(), 1);
-        assert_eq!(c.lookup(0x10_0000), None);
+        assert_eq!(c.len(), VM_CACHE_CAP / 2 + 1);
+        assert!(c.lookup(0x10_0000).is_some()); // even index 0 kept
+        assert_eq!(c.lookup(0x10_2000), None); // odd index 1 evicted
         assert_eq!(c.lookup(0x1000), Some(rw(0x1000, 0x1000)));
     }
 

@@ -52,6 +52,11 @@ pub fn ntdll_base() -> usize {
     NTDLL_BASE.load(Ordering::Acquire)
 }
 
+/// `ntdll.dll`'s image end (`base + SizeOfImage`), 0 before [`init`].
+pub fn ntdll_end() -> usize {
+    NTDLL_END.load(Ordering::Acquire)
+}
+
 /// If `rip` is an unpatched x64 syscall stub inside `ntdll.dll`, return its
 /// CHPE-redirected ARM64EC target (`#Nt*$hp_target`). Patched stubs fall
 /// through so hooks execute as x64.
@@ -209,11 +214,24 @@ pub fn vm_cache_invalidate(lo: u64, len: usize) {
     c.remove_overlap(page_lo, page_hi);
 }
 
-/// Drop cached VM metadata overlapping `[lo, lo + len)`, or the whole cache
-/// when `len == 0` (e.g. `MEM_RELEASE` or unmap where the kernel derives size).
+/// Drop cached VM metadata belonging to the allocation based at `addr`,
+/// without wiping unrelated regions.
+pub fn vm_cache_invalidate_alloc(addr: u64) {
+    if addr == 0 {
+        vm_cache_invalidate_all();
+        return;
+    }
+    let mut c = VM_CACHE.lock_with(|| {});
+    VM_CACHE_GEN.fetch_add(1, Ordering::AcqRel);
+    c.remove_alloc(addr);
+}
+
+/// Drop cached VM metadata overlapping `[lo, lo + len)`, or the allocation at
+/// `lo` when `len == 0` (e.g. `MEM_RELEASE` or unmap where the kernel derives
+/// size), falling back to a full clear only if `lo == 0`.
 pub fn vm_cache_invalidate_range_or_all(lo: u64, len: usize) {
     if len == 0 {
-        vm_cache_invalidate_all();
+        vm_cache_invalidate_alloc(lo);
     } else {
         vm_cache_invalidate(lo, len);
     }
@@ -296,13 +314,18 @@ pub fn free_pages(addr: u64) {
     };
 }
 
-/// Direct uncached `NtQueryVirtualMemory(MemoryBasicInformation)` on this
-/// process: `(base, size, state, protect)`. Used on fault paths.
-pub fn query_uncached(addr: u64) -> Option<(u64, u64, u32, u32)> {
+fn query_uncached_full(addr: u64) -> Option<(u64, u64, u64, u32, u32)> {
     let mut m = [0u64; 6]; // MEMORY_BASIC_INFORMATION
     // SAFETY: an out-buffer of the right size.
     let st = unsafe { call(&ID_QUERY, [u64::MAX, addr, 0, m.as_mut_ptr() as u64, 48, 0]) };
-    (st >= 0).then(|| (m[0], m[3], m[4] as u32, (m[4] >> 32) as u32))
+    (st >= 0).then(|| (m[0], m[1], m[3], m[4] as u32, (m[4] >> 32) as u32))
+}
+
+/// Direct uncached `NtQueryVirtualMemory(MemoryBasicInformation)` on this
+/// process: `(base, size, state, protect)`. Used on fault paths.
+pub fn query_uncached(addr: u64) -> Option<(u64, u64, u32, u32)> {
+    let (base, _, size, state, protect) = query_uncached_full(addr)?;
+    Some((base, size, state, protect))
 }
 
 /// Extent in bytes of the allocation (view) containing `base`, measured from `base` with uncached
@@ -327,13 +350,15 @@ pub fn query(addr: u64) -> Option<(u64, u64, u32, u32)> {
         }
     }
     let gen0 = VM_CACHE_GEN.load(Ordering::Acquire);
-    let res @ (base, size, state, protect) = query_uncached(addr)?;
+    let (base, alloc_base, size, state, protect) = query_uncached_full(addr)?;
+    let res = (base, size, state, protect);
     if vm_cacheable(state, protect) && size != 0 {
         if let Some(end) = base.checked_add(size) {
             let mut c = VM_CACHE.lock_with(|| {});
             if VM_CACHE_GEN.load(Ordering::Acquire) == gen0 {
                 c.insert(VmEntry {
                     base,
+                    alloc_base,
                     end,
                     state,
                     protect,
