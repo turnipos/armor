@@ -247,6 +247,35 @@ const PATHS: &[(u64, libc::c_long, usize, Dir)] = &[
     (nr::LREMOVEXATTR, libc::SYS_lremovexattr, 0, Dir::Cwd),
 ];
 
+/// O(1) lookup table for [`PASS`]: x86-64 syscall nr → aarch64 syscall nr (-1 if absent).
+const PASS_LUT_LEN: usize = 512;
+const PASS_LUT: [i16; PASS_LUT_LEN] = {
+    let mut t = [-1i16; PASS_LUT_LEN];
+    let mut i = 0;
+    while i < PASS.len() {
+        let (x, h) = PASS[i];
+        if (x as usize) < PASS_LUT_LEN {
+            t[x as usize] = h as i16;
+        }
+        i += 1;
+    }
+    t
+};
+
+/// O(1) lookup table for [`PATHS`]: x86-64 syscall nr → index in `PATHS` (-1 if absent).
+const PATHS_LUT: [i8; PASS_LUT_LEN] = {
+    let mut t = [-1i8; PASS_LUT_LEN];
+    let mut i = 0;
+    while i < PATHS.len() {
+        let x = PATHS[i].0;
+        if (x as usize) < PASS_LUT_LEN {
+            t[x as usize] = i as i8;
+        }
+        i += 1;
+    }
+    t
+};
+
 /// Host calls that act on a symlink itself (no last-component follow).
 const NOFOLLOW_CALLS: &[libc::c_long] = &[
     libc::SYS_unlinkat,
@@ -352,10 +381,10 @@ pub enum Out {
 
 /// Guest memory calls (x86-64 numbers) change the host map that
 /// `LinuxHost::query` caches; i386 calls reach them through
-/// `Process::dispatch` as well. `mmap`, `munmap` and `mprotect` update it
-/// in place (`host::host_maps_changed`); these drop it.
+/// `Process::dispatch` as well. `mmap`, `munmap`, `mprotect`, and `brk` update
+/// it in place (`host::host_maps_changed`); these drop it.
 pub(super) fn invalidate_after(n: u64) {
-    if matches!(n, nr::MREMAP | nr::BRK | nr::SHMAT | nr::SHMDT) {
+    if matches!(n, nr::MREMAP | nr::SHMAT | nr::SHMDT) {
         super::host::invalidate_host_maps();
     }
 }
@@ -425,7 +454,6 @@ impl Process {
         self.fs.to_guest(&String::from_utf8_lossy(&b[..n]))
     }
 
-    /// Resolve the guest path at `ptr` (relative to `dirfd`).
     /// Resolve the guest path at `ptr` (relative to `dirfd`); `follow`:
     /// whether the call follows a symlink in the last component.
     pub(super) fn path(&self, dirfd: u64, ptr: u64, follow: bool) -> Result<PathArg, i64> {
@@ -434,13 +462,19 @@ impl Process {
         if s.is_empty() || (!s.starts_with('/') && dirfd as i32 != flags::at::AT_FDCWD) {
             return Ok(PathArg::Raw);
         }
-        Ok(
-            match self.fs.resolve(&s, &self.guest_cwd(), follow, &HostView) {
-                Resolved::Virtual(VirtualFile::PidExe(pid)) => self.pid_exe(pid, follow)?,
-                Resolved::Virtual(v) => PathArg::Virtual(v),
-                r => PathArg::Host(cstring(r.host_path().ok_or(ENOENT)?)?),
-            },
-        )
+        // Absolute paths never use `cwd`: skip the `getcwd` kernel syscall + 4 KiB alloc.
+        let cwd_buf;
+        let cwd = if s.starts_with('/') {
+            "/"
+        } else {
+            cwd_buf = self.guest_cwd();
+            &cwd_buf
+        };
+        Ok(match self.fs.resolve(&s, cwd, follow, &HostView) {
+            Resolved::Virtual(VirtualFile::PidExe(pid)) => self.pid_exe(pid, follow)?,
+            Resolved::Virtual(v) => PathArg::Virtual(v),
+            r => PathArg::Host(cstring(r.host_path().ok_or(ENOENT)?)?),
+        })
     }
 
     /// `/proc/<pid>/exe` of another process: an Armor process shows its guest
@@ -613,13 +647,18 @@ impl Process {
             nr::GETTIMEOFDAY if a[1] == 0 => return ret(self.gettimeofday(a[0])),
             _ => {}
         }
-        if let Some(&(_, host)) = PASS.iter().find(|p| p.0 == c.nr) {
-            // SAFETY: same arguments and structs on both ABIs; guest
-            // pointers are host pointers and the kernel checks them.
-            return Out::Ret(unsafe { sys(host, a) });
-        }
-        if let Some(&(_, host, pi, dir)) = PATHS.iter().find(|p| p.0 == c.nr) {
-            return ret(self.path_call(host, a, pi, dir));
+        if (c.nr as usize) < PASS_LUT_LEN {
+            let host = PASS_LUT[c.nr as usize];
+            if host >= 0 {
+                // SAFETY: same arguments and structs on both ABIs; guest
+                // pointers are host pointers and the kernel checks them.
+                return Out::Ret(unsafe { sys(host as libc::c_long, a) });
+            }
+            let pi = PATHS_LUT[c.nr as usize];
+            if pi >= 0 {
+                let (_, host, arg_i, dir) = PATHS[pi as usize];
+                return ret(self.path_call(host, a, arg_i, dir));
+            }
         }
         match c.nr {
             nr::READ => Out::Ret(self.read_into(libc::SYS_read, a)),
@@ -1180,7 +1219,31 @@ impl Process {
         if max <= 0 {
             return Err(EINVAL);
         }
-        let mut evs = vec![EpollEventAarch64::default(); max.min(4096) as usize];
+        const STACK_MAX: usize = 64;
+        let cap = (max as usize).min(4096);
+        if cap <= STACK_MAX {
+            let mut evs = [EpollEventAarch64::default(); STACK_MAX];
+            // SAFETY: `evs[..cap]` holds `cap` host-layout events.
+            let n = chk(unsafe {
+                sys(
+                    host_nr,
+                    [
+                        fd,
+                        evs.as_mut_ptr() as u64,
+                        cap as u64,
+                        timeout,
+                        sigmask,
+                        sigsz,
+                    ],
+                )
+            })? as usize;
+            let mut buf = [0u8; STACK_MAX * EpollEventX86_64::SIZE];
+            let out_bytes = &mut buf[..n * EpollEventX86_64::SIZE];
+            crate::abi::stat::epoll_events_to_x86_64(&evs[..n], out_bytes);
+            mem::write(out, out_bytes)?;
+            return Ok(n as u64);
+        }
+        let mut evs = vec![EpollEventAarch64::default(); cap];
         // SAFETY: `evs` holds `len` host-layout events.
         let n = chk(unsafe {
             sys(
@@ -1326,6 +1389,9 @@ impl Process {
                 super::diskcache::register(super::cache(), id, off, addr, len);
             }
         }
+        if !shared && prot == flags::mmap::PROT_READ && len > 0 {
+            super::register_readonly_range(super::cache(), addr, addr + len);
+        }
         self.maps.lock().unwrap_or_else(|e| e.into_inner()).map(m);
     }
 
@@ -1337,12 +1403,13 @@ impl Process {
             .unwrap_or_default()
     }
 
-    /// Forget `[lo, hi)` in the map table and the disk-cache modules.
+    /// Forget `[lo, hi)` in the map table, read-only proofs, and disk-cache modules.
     pub(super) fn note_unmap(&self, lo: u64, hi: u64) {
         self.maps
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .unmap(lo, hi);
+        super::cache().invalidate_readonly_hints(lo, hi);
         if self.disk_cache {
             super::cache().remove_pe_hints_range(lo, hi);
         }
@@ -1412,37 +1479,76 @@ impl Process {
         };
         // The runtime gives back pages it holds read-only for SMC first and
         // drops translations there (a W^X JIT's RW → patch → RX cycle).
+        // Pure data mprotects (neither old nor new has PROT_EXEC and no SMC
+        // page is tracked in `[lo, hi)`) skip `begin_protect`/`end_protect`
+        // completely (avoids `PageLock`/`CodeLock` churn on Wine data commits).
         let (lo, hi) = (addr, addr + len);
         let cache = super::cache();
-        cache.begin_protect(lo, hi, false);
+        let old_exec_or_ro = {
+            let maps = self.maps.lock().unwrap_or_else(|e| e.into_inner());
+            let mut had_exec = false;
+            let mut had_ro = false;
+            for m in maps.overlapping(lo, rx_hi) {
+                if m.prot & flags::mmap::PROT_EXEC != 0 {
+                    had_exec = true;
+                }
+                if m.prot == flags::mmap::PROT_READ {
+                    had_ro = true;
+                }
+            }
+            (had_exec, had_ro)
+        };
+        let touches_code = old_exec_or_ro.0
+            || prot & flags::mmap::PROT_EXEC != 0
+            || cache.has_tracked_pages(lo, hi);
+        if prot & flags::mmap::PROT_WRITE != 0 && old_exec_or_ro.1 {
+            cache.invalidate_readonly_hints(lo, rx_hi);
+        }
+        if touches_code {
+            cache.begin_protect(lo, hi, false);
+        }
         // SAFETY: guest range inside the guest window.
         let r = chk(unsafe { sys(libc::SYS_mprotect, [addr, len, hprot, 0, 0, 0]) });
-        // Before `end_protect`, whose SMC re-protection updates the cache.
+        // Update `HOST_MAPS` and `GUEST_MAPS` before `end_protect`, so any
+        // thread resuming compiles right after sees the new guest prot.
         match r {
-            Ok(_) => super::host::host_maps_changed(
-                lo,
-                lo + page_up(len),
-                MapChange::Protect(hprot as u32),
-            ),
+            Ok(_) => {
+                super::host::host_maps_changed(lo, rx_hi, MapChange::Protect(hprot as u32));
+                self.maps.lock().unwrap_or_else(|e| e.into_inner()).protect(
+                    gstart.min(lo),
+                    rx_hi,
+                    prot,
+                );
+            }
             // The kernel may have changed the part before a hole.
             Err(_) => super::host::invalidate_host_maps(),
         }
-        cache.end_protect(
-            lo,
-            hi,
-            r.is_ok(),
-            prot & flags::mmap::PROT_WRITE != 0,
-            false,
-        );
+        if touches_code {
+            cache.end_protect(
+                lo,
+                hi,
+                r.is_ok(),
+                prot & flags::mmap::PROT_WRITE != 0,
+                false,
+            );
+        }
         if r.is_ok() {
-            let hi = lo + page_up(len);
-            self.maps
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .protect(gstart.min(lo), hi, prot);
-            if self.disk_cache && prot & flags::mmap::PROT_WRITE != 0 {
-                // No longer immutable code (TEXTREL, JIT reuse).
-                cache.remove_pe_hints_range(lo, hi);
+            if prot & flags::mmap::PROT_WRITE != 0 {
+                cache.invalidate_readonly_hints(lo, rx_hi);
+                if self.disk_cache {
+                    // No longer immutable code (TEXTREL, JIT reuse).
+                    cache.remove_pe_hints_range(lo, rx_hi);
+                }
+            } else if prot == flags::mmap::PROT_READ && rx_hi > lo {
+                let private_ro = self
+                    .maps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .overlapping(lo, rx_hi)
+                    .all(|m| !m.shared);
+                if private_ro {
+                    super::register_readonly_range(cache, lo, rx_hi);
+                }
             }
             for m in &to_rx {
                 let (s, e) = (m.start.max(addr), m.end.min(rx_hi));
@@ -1511,6 +1617,7 @@ impl Process {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remap(old, page_up(olen), new, nlen);
+        super::cache().invalidate_readonly_hints(old, old + page_up(olen));
         if self.disk_cache {
             super::cache().remove_pe_hints_range(old, old + page_up(olen));
         }
@@ -1607,6 +1714,7 @@ impl Process {
             if r != old_end {
                 return cur;
             }
+            super::host::host_maps_changed(old_end, new_end, MapChange::Map(p as u32));
             let rw = flags::mmap::PROT_READ | flags::mmap::PROT_WRITE;
             self.maps
                 .lock()
@@ -1616,6 +1724,7 @@ impl Process {
             super::cache().release_pages(new_end, old_end);
             // SAFETY: our own brk pages.
             unsafe { sys(libc::SYS_munmap, [new_end, old_end - new_end, 0, 0, 0, 0]) };
+            super::host::host_maps_changed(new_end, old_end, MapChange::Unmap);
             self.note_unmap(new_end, old_end);
         }
         b.1 = want;
@@ -1726,9 +1835,10 @@ impl Process {
         if c.flags & CLONE_THREAD != 0 && c.flags & CLONE_VM != 0 {
             // Seccomp filters are inherited by new threads (and forks).
             let seccomp = (ctx.seccomp.clone(), ctx.seccomp_mode, ctx.seccomp_gen);
-            let (tx, rx) = std::sync::mpsc::channel();
+            let ready = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let ready_child = std::sync::Arc::clone(&ready);
             std::thread::Builder::new()
-                .stack_size(8 << 20)
+                .stack_size(2 << 20)
                 .spawn(move || {
                     // SAFETY: no arguments.
                     let tid = unsafe { libc::gettid() } as u32;
@@ -1738,7 +1848,20 @@ impl Process {
                     if c.flags & CLONE_PARENT_SETTID != 0 {
                         let _ = mem::write_u32(c.parent_tid, tid);
                     }
-                    let _ = tx.send(tid);
+                    ready_child.store(tid, std::sync::atomic::Ordering::Release);
+                    // SAFETY: FUTEX_WAKE_PRIVATE on the AtomicU32 inside `ready_child`.
+                    unsafe {
+                        libc::syscall(
+                            libc::SYS_futex,
+                            std::sync::Arc::as_ptr(&ready_child),
+                            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+                            1i32,
+                            0usize,
+                            0usize,
+                            0u32,
+                        );
+                    }
+                    drop(ready_child);
                     let ctx = ThreadCtx {
                         clear_child_tid: if c.flags & CLONE_CHILD_CLEARTID != 0 {
                             c.child_tid
@@ -1759,7 +1882,24 @@ impl Process {
                     run_child(self, child, ctx);
                 })
                 .map_err(|_| EAGAIN)?;
-            return rx.recv().map(u64::from).map_err(|_| EAGAIN);
+            loop {
+                let tid = ready.load(std::sync::atomic::Ordering::Acquire);
+                if tid != 0 {
+                    return Ok(u64::from(tid));
+                }
+                // SAFETY: FUTEX_WAIT_PRIVATE while `ready == 0`.
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_futex,
+                        std::sync::Arc::as_ptr(&ready),
+                        libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+                        0u32,
+                        0usize,
+                        0usize,
+                        0u32,
+                    );
+                }
+            }
         }
         // Processes (fork, vfork, posix_spawn's CLONE_VM|CLONE_VFORK): a
         // host fork; the child continues in the same dispatcher on its new

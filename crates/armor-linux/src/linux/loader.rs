@@ -73,6 +73,9 @@ pub struct Loaded {
     pub maps: Maps,
     /// Executable file mappings `(file, offset, base, len)` for the disk cache.
     pub exec: Vec<(FileId, u64, u64, u64)>,
+    /// Private read-only ranges `(lo, hi)` (`PF_R && !PF_W && !PF_X`) for
+    /// `PROOF_READONLY_PAGE` under `Policy::Proven`.
+    pub readonly: Vec<(u64, u64)>,
     /// `AT_SYSINFO_EHDR` (0: vDSO off, `ARMOR_VDSO=0`).
     pub vdso: u64,
     /// `READ_IMPLIES_EXEC`: every readable guest mapping is also executable
@@ -169,6 +172,7 @@ fn protect(addr: u64, len: u64, prot: i32) -> Result<(), LoadError> {
 struct Mapped {
     maps: Vec<Mapping>,
     exec: Vec<(FileId, u64, u64, u64)>,
+    readonly: Vec<(u64, u64)>,
 }
 
 /// Map `elf` (file `path`, bytes `bytes`) at `bias`. The span is reserved
@@ -194,6 +198,7 @@ fn map_image(
     let mut out = Mapped {
         maps: Vec::new(),
         exec: Vec::new(),
+        readonly: Vec::new(),
     };
     let file_map = |m: &crate::elf::MapStep, start: u64, end: u64| Mapping {
         start,
@@ -216,6 +221,9 @@ fn map_image(
         protect(lo, hi - lo, libc::PROT_NONE)?;
         for (a, b, pf) in elf::page_prots(&plan) {
             protect(a, b - a, prot_of(pf))?;
+            if pf == PF_R {
+                out.readonly.push((a, b));
+            }
         }
         for m in &plan {
             out.maps.push(Mapping {
@@ -270,6 +278,9 @@ fn map_image(
             ));
         }
         protect(m.addr, m.end - m.addr, prot_of(m.prot))?;
+        if m.prot == PF_R && m.end > m.addr {
+            out.readonly.push((m.addr, m.end));
+        }
     }
     Ok(out)
 }
@@ -357,6 +368,7 @@ pub fn load(
     let rie = main.class == Class::Elf32 && main.gnu_stack.is_none();
     let mut maps = Maps::new();
     let mut exec = Vec::new();
+    let mut readonly = Vec::new();
     let mapped = map_image(
         &main,
         &main_path,
@@ -368,6 +380,7 @@ pub fn load(
     )?;
     mapped.maps.into_iter().for_each(|m| maps.map(m));
     exec.extend(mapped.exec);
+    readonly.extend(mapped.readonly);
     let brk = if loader {
         layout.pie_base
     } else {
@@ -399,6 +412,7 @@ pub fn load(
             let mapped = map_image(&ie, &p, &guest, &ib, ibias, vma, rie)?;
             mapped.maps.into_iter().for_each(|m| maps.map(m));
             exec.extend(mapped.exec);
+            readonly.extend(mapped.readonly);
             Some(Image {
                 elf: ie,
                 bias: ibias,
@@ -495,6 +509,7 @@ pub fn load(
         brk,
         maps,
         exec,
+        readonly,
         vdso,
         read_implies_exec: rie,
     })

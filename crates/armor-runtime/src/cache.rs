@@ -1393,6 +1393,18 @@ pub struct Cache<H: Host> {
     /// One past the highest occupied index in `threads`, so `each_thread` only
     /// scans active slots instead of all `max_threads` entries.
     threads_hi: AtomicUsize,
+    /// Number of threads currently inside [`Self::each_thread`]: allows
+    /// [`Self::detach`] to recycle or drop detached [`Thread`]s immediately
+    /// when 0 instead of leaking them until a full cache flush.
+    each_thread_readers: AtomicUsize,
+    /// Pool of detached, unreferenced [`Thread`]s ready for reuse by [`Self::attach`].
+    free_threads: SpinLock<Vec<Thread>>,
+    /// Per-arena bitmask of lazily initialized branch-veneer island headers.
+    island_inited: Box<[AtomicU32]>,
+    /// In-flight in-process `begin_protect` ranges covering pages not yet in `pages`,
+    /// so data-page `mprotect`/`VirtualProtect` calls never leak permanent `PageRec`s.
+    pending_protects: SpinLock<Vec<(u64, u64)>>,
+    has_pending_protects: AtomicBool,
     epoch: AtomicU64,
     pub_seq: AtomicU64,
     inval_seq: AtomicU64,
@@ -1419,6 +1431,10 @@ pub struct Cache<H: Host> {
     /// The SMC page tracker (`PageLock`, §4.1), by page address. Order:
     /// CodeLock before PageLock.
     pages: SpinLock<BTreeMap<u64, PageRec>>,
+    /// Monotonic generation seed for fresh `PageRec`s so evicting a page in
+    /// `release_pages` and later re-inserting it never collides with an
+    /// in-flight `pages_unchanged` snapshot (ABA-free).
+    page_gen_seed: AtomicU64,
     /// Guest stores that rewrote their own region (inline SMC, §4.2 step
     /// 4): each runs as a one-instruction region, and no region runs past it.
     single: SpinLock<BTreeSet<u64>>,
@@ -1981,6 +1997,11 @@ impl<H: Host> Cache<H> {
                 .map(|_| AtomicPtr::new(core::ptr::null_mut()))
                 .collect(),
             threads_hi: AtomicUsize::new(0),
+            each_thread_readers: AtomicUsize::new(0),
+            free_threads: SpinLock::new(Vec::new()),
+            island_inited: (0..cfg.arenas).map(|_| AtomicU32::new(0)).collect(),
+            pending_protects: SpinLock::new(Vec::new()),
+            has_pending_protects: AtomicBool::new(false),
             epoch: AtomicU64::new(1),
             pub_seq: AtomicU64::new(0),
             inval_seq: AtomicU64::new(0),
@@ -1994,6 +2015,7 @@ impl<H: Host> Cache<H> {
             x87_top_misses: SpinLock::new(BTreeMap::new()),
             has_x87_top_misses: AtomicBool::new(false),
             pages: SpinLock::new(BTreeMap::new()),
+            page_gen_seed: AtomicU64::new(1),
             single: SpinLock::new(BTreeSet::new()),
             has_single: AtomicBool::new(false),
             hints: SpinLock::new(crate::hints::PolicyHintTable::new()),
@@ -2005,7 +2027,6 @@ impl<H: Host> Cache<H> {
             scratch_pool: SpinLock::new(Vec::new()),
             stats: Stats::default(),
         };
-        cache.init_islands(0);
         Ok(cache)
     }
 
@@ -2410,12 +2431,17 @@ impl<H: Host> Cache<H> {
         &self.pub_seq
     }
 
-    /// Write the fixed 32-byte glue trampolines (`arm_fp`, `indirect_exit`) at the
-    /// start of every island in arena `k`. Called once per arena on first activation.
+    /// Lazily write the fixed 32-byte glue trampolines (`arm_fp`, `indirect_exit`)
+    /// at the start of island `idx` in arena `k` on first use. Avoids touching
+    /// 2 MiB THP pages for small processes (< 125 MiB JIT) and re-initializes
+    /// cleanly after `Host::discard_code` (`MADV_DONTNEED`).
     #[inline(never)]
-    fn init_islands(&self, k: usize) {
-        let n = island_count(self.cfg.arena_size);
-        if n == 0 {
+    fn ensure_island(&self, k: usize, idx: usize) {
+        if idx >= 32 {
+            return;
+        }
+        let bit = 1u32 << idx;
+        if self.island_inited[k].load(Ordering::Acquire) & bit != 0 {
             return;
         }
         let mut buf = [0u8; ISLAND_HDR];
@@ -2428,15 +2454,14 @@ impl<H: Host> Cache<H> {
         buf[20..24].copy_from_slice(&0xd61f_03c0u32.to_le_bytes());
         buf[24..32].copy_from_slice(&self.glue.indirect_exit.to_le_bytes());
         let arena_base = self.arena_base(k);
-        for idx in 0..n {
-            let (start, _) = island_range(idx, self.cfg.arena_size);
-            let addr = arena_base + start as u64;
-            // SAFETY: reserved island header in arena `k`, written before any region in `k` runs.
-            unsafe {
-                self.host.write_code(addr as *const u8, &buf);
-                self.host.flush_icache(addr as *const u8, ISLAND_HDR);
-            }
+        let (start, _) = island_range(idx, self.cfg.arena_size);
+        let addr = arena_base + start as u64;
+        // SAFETY: reserved island header in arena `k`, written before any region branches to it.
+        unsafe {
+            self.host.write_code(addr as *const u8, &buf);
+            self.host.flush_icache(addr as *const u8, ISLAND_HDR);
         }
+        self.island_inited[k].fetch_or(bit, Ordering::Release);
     }
 
     /// Return `self.glue.arm_fp` if within ±128 MiB of `block`'s `ARM_FP_STUB`,
@@ -2450,6 +2475,7 @@ impl<H: Host> Cache<H> {
         if let Some(off) = block.checked_sub(base).map(|d| d as usize)
             && let Some(idx) = island_for_off(off, self.cfg.arena_size)
         {
+            self.ensure_island(k, idx);
             let (start, _) = island_range(idx, self.cfg.arena_size);
             return base + start as u64 + ISLAND_ARM_FP_OFF;
         }
@@ -2708,6 +2734,7 @@ impl<H: Host> Cache<H> {
             let Some(idx) = island_for_off(off, self.cfg.arena_size) else {
                 return;
             };
+            self.ensure_island(k, idx);
             let (start, _) = island_range(idx, self.cfg.arena_size);
             base + start as u64 + ISLAND_INDIRECT_EXIT_OFF
         };
@@ -2876,7 +2903,13 @@ impl<H: Host> Cache<H> {
 
     /// Register a new thread (§5.7). Detach it with [`Cache::detach`].
     pub fn attach(&self) -> Result<Thread, Error> {
-        let mut t = Thread::new();
+        let mut t = match self.free_threads.lock_with(|| {}).pop() {
+            Some(mut reused) => {
+                reused.reset_for_reuse();
+                reused
+            }
+            None => Thread::new(),
+        };
         let st: *mut CpuState = &mut *t.state;
         {
             let _g = self.thread_lock.lock_with(|| {});
@@ -2919,15 +2952,17 @@ impl<H: Host> Cache<H> {
         unsafe { pop_ras_if(&mut *t.state, rip) };
     }
 
-    /// Deregister; the memory waits for the next flush (readers may hold it).
+    /// Deregister and recycle/drop once no concurrent `each_thread` reader can
+    /// observe `t`'s state pointer.
     pub fn detach(&self, mut t: Thread) {
+        const MAX_FREE_THREADS: usize = 16;
         let st: *mut CpuState = &mut *t.state;
         {
             let _g = self.thread_lock.lock_with(|| {});
             let hi = self.threads_hi.load(Ordering::Relaxed);
             for s in &self.threads[..hi] {
                 if s.load(Ordering::Relaxed) == st {
-                    s.store(core::ptr::null_mut(), Ordering::Release);
+                    s.store(core::ptr::null_mut(), Ordering::SeqCst);
                 }
             }
             let mut new_hi = hi;
@@ -2935,13 +2970,53 @@ impl<H: Host> Cache<H> {
                 new_hi -= 1;
             }
             if new_hi != hi {
-                self.threads_hi.store(new_hi, Ordering::Release);
+                self.threads_hi.store(new_hi, Ordering::SeqCst);
             }
         }
-        self.code.lock_with(|| {}).limbo_threads.push(t);
+        // `threads[idx] = null` (SeqCst) is ordered before loading
+        // `each_thread_readers` (SeqCst), while `each_thread` increments
+        // `each_thread_readers` (SeqCst) before reading `threads[..hi]`.
+        // Observing 0 proves no reader holds `st` or any prior limbo thread.
+        if self.each_thread_readers.load(Ordering::SeqCst) == 0 {
+            let drained = {
+                let mut g = self.code.lock_with(|| {});
+                if g.limbo_threads.is_empty() {
+                    Vec::new()
+                } else {
+                    core::mem::take(&mut g.limbo_threads)
+                }
+            };
+            let mut excess = Vec::new();
+            {
+                let mut pool = self.free_threads.lock_with(|| {});
+                if pool.len() < MAX_FREE_THREADS {
+                    pool.push(t);
+                } else {
+                    excess.push(t);
+                }
+                for lt in drained {
+                    if pool.len() < MAX_FREE_THREADS {
+                        pool.push(lt);
+                    } else {
+                        excess.push(lt);
+                    }
+                }
+            }
+            drop(excess);
+        } else {
+            self.code.lock_with(|| {}).limbo_threads.push(t);
+        }
     }
 
     fn each_thread(&self, mut f: impl FnMut(*mut CpuState)) {
+        struct Guard<'a>(&'a AtomicUsize);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+        self.each_thread_readers.fetch_add(1, Ordering::SeqCst);
+        let _guard = Guard(&self.each_thread_readers);
         let hi = self.threads_hi.load(Ordering::Acquire);
         for s in &self.threads[..hi] {
             let p = s.load(Ordering::Acquire);
@@ -5019,12 +5094,14 @@ impl<H: Host> Cache<H> {
         let mut i = 0usize;
         while p < end && i < s.held.len() {
             let rec = g.get(&p);
-            all_checked &= rec.is_some_and(|r| r.checked && r.protect_pending == 0);
+            let pp = self.is_protect_pending(p);
+            all_checked &= !pp && rec.is_some_and(|r| r.checked && r.protect_pending == 0);
             if let Some(r) = rec {
                 if i == 0 {
                     // `track_pages` will report Checked for this page unless it
                     // demotes or its cross-process hold ends first.
-                    s.checked = r.protect_pending == 0
+                    s.checked = !pp
+                        && r.protect_pending == 0
                         && (r.checked
                             || (r.xproc_write_until != 0
                                 && self.host.now_ns() < r.xproc_write_until));
@@ -5032,7 +5109,8 @@ impl<H: Host> Cache<H> {
                 // Armor holds the page read-only: from here on, every in-process
                 // write faults into `on_write_fault`, and every protect, free,
                 // flush or drained cross-process entry bumps `generation`.
-                if r.guest.is_some()
+                if !pp
+                    && r.guest.is_some()
                     && !r.busy
                     && !r.checked
                     && r.protect_pending == 0
@@ -5101,6 +5179,9 @@ impl<H: Host> Cache<H> {
                 let g = self.pages.lock_with(|| {});
                 let mut p = first;
                 while p < hi {
+                    if self.is_protect_pending(p) {
+                        return None;
+                    }
                     let rec = g.get(&p);
                     if let Some(rec) = rec
                         && rec.checked
@@ -5151,8 +5232,11 @@ impl<H: Host> Cache<H> {
                     let Some(info) = info[i] else {
                         continue;
                     };
-                    let rec = g.entry(p).or_default();
-                    if rec.busy || rec.protect_pending != 0 {
+                    let rec = g.entry(p).or_insert_with(|| PageRec {
+                        generation: self.page_gen_seed.fetch_add(1, Ordering::Relaxed),
+                        ..PageRec::default()
+                    });
+                    if rec.busy || rec.protect_pending != 0 || self.is_protect_pending(p) {
                         // Raised since step 1 without a generation bump: no
                         // compile may hold this page now.
                         bail = true;
@@ -5251,9 +5335,9 @@ impl<H: Host> Cache<H> {
     fn pages_unchanged(&self, snap: &[(u64, u64)]) -> bool {
         let g = self.pages.lock_with(|| {});
         snap.iter().all(|(p, n)| {
-            g.get(p)
-                .map_or((0, 0), |r| (r.generation, r.protect_pending))
-                == (*n, 0)
+            !self.is_protect_pending(*p)
+                && g.get(p)
+                    .is_some_and(|r| r.generation == *n && r.protect_pending == 0)
         })
     }
 
@@ -5550,61 +5634,93 @@ impl<H: Host> Cache<H> {
         self.invalidate_st(None, rip, rip.saturating_add(1));
     }
 
+    fn is_protect_pending(&self, page: u64) -> bool {
+        if !self.has_pending_protects.load(Ordering::Acquire) {
+            return false;
+        }
+        let p = self.pending_protects.lock_with(|| {});
+        p.iter().any(|&(lo, hi)| page >= lo && page < hi)
+    }
+
+    /// True if any page in `[lo, hi)` is currently tracked by the SMC page map.
+    pub fn has_tracked_pages(&self, lo: u64, hi: u64) -> bool {
+        let (first, _) = self.page_of(lo);
+        let g = self.pages.lock_with(|| {});
+        g.range(first..hi).next().is_some()
+    }
+
     /// The guest is about to change, free or read a file into `[lo, hi)`
     /// (§4.3): give back its own protection first, so Wine sees and reports
     /// it, and drop the translations there.
     pub fn release_pages(&self, lo: u64, hi: u64) {
         self.forget_proofs(lo, hi);
         let (first, ps) = self.page_of(lo);
+        let mut had_tracked = false;
         {
             let mut g = self.lock_pages_quiet(first, hi);
-            for (p, rec) in g.range_mut(first..hi) {
+            let mut evict = Vec::new();
+            for (&p, rec) in g.range_mut(first..hi) {
+                had_tracked = true;
                 if let Some(prot) = rec.guest.take() {
-                    let _ = self.host.protect(*p, ps as usize, prot);
+                    let _ = self.host.protect(p, ps as usize, prot);
                 }
                 rec.checked = false;
                 rec.fault_count = 0;
                 rec.demotions = 0;
                 rec.generation += 1;
+                if rec.protect_pending == 0 && !rec.busy {
+                    evict.push(p);
+                }
+            }
+            for p in evict {
+                g.remove(&p);
             }
         }
-        self.invalidate_st(None, lo, hi);
+        if had_tracked || self.cfg.disk_cache {
+            self.invalidate_st(None, lo, hi);
+        }
     }
 
-    /// `NotifyMemoryProtect(after = 0)` (§4.3): for in-process calls, bump
-    /// `protect_pending` and restore guest protection so Wine reports it; for
-    /// cross-process entries arriving via `drain()`, drop `guest` without
-    /// clobbering the remote protection and hold off re-protecting RX briefly.
+    /// `NotifyMemoryProtect(after = 0)` (§4.3): for in-process calls, track
+    /// the in-flight range without inserting permanent `PageRec`s for
+    /// untracked data pages, bump `protect_pending` on tracked pages, and
+    /// restore guest protection so Wine reports it; for cross-process entries
+    /// arriving via `drain()`, drop `guest` without clobbering the remote
+    /// protection and hold off re-protecting RX briefly.
     pub fn begin_protect(&self, lo: u64, hi: u64, from_xproc: bool) {
         let (first, ps) = self.page_of(lo);
+        let hi_aligned = hi.saturating_add(ps - 1) & !(ps - 1);
         let hold = if from_xproc {
             self.host.now_ns().saturating_add(50_000_000)
         } else {
             0
         };
+        if !from_xproc && first < hi_aligned {
+            let mut pp = self.pending_protects.lock_with(|| {});
+            pp.push((first, hi_aligned));
+            self.has_pending_protects.store(true, Ordering::Release);
+        }
+        let mut had_tracked = false;
         {
             let mut g = self.lock_pages_quiet(first, hi);
-            if hi.saturating_sub(first) <= 16 << 20 {
+            if from_xproc && hi.saturating_sub(first) <= 16 << 20 {
                 let mut p = first;
                 while p < hi {
-                    let rec = g.entry(p).or_default();
-                    if let Some(prot) = rec.guest.take()
-                        && !from_xproc
-                    {
-                        let _ = self.host.protect(p, ps as usize, prot);
-                    }
-                    if from_xproc {
-                        rec.xproc_write_until = rec.xproc_write_until.max(hold);
-                        rec.checked = false;
-                        rec.fault_count = 0;
-                    } else {
-                        rec.protect_pending = rec.protect_pending.saturating_add(1);
-                    }
+                    let rec = g.entry(p).or_insert_with(|| PageRec {
+                        generation: self.page_gen_seed.fetch_add(1, Ordering::Relaxed),
+                        ..PageRec::default()
+                    });
+                    rec.guest.take();
+                    rec.xproc_write_until = rec.xproc_write_until.max(hold);
+                    rec.checked = false;
+                    rec.fault_count = 0;
                     rec.generation += 1;
                     p += ps;
                 }
+                had_tracked = true;
             } else {
                 for (p, rec) in g.range_mut(first..hi) {
+                    had_tracked = true;
                     if let Some(prot) = rec.guest.take()
                         && !from_xproc
                     {
@@ -5621,7 +5737,9 @@ impl<H: Host> Cache<H> {
                 }
             }
         }
-        self.invalidate_st(None, lo, hi);
+        if had_tracked || from_xproc || self.cfg.disk_cache {
+            self.invalidate_st(None, lo, hi);
+        }
     }
 
     /// `NotifyMemoryProtect(after = 1)` (§4.3): drop `protect_pending` (for
@@ -5630,23 +5748,30 @@ impl<H: Host> Cache<H> {
     /// protect before its write), and invalidate on success.
     pub fn end_protect(&self, lo: u64, hi: u64, ok: bool, writable_new: bool, from_xproc: bool) {
         let (first, ps) = self.page_of(lo);
+        let hi_aligned = hi.saturating_add(ps - 1) & !(ps - 1);
         let hold = if ok && from_xproc && writable_new {
             self.host.now_ns().saturating_add(50_000_000)
         } else {
             0
         };
+        let mut had_tracked = false;
         {
             let mut g = self.pages.lock_with(|| {});
             if hold != 0 && hi.saturating_sub(first) <= 16 << 20 {
                 let mut p = first;
                 while p < hi {
-                    let rec = g.entry(p).or_default();
+                    let rec = g.entry(p).or_insert_with(|| PageRec {
+                        generation: self.page_gen_seed.fetch_add(1, Ordering::Relaxed),
+                        ..PageRec::default()
+                    });
                     rec.xproc_write_until = rec.xproc_write_until.max(hold);
                     rec.generation += 1;
                     p += ps;
                 }
+                had_tracked = true;
             } else {
                 for (_, rec) in g.range_mut(first..hi) {
+                    had_tracked = true;
                     if !from_xproc {
                         rec.protect_pending = rec.protect_pending.saturating_sub(1);
                     }
@@ -5663,7 +5788,16 @@ impl<H: Host> Cache<H> {
                 }
             }
         }
-        if ok {
+        if !from_xproc && first < hi_aligned {
+            let mut pp = self.pending_protects.lock_with(|| {});
+            if let Some(pos) = pp.iter().rposition(|&r| r == (first, hi_aligned)) {
+                pp.swap_remove(pos);
+            }
+            if pp.is_empty() {
+                self.has_pending_protects.store(false, Ordering::Release);
+            }
+        }
+        if ok && (had_tracked || from_xproc || self.cfg.disk_cache) {
             self.invalidate_st(None, lo, hi);
         }
     }
@@ -6096,11 +6230,7 @@ impl<H: Host> Cache<H> {
             if a.reused {
                 self.has_reused.store(true, Ordering::Release);
             }
-            let first_use = !a.ever_used;
             a.ever_used = true;
-            if first_use {
-                self.init_islands(next);
-            }
             g.by_guest.clear();
             g.ro_blocks.clear();
             g.unmasked.clear();
@@ -6147,11 +6277,27 @@ impl<H: Host> Cache<H> {
             }
             g.limbo_slabs.clear();
             g.limbo_threads.clear();
+            let mut to_discard = Vec::new();
             for k in core::mem::take(&mut g.retired) {
                 if k != g.active {
                     // Chunks stay allocated for the arena's next round; late
                     // readers see an empty index, never freed memory.
                     self.index.arenas[k].publish(0);
+                    self.island_inited[k].store(0, Ordering::Release);
+                    to_discard.push((k, self.arena_base(k)));
+                }
+            }
+            // Drop physical pages of retired arenas before handing them back to
+            // `g.free`: keeps JIT RSS bounded to one active arena on Linux/Android.
+            drop(g);
+            for &(_, base) in &to_discard {
+                // SAFETY: all threads acked past the flush epoch; arena `k` is not
+                // yet in `g.free` so no thread can execute or allocate from it.
+                unsafe { self.host.discard_code(base as *const u8, self.cfg.arena_size) };
+            }
+            if !to_discard.is_empty() {
+                let mut g = self.lock_code(st);
+                for (k, _) in to_discard {
                     g.free.push(k);
                 }
             }
@@ -7154,9 +7300,15 @@ mod tests {
         }
         assert_eq!(c.stats.checked_pages.load(Ordering::Relaxed), 3);
 
-        // Freeing the page forgets its history.
+        // Freeing the page forgets its history (evicting its PageRec).
         c.release_pages(p, p + 0x1000);
-        assert_eq!(c.pages.lock_with(|| {}).get(&p).unwrap().demotions, 0);
+        assert_eq!(
+            c.pages
+                .lock_with(|| {})
+                .get(&p)
+                .map_or(0, |r| r.demotions),
+            0
+        );
         promote(&c, st, p, t0);
         c.drop_pages(p, p + 0x1000);
         assert_eq!(c.pages.lock_with(|| {}).get(&p).unwrap().demotions, 0);

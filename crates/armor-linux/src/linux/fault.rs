@@ -58,29 +58,70 @@ pub fn install_handlers() {
     super::mem::DIRECT.store(true, Ordering::Release);
 }
 
-/// Give the calling thread a 64 KiB alternate signal stack (leaked: it
-/// lives as long as the thread may run guest code).
-pub fn alt_stack() {
-    const SIZE: usize = 64 << 10;
-    // SAFETY: fresh anonymous memory, then sigaltstack on our own thread.
-    unsafe {
-        let p = libc::mmap(
-            core::ptr::null_mut(),
-            SIZE,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            -1,
-            0,
-        );
-        if p == libc::MAP_FAILED {
-            return;
+const ALT_STACK_SIZE: usize = 64 << 10;
+const MAX_ALT_STACK_POOL: usize = 16;
+
+static ALT_STACK_POOL: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Give the calling thread a 64 KiB alternate signal stack (reused from a
+/// small pool to avoid leaking VMAs/RSS on thread churn; release with
+/// [`free_alt_stack`] on thread exit).
+pub fn alt_stack() -> usize {
+    let pooled = ALT_STACK_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop();
+    let p = match pooled {
+        Some(a) => a as *mut libc::c_void,
+        None => {
+            // SAFETY: fresh anonymous memory for this thread's signal stack.
+            let p = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    ALT_STACK_SIZE,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if p == libc::MAP_FAILED {
+                return 0;
+            }
+            p
         }
-        let ss = libc::stack_t {
-            ss_sp: p,
-            ss_flags: 0,
-            ss_size: SIZE,
-        };
-        libc::sigaltstack(&ss, core::ptr::null_mut());
+    };
+    let ss = libc::stack_t {
+        ss_sp: p,
+        ss_flags: 0,
+        ss_size: ALT_STACK_SIZE,
+    };
+    // SAFETY: `p` is a valid `ALT_STACK_SIZE`-byte RW mapping owned by this thread.
+    unsafe { libc::sigaltstack(&ss, core::ptr::null_mut()) };
+    p as usize
+}
+
+/// Disable the calling thread's alternate signal stack and return it to the
+/// pool (or `munmap` if the pool is full). Call on thread exit after leaving
+/// translated code.
+pub fn free_alt_stack(ptr: usize) {
+    if ptr == 0 {
+        return;
+    }
+    let ss = libc::stack_t {
+        ss_sp: core::ptr::null_mut(),
+        ss_flags: libc::SS_DISABLE,
+        ss_size: 0,
+    };
+    // SAFETY: disabling our own thread's altstack before recycling/unmapping it.
+    unsafe { libc::sigaltstack(&ss, core::ptr::null_mut()) };
+    let mut pool = ALT_STACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < MAX_ALT_STACK_POOL {
+        pool.push(ptr);
+    } else {
+        drop(pool);
+        // SAFETY: no longer registered as an altstack; mapped with `ALT_STACK_SIZE`.
+        unsafe { libc::munmap(ptr as *mut libc::c_void, ALT_STACK_SIZE) };
     }
 }
 
@@ -200,7 +241,9 @@ fn emulate_unaligned(cache: &Cache<LinuxHost>, mc: &mut libc::mcontext_t) -> boo
     // SAFETY: the access lies in the guest window.
     unsafe { unaligned::emulate(a, &mut regs) };
     EMULATED.fetch_add(1, Ordering::Relaxed);
-    if let Some(rip) = cache.index().guest_pc_at(pc) {
+    if matches!(a.kind, unaligned::Kind::Load | unaligned::Kind::Store)
+        && let Some(rip) = cache.index().guest_pc_at(pc)
+    {
         cache.mark_unaligned(rip);
     }
     mc.regs.copy_from_slice(&regs[..31]);

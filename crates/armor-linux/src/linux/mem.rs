@@ -193,19 +193,20 @@ pub fn write_u32(addr: u64, v: u32) -> Result<(), i64> {
 pub fn read_cstr(addr: u64, max: usize) -> Result<Vec<u8>, i64> {
     let mut out = Vec::new();
     let mut a = addr;
+    let mut stack = [0u8; 256];
     loop {
-        // Up to the page end, so a string ending before an unmapped page reads.
-        let chunk = (4096 - (a & 4095)) as usize;
-        let mut buf = vec![0u8; chunk];
-        let n = guest_rw(libc::SYS_process_vm_readv, a, buf.as_mut_ptr(), chunk)?;
+        // Read up to 256 B (clamped to page end so a string ending before an
+        // unmapped page reads cleanly without faulting or heap-allocating 4 KiB).
+        let chunk = ((4096 - (a & 4095)) as usize).min(stack.len());
+        let n = guest_rw(libc::SYS_process_vm_readv, a, stack.as_mut_ptr(), chunk)?;
         if n == 0 {
             return Err(EFAULT);
         }
-        if let Some(z) = buf[..n].iter().position(|&c| c == 0) {
-            out.extend_from_slice(&buf[..z]);
+        if let Some(z) = stack[..n].iter().position(|&c| c == 0) {
+            out.extend_from_slice(&stack[..z]);
             return Ok(out);
         }
-        out.extend_from_slice(&buf[..n]);
+        out.extend_from_slice(&stack[..n]);
         if out.len() > max {
             return Err(ENAMETOOLONG);
         }

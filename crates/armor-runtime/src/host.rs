@@ -149,6 +149,16 @@ pub trait Host: Sync {
             f(state);
         }
     }
+    /// Release the physical backing pages of a retired code arena (`exec..exec+len`)
+    /// after every thread has acked its flush (`madvise(MADV_DONTNEED)` on Linux).
+    /// The virtual mapping stays valid; future writes re-fault zero pages.
+    ///
+    /// # Safety
+    /// No thread executes from or reads `[exec, exec + len)`.
+    unsafe fn discard_code(&self, exec: *const u8, len: usize) {
+        let _ = (exec, len);
+    }
+
     /// `rip` is host-native code the guest calls or returns into (Wine's EC
     /// code bitmap); the dispatcher stops with [`crate::Stop::Native`].
     fn is_native(&self, rip: u64) -> bool {

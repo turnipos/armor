@@ -101,12 +101,27 @@ fn fetch(pc: u64, buf: &mut [u8]) -> usize {
     n
 }
 
+/// Register a private read-only range `[lo, hi)` for `PROOF_READONLY_PAGE`
+/// under `Policy::Proven` (never persisted to `.armorcache` as code).
+pub(crate) fn register_readonly_range(cache: &Cache<LinuxHost>, lo: u64, hi: u64) {
+    if lo >= hi {
+        return;
+    }
+    cache.add_pe_hints(armor_runtime::hints::ModuleHints {
+        base: lo,
+        end: hi,
+        readonly_ranges: vec![armor_core::policy::AddrRange::new(lo, hi)],
+        ..armor_runtime::hints::ModuleHints::default()
+    });
+}
+
 /// Run one guest thread until it exits. Returns the `exit_group` code; a
 /// plain `exit` ends only this host thread.
 fn run_thread(p: &'static Process, init: CpuState, ctx: ThreadCtx) -> i32 {
     let cache = cache();
-    fault::alt_stack();
+    let alt = fault::alt_stack();
     let Ok(mut t) = cache.attach() else {
+        fault::free_alt_stack(alt);
         flog!("armor-linux: no thread slot");
         return 128 + 6;
     };
@@ -321,6 +336,7 @@ fn run_thread(p: &'static Process, init: CpuState, ctx: ThreadCtx) -> i32 {
                 signals::detach();
                 cache.detach(t);
                 free_host_stack(host_stack);
+                fault::free_alt_stack(alt);
                 if main {
                     // The thread group lives on while other threads run.
                     // SAFETY: ends only this host thread.
@@ -471,7 +487,11 @@ fn child_entry(p: &'static Process, st: CpuState, ctx: ThreadCtx) {
 /// Translation options: the same switches as the ARM64EC and WoW64 DLLs
 /// (`armor_runtime::knobs`: `ARMOR_*`, then FEX-compatible `FEX_*` settings),
 /// no fuel polling, Linux syscalls on.
-fn core_options(features: armor_core::Features) -> armor_core::Options {
+fn core_options(
+    features: armor_core::Features,
+    mode: armor_core::Mode,
+    wrap_guard: bool,
+) -> armor_core::Options {
     let get = |k: &str| std::env::var(k).ok();
     let k = armor_runtime::knobs::Knobs::from_env(&get);
     if k.x87_full {
@@ -484,6 +504,7 @@ fn core_options(features: armor_core::Features) -> armor_core::Options {
         features.afp = false;
     }
     armor_core::Options {
+        mode,
         policy: k.policy(),
         relax_vector_tso: k.relax_vector_tso,
         relax_memcpy_tso: k.relax_memcpy_tso,
@@ -493,11 +514,39 @@ fn core_options(features: armor_core::Features) -> armor_core::Options {
         in_region_loops: k.in_region_loops,
         indirect_ic: k.indirect_ic,
         inline_l1_indirect: k.inline_l1_indirect,
-        inline_ras: k.inline_ras_for(armor_core::Mode::X64),
+        inline_ras: k.inline_ras_for(mode),
         avx: k.avx,
         tso_forward: k.tso_forward,
+        wrap_guard: wrap_guard && k.wrap_guard,
         linux_syscall: true,
         ..armor_core::Options::default()
+    }
+}
+
+/// Reserve a 64 KiB `PROT_NONE` guard at 4 GiB for `Mode::X86` `Options::wrap_guard`
+/// (kept out of `GUEST_MAPS` and `Vma` so it is invisible in `/proc/self/maps`).
+fn reserve_wrap_guard() -> bool {
+    let at = (1u64 << 32) as *mut libc::c_void;
+    let len = armor_core::WRAP_GUARD as usize;
+    // SAFETY: fixed NOREPLACE PROT_NONE guard right above the 4 GiB i386 window.
+    let p = unsafe {
+        libc::mmap(
+            at,
+            len,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+            -1,
+            0,
+        )
+    };
+    if p == at {
+        true
+    } else {
+        if p != libc::MAP_FAILED {
+            // SAFETY: kernel ignored NOREPLACE; undo.
+            unsafe { libc::munmap(p, len) };
+        }
+        false
     }
 }
 
@@ -557,10 +606,17 @@ pub fn run(opts: &Options) -> i32 {
         let _ = std::fs::create_dir_all(d);
     }
     let disk_cache = h.cache_dir.is_some();
-    let mut core_opts = core_options(armor_runtime::Host::features(&h).to_core());
-    if i386 {
-        core_opts.mode = armor_core::Mode::X86;
-    }
+    let mode = if i386 {
+        armor_core::Mode::X86
+    } else {
+        armor_core::Mode::X64
+    };
+    let wrap_guard = i386 && va_bits >= 40 && reserve_wrap_guard();
+    let core_opts = core_options(
+        armor_runtime::Host::features(&h).to_core(),
+        mode,
+        wrap_guard,
+    );
     let knobs = armor_runtime::knobs::Knobs::from_env(&|k| std::env::var(k).ok());
     // The ARM64EC DLL's code cache: Wine/Proton working sets (Unturned's is
     // ~400 MiB of translated code) thrashed 4 × 32 MiB with flushes. Pages
@@ -568,7 +624,7 @@ pub fn run(opts: &Options) -> i32 {
     let cfg = Config {
         arena_size: 512 << 20,
         arenas: 2,
-        l2_log2: 17,
+        l2_log2: 15,
         // Guest MXCSR flags stay in hardware FPSR across region exits (no
         // FPSR save/restore per exit); `run_thread` and the doorbell clear
         // FPSR after host code, whose flags must not reach the guest.
@@ -592,6 +648,9 @@ pub fn run(opts: &Options) -> i32 {
     };
     let _ = CACHE.set(cache);
     fault::install(cache);
+    for &(lo, hi) in &loaded.readonly {
+        register_readonly_range(cache, lo, hi);
+    }
     if disk_cache {
         for &(id, off, base, len) in &loaded.exec {
             diskcache::register(cache, id, off, base, len);

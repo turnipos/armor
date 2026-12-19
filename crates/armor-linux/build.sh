@@ -20,7 +20,7 @@ REMAP="$REMAP --remap-path-prefix=$SYSROOT=/rustc"
 RUSTC_WRAPPER="$ROOT/tools/repro-rustc.sh" ARMOR_REPRO_ROOT="$ROOT" \
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$HERE/tools/static-pie-ld.sh" \
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld -C relocation-model=pic $STRIP \
--C link-arg=--build-id=none $REMAP" \
+-C target-feature=+lse,+rcpc,+rcpc2,+crc,+flagm -C link-arg=--build-id=none $REMAP" \
   nice -n 10 cargo build -q -p armor-linux --release --target $T
 BIN=target/$T/release/armor-linux
 python3 - "$BIN" <<'PY'

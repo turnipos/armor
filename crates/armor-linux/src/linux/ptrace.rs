@@ -340,6 +340,11 @@ pub enum Entry {
 /// Guest syscall entry: publish the registers (Linux shows `rax` =
 /// `-ENOSYS`, `orig_rax` = the number) and stop if the tracer asked
 /// (`PTRACE_SYSCALL`); a tracer may change the call or skip it.
+///
+/// Fast path: when neither `ATTACHED` nor `SYSCALL` is set in `slot::CTL`,
+/// no tracer is observing stops on this thread — skip the 216-byte register
+/// copy and atomic RMW completely (`read_slot` falls back to `CpuState` if a
+/// tracer attaches asynchronously via `PTRACE_ATTACH`).
 pub fn syscall_entry(
     i: Option<u16>,
     st: &mut CpuState,
@@ -348,8 +353,15 @@ pub fn syscall_entry(
     nr: u64,
 ) -> Entry {
     let Some(i) = i else { return Entry::Run };
+    let Some(ctl_field) = field(i, pt::slot::CTL) else {
+        return Entry::Run;
+    };
+    let c = ctl_field.load(Ordering::Acquire);
+    if c & (ctl::SYSCALL | ctl::ATTACHED) == 0 {
+        return Entry::Run;
+    }
     let v = image(st, i386, sel, nr, neg(ENOSYS));
-    if !wants_syscall_stop(i) {
+    if c & ctl::SYSCALL == 0 || !wants_syscall_stop(i) {
         publish(i, &v, marker::NONE);
         return Entry::Run;
     }
@@ -381,7 +393,15 @@ pub fn syscall_exit(
     ret: u64,
 ) -> u64 {
     let Some(i) = i else { return ret };
-    if ENTRY_STOPPED.with(|e| e.replace(false)) && wants_syscall_stop(i) {
+    let Some(ctl_field) = field(i, pt::slot::CTL) else {
+        return ret;
+    };
+    let entered = ENTRY_STOPPED.with(|e| e.replace(false));
+    let c = ctl_field.load(Ordering::Acquire);
+    if !entered && c & ctl::DIRTY == 0 {
+        return ret;
+    }
+    if entered && c & ctl::SYSCALL != 0 && wants_syscall_stop(i) {
         let v = image(st, i386, sel, nr, ret);
         stop(i, &v, marker::SYSCALL_EXIT);
         if let Some(n) = take_dirty(i) {
@@ -555,11 +575,28 @@ fn read_slot(pid: i32, addr: u64) -> Option<Slot> {
         return None;
     }
     let u = |o: usize| u32::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3]]);
-    (u(pt::slot::TID) == pid as u32).then(|| Slot {
+    if u(pt::slot::TID) != pid as u32 {
+        return None;
+    }
+    let flags = u(pt::slot::FLAGS);
+    let marker = u(pt::slot::MARKER);
+    let slot_ctl = u(pt::slot::CTL);
+    let regs = if marker == marker::NONE
+        && slot_ctl & (ctl::ATTACHED | ctl::DIRTY) == 0
+        && let Ok((_, st)) = read_state(pid, addr)
+    {
+        // Untraced tracee stopped asynchronously (e.g. initial PTRACE_ATTACH):
+        // synthesize regs directly from its live CpuState.
+        let i386 = flags & pt::flags::I386 != 0;
+        image(&st, i386, [0, 0], st.gpr[reg::RAX], st.gpr[reg::RAX])
+    } else {
+        pt::regs64_from(&s[pt::slot::REGS..])
+    };
+    Some(Slot {
         addr,
-        flags: u(pt::slot::FLAGS),
-        marker: u(pt::slot::MARKER),
-        regs: pt::regs64_from(&s[pt::slot::REGS..]),
+        flags,
+        marker,
+        regs,
         sig: (
             u(pt::slot::SIGNO),
             u(pt::slot::SICODE) as i32,

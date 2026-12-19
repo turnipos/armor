@@ -194,14 +194,23 @@ fn overlay_guest_exec(host: (u64, u64, Prot), guest: Option<(u64, u64, u32)>) ->
 /// so a JIT or loader interleaving them with compiles still reread it.
 static HOST_MAPS: std::sync::Mutex<Option<Vec<(u64, u64, Prot)>>> = std::sync::Mutex::new(None);
 
-/// `msr fpsr, xzr`: with `Config::live_fpsr` hardware FPSR carries guest
-/// MXCSR flags between region exits, each exit folds it into
-/// `CpuState::mxcsr`, so after host code runs it must start from zero or
-/// the host's own flags (and a signal handler's reset MXCSR) would be
-/// polluted.
+/// `msr fpsr, xzr` (only when `fpsr != 0`): with `Config::live_fpsr` hardware
+/// FPSR carries guest MXCSR flags between region exits, each exit folds it into
+/// `CpuState::mxcsr`, so after host code runs it must start from zero. Guarding
+/// with `mrs; cbz` avoids the pipeline-serializing `msr fpsr` on syscalls that
+/// left FPSR untouched (99%+ of calls).
 pub fn clear_fpsr() {
-    // SAFETY: FPSR is writable at EL0; only the cumulative flags change.
-    unsafe { core::arch::asm!("msr fpsr, xzr", options(nomem, nostack, preserves_flags)) };
+    // SAFETY: FPSR is readable/writable at EL0; only cumulative flags change.
+    unsafe {
+        core::arch::asm!(
+            "mrs {t}, fpsr",
+            "cbz {t}, 1f",
+            "msr fpsr, xzr",
+            "1:",
+            t = out(reg) _,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
 }
 
 /// Drop the cached host map (reread on the next `query`).
@@ -435,14 +444,19 @@ impl Host for LinuxHost {
         if p == libc::MAP_FAILED {
             return Err(HostError(errno()));
         }
-        invalidate_host_maps();
+        let plen = crate::layout::page_up(len as u64);
+        host_maps_changed(
+            p as u64,
+            p as u64 + plen,
+            MapChange::Map(prot_bits(prot) as u32),
+        );
         Ok(p.cast())
     }
 
     fn protect(&self, addr: u64, len: usize, prot: Prot) -> Result<Prot, HostError> {
-        let old = self.query(addr).map(|m| m.prot).unwrap_or(Prot::None);
         // The runtime only protects guest pages (SMC holds and their
-        // release): execute stays in the guest map, never on the host.
+        // release) and ignores the returned old protection: skip the extra
+        // `query` lock round trip. Execute stays in the guest map, never host.
         let host = without_exec(prot);
         // SAFETY: the runtime only protects guest pages it tracks.
         if unsafe { libc::mprotect(addr as *mut libc::c_void, len, prot_bits(host)) } != 0 {
@@ -453,7 +467,30 @@ impl Host for LinuxHost {
         if let Some(v) = HOST_MAPS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             crate::maps::set_covered(v, addr, addr + len as u64, host);
         }
-        Ok(old)
+        Ok(Prot::None)
+    }
+
+    unsafe fn discard_code(&self, exec: *const u8, len: usize) {
+        if len == 0 {
+            return;
+        }
+        // SAFETY: caller guarantees no thread executes from or reads `[exec, exec+len)`.
+        unsafe {
+            libc::madvise(exec as *mut libc::c_void, len, libc::MADV_DONTNEED);
+        }
+    }
+
+    unsafe fn read_checked(&self, addr: u64, dst: &mut [u8]) -> bool {
+        if dst.is_empty() {
+            return true;
+        }
+        // SAFETY: caller holds `PageLock` and verified every page in
+        // `[addr, addr + dst.len())` is Checked (committed, readable, non-guard)
+        // with no pending protect or free.
+        unsafe {
+            core::ptr::copy_nonoverlapping(addr as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+        true
     }
 
     fn query(&self, addr: u64) -> Option<MemInfo> {

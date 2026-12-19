@@ -60,12 +60,137 @@ fn update_sw(mut crc: u32, bytes: &[u8]) -> u32 {
     crc
 }
 
-/// ARMv8 CRC32 instructions: 8 bytes per `crc32cx`, then the tail by byte.
+/// GF(2) matrix-vector product (reflected CRC-32C representation).
 #[cfg(all(
     any(target_arch = "aarch64", target_arch = "arm64ec"),
     target_feature = "crc"
 ))]
-pub(crate) fn update_hw(mut crc: u32, bytes: &[u8]) -> u32 {
+const fn gf2_mul(mat: &[u32; 32], mut vec: u32) -> u32 {
+    let mut sum = 0u32;
+    let mut i = 0usize;
+    while vec != 0 {
+        if vec & 1 != 0 {
+            sum ^= mat[i];
+        }
+        vec >>= 1;
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "arm64ec"),
+    target_feature = "crc"
+))]
+const fn gf2_square(mat: &[u32; 32]) -> [u32; 32] {
+    let mut out = [0u32; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        out[i] = gf2_mul(mat, mat[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Matrix that advances a CRC-32C state by `bytes` zero bytes (exact GF(2)
+/// exponentiation of the reflected 1-bit shift operator).
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "arm64ec"),
+    target_feature = "crc"
+))]
+const fn shift_matrix(mut bytes: usize) -> [u32; 32] {
+    // 1-bit step operator (multiply by x mod POLY in reflected form).
+    let mut odd = [0u32; 32];
+    odd[0] = POLY;
+    let mut row = 1u32;
+    let mut i = 1usize;
+    while i < 32 {
+        odd[i] = row;
+        row <<= 1;
+        i += 1;
+    }
+    // 2, 4, 8 bits (1 byte).
+    let even = gf2_square(&odd);
+    let odd = gf2_square(&even);
+    let mut step = gf2_square(&odd);
+    // Identity matrix.
+    let mut acc = [0u32; 32];
+    let mut k = 0usize;
+    while k < 32 {
+        acc[k] = 1u32 << k;
+        k += 1;
+    }
+    while bytes != 0 {
+        if bytes & 1 != 0 {
+            let mut next = [0u32; 32];
+            let mut j = 0usize;
+            while j < 32 {
+                next[j] = gf2_mul(&step, acc[j]);
+                j += 1;
+            }
+            acc = next;
+        }
+        step = gf2_square(&step);
+        bytes >>= 1;
+    }
+    acc
+}
+
+/// 3-way parallel chunk size per lane (1024 B = 128 × 8 B words; 3 KiB total).
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "arm64ec"),
+    target_feature = "crc"
+))]
+const LANE_BYTES: usize = 1024;
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "arm64ec"),
+    target_feature = "crc"
+))]
+const SHIFT_LANE: [u32; 32] = shift_matrix(LANE_BYTES);
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "arm64ec"),
+    target_feature = "crc"
+))]
+const SHIFT_2LANES: [u32; 32] = shift_matrix(LANE_BYTES * 2);
+
+/// ARMv8 CRC32 instructions: 3-way parallel `crc32cx` over 3 KiB stripes to
+/// saturate out-of-order pipelines, then 8-byte `crc32cx` and byte tail.
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "arm64ec"),
+    target_feature = "crc"
+))]
+pub(crate) fn update_hw(mut crc: u32, mut bytes: &[u8]) -> u32 {
+    while bytes.len() >= LANE_BYTES * 3 {
+        let (stripe, rest) = bytes.split_at(LANE_BYTES * 3);
+        let (a, bc) = stripe.split_at(LANE_BYTES);
+        let (b, c) = bc.split_at(LANE_BYTES);
+        let (aw, _) = a.as_chunks::<8>();
+        let (bw, _) = b.as_chunks::<8>();
+        let (cw, _) = c.as_chunks::<8>();
+        let (mut c0, mut c1, mut c2) = (crc, 0u32, 0u32);
+        for ((wa, wb), wc) in aw.iter().zip(bw.iter()).zip(cw.iter()) {
+            let va = u64::from_le_bytes(*wa);
+            let vb = u64::from_le_bytes(*wb);
+            let vc = u64::from_le_bytes(*wc);
+            // SAFETY: register-only instructions; the build enables `crc`.
+            unsafe {
+                core::arch::asm!(
+                    "crc32cx {c0:w}, {c0:w}, {va}",
+                    "crc32cx {c1:w}, {c1:w}, {vb}",
+                    "crc32cx {c2:w}, {c2:w}, {vc}",
+                    c0 = inout(reg) c0,
+                    c1 = inout(reg) c1,
+                    c2 = inout(reg) c2,
+                    va = in(reg) va,
+                    vb = in(reg) vb,
+                    vc = in(reg) vc,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+            }
+        }
+        crc = gf2_mul(&SHIFT_2LANES, c0) ^ gf2_mul(&SHIFT_LANE, c1) ^ c2;
+        bytes = rest;
+    }
     let (words, tail) = bytes.as_chunks::<8>();
     for w in words {
         let v = u64::from_le_bytes(*w);
@@ -121,5 +246,16 @@ mod tests {
         // Chained updates equal one pass.
         let (a, b) = buf.split_at(77);
         assert_eq!(!update(update(!0, a), b), crc32c(&buf));
+        // Multi-stripe parallel path (>= 3 KiB) matches software bit-for-bit
+        // across stripe boundaries and odd offsets.
+        let big: Vec<u8> = (0..10_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        for &len in &[3071usize, 3072, 3073, 3080, 6144, 6151, 9216, 9993] {
+            for off in 0..8 {
+                let s = &big[off..off + len];
+                assert_eq!(crc32c(s), crc32c_soft(s), "big off {off} len {len}");
+            }
+        }
     }
 }

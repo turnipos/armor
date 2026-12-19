@@ -86,10 +86,36 @@ impl Mapping {
     }
 }
 
+/// Coalesce adjacent equal-value entries around `[lo_idx..hi_idx]`.
+fn coalesce_around<T: Copy + PartialEq>(v: &mut Vec<(u64, u64, T)>, lo_idx: usize, hi_idx: usize) {
+    if v.is_empty() {
+        return;
+    }
+    let start = lo_idx.saturating_sub(1);
+    let end = (hi_idx + 1).min(v.len());
+    if start + 1 >= end {
+        return;
+    }
+    let mut write = start;
+    for read in (start + 1)..end {
+        if v[write].1 == v[read].0 && v[write].2 == v[read].2 {
+            v[write].1 = v[read].1;
+        } else {
+            write += 1;
+            v[write] = v[read];
+        }
+    }
+    let new_end = write + 1;
+    if new_end < end {
+        v.drain(new_end..end);
+    }
+}
+
 /// In a sorted list of disjoint `(start, end, value)` ranges, set the value
 /// of the parts of `[lo, hi)` that are covered (holes stay holes), splitting
 /// ranges at the edges (`mprotect`, the runtime's SMC holds). `LinuxHost`
-/// keeps its cached host map this way. Touches only the overlapping entries.
+/// keeps its cached host map this way. Touches only the overlapping entries
+/// and coalesces adjacent equal-value entries so SMC splits don't fragment it.
 pub fn set_covered<T: Copy + PartialEq>(v: &mut Vec<(u64, u64, T)>, lo: u64, hi: u64, val: T) {
     if lo >= hi {
         return;
@@ -99,23 +125,38 @@ pub fn set_covered<T: Copy + PartialEq>(v: &mut Vec<(u64, u64, T)>, lo: u64, hi:
     if i >= j {
         return;
     }
+    // Fast path: single entry already has `val`.
+    if i + 1 == j && v[i].2 == val {
+        return;
+    }
     let mut repl = Vec::with_capacity(j - i + 2);
     for &(s, e, t) in &v[i..j] {
         if s < lo {
             repl.push((s, lo, t));
         }
-        repl.push((s.max(lo), e.min(hi), val));
+        let seg = (s.max(lo), e.min(hi), val);
+        match repl.last_mut() {
+            Some(l) if l.1 == seg.0 && l.2 == seg.2 => l.1 = seg.1,
+            _ => repl.push(seg),
+        }
         if e > hi {
             repl.push((hi, e, t));
         }
     }
+    let repl_len = repl.len();
     v.splice(i..j, repl);
+    coalesce_around(v, i, i + repl_len);
 }
 
 /// In a sorted list of disjoint ranges, make `[lo, hi)` one range with
 /// value `val` (`mmap`, holes filled) or a hole (`None`: `munmap`),
 /// splitting the ranges it cuts. Touches only the overlapping entries.
-pub fn set_range<T: Copy>(v: &mut Vec<(u64, u64, T)>, lo: u64, hi: u64, val: Option<T>) {
+pub fn set_range<T: Copy + PartialEq>(
+    v: &mut Vec<(u64, u64, T)>,
+    lo: u64,
+    hi: u64,
+    val: Option<T>,
+) {
     if lo >= hi {
         return;
     }
@@ -131,7 +172,9 @@ pub fn set_range<T: Copy>(v: &mut Vec<(u64, u64, T)>, lo: u64, hi: u64, val: Opt
     if i < j && v[j - 1].1 > hi {
         repl.push((hi, v[j - 1].1, v[j - 1].2));
     }
+    let repl_len = repl.len();
     v.splice(i..j, repl);
+    coalesce_around(v, i, i + repl_len);
 }
 
 /// The range of a sorted, disjoint list containing `addr`.
@@ -206,12 +249,29 @@ impl Maps {
         }
     }
 
-    /// Add a mapping, replacing whatever it overlaps (`MAP_FIXED`).
-    pub fn map(&mut self, v: Mapping) {
+    /// Add a mapping, replacing whatever it overlaps (`MAP_FIXED`) and
+    /// coalescing with adjacent mergeable mappings (`vma_merge`).
+    pub fn map(&mut self, mut v: Mapping) {
         if v.start >= v.end {
             return;
         }
         self.unmap(v.start, v.end);
+        // Merge with an immediately following neighbor if compatible.
+        if let Some(next) = self.m.get(&v.end)
+            && v.joins(next)
+        {
+            let next_end = next.end;
+            self.m.remove(&v.end);
+            v.end = next_end;
+        }
+        // Merge with an immediately preceding neighbor if compatible.
+        if let Some((&prev_k, prev)) = self.m.range(..v.start).next_back()
+            && prev.joins(&v)
+            && let Some(p) = self.m.get_mut(&prev_k)
+        {
+            p.end = v.end;
+            return;
+        }
         self.m.insert(v.start, v);
     }
 
@@ -468,7 +528,11 @@ mod tests {
         assert_eq!(m.iter().count(), 3);
         m.map(Mapping::anon(0x2000, 0x3000, RW, Name::Anon));
         assert_eq!(m.merged().len(), 1);
-        assert_eq!(m.find(0x4fff).map(|v| v.start), Some(0x3000));
+        assert_eq!(m.iter().count(), 1);
+        assert_eq!(
+            m.find(0x4fff).map(|v| (v.start, v.end)),
+            Some((0x1000, 0x5000))
+        );
         assert!(m.find(0x5000).is_none());
     }
 

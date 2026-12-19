@@ -100,6 +100,25 @@ impl Thread {
         t.state.rt[W_RAS_EPOCH] = 1;
         t
     }
+
+    /// Reset a detached, unreferenced `Thread` so `Cache::attach` can recycle it
+    /// without reallocating the 84 KiB CpuState + L1 + RasRing.
+    pub(crate) fn reset_for_reuse(&mut self) {
+        *self.state = CpuState::default();
+        self.state.mxcsr = 0x1f80;
+        for e in self.l1.iter() {
+            e.guest.store(EMPTY, core::sync::atomic::Ordering::Relaxed);
+            e.host.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
+        for e in self.ras.0.iter_mut() {
+            e.tag = RAS_EMPTY;
+            e.host = 0;
+        }
+        self.state.rt[W_L1] = self.l1.as_ptr() as u64;
+        self.state.rt[W_RAS_BASE] = self.ras.0.as_ptr() as u64;
+        self.state.rt[W_RAS_SP] = self.state.rt[W_RAS_BASE];
+        self.state.rt[W_RAS_EPOCH] = 1;
+    }
 }
 
 /// Clear the thread's return stack (flush ack, `RAS_RESET`, `BeginSimulation`, §3.4).
