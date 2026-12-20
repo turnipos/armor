@@ -55,6 +55,7 @@ impl Tr {
                     ord: Ordering::Tso,
                     pc: i.ip(),
                     next_ip: i.next_ip(),
+                    gapped: false,
                 });
                 return Ok(Flow::End);
             }

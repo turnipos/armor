@@ -124,7 +124,12 @@ static ARMOR_PUB_SEQ_PTR: AtomicUsize = AtomicUsize::new(0);
 /// 1024-entry write-once-until-ntdll-protect table mapping unpatched x64
 /// `ntdll.dll` syscall stub RIPs to their native ARM64EC `#Nt*$hp_target`
 /// entry points, consulted lock-free by `armor_ec_fast_exit`.
+///
+/// Cleared slots become `NTDLL_REDIR_TOMBSTONE` (never reused for another RIP)
+/// so `ec_dst` of an occupied slot is strictly write-once and a lock-free
+/// reader in `armor_ec_fast_exit` can never suffer an ABA overwrite.
 const NTDLL_REDIR_CAP: usize = 1024;
+const NTDLL_REDIR_TOMBSTONE: u64 = u64::MAX;
 #[repr(C)]
 struct NtdllRedirSlot {
     guest_rip: AtomicU64,
@@ -160,8 +165,10 @@ fn ntdll_redir_insert(rip: u64, dst: u64) -> bool {
 fn ntdll_redir_clear() {
     let _g = NTDLL_REDIR_LOCK.lock_with(|| {});
     for slot in &ARMOR_NTDLL_REDIR {
-        if slot.guest_rip.load(Ordering::Relaxed) != 0 {
-            slot.guest_rip.store(0, Ordering::Release);
+        let cur = slot.guest_rip.load(Ordering::Relaxed);
+        if cur != 0 && cur != NTDLL_REDIR_TOMBSTONE {
+            slot.guest_rip
+                .store(NTDLL_REDIR_TOMBSTONE, Ordering::Release);
         }
     }
 }
@@ -170,7 +177,18 @@ fn ntdll_redir_clear_if_overlaps(lo: u64, hi: u64) {
     let nlo = crate::syscall::ntdll_base() as u64;
     let nhi = crate::syscall::ntdll_end() as u64;
     if nlo != 0 && lo < nhi && hi > nlo {
-        ntdll_redir_clear();
+        let _g = NTDLL_REDIR_LOCK.lock_with(|| {});
+        for slot in &ARMOR_NTDLL_REDIR {
+            let cur = slot.guest_rip.load(Ordering::Relaxed);
+            if cur != 0
+                && cur != NTDLL_REDIR_TOMBSTONE
+                && cur < hi
+                && cur.saturating_add(24) > lo
+            {
+                slot.guest_rip
+                    .store(NTDLL_REDIR_TOMBSTONE, Ordering::Release);
+            }
+        }
     }
 }
 

@@ -4058,6 +4058,9 @@ impl<'a> Lower<'a> {
             self.snap = self.f.snapshots.iter().position(|(p, _)| *p == pc);
         }
         let snap = self.snap;
+        if self.f.unwindless_gapped.binary_search(&v).is_ok() {
+            return self.gapped(v, snap, rest);
+        }
         match op {
             Op::MaskMovQ {
                 addr,
@@ -4145,7 +4148,6 @@ impl<'a> Lower<'a> {
                 self.sync_sp_for_snap(snap)?;
                 self.load_checked(v, addr, snap)
             }
-            _ if self.f.unwindless_gapped.binary_search(&v).is_ok() => self.gapped(v, snap, rest),
             _ if op.is_access() && snap.is_some() => {
                 // Invariant I2 (`docs/runtime.md` §1): host SP <= guest RSP
                 // (with at most 4 KiB lag on increments) at every faulting access.
@@ -4173,19 +4175,15 @@ impl<'a> Lower<'a> {
     fn fault_stub_idx(&mut self, l: Label, si: usize) -> Result<(), Error> {
         let f = self.f;
         let (pc, state) = &f.snapshots[si];
-        self.fault_stub(l, *pc, state)
+        let gap = if self.sp_gapped { UNWINDLESS_SP_GAP } else { 0 };
+        self.fault_stub_sp(l, *pc, state, gap)
     }
 
     /// The recovery stub of a guest access: writes the guest
     /// state from before its instruction back and leaves through the trap
     /// glue with `Reason::Access`. Allocated on the state right after the
     /// access, so every value sits where it was when the access faulted.
-    fn fault_stub(&mut self, l: Label, pc: u64, state: &ExitState) -> Result<(), Error> {
-        self.fault_stub_sp(l, pc, state, 0)
-    }
-
-    /// [`Self::fault_stub`] for an access that ran with SP `sp_gap` bytes
-    /// below guest RSP ([`Self::gapped`]): the stub moves SP back first.
+    /// When `sp_gap != 0` ([`Self::gapped`]), moves SP back first.
     fn fault_stub_sp(
         &mut self,
         l: Label,
@@ -6011,14 +6009,26 @@ impl<'a> Lower<'a> {
 
     /// True if another [`Func::unwindless_gapped`] op follows in `rest` with
     /// only pure non-SP instructions (`GuestPc`, ALU, constants, non-RSP
-    /// reads) in between, allowing [`gapped`] to coalesce `sub/add sp` pairs.
+    /// reads) in between AND its snapshot's `RSP` already satisfies
+    /// [`Self::sync_sp_for_fault`] with `self.cur_sp`, allowing [`gapped`] to
+    /// coalesce `sub/add sp` pairs without skipping an `RSP` sync.
     fn has_next_gapped_before_sp(&self, rest: &[Value]) -> bool {
+        let mut next_snap = self.snap;
         for &u in rest {
             if self.f.unwindless_gapped.binary_search(&u).is_ok() {
-                return true;
+                return match next_snap {
+                    Some(si) => {
+                        let want =
+                            self.canonical_rsp(self.f.snapshots[si].1.gpr[Gpr::RSP.0 as usize]);
+                        self.cur_sp
+                            .is_some_and(|cur| matches!(self.sp_delta(want, cur), Some(0..=4096)))
+                    }
+                    None => self.snap.is_none(),
+                };
             }
             let op = self.f.op(u);
-            if matches!(op, Op::GuestPc(_)) {
+            if let Op::GuestPc(pc) = op {
+                next_snap = self.f.snapshots.iter().position(|(p, _)| *p == pc);
                 continue;
             }
             if op.is_access() || op.has_effect() || matches!(op, Op::GetReg(Gpr(4))) {
@@ -6037,27 +6047,54 @@ impl<'a> Lower<'a> {
     /// code byte by byte (`mov [r14], r8b`) and swaps with `[rax-0x574]`,
     /// `rax = rsp | k`. Its recovery stub moves SP back first. Safe because no
     /// operand reads SP: `GetReg(RSP)` copies it in program order and nothing
-    /// is rematerialized from it. Contiguous gapped ops in one basic block
-    /// share a single `sub/add sp` bracket.
+    /// is rematerialized from it. Contiguous gapped ops in one basic block with
+    /// compatible `RSP` share a single `sub/add sp` bracket.
     fn gapped(&mut self, v: Value, snap: Option<usize>, rest: &[Value]) -> Result<(), Error> {
         if !self.sp_gapped {
             self.sync_sp_for_snap(snap)?;
             self.sp_gap(AddOp::Sub, UNWINDLESS_SP_GAP);
             self.sp_gapped = true;
+        } else if let Some(si) = snap {
+            let want = self.canonical_rsp(self.f.snapshots[si].1.gpr[Gpr::RSP.0 as usize]);
+            debug_assert!(
+                self.cur_sp
+                    .is_some_and(|cur| matches!(self.sp_delta(want, cur), Some(0..=4096))),
+                "gapped SP coalescing crossed an unsynced RSP change"
+            );
         }
-        let l = snap.map(|_| self.label());
-        self.fault = l;
-        let r = self.inst_body(v);
-        self.fault = None;
+        let r = match self.f.op(v) {
+            Op::MaskMovQ {
+                addr,
+                data,
+                mask,
+                ord,
+            } => self.maskmovq(addr, data, mask, ord, snap),
+            Op::Store256 { addr, lo, hi, ord } => self.store256(addr, lo, hi, ord, snap),
+            Op::VMaskProbe { addr, mask, esz } => self.vmask_probe(addr, mask, esz, snap),
+            Op::VMaskStore {
+                addr,
+                mask,
+                data,
+                esz,
+                ord,
+            } => self.vmask_store(addr, mask, data, esz, ord, snap),
+            _ => {
+                let l = snap.map(|_| self.label());
+                self.fault = l;
+                let r = self.inst_body(v);
+                self.fault = None;
+                if r.is_ok()
+                    && let (Some(l), Some(si)) = (l, snap)
+                {
+                    self.fault_stub_idx(l, si)?;
+                }
+                r
+            }
+        };
         r?;
         if !self.has_next_gapped_before_sp(rest) {
             self.sp_gap(AddOp::Add, UNWINDLESS_SP_GAP);
             self.sp_gapped = false;
-        }
-        if let (Some(l), Some(si)) = (l, snap) {
-            let f = self.f;
-            let (pc, state) = &f.snapshots[si];
-            self.fault_stub_sp(l, *pc, state, UNWINDLESS_SP_GAP)?;
         }
         Ok(())
     }
@@ -11597,8 +11634,9 @@ impl<'a> Lower<'a> {
                 ord,
                 pc,
                 next_ip,
+                gapped,
             } => {
-                self.rep_string(op, ty, ord, pc, next_ip)?;
+                self.rep_string(op, ty, ord, pc, next_ip, gapped)?;
             }
         }
         Ok(())
@@ -11640,6 +11678,7 @@ impl<'a> Lower<'a> {
         ord: Ordering,
         pc: u64,
         next_ip: u64,
+        gapped: bool,
     ) -> Result<(), Error> {
         const CHUNK: u16 = 256;
         let size = (ty.bits() / 8) as u16;
@@ -11657,6 +11696,7 @@ impl<'a> Lower<'a> {
         let loop_lbl = self.label();
         let backedge = self.label();
         let done = self.label();
+        let done_nogap = if gapped { self.label() } else { done };
         let fault_lbl = self.label();
 
         // 1. RCX == 0 -> done immediately.
@@ -11664,8 +11704,11 @@ impl<'a> Lower<'a> {
             nz: false,
             sz: Sz::X,
             rt: rcx,
-            target: done,
+            target: done_nogap,
         });
+        if gapped {
+            self.sp_gap(AddOp::Sub, UNWINDLESS_SP_GAP);
+        }
         // 2. Load DF (0 or 1) into w9; x16 = size - (df << (log2(size) + 1)) = ±size.
         self.emit(Inst::Ld {
             sz: MSz::B,
@@ -12432,6 +12475,9 @@ impl<'a> Lower<'a> {
 
         // 6. Chunk exhausted with RCX > 0: poll fuel and back-edge to `pc`.
         self.out.push(MInst::Label(backedge));
+        if gapped {
+            self.sp_gap(AddOp::Add, UNWINDLESS_SP_GAP);
+        }
         self.exit_tail(ExitKind::Direct {
             target: pc,
             backedge: true,
@@ -12439,6 +12485,10 @@ impl<'a> Lower<'a> {
 
         // 7. Completion (RCX == 0): direct exit to `next_ip`.
         self.out.push(MInst::Label(done));
+        if gapped {
+            self.sp_gap(AddOp::Add, UNWINDLESS_SP_GAP);
+            self.out.push(MInst::Label(done_nogap));
+        }
         self.exit_tail(ExitKind::Direct {
             target: next_ip,
             backedge: false,
@@ -12447,6 +12497,9 @@ impl<'a> Lower<'a> {
         // 8. Cold fault stub: every guest register (including live RCX/RSI/RDI) is home.
         self.out.push(MInst::FaultBegin);
         self.out.push(MInst::Label(fault_lbl));
+        if gapped {
+            self.sp_gap(AddOp::Add, UNWINDLESS_SP_GAP);
+        }
         if fence {
             // A fault inside the bulk tiers skips their exit barrier.
             self.emit(Inst::Dmb(Barrier::Ish));

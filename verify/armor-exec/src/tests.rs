@@ -607,6 +607,157 @@ fn unwindless_atomic_faults_below_the_sp_gap() {
     assert_eq!(sp, rsp, "without the module the fault is taken at RSP");
 }
 
+/// Wave 5 regression: coalescing `UNWINDLESS_SP_GAP` across a guest `RSP`
+/// change (`sub rsp, imm` or `mov rsp, reg`) skipped `sync_sp_for_snap` on the
+/// second gapped op, leaving hardware `SP` at `old_rsp - 0x2000` (above or
+/// inside the new frame) when the second op faulted.
+#[test]
+fn unwindless_gapped_coalescing_tracks_rsp_changes() {
+    use armor_runtime::hints::ModuleHints;
+    use core::sync::atomic::Ordering::Relaxed;
+    // Two unwindless gapped ops separated by `sub rsp, 0x1000` (pure ALU, no SyncSp):
+    //   mov [rdx], al               (gapped store #1 at RSP = R0)
+    //   sub rsp, 0x1000             (RSP = R0 - 0x1000)
+    //   xchg [rax - 0x574], rcx     (gapped misaligned atomic #2 -> faults!)
+    #[rustfmt::skip]
+    let code_sub = [
+        0x88, 0x02,                                     // mov [rdx], al
+        0x48, 0x81, 0xec, 0x00, 0x10, 0x00, 0x00,       // sub rsp, 0x1000
+        0x48, 0x87, 0x88, 0x8c, 0xfa, 0xff, 0xff,       // xchg [rax-0x574], rcx
+    ];
+    // Same with `mov rsp, rbx` (pure reg move, no IR op at all):
+    #[rustfmt::skip]
+    let code_mov = [
+        0x88, 0x02,                                     // mov [rdx], al
+        0x48, 0x89, 0xdc,                               // mov rsp, rbx
+        0x48, 0x87, 0x88, 0x8c, 0xfa, 0xff, 0xff,       // xchg [rax-0x574], rcx
+    ];
+    for (name, code, expected_delta) in [
+        ("sub_rsp", &code_sub[..], 0x1000u64),
+        ("mov_rsp", &code_mov[..], 0x1800u64),
+    ] {
+        let (_g, mut f) = armor();
+        f.cache.add_pe_hints(ModuleHints {
+            base: CODE_BASE,
+            end: CODE_BASE + 0x8000,
+            unwind_ranges: Some(Vec::new().into()),
+            ..ModuleHints::default()
+        });
+        let mut c = case(code);
+        let r0 = c.gpr[4];
+        let new_rsp = r0 - expected_delta;
+        c.gpr[RAX] = r0;
+        c.gpr[RBX] = new_rsp;
+        c.gpr[2] = MEM_BASE + 0x40;
+        c.gpr[RCX] = 0x1122_3344_5566_7788;
+        let slot = (r0 - 0x574 - MEM_BASE) as usize;
+        c.mem[slot..slot + 8].copy_from_slice(&0xaa55_6677_8899_aabb_u64.to_le_bytes());
+        let n0 = fault::EMULATED.load(Relaxed);
+        let s = f.run(&c).unwrap();
+        assert_eq!(s.gpr[4], new_rsp, "{name}: final RSP");
+        assert_eq!(s.gpr[RCX], 0xaa55_6677_8899_aabb, "{name}: xchg result");
+        assert_eq!(fault::EMULATED.load(Relaxed) - n0, 1, "{name}: faulted");
+        assert_eq!(
+            fault::last_fault_sp_here(),
+            new_rsp - 0x2000,
+            "{name}: fault SP must track updated RSP - UNWINDLESS_SP_GAP"
+        );
+    }
+}
+
+/// In unwindless code (Denuvo), relaxed vector/256-bit stores (`flint-vector-memcpy-tso`:
+/// `relax_vector_tso=1, relax_memcpy_tso=1`) and `rep stosq` must still take faults
+/// below `UNWINDLESS_SP_GAP` so Wine's SMC/AV exception frames cannot clobber live
+/// scratch data below `RSP`.
+#[test]
+fn unwindless_relaxed_vector_and_rep_stores_fault_below_sp_gap() {
+    use armor_core::policy::Policy;
+    use armor_runtime::hints::ModuleHints;
+    let opts = Options {
+        policy: Policy::Proven,
+        relax_vector_tso: true,
+        relax_memcpy_tso: true,
+        avx: true,
+        ..Options::default()
+    };
+    let cases: &[(&str, &[u8])] = &[
+        ("movups", &[0x0f, 0x11, 0x02]),           // movups [rdx], xmm0
+        ("vmovdqu256", &[0xc5, 0xfe, 0x7f, 0x02]), // vmovdqu [rdx], ymm0
+        ("rep_stosq", &[0xf3, 0x48, 0xab]),        // rep stosq ([rdi])
+    ];
+    for &(name, code) in cases {
+        let (_g, mut f) = armor_with(opts);
+        f.cache.add_pe_hints(ModuleHints {
+            base: CODE_BASE,
+            end: CODE_BASE + 0x8000,
+            unwind_ranges: Some(Vec::new().into()),
+            ..ModuleHints::default()
+        });
+        let mut c = case(code);
+        let rsp = c.gpr[4];
+        // Unmapped address so the store faults cleanly via recovery stub.
+        c.gpr[2] = 0x10;
+        c.gpr[7] = 0x10; // RDI
+        c.gpr[RCX] = 4;
+        let (stop, st) = run_stop(&mut f, &c);
+        assert_eq!(
+            stop,
+            Stop::Fault {
+                reason: Reason::Access,
+                rip: CODE_BASE,
+            },
+            "{name}: expected guest fault"
+        );
+        assert_eq!(st.gpr[4], rsp, "{name}: recovery stub restored RSP");
+        assert_eq!(
+            fault::last_fault_sp_here(),
+            rsp - 0x2000,
+            "{name}: fault must be taken at RSP - UNWINDLESS_SP_GAP"
+        );
+    }
+}
+
+/// Unwindless code (Denuvo) may run with an unaligned `RSP` (e.g. 4 mod 8) and
+/// execute `rep movsq` on unaligned pointers: neither may take alignment faults.
+#[test]
+fn unwindless_unaligned_rsp_and_rep_movsq_take_no_alignment_fault() {
+    use armor_runtime::hints::ModuleHints;
+    use core::sync::atomic::Ordering::Relaxed;
+    let (_g, mut f) = armor();
+    f.cache.add_pe_hints(ModuleHints {
+        base: CODE_BASE,
+        end: CODE_BASE + 0x8000,
+        unwind_ranges: Some(Vec::new().into()),
+        ..ModuleHints::default()
+    });
+    // mov rax, [rsp]; rep movsq
+    #[rustfmt::skip]
+    let code = [
+        0x48, 0x8b, 0x04, 0x24, // mov rax, [rsp] (with RSP % 16 == 12 -> crosses 16B!)
+        0xf3, 0x48, 0xa5,       // rep movsq (with unaligned RSI/RDI crossing 16B!)
+    ];
+    let mut c = case(&code);
+    // Point RSP to MEM_BASE + 0x100c (4 mod 8, 12 mod 16 -> 8B load crosses 16B boundary).
+    c.gpr[4] = MEM_BASE + 0x100c;
+    c.mem[0x100c..0x1014].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    // Unaligned rep movsq across 16B boundary (3 qwords = 24 bytes, hits scalar/bridge path).
+    c.gpr[6] = MEM_BASE + 0x0fd; // RSI
+    c.gpr[7] = MEM_BASE + 0x2fd; // RDI
+    c.gpr[RCX] = 3;
+    for i in 0..24 {
+        c.mem[0x0fd + i] = (0x30 + i) as u8;
+    }
+    let n0 = fault::EMULATED.load(Relaxed);
+    let s = f.run(&c).unwrap();
+    assert_eq!(s.gpr[RAX], 0x1122_3344_5566_7788);
+    assert_eq!(&s.mem[0x2fd..0x2fd + 24], &c.mem[0x0fd..0x0fd + 24]);
+    assert_eq!(
+        fault::EMULATED.load(Relaxed) - n0,
+        0,
+        "unwindless [rsp] (with 4-mod-8 RSP) and unaligned rep movsq must take 0 alignment faults"
+    );
+}
+
 /// SGDT/SIDT/SMSW/SLDT, which Denuvo (Jurassic World Evolution 2,
 /// `JWE2.exe+0xC3D3DB1`) runs during start-up: FEX's dummy values
 /// (`OpcodeDispatcher.cpp:3084-3197`) instead of `#UD`.

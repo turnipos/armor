@@ -882,7 +882,7 @@ pub fn split_const(f: &mut Func) {
                 continue;
             }
             let mut guess = u8::from(!f.x86 && f.stack_accesses.binary_search(&v).is_ok());
-            if low_bits(f, addr, 8, &mut guess).is_some_and(|r| r % u64::from(bytes) != 0) {
+            if low_bits(f, addr, 8, &mut guess, true).is_some_and(|r| r % u64::from(bytes) != 0) {
                 match &mut f.insts[v.0 as usize].op {
                     Op::Load { ord, .. } | Op::CondLoad { ord, .. } | Op::Store { ord, .. } => {
                         *ord = Ordering::TsoSplit
@@ -928,9 +928,29 @@ pub fn fault_free_unwindless(f: &mut Func, ranges: &[AddrRange]) {
                     on = find_range(ranges, pc, 1).is_some();
                     continue;
                 }
-                Op::Rmw { .. } | Op::Cas { .. } => {
+                Op::Rmw { .. } | Op::Cas { .. } | Op::Cas128 { .. } => {
                     if on {
                         f.unwindless_gapped.push(v);
+                    }
+                    continue;
+                }
+                Op::Store256 { .. } | Op::MaskMovQ { .. } | Op::VMaskProbe { .. } => {
+                    if on && f.stack_accesses.binary_search(&v).is_err() {
+                        f.unwindless_gapped.push(v);
+                    }
+                    continue;
+                }
+                Op::VMaskStore { ord, esz, .. } => {
+                    if on {
+                        if ord == Ordering::Tso
+                            && esz > 0
+                            && let Op::VMaskStore { ord, .. } = &mut f.insts[v.0 as usize].op
+                        {
+                            *ord = Ordering::TsoSplit;
+                        }
+                        if f.stack_accesses.binary_search(&v).is_err() {
+                            f.unwindless_gapped.push(v);
+                        }
                     }
                     continue;
                 }
@@ -944,9 +964,7 @@ pub fn fault_free_unwindless(f: &mut Func, ranges: &[AddrRange]) {
                     ord: Ordering::Tso,
                     ..
                 } => (addr, f.ty(v).bits() / 8),
-                Op::Store {
-                    addr, v: x, ord, ..
-                } if ord != Ordering::Plain => (addr, f.ty(x).bits() / 8),
+                Op::Store { addr, v: x, .. } => (addr, f.ty(x).bits() / 8),
                 _ => continue,
             };
             if !on {
@@ -961,9 +979,9 @@ pub fn fault_free_unwindless(f: &mut Func, ranges: &[AddrRange]) {
                 continue;
             }
             // Only a proof skips the check: no guesses about RSP, which this
-            // code moves freely (`mov rsp, [rsp]`).
+            // code moves freely (`mov rsp, [rsp]`, 4-mod-8 frames).
             let mut guess = 0;
-            if low_bits(f, addr, 8, &mut guess).is_some_and(|r| r % u64::from(bytes) == 0) {
+            if low_bits(f, addr, 8, &mut guess, false).is_some_and(|r| r % u64::from(bytes) == 0) {
                 continue;
             }
             match &mut f.insts[v.0 as usize].op {
@@ -975,25 +993,38 @@ pub fn fault_free_unwindless(f: &mut Func, ranges: &[AddrRange]) {
                 _ => unreachable!(),
             }
         }
+        if let Some(Term::Exit {
+            kind: ExitKind::RepString {
+                ord, pc, gapped, ..
+            },
+            ..
+        }) = &mut f.blocks[bi].term
+            && find_range(ranges, *pc, 1).is_some()
+        {
+            if *ord == Ordering::Tso {
+                *ord = Ordering::TsoSplit;
+            }
+            *gapped = true;
+        }
     }
     f.unwindless_gapped.sort_unstable();
     f.unwindless_gapped.dedup();
 }
 
-/// `v mod 8` when the IR shows it: constants, and (64-bit mode) entry RSP
-/// taken as 8-byte aligned, through adds, subtracts and left shifts. `guess`
-/// unknown leaves (a stack access's RSP) count as aligned too.
-fn low_bits(f: &Func, v: Value, depth: u8, guess: &mut u8) -> Option<u64> {
+/// `v mod 8` when the IR shows it: constants, and (when `trust_rsp` in 64-bit
+/// mode) entry RSP taken as 8-byte aligned, through adds, subtracts and left
+/// shifts. `guess` unknown leaves (a stack access's RSP) count as aligned too.
+fn low_bits(f: &Func, v: Value, depth: u8, guess: &mut u8, trust_rsp: bool) -> Option<u64> {
     let sub = |x: Value, g: &mut u8| {
         if depth == 0 {
             None
         } else {
-            low_bits(f, x, depth - 1, g)
+            low_bits(f, x, depth - 1, g, trust_rsp)
         }
     };
     let known = match f.insts[v.0 as usize].op {
         Op::Const(k) => Some(k & 7),
-        Op::GetReg(Gpr::RSP) if !f.x86 => Some(0),
+        Op::GetReg(Gpr::RSP) if trust_rsp && !f.x86 => Some(0),
         Op::Bin(BinOp::Add, a, b) => sub(a, guess).zip(sub(b, guess)).map(|(x, y)| (x + y) & 7),
         Op::Bin(BinOp::Sub, a, b) => sub(a, guess)
             .zip(sub(b, guess))
@@ -1351,15 +1382,27 @@ mod tests {
             (census(&out), cbnz, dmb_ishst)
         };
         let all = [AddrRange::new(0x1000, 0x2000)];
-        let ((ld0, st0, ldmb0), cb0, dmb0) = at(&[], &all);
+        let ((ld0, st0, ldmb0), cb0, dmb0) = at(&[], &[]);
+        let ((uld0, ust0, uldmb0), ucb0, udmb0) = at(&[], &all);
+        // `ret` reads `[rsp]`, which is not assumed 8-aligned in unwindless code.
+        assert_eq!(
+            (uld0, ust0, uldmb0, ucb0, udmb0),
+            (ld0, st0, ldmb0 + 1, cb0 + 1, dmb0)
+        );
         // mov rbx, [rcx]
         let load = [0x48, 0x8b, 0x19];
         assert_eq!(at(&load, &[]), ((ld0 + 1, st0, ldmb0), cb0, dmb0));
-        assert_eq!(at(&load, &all), ((ld0 + 1, st0, ldmb0 + 1), cb0 + 1, dmb0));
+        assert_eq!(
+            at(&load, &all),
+            ((uld0 + 1, ust0, uldmb0 + 1), ucb0 + 1, udmb0)
+        );
         // mov [rdx+4], eax
         let store = [0x89, 0x42, 0x04];
         assert_eq!(at(&store, &[]), ((ld0, st0 + 1, ldmb0), cb0, dmb0));
-        assert_eq!(at(&store, &all), ((ld0, st0 + 1, ldmb0), cb0 + 1, dmb0 + 1));
+        assert_eq!(
+            at(&store, &all),
+            ((uld0, ust0 + 1, uldmb0), ucb0 + 1, udmb0 + 1)
+        );
         // xchg [rax-0x574], rcx: `sub sp, sp, #2, lsl #12` before the swap,
         // `add` after it and at the start of its recovery stub.
         let gaps = |code: &[u8], ranges: &[AddrRange]| {
@@ -1390,6 +1433,17 @@ mod tests {
         assert_eq!(gaps(&byte_store, &all), (1, 2));
         assert_eq!(gaps(&store, &all), (1, 2));
         assert_eq!(gaps(&load, &all), (0, 0));
+        // Two contiguous byte stores with unchanged RSP coalesce to 1 sub sp
+        // (shared fault stub tail holds 1 add sp + 1 hot add sp).
+        let two_same_rsp = [0x45, 0x88, 0x06, 0x45, 0x88, 0x4e, 0x01];
+        assert_eq!(gaps(&two_same_rsp, &all), (1, 2));
+        // Two byte stores separated by `sub rsp, 0x1000` must NOT coalesce across the RSP change.
+        let two_sub_rsp = [
+            0x45, 0x88, 0x06, // mov [r14], r8b
+            0x48, 0x81, 0xec, 0x00, 0x10, 0x00, 0x00, // sub rsp, 0x1000
+            0x45, 0x88, 0x4e, 0x01, // mov [r14+1], r9b
+        ];
+        assert_eq!(gaps(&two_sub_rsp, &all).0, 2);
     }
 
     #[test]

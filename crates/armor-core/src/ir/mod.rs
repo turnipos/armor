@@ -685,6 +685,8 @@ pub enum ExitKind {
         ord: Ordering,
         pc: u64,
         next_ip: u64,
+        /// Lowered with `SP` lowered by `UNWINDLESS_SP_GAP` around accesses.
+        gapped: bool,
     },
 }
 
@@ -2109,11 +2111,15 @@ impl fmt::Display for Func {
                             ord,
                             pc,
                             next_ip,
+                            gapped,
                         } => {
                             write!(f, "  rep_")?;
                             lower_name(op, f)?;
                             write!(f, ".{ty}.")?;
                             lower_name(ord, f)?;
+                            if *gapped {
+                                write!(f, ".gap")?;
+                            }
                             write!(f, " {pc:#x} -> {next_ip:#x}")?
                         }
                     }
