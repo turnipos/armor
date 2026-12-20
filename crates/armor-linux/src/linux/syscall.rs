@@ -1843,6 +1843,9 @@ impl Process {
             std::thread::Builder::new()
                 .stack_size(2 << 20)
                 .spawn(move || {
+                    // Replace the inherited parent altstack before waking the
+                    // parent so the parent can safely exit/unmap its own.
+                    super::fault::alt_stack();
                     // SAFETY: no arguments.
                     let tid = unsafe { libc::gettid() } as u32;
                     if c.flags & CLONE_CHILD_SETTID != 0 {

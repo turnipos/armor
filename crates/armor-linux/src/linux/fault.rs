@@ -59,38 +59,34 @@ pub fn install_handlers() {
 }
 
 const ALT_STACK_SIZE: usize = 64 << 10;
-const MAX_ALT_STACK_POOL: usize = 16;
 
-static ALT_STACK_POOL: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+thread_local! {
+    /// Base address of this thread's owned 64 KiB alternate signal stack (0 if none).
+    static CURRENT_ALT_STACK: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 
-/// Give the calling thread a 64 KiB alternate signal stack (reused from a
-/// small pool to avoid leaking VMAs/RSS on thread churn; release with
-/// [`free_alt_stack`] on thread exit).
-pub fn alt_stack() -> usize {
-    let pooled = ALT_STACK_POOL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pop();
-    let p = match pooled {
-        Some(a) => a as *mut libc::c_void,
-        None => {
-            // SAFETY: fresh anonymous memory for this thread's signal stack.
-            let p = unsafe {
-                libc::mmap(
-                    core::ptr::null_mut(),
-                    ALT_STACK_SIZE,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                    -1,
-                    0,
-                )
-            };
-            if p == libc::MAP_FAILED {
-                return 0;
-            }
-            p
-        }
+/// Give the calling thread its own 64 KiB alternate signal stack (idempotent).
+/// Must be called on a newly spawned thread before the parent can exit and
+/// unmap its own altstack (Linux `clone` inherits the parent's `sigaltstack`).
+/// Release on thread exit with [`free_alt_stack`].
+pub fn alt_stack() {
+    if CURRENT_ALT_STACK.with(|c| c.get()) != 0 {
+        return;
+    }
+    // SAFETY: fresh anonymous memory for this thread's signal stack.
+    let p = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            ALT_STACK_SIZE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
     };
+    if p == libc::MAP_FAILED {
+        return;
+    }
     let ss = libc::stack_t {
         ss_sp: p,
         ss_flags: 0,
@@ -98,13 +94,14 @@ pub fn alt_stack() -> usize {
     };
     // SAFETY: `p` is a valid `ALT_STACK_SIZE`-byte RW mapping owned by this thread.
     unsafe { libc::sigaltstack(&ss, core::ptr::null_mut()) };
-    p as usize
+    CURRENT_ALT_STACK.with(|c| c.set(p as usize));
 }
 
-/// Disable the calling thread's alternate signal stack and return it to the
-/// pool (or `munmap` if the pool is full). Call on thread exit after leaving
-/// translated code.
-pub fn free_alt_stack(ptr: usize) {
+/// Disable the calling thread's alternate signal stack and `munmap` it
+/// directly (lock-free and fork-safe; avoids leaking VMAs/RSS on thread churn).
+/// Call on thread exit after leaving translated code.
+pub fn free_alt_stack() {
+    let ptr = CURRENT_ALT_STACK.with(|c| c.replace(0));
     if ptr == 0 {
         return;
     }
@@ -113,16 +110,10 @@ pub fn free_alt_stack(ptr: usize) {
         ss_flags: libc::SS_DISABLE,
         ss_size: 0,
     };
-    // SAFETY: disabling our own thread's altstack before recycling/unmapping it.
+    // SAFETY: disabling our own thread's altstack before unmapping it.
     unsafe { libc::sigaltstack(&ss, core::ptr::null_mut()) };
-    let mut pool = ALT_STACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    if pool.len() < MAX_ALT_STACK_POOL {
-        pool.push(ptr);
-    } else {
-        drop(pool);
-        // SAFETY: no longer registered as an altstack; mapped with `ALT_STACK_SIZE`.
-        unsafe { libc::munmap(ptr as *mut libc::c_void, ALT_STACK_SIZE) };
-    }
+    // SAFETY: no longer registered as an altstack; mapped with `ALT_STACK_SIZE`.
+    unsafe { libc::munmap(ptr as *mut libc::c_void, ALT_STACK_SIZE) };
 }
 
 fn default_action(sig: libc::c_int) {

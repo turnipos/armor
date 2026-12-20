@@ -120,9 +120,9 @@ pub(crate) fn register_readonly_range(cache: &Cache<LinuxHost>, lo: u64, hi: u64
 /// plain `exit` ends only this host thread.
 fn run_thread(p: &'static Process, init: CpuState, ctx: ThreadCtx) -> i32 {
     let cache = cache();
-    let alt = fault::alt_stack();
+    fault::alt_stack();
     let Ok(mut t) = cache.attach() else {
-        fault::free_alt_stack(alt);
+        fault::free_alt_stack();
         flog!("armor-linux: no thread slot");
         return 128 + 6;
     };
@@ -357,7 +357,7 @@ fn run_thread(p: &'static Process, init: CpuState, ctx: ThreadCtx) -> i32 {
                 signals::detach();
                 cache.detach(t);
                 free_host_stack(host_stack);
-                fault::free_alt_stack(alt);
+                fault::free_alt_stack();
                 if main {
                     // The thread group lives on while other threads run.
                     // SAFETY: ends only this host thread.
