@@ -130,6 +130,19 @@ extern "C" fn handler(sig: c_int, info: *mut siginfo_t, uc: *mut c_void) {
     THREAD_FAULT_SP.with(|s| s.set(sp));
     // SAFETY: the kernel's siginfo for this fault.
     let fault_addr = unsafe { info.as_ref() }.map_or(0, |i| i.si_addr as u64);
+    // Guard-page RAS overflow/underflow (`x23 = RAS_SP`): check BEFORE SMC and
+    // unaligned handlers (on macOS `VM_PROT_NONE` raises `SIGBUS`, and this
+    // must fire even when `c.smc` is null).
+    // SAFETY: `ss` holds saved registers (`x28` = `CpuState`); `pc` is in JIT.
+    let st_ptr = unsafe { *ss.add(28) } as *mut armor_core::state::CpuState;
+    // SAFETY: `pc` is inside `jit_lo..jit_hi` and `st_ptr` is this thread's state.
+    let ras_fix =
+        unsafe { armor_runtime::thread::handle_ras_guard_fault(pc, fault_addr, st_ptr, 16 << 10) };
+    if let Some(new_x23) = ras_fix {
+        // SAFETY: word 23 of the saved register block is `x23`.
+        unsafe { *ss.add(23) = new_x23 };
+        return;
+    }
     // SAFETY: `smc` is null or the live cache (see `arm`).
     let smc = unsafe { c.smc.as_ref() };
     let mut regs = [0u64; 32];

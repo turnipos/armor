@@ -410,6 +410,19 @@ impl Host for WineHost {
         virt_alloc(len, p, false)
     }
 
+    unsafe fn dealloc(&self, addr: *mut u8, _len: usize) {
+        const MEM_RELEASE: u32 = 0x8000;
+        if addr.is_null() {
+            return;
+        }
+        crate::ec::with_syscall_callback(|| {
+            let mut base = addr as PVOID;
+            let mut size: usize = 0;
+            // SAFETY: `addr` was allocated by `virt_alloc` (`NtAllocateVirtualMemory`).
+            unsafe { NtFreeVirtualMemory(current_process(), &mut base, &mut size, MEM_RELEASE) };
+        });
+    }
+
     fn protect(&self, addr: u64, len: usize, prot: Prot) -> Result<Prot, HostError> {
         let p = match prot {
             Prot::None => 0x01,
@@ -537,6 +550,7 @@ impl Host for WineHost {
 /// Translate and run a counted x86 loop with a direct link and an indirect
 /// exit, in this process, through the shared cache. Proves the core, the
 /// runtime, the glue and EC_CODE memory work under Wine.
+#[inline(never)]
 pub fn selftest(host: WineHost) -> Result<u64, &'static str> {
     use armor_runtime::{Cache, Config, Stop, slice_fetch};
     // l: add rax, 3; dec rcx; jnz l; lea rdx, [rip+2]; jmp rdx  (rdx = end)

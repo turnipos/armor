@@ -658,6 +658,12 @@ impl Host for Wow64Host {
             .map_err(|e| HostError(e as i64))
     }
 
+    unsafe fn dealloc(&self, addr: *mut u8, _len: usize) {
+        if !addr.is_null() {
+            free(addr as u64);
+        }
+    }
+
     fn protect(&self, addr: u64, len: usize, prot: Prot) -> Result<Prot, HostError> {
         let p = match prot {
             Prot::None => mem::PAGE_NOACCESS,

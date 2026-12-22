@@ -18,16 +18,51 @@ pub struct Slot {
 }
 
 #[derive(Debug)]
+#[repr(C)]
 pub struct Table {
-    slots: Box<[Slot]>,
-    mask: usize,
+    /// Backing array of `cap` slots (`#[repr(C)]` at offset 0 for asm L2 probe).
+    pub slots_ptr: *mut Slot,
+    /// `cap - 1` (at offset 8 for asm L2 probe).
+    pub mask: u64,
     /// Slots ever used (live + tombstones); writer-side only (atomic so
     /// writers and lock-free readers can share `&Table`).
     used: AtomicUsize,
+    /// Allocation length for `Drop`.
+    cap: usize,
 }
 
+// SAFETY: `Table` exclusively owns its `slots_ptr[0..cap]` heap allocation of
+// atomic `Slot`s and only frees it in `Drop` after limbo reclamation.
+unsafe impl Send for Table {}
+// SAFETY: lock-free readers only issue atomic loads on `slots_ptr[0..cap]`.
+unsafe impl Sync for Table {}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        if !self.slots_ptr.is_null() {
+            // SAFETY: `slots_ptr` came from `Box::into_raw(slots.into_boxed_slice())`
+            // with length `self.cap`.
+            let _ = unsafe {
+                Box::from_raw(core::ptr::slice_from_raw_parts_mut(
+                    self.slots_ptr,
+                    self.cap,
+                ))
+            };
+        }
+    }
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(Table, slots_ptr) == 0);
+    assert!(core::mem::offset_of!(Table, mask) == 8);
+    assert!(core::mem::size_of::<Slot>() == 16);
+    assert!(core::mem::offset_of!(Slot, guest) == 0);
+    assert!(core::mem::offset_of!(Slot, host) == 8);
+};
+
+#[inline]
 fn hash(g: u64) -> usize {
-    (g ^ (g >> 12) ^ (g >> 29)).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize
+    crate::crc32c::crc32cx_zero(g) as usize
 }
 
 impl Table {
@@ -39,24 +74,34 @@ impl Table {
                 host: AtomicU64::new(0),
             })
             .collect();
+        let slots_ptr = Box::into_raw(slots.into_boxed_slice()) as *mut Slot;
         Table {
-            slots: slots.into_boxed_slice(),
-            mask: n - 1,
+            slots_ptr,
+            mask: (n - 1) as u64,
             used: AtomicUsize::new(0),
+            cap: n,
         }
     }
 
+    #[inline]
+    fn slots(&self) -> &[Slot] {
+        // SAFETY: `slots_ptr` points to `cap` initialized `Slot`s owned by `self`.
+        unsafe { core::slice::from_raw_parts(self.slots_ptr, self.cap) }
+    }
+
     pub fn capacity(&self) -> usize {
-        self.mask + 1
+        self.cap
     }
 
     /// Lock-free lookup. A slot is accepted only if its guest tag reads the
     /// same before and after its host word (a tombstone + reuse in between
     /// would pair the key with another region's host).
     pub fn get(&self, guest: u64) -> Option<u64> {
-        let mut i = hash(guest) & self.mask;
-        for _ in 0..=self.mask {
-            let s = &self.slots[i];
+        let mask = self.mask as usize;
+        let slots = self.slots();
+        let mut i = hash(guest) & mask;
+        for _ in 0..=mask {
+            let s = &slots[i];
             let g = s.guest.load(Ordering::Acquire);
             if g == EMPTY {
                 return None;
@@ -67,7 +112,7 @@ impl Table {
                     return Some(h);
                 }
             }
-            i = (i + 1) & self.mask;
+            i = (i + 1) & mask;
         }
         None
     }
@@ -78,10 +123,12 @@ impl Table {
     /// O(1) instead of accumulating O(n²) tombstone runs. False when the table
     /// should grow first.
     pub fn insert(&self, guest: u64, host: u64) -> bool {
-        let mut i = hash(guest) & self.mask;
+        let mask = self.mask as usize;
+        let slots = self.slots();
+        let mut i = hash(guest) & mask;
         let mut first_tomb: Option<usize> = None;
-        for _ in 0..=self.mask {
-            let s = &self.slots[i];
+        for _ in 0..=mask {
+            let s = &slots[i];
             let g = s.guest.load(Ordering::Relaxed);
             if g == guest {
                 s.host.store(host, Ordering::Release);
@@ -96,7 +143,7 @@ impl Table {
                     // guest with Release ensures a concurrent reader that saw
                     // the old key and loads this new host will re-read TOMB or
                     // `guest` (not the old key) on its closing Acquire load.
-                    let ts = &self.slots[t];
+                    let ts = &slots[t];
                     ts.host.store(host, Ordering::Release);
                     ts.guest.store(guest, Ordering::Release);
                     return true;
@@ -110,7 +157,7 @@ impl Table {
                 self.used.store(used + 1, Ordering::Relaxed);
                 return true;
             }
-            i = (i + 1) & self.mask;
+            i = (i + 1) & mask;
         }
         false
     }
@@ -129,9 +176,11 @@ impl Table {
     /// removing a batch under `CodeLock` must issue a single `fence(SeqCst)`
     /// after the batch before releasing `CodeLock` or clearing thread L1s.
     pub fn remove_no_fence(&self, guest: u64, host: u64) -> bool {
-        let mut i = hash(guest) & self.mask;
-        for _ in 0..=self.mask {
-            let s = &self.slots[i];
+        let mask = self.mask as usize;
+        let slots = self.slots();
+        let mut i = hash(guest) & mask;
+        for _ in 0..=mask {
+            let s = &slots[i];
             let g = s.guest.load(Ordering::Relaxed);
             if g == EMPTY {
                 return false;
@@ -143,7 +192,31 @@ impl Table {
                 }
                 return false;
             }
-            i = (i + 1) & self.mask;
+            i = (i + 1) & mask;
+        }
+        false
+    }
+
+    /// Like [`Self::remove_no_fence`], comparing the 8-byte-aligned entry
+    /// address `(s.host & !7) == entry` (ignoring low 3-bit L2 delta/Checked tags).
+    pub fn remove_no_fence_masked(&self, guest: u64, entry: u64) -> bool {
+        let mask = self.mask as usize;
+        let slots = self.slots();
+        let mut i = hash(guest) & mask;
+        for _ in 0..=mask {
+            let s = &slots[i];
+            let g = s.guest.load(Ordering::Relaxed);
+            if g == EMPTY {
+                return false;
+            }
+            if g == guest {
+                if (s.host.load(Ordering::Relaxed) & !7) == entry {
+                    s.guest.store(TOMB, Ordering::Release);
+                    return true;
+                }
+                return false;
+            }
+            i = (i + 1) & mask;
         }
         false
     }
@@ -163,7 +236,7 @@ impl Table {
     }
 
     pub fn live(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.slots.iter().filter_map(|s| {
+        self.slots().iter().filter_map(|s| {
             let g = s.guest.load(Ordering::Relaxed);
             (g != EMPTY && g != TOMB).then(|| (g, s.host.load(Ordering::Relaxed)))
         })

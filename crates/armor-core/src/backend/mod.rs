@@ -53,6 +53,10 @@ pub(crate) fn dead_xmm(f: &Func, x: usize) -> bool {
 
 /// Holds the `CpuState` pointer in translated code.
 pub const STATE: PReg = PReg(28);
+/// Pinned return-address-stack pointer (`CpuState.rt[W_RAS_SP]`) in translated code.
+pub const RAS_SP_REG: PReg = PReg(23);
+/// Pinned per-thread 2-way L1 lookup table pointer (`CpuState.rt[W_L1]`) in translated code.
+pub const L1_PTR_REG: PReg = PReg(24);
 pub const SCRATCH0: PReg = PReg(16);
 pub const SCRATCH1: PReg = PReg(17);
 

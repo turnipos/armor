@@ -17,15 +17,16 @@
 //!   is a [`slow_stub`] in the region's cold part.
 
 use crate::rt::{
-    OFF_FP_ARMED, OFF_X87_ARMED, W_GLUE_POLL, W_L1, W_POLL, W_RAS_EPOCH, W_RAS_SP, W_XPWL, off,
+    OFF_FP_ARMED, OFF_X87_ARMED, W_GLUE_POLL, W_ISB_SEQ, W_L1, W_POLL, W_RAS_EPOCH, W_RAS_SP,
+    W_XPWL, off,
 };
-use crate::thread::{L1_ENTRIES, RAS_BITS};
+use crate::thread::L1_SET_MASK_BYTES;
 use alloc::vec::Vec;
 use armor_core::Error;
 use armor_core::backend::a64::{
-    AddOp, AluOp, Asm, BfOp, FpReg, Inst, LogOp, MSz, MovOp, PReg, Shift, Sz, Un1, mov_imm,
+    AddOp, AluOp, Asm, Barrier, BfOp, FpReg, Inst, LogOp, MSz, MovOp, PReg, Shift, Sz, Un1, mov_imm,
 };
-use armor_core::backend::{HOMES, SCRATCH0, SCRATCH1, STATE, fpenv};
+use armor_core::backend::{HOMES, L1_PTR_REG, RAS_SP_REG, SCRATCH0, SCRATCH1, STATE, fpenv};
 use armor_core::state;
 
 /// Glue code and entry offsets.
@@ -35,6 +36,7 @@ pub struct Built {
     enter: u32,
     exit: u32,
     indirect_exit: u32,
+    l2_probe: u32,
     trap: u32,
     poll: u32,
     ras_push: u32,
@@ -50,6 +52,7 @@ pub struct Glue {
     pub enter: u64,
     pub exit: u64,
     pub indirect_exit: u64,
+    pub l2_probe: u64,
     pub trap: u64,
     pub poll: u64,
     pub ras_push: u64,
@@ -66,6 +69,7 @@ impl Built {
             enter: base + self.enter as u64,
             exit: base + self.exit as u64,
             indirect_exit: base + self.indirect_exit as u64,
+            l2_probe: base + self.l2_probe as u64,
             trap: base + self.trap as u64,
             poll: base + self.poll as u64,
             ras_push: base + self.ras_push as u64,
@@ -241,24 +245,10 @@ fn x87_homes_io(a: &mut Asm, store: bool) {
     }
 }
 
-/// `bfxil sp, new, #0, #RAS_BITS`: `sp` keeps the ring base (its high
-/// bits), takes `new`'s offset in the ring (the ring is aligned to its size).
-pub(crate) fn ras_wrap(sp: PReg, new: PReg) -> Inst<PReg> {
-    Inst::Bitfield {
-        op: armor_core::backend::a64::BfOp::Bfm,
-        sz: Sz::X,
-        rd: sp,
-        rn: new,
-        immr: 0,
-        imms: RAS_BITS - 1,
-    }
-}
-
-/// Push `{x15 ^ (ras_epoch << 48), host}` at `W_RAS_SP` and advance it
-/// (x9, x11, x12 scratch). Flag-free, never faults.
+/// Push `{x15 ^ (ras_epoch << 48), host}` onto the pinned guard-page RAS stack
+/// (`x23 = RAS_SP_REG`, `stp ..., [x23], #16`). 3 instructions, flag-free.
 fn ras_push_entry(a: &mut Asm, host: PReg) {
     a.push(ldr(x(9), STATE, off(W_RAS_EPOCH)));
-    a.push(ldr(x(12), STATE, off(W_RAS_SP)));
     a.push(Inst::Alu {
         op: AluOp::Eor,
         sz: Sz::X,
@@ -268,22 +258,12 @@ fn ras_push_entry(a: &mut Asm, host: PReg) {
         shift: Shift::Lsl,
         amt: 48,
     });
-    a.push(Inst::StpX {
+    a.push(Inst::StpXPost {
         rt: x(9),
         rt2: host,
-        rn: x(12),
-        off: 0,
+        rn: RAS_SP_REG,
+        off: 16,
     });
-    a.push(Inst::AddImm {
-        op: AddOp::Add,
-        sz: Sz::X,
-        rd: x(11),
-        rn: x(12),
-        imm12: 16,
-        lsl12: false,
-    });
-    a.push(ras_wrap(x(12), x(11)));
-    a.push(str(x(12), STATE, off(W_RAS_SP)));
 }
 
 fn movz0(rd: PReg) -> Inst<PReg> {
@@ -305,13 +285,22 @@ pub fn build_for(afp: bool) -> Result<Built, Error> {
 }
 
 pub fn build_opts(afp: bool, check_fuel: bool) -> Result<Built, Error> {
-    build_full(afp, check_fuel, false)
+    build_full(afp, check_fuel, false, 0, true)
 }
 
 /// [`build_opts`] for a [`armor_core::Mode`]: `x87_homes` ([`armor_core::Mode::X86`])
 /// keeps x87 slot `p` (`CpuState.x87_st[p]`) in `d(8 + p)` while translated
-/// code runs, instead of XMM8–15 (which that mode lacks).
-pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built, Error> {
+/// code runs, instead of XMM8–15 (which that mode lacks). When `shared_lookup`
+/// is non-zero (`&Cache.shared`), `l2_probe` probes L2 and fills the 2-way L1
+/// inline in assembly before falling back to Rust.
+#[inline(never)]
+pub fn build_full(
+    afp: bool,
+    check_fuel: bool,
+    x87_homes: bool,
+    shared_lookup: u64,
+    has_xpwl: bool,
+) -> Result<Built, Error> {
     let mut a = Asm::new();
     // XMM homes the glue loads and saves.
     let xmms: u8 = if x87_homes { 8 } else { 16 };
@@ -510,6 +499,8 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
         off: gpr(4) as i16,
     });
     a.push(mov_sp(sp, SCRATCH0));
+    a.push(ldr(RAS_SP_REG, STATE, off(W_RAS_SP)));
+    a.push(ldr(L1_PTR_REG, STATE, off(W_L1)));
     a.push(ldr(SCRATCH0, STATE, state::ENTRY));
     a.push(Inst::Br(SCRATCH0));
 
@@ -518,6 +509,8 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
     let miss = a.label();
     let indirect_exit = a.label();
     let l1_probe = a.label();
+    let l1_hit = a.label();
+    let l2_probe_after_fuel = a.label();
     // exit: x16 = next rip, x17 = patchable site (0 for indirect)
     let exit = a.offset();
     a.push(Inst::Cbz {
@@ -526,7 +519,7 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
         rt: SCRATCH1,
         target: save_exit,
     });
-    // Indirect: optionally pay one unit of fuel, then probe the thread's L1.
+    // Indirect: optionally pay one unit of fuel, then probe the 2-way L1.
     let indirect_exit_off = a.offset();
     a.bind(indirect_exit);
     if check_fuel {
@@ -548,43 +541,61 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
         a.push(str(SCRATCH1, STATE, state::FUEL));
     }
     a.bind(l1_probe);
-    a.push(ldr(lr, STATE, off(W_L1)));
-    a.push(Inst::Alu {
-        op: AluOp::Eor,
-        sz: Sz::X,
-        rd: SCRATCH1,
-        rn: SCRATCH0,
+    // 2-way set-associative `crc32cx` L1 probe using pinned `x24 = L1_PTR`.
+    a.push(Inst::Crc32c {
+        size: 3,
+        rd: x(9),
+        rn: PReg::ZR,
         rm: SCRATCH0,
-        shift: Shift::Lsr,
-        amt: 12,
     });
     a.push(Inst::LogImm {
         op: LogOp::And,
         sz: Sz::X,
-        rd: SCRATCH1,
-        rn: SCRATCH1,
-        imm: (L1_ENTRIES - 1) as u64,
+        rd: x(9),
+        rn: x(9),
+        imm: L1_SET_MASK_BYTES,
     });
     a.push(Inst::Alu {
         op: AluOp::Add,
         sz: Sz::X,
-        rd: lr,
-        rn: lr,
-        rm: SCRATCH1,
+        rd: x(11),
+        rn: L1_PTR_REG,
+        rm: x(9),
         shift: Shift::Lsl,
-        amt: 4,
+        amt: 0,
     });
     a.push(Inst::LdpX {
-        rt: SCRATCH1,
+        rt: x(9),
         rt2: lr,
-        rn: lr,
+        rn: x(11),
         off: 0,
+    });
+    a.push(Inst::LdpX {
+        rt: x(12),
+        rt2: x(11),
+        rn: x(11),
+        off: 16,
     });
     a.push(Inst::Alu {
         op: AluOp::Eor,
         sz: Sz::X,
-        rd: SCRATCH1,
-        rn: SCRATCH1,
+        rd: x(9),
+        rn: x(9),
+        rm: SCRATCH0,
+        shift: Shift::Lsl,
+        amt: 0,
+    });
+    a.push(Inst::Cbz {
+        nz: false,
+        sz: Sz::X,
+        rt: x(9),
+        target: l1_hit,
+    });
+    a.push(Inst::Alu {
+        op: AluOp::Eor,
+        sz: Sz::X,
+        rd: x(12),
+        rn: x(12),
         rm: SCRATCH0,
         shift: Shift::Lsl,
         amt: 0,
@@ -592,10 +603,492 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
     a.push(Inst::Cbz {
         nz: true,
         sz: Sz::X,
-        rt: SCRATCH1,
-        target: miss,
+        rt: x(12),
+        target: l2_probe_after_fuel,
     });
+    a.push(Inst::Alu {
+        op: AluOp::Orr,
+        sz: Sz::X,
+        rd: lr,
+        rn: PReg::ZR,
+        rm: x(11),
+        shift: Shift::Lsl,
+        amt: 0,
+    });
+    a.bind(l1_hit);
     a.push(Inst::Br(lr));
+
+    // l2_probe: entered directly from polymorphic IC / inline-L1 misses (fuel
+    // unpaid); `l2_probe_after_fuel` is reached from `l1_probe` above (fuel paid).
+    // Preserves x16 (rip), x23 (RAS_SP), x24 (L1_PTR), x28 (CpuState), all
+    // guest homes, and NZCV.
+    let l2_probe_off = a.offset();
+    if check_fuel {
+        a.push(ldr(x(9), STATE, state::FUEL));
+        a.push(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x(9),
+            target: miss,
+        });
+        a.push(Inst::AddImm {
+            op: AddOp::Sub,
+            sz: Sz::X,
+            rd: x(9),
+            rn: x(9),
+            imm12: 1,
+            lsl12: false,
+        });
+        a.push(str(x(9), STATE, state::FUEL));
+    }
+    a.bind(l2_probe_after_fuel);
+    if shared_lookup != 0 {
+        let l2_loop = a.label();
+        let l2_match = a.label();
+        let l2_fill_l1 = a.label();
+        let l2_way1 = a.label();
+        let l2_write_l1 = a.label();
+        let l2_go = a.label();
+        // Pending poll / flush / doorbell / xpwl -> bail to Rust dispatcher.
+        a.push(ldr(x(9), STATE, off(W_POLL)));
+        if has_xpwl {
+            a.push(ldr(x(10), STATE, off(W_XPWL)));
+            a.push(ldr32(x(10), x(10), 0));
+            a.push(Inst::Alu {
+                op: AluOp::Orr,
+                sz: Sz::X,
+                rd: x(9),
+                rn: x(9),
+                rm: x(10),
+                shift: Shift::Lsl,
+                amt: 0,
+            });
+        }
+        a.push(Inst::Cbz {
+            nz: true,
+            sz: Sz::X,
+            rt: x(9),
+            target: miss,
+        });
+        // x7 = &Cache.shared (pinned Box<SharedLookup>)
+        for inst in mov_imm(x(7), PReg::ZR, shared_lookup, Sz::X) {
+            a.push(inst);
+        }
+        // s1 = shared.inval_seq (+8, Acquire BEFORE reading L2!)
+        a.push(Inst::AddImm {
+            op: AddOp::Add,
+            sz: Sz::X,
+            rd: x(9),
+            rn: x(7),
+            imm12: 8,
+            lsl12: false,
+        });
+        a.push(Inst::LdAcq {
+            sz: MSz::X,
+            rt: x(6),
+            rn: x(9),
+            rcpc: false,
+        });
+        // table = shared.l2 (+0, Acquire); x12 = slots_ptr, x13 = mask
+        a.push(Inst::LdAcq {
+            sz: MSz::X,
+            rt: x(11),
+            rn: x(7),
+            rcpc: false,
+        });
+        a.push(Inst::LdpX {
+            rt: x(12),
+            rt2: x(13),
+            rn: x(11),
+            off: 0,
+        });
+        // Single-instruction hash shared between L2 and L1 (`crc32cx w11, wzr, x16`).
+        a.push(Inst::Crc32c {
+            size: 3,
+            rd: x(11),
+            rn: PReg::ZR,
+            rm: SCRATCH0,
+        });
+        // Save raw crc32cx in x17 for L1 set offset below.
+        a.push(Inst::Alu {
+            op: AluOp::Orr,
+            sz: Sz::W,
+            rd: SCRATCH1,
+            rn: PReg::ZR,
+            rm: x(11),
+            shift: Shift::Lsl,
+            amt: 0,
+        });
+        a.push(Inst::Alu {
+            op: AluOp::And,
+            sz: Sz::X,
+            rd: x(11),
+            rn: x(11),
+            rm: x(13),
+            shift: Shift::Lsl,
+            amt: 0,
+        });
+        // Cap linear probe at 16 steps (long chains fall back cleanly to Rust).
+        a.push(Inst::MovWide {
+            op: MovOp::Z,
+            sz: Sz::X,
+            rd: x(10),
+            imm16: 16,
+            hw: 0,
+        });
+        a.bind(l2_loop);
+        a.push(Inst::Alu {
+            op: AluOp::Add,
+            sz: Sz::X,
+            rd: x(15),
+            rn: x(12),
+            rm: x(11),
+            shift: Shift::Lsl,
+            amt: 4,
+        });
+        a.push(Inst::LdAcq {
+            sz: MSz::X,
+            rt: x(14),
+            rn: x(15),
+            rcpc: false,
+        });
+        // EMPTY == u64::MAX -> x14 + 1 == 0
+        a.push(Inst::AddImm {
+            op: AddOp::Add,
+            sz: Sz::X,
+            rd: x(9),
+            rn: x(14),
+            imm12: 1,
+            lsl12: false,
+        });
+        a.push(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x(9),
+            target: miss,
+        });
+        a.push(Inst::Alu {
+            op: AluOp::Eor,
+            sz: Sz::X,
+            rd: x(9),
+            rn: x(14),
+            rm: SCRATCH0,
+            shift: Shift::Lsl,
+            amt: 0,
+        });
+        a.push(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x(9),
+            target: l2_match,
+        });
+        a.push(Inst::AddImm {
+            op: AddOp::Add,
+            sz: Sz::X,
+            rd: x(11),
+            rn: x(11),
+            imm12: 1,
+            lsl12: false,
+        });
+        a.push(Inst::Alu {
+            op: AluOp::And,
+            sz: Sz::X,
+            rd: x(11),
+            rn: x(11),
+            rm: x(13),
+            shift: Shift::Lsl,
+            amt: 0,
+        });
+        a.push(Inst::AddImm {
+            op: AddOp::Sub,
+            sz: Sz::X,
+            rd: x(10),
+            rn: x(10),
+            imm12: 1,
+            lsl12: false,
+        });
+        a.push(Inst::Cbz {
+            nz: true,
+            sz: Sz::X,
+            rt: x(10),
+            target: l2_loop,
+        });
+        a.push(Inst::B(miss));
+        a.bind(l2_match);
+        // Load tagged s.host (+8, Acquire), then closing Acquire re-read of s.guest (ABA check).
+        a.push(Inst::AddImm {
+            op: AddOp::Add,
+            sz: Sz::X,
+            rd: x(9),
+            rn: x(15),
+            imm12: 8,
+            lsl12: false,
+        });
+        a.push(Inst::LdAcq {
+            sz: MSz::X,
+            rt: lr,
+            rn: x(9),
+            rcpc: false,
+        });
+        a.push(Inst::LdAcq {
+            sz: MSz::X,
+            rt: x(14),
+            rn: x(15),
+            rcpc: false,
+        });
+        a.push(Inst::Alu {
+            op: AluOp::Eor,
+            sz: Sz::X,
+            rd: x(14),
+            rn: x(14),
+            rm: SCRATCH0,
+            shift: Shift::Lsl,
+            amt: 0,
+        });
+        a.push(Inst::Cbz {
+            nz: true,
+            sz: Sz::X,
+            rt: x(14),
+            target: miss,
+        });
+        // Decode low 3-bit tag: 1 = Checked/slow -> bail; else l1_host = (lr & !7) - tag * 4.
+        a.push(Inst::LogImm {
+            op: LogOp::And,
+            sz: Sz::X,
+            rd: x(14),
+            rn: lr,
+            imm: 7,
+        });
+        a.push(Inst::LogImm {
+            op: LogOp::Eor,
+            sz: Sz::X,
+            rd: x(9),
+            rn: x(14),
+            imm: 1,
+        });
+        a.push(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x(9),
+            target: miss,
+        });
+        a.push(Inst::LogImm {
+            op: LogOp::And,
+            sz: Sz::X,
+            rd: lr,
+            rn: lr,
+            imm: !7u64,
+        });
+        a.push(Inst::Alu {
+            op: AluOp::Sub,
+            sz: Sz::X,
+            rd: lr,
+            rn: lr,
+            rm: x(14),
+            shift: Shift::Lsl,
+            amt: 2,
+        });
+        // Reused-arena ISB rule (§3.6 step 6): skip when shared.has_reused (+24) == 0.
+        a.push(ldr8(x(9), x(7), 24));
+        a.push(Inst::Cbz {
+            nz: false,
+            sz: Sz::W,
+            rt: x(9),
+            target: l2_fill_l1,
+        });
+        a.push(Inst::AddImm {
+            op: AddOp::Add,
+            sz: Sz::X,
+            rd: x(9),
+            rn: x(7),
+            imm12: 16,
+            lsl12: false,
+        });
+        a.push(Inst::LdAcq {
+            sz: MSz::X,
+            rt: x(9),
+            rn: x(9),
+            rcpc: false,
+        });
+        a.push(ldr(x(10), STATE, off(W_ISB_SEQ)));
+        a.push(Inst::Alu {
+            op: AluOp::Eor,
+            sz: Sz::X,
+            rd: x(11),
+            rn: x(9),
+            rm: x(10),
+            shift: Shift::Lsl,
+            amt: 0,
+        });
+        a.push(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x(11),
+            target: l2_fill_l1,
+        });
+        a.push(Inst::Isb);
+        a.push(Inst::AddImm {
+            op: AddOp::Add,
+            sz: Sz::X,
+            rd: x(11),
+            rn: STATE,
+            imm12: off(W_ISB_SEQ) as u16,
+            lsl12: false,
+        });
+        a.push(Inst::StRel {
+            sz: MSz::X,
+            rt: x(9),
+            rn: x(11),
+        });
+        // Race-free 2-way L1 fill (no way0 -> way1 migration).
+        a.bind(l2_fill_l1);
+        a.push(Inst::LogImm {
+            op: LogOp::And,
+            sz: Sz::X,
+            rd: SCRATCH1,
+            rn: SCRATCH1,
+            imm: L1_SET_MASK_BYTES,
+        });
+        a.push(Inst::Alu {
+            op: AluOp::Add,
+            sz: Sz::X,
+            rd: x(11),
+            rn: L1_PTR_REG,
+            rm: SCRATCH1,
+            shift: Shift::Lsl,
+            amt: 0,
+        });
+        a.push(ldr(x(14), x(11), 0));
+        a.push(Inst::AddImm {
+            op: AddOp::Add,
+            sz: Sz::X,
+            rd: x(15),
+            rn: x(14),
+            imm12: 1,
+            lsl12: false,
+        });
+        a.push(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x(15),
+            target: l2_write_l1,
+        });
+        a.push(Inst::Alu {
+            op: AluOp::Eor,
+            sz: Sz::X,
+            rd: x(15),
+            rn: x(14),
+            rm: SCRATCH0,
+            shift: Shift::Lsl,
+            amt: 0,
+        });
+        a.push(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x(15),
+            target: l2_write_l1,
+        });
+        a.push(ldr(x(14), x(11), 16));
+        a.push(Inst::AddImm {
+            op: AddOp::Add,
+            sz: Sz::X,
+            rd: x(15),
+            rn: x(14),
+            imm12: 1,
+            lsl12: false,
+        });
+        a.push(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x(15),
+            target: l2_way1,
+        });
+        a.push(Inst::Alu {
+            op: AluOp::Eor,
+            sz: Sz::X,
+            rd: x(15),
+            rn: x(14),
+            rm: SCRATCH0,
+            shift: Shift::Lsl,
+            amt: 0,
+        });
+        a.push(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x(15),
+            target: l2_way1,
+        });
+        // Pseudo-random victim selection (`(host >> 6) & 1`) with no way migration.
+        a.push(Inst::Tbz {
+            nz: false,
+            rt: lr,
+            bit: 6,
+            target: l2_write_l1,
+        });
+        a.bind(l2_way1);
+        a.push(Inst::AddImm {
+            op: AddOp::Add,
+            sz: Sz::X,
+            rd: x(11),
+            rn: x(11),
+            imm12: 16,
+            lsl12: false,
+        });
+        a.bind(l2_write_l1);
+        a.push(str(lr, x(11), 8));
+        a.push(Inst::StRel {
+            sz: MSz::X,
+            rt: SCRATCH0,
+            rn: x(11),
+        });
+        // Dekker barrier + inval_seq re-check (§3.2).
+        a.push(Inst::Dmb(Barrier::Ish));
+        a.push(Inst::AddImm {
+            op: AddOp::Add,
+            sz: Sz::X,
+            rd: x(9),
+            rn: x(7),
+            imm12: 8,
+            lsl12: false,
+        });
+        a.push(Inst::LdAcq {
+            sz: MSz::X,
+            rt: x(14),
+            rn: x(9),
+            rcpc: false,
+        });
+        a.push(Inst::Alu {
+            op: AluOp::Eor,
+            sz: Sz::X,
+            rd: x(14),
+            rn: x(14),
+            rm: x(6),
+            shift: Shift::Lsl,
+            amt: 0,
+        });
+        a.push(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x(14),
+            target: l2_go,
+        });
+        a.push(Inst::MovWide {
+            op: MovOp::N,
+            sz: Sz::X,
+            rd: x(14),
+            imm16: 0,
+            hw: 0,
+        });
+        a.push(Inst::StRel {
+            sz: MSz::X,
+            rt: x(14),
+            rn: x(11),
+        });
+        a.push(Inst::B(miss));
+        a.bind(l2_go);
+        a.push(Inst::Br(lr));
+    }
+
     a.bind(miss);
     // poll: x16 = rip; straight to the dispatcher (never the L1: the poll bit is still set).
     let poll = a.offset();
@@ -611,6 +1104,7 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
     a.push(str(SCRATCH1, STATE, state::REASON));
     a.push(str(PReg::ZR, STATE, state::EXIT_SITE));
     a.bind(save);
+    a.push(str(RAS_SP_REG, STATE, off(W_RAS_SP)));
     a.push(mov_sp(SCRATCH0, sp));
     for k in 0..8usize {
         let rt = if k == 2 { SCRATCH0 } else { HOMES[2 * k] };
@@ -851,21 +1345,11 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
         });
         a.push(str(x(9), STATE, state::FUEL));
     }
-    a.push(ldr(x(12), STATE, off(W_RAS_SP)));
-    a.push(Inst::AddImm {
-        op: AddOp::Sub,
-        sz: Sz::X,
-        rd: x(11),
-        rn: x(12),
-        imm12: 16,
-        lsl12: false,
-    });
-    a.push(ras_wrap(x(12), x(11)));
     a.push(Inst::LdpX {
         rt: x(9),
         rt2: lr,
-        rn: x(12),
-        off: 0,
+        rn: RAS_SP_REG,
+        off: -16,
     });
     // On RAS miss (e.g. coroutine switch or `push target; ret` loop), poll
     // W_XPWL before probing L1 so `skip_l1_poll` leaf-Ret regions can never
@@ -902,17 +1386,26 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
         rt: x(9),
         target: ret_miss,
     });
-    a.push(str(x(12), STATE, off(W_RAS_SP)));
+    a.push(Inst::AddImm {
+        op: AddOp::Sub,
+        sz: Sz::X,
+        rd: RAS_SP_REG,
+        rn: RAS_SP_REG,
+        imm12: 16,
+        lsl12: false,
+    });
     a.push(Inst::Ret(lr));
     a.bind(ret_miss);
-    a.push(ldr(x(9), STATE, off(W_XPWL)));
-    a.push(ldr32(x(9), x(9), 0));
-    a.push(Inst::Cbz {
-        nz: true,
-        sz: Sz::W,
-        rt: x(9),
-        target: miss,
-    });
+    if has_xpwl {
+        a.push(ldr(x(9), STATE, off(W_XPWL)));
+        a.push(ldr32(x(9), x(9), 0));
+        a.push(Inst::Cbz {
+            nz: true,
+            sz: Sz::W,
+            rt: x(9),
+            target: miss,
+        });
+    }
     a.push(Inst::B(l1_probe));
 
     // arm_fp (in-register FPCR arming for live-FPSR mode, §5b): called via
@@ -1020,6 +1513,7 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
         enter,
         exit,
         indirect_exit: indirect_exit_off,
+        l2_probe: l2_probe_off,
         trap,
         poll,
         ras_push,
@@ -1726,7 +2220,8 @@ mod tests {
             assert!(
                 b.enter == 0
                     && b.exit > 0
-                    && b.poll > b.exit
+                    && b.l2_probe > b.indirect_exit
+                    && b.poll >= b.l2_probe
                     && b.trap > b.poll
                     && b.ras_push > b.trap
                     && b.call > b.ras_push
@@ -1741,11 +2236,18 @@ mod tests {
                 - super::build_for(false).unwrap().code.len(),
             16
         );
-        // Omitting fuel checks saves 4 instructions each in indirect exit and ret (32 bytes).
+        // Omitting fuel checks saves 4 instructions each in indirect exit, l2_probe and ret (48 bytes).
         assert_eq!(
             super::build_opts(true, true).unwrap().code.len()
                 - super::build_opts(true, false).unwrap().code.len(),
-            32
+            48
+        );
+        // With `shared_lookup != 0`, asm L2 probe stays well inside GLUE_AREA (4096 B).
+        let with_l2 = super::build_full(true, true, false, 0x0000_1234_5678_9000, true).unwrap();
+        assert!(
+            with_l2.code.len() <= 2048,
+            "glue too large: {}",
+            with_l2.code.len()
         );
     }
 

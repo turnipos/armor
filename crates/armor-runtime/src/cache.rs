@@ -28,7 +28,7 @@ use crate::rt::{
     W_IN_SIM, W_INEXACT, W_ISB_SEQ, W_POLL, W_RAS_EPOCH, W_XPWL, ZERO_XPWL, isb, word,
 };
 use crate::sync::{Guard, SpinLock};
-use crate::thread::{Thread, l1_index, l1_of, pop_ras_if, reset_ras};
+use crate::thread::{L1Entry, Thread, l1_of, l1_set_index, pop_ras_if, reset_ras};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -1456,6 +1456,64 @@ impl<T> core::ops::Deref for CachePadded<T> {
     }
 }
 
+/// Pinned lock-free lookup block owned by [`Cache`] (`Box<SharedLookup>` so
+/// its address stays constant across `Cache` moves and can be embedded into
+/// `glue::l2_probe`).
+#[repr(C, align(64))]
+pub(crate) struct SharedLookup {
+    pub l2: AtomicPtr<Table>,   // +0
+    pub inval_seq: AtomicU64,   // +8
+    pub pub_seq: AtomicU64,     // +16
+    pub has_reused: AtomicBool, // +24
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(SharedLookup, l2) == 0);
+    assert!(core::mem::offset_of!(SharedLookup, inval_seq) == 8);
+    assert!(core::mem::offset_of!(SharedLookup, pub_seq) == 16);
+    assert!(core::mem::offset_of!(SharedLookup, has_reused) == 24);
+};
+
+/// Tag an 8-byte-aligned region `entry` for `l2::Table` so the asm L2 probe
+/// recovers `l1_host = (tagged & !7) - ((tagged & 7) << 2)` in 3 instructions
+/// and bails to Rust when `tag == 1` (Checked region).
+#[inline]
+fn l2_tagged(entry: u64, info: &RegionInfo) -> u64 {
+    debug_assert_eq!(entry & 7, 0);
+    if info.checked() {
+        entry | 1
+    } else {
+        let l1 = info.l1_host().expect("non-checked region has l1_host");
+        let delta_words = (entry - l1) >> 2;
+        debug_assert!(delta_words <= 7 && delta_words != 1);
+        entry | delta_words
+    }
+}
+
+/// Race-free 2-way L1 victim picker (never migrates `way0 -> way1`, which
+/// would race with a concurrent invalidator scanning `way = 0..2`).
+#[inline]
+fn pick_l1_way(l1: &[L1Entry], rip: u64, host: u64) -> &L1Entry {
+    let base = l1_set_index(rip) * 2;
+    let w0 = &l1[base];
+    let w1 = &l1[base + 1];
+    let g0 = w0.guest.load(Ordering::Relaxed);
+    if g0 == rip {
+        return w0;
+    }
+    let g1 = w1.guest.load(Ordering::Relaxed);
+    if g1 == rip {
+        return w1;
+    }
+    if g0 == EMPTY {
+        return w0;
+    }
+    if g1 == EMPTY {
+        return w1;
+    }
+    if (host >> 6) & 1 == 0 { w0 } else { w1 }
+}
+
 pub struct Cache<H: Host> {
     pub host: H,
     mem: CodeMem,
@@ -1484,10 +1542,7 @@ pub struct Cache<H: Host> {
     /// Highest flush epoch whose Step 3 ack round has finished (every thread
     /// in simulation has acked and left retired arenas).
     completed_epoch: AtomicU64,
-    pub_seq: AtomicU64,
-    inval_seq: AtomicU64,
     ras_epoch: AtomicU64,
-    has_reused: AtomicBool,
     flush_owner: AtomicBool,
     /// Monotonic single-thread → multi-thread TSO state:
     /// `0 = ST_ACTIVE`, `1 = MT_TRANSITIONING`, `2 = MT_READY` (sticky).
@@ -1495,7 +1550,7 @@ pub struct Cache<H: Host> {
     /// Monotonic count of [`Cache::attach`] calls so a 2nd thread always
     /// transitions to `MT_READY` even if the 1st already detached.
     ever_attached: AtomicUsize,
-    l2: AtomicPtr<Table>,
+    shared: Box<SharedLookup>,
     barrier: BarrierMode,
     /// Guest instructions whose access crossed 16 bytes (`unaligned_rips`,
     /// §5.4). A leaf lock, outside region metadata, so it outlives unlinks
@@ -2054,7 +2109,19 @@ impl<H: Host> Cache<H> {
             crate::hints::PeIdentity::default(),
         )
         .config();
-        let g = glue::build_full(afp, cfg.check_fuel, cfg.opts.mode == Mode::X86)?;
+        let shared = Box::new(SharedLookup {
+            l2: AtomicPtr::new(Box::into_raw(Box::new(Table::new(cfg.l2_log2)))),
+            inval_seq: AtomicU64::new(0),
+            pub_seq: AtomicU64::new(0),
+            has_reused: AtomicBool::new(false),
+        });
+        let g = glue::build_full(
+            afp,
+            cfg.check_fuel,
+            cfg.opts.mode == Mode::X86,
+            &*shared as *const SharedLookup as u64,
+            host.has_xpwl(),
+        )?;
         if g.code.len() > GLUE_AREA {
             return Err(Error::Internal("glue too big".into()));
         }
@@ -2121,10 +2188,7 @@ impl<H: Host> Cache<H> {
             has_pending_protects: AtomicBool::new(false),
             epoch: AtomicU64::new(1),
             completed_epoch: AtomicU64::new(1),
-            pub_seq: AtomicU64::new(0),
-            inval_seq: AtomicU64::new(0),
             ras_epoch: AtomicU64::new(1),
-            has_reused: AtomicBool::new(false),
             flush_owner: AtomicBool::new(false),
             mt_state: core::sync::atomic::AtomicU8::new(if st_eligible {
                 ST_ACTIVE
@@ -2132,7 +2196,7 @@ impl<H: Host> Cache<H> {
                 MT_READY
             }),
             ever_attached: AtomicUsize::new(0),
-            l2: AtomicPtr::new(Box::into_raw(Box::new(Table::new(cfg.l2_log2)))),
+            shared,
             unaligned: SpinLock::new(BTreeSet::new()),
             has_unaligned: AtomicBool::new(false),
             has_verified: AtomicBool::new(false),
@@ -2607,15 +2671,15 @@ impl<H: Host> Cache<H> {
     /// Pointer to the cache's sticky "any arena was ever reused" flag (for
     /// fast host entry glue to skip `isb` before the first arena recycle).
     pub fn has_reused_ptr(&self) -> *const AtomicBool {
-        &self.has_reused
+        &self.shared.has_reused
     }
 
     /// Pointer to the cache's `pub_seq` counter (for fast host entry glue).
     pub fn pub_seq_ptr(&self) -> *const AtomicU64 {
-        &self.pub_seq
+        &self.shared.pub_seq
     }
 
-    /// Lazily write the fixed 32-byte glue trampolines (`arm_fp`, `indirect_exit`)
+    /// Lazily write the fixed 32-byte glue trampolines (`arm_fp`, `l2_probe`/`indirect_exit`)
     /// at the start of island `idx` in arena `k` on first use. Avoids touching
     /// 2 MiB THP pages for small processes (< 125 MiB JIT) and re-initializes
     /// cleanly after `Host::discard_code` (`MADV_DONTNEED`).
@@ -2633,10 +2697,11 @@ impl<H: Host> Cache<H> {
         buf[0..4].copy_from_slice(&0x5800_0050u32.to_le_bytes());
         buf[4..8].copy_from_slice(&0xd61f_0200u32.to_le_bytes());
         buf[8..16].copy_from_slice(&self.glue.arm_fp.to_le_bytes());
-        // +16: IC slow exit trampoline: routes to `glue.poll` when inline L1 already
-        //      probed (avoiding a double L1 probe), else `glue.indirect_exit` (preserves x16 & NZCV).
+        // +16: IC slow exit trampoline: routes to `glue.l2_probe` when inline L1 already
+        //      probed (skips redundant L1 probe, probes L2 + fills L1 in asm!), else
+        //      `glue.indirect_exit` (preserves x16 & NZCV).
         let ic_slow_target = if self.cfg.opts.inline_l1_indirect {
-            self.glue.poll
+            self.glue.l2_probe
         } else {
             self.glue.indirect_exit
         };
@@ -2718,7 +2783,7 @@ impl<H: Host> Cache<H> {
             return Some((addr, seq, reused));
         }
         let (_, addr, _) = self.alloc_island_bytes(g, site, 16)?;
-        let seq = self.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let seq = self.shared.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let mut buf = [0u8; 16];
         buf[0..4].copy_from_slice(&0x5800_0050u32.to_le_bytes());
         buf[4..8].copy_from_slice(&0xd61f_0200u32.to_le_bytes());
@@ -2754,7 +2819,7 @@ impl<H: Host> Cache<H> {
             return Some((addr, seq, reused));
         }
         let (_, addr, _) = self.alloc_island_bytes(g, site, glue::MXCSR_GUARD_VENEER)?;
-        let seq = self.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let seq = self.shared.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let buf = glue::mxcsr_guard_veneer(target, dst_guest);
         // SAFETY: freshly allocated 64-byte slot in the active arena.
         unsafe {
@@ -2787,7 +2852,7 @@ impl<H: Host> Cache<H> {
             return Some((addr, seq, reused));
         }
         let (_, addr, _) = self.alloc_island_bytes(g, site, 32)?;
-        let seq = self.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let seq = self.shared.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let mut buf = [0u8; 32];
         // +0:  ldr x16, .+16  (PC+16 = ec_rip)
         // +4:  ldr x30, .+20  (PC+24 = handler)
@@ -2821,7 +2886,10 @@ impl<H: Host> Cache<H> {
         let mine = unsafe { word(st, W_ISB_SEQ) };
         if mine.load(Ordering::Relaxed) < need {
             isb();
-            mine.store(self.pub_seq.load(Ordering::Acquire), Ordering::Release);
+            mine.store(
+                self.shared.pub_seq.load(Ordering::Acquire),
+                Ordering::Release,
+            );
         }
         if self.min_isb_seq() >= need {
             return false;
@@ -2910,13 +2978,13 @@ impl<H: Host> Cache<H> {
     }
 
     /// Once an `IcSite` has a non-zero literal (patched or `IC_DISABLED`),
-    /// retarget `slow_offset + 4` from `b ic_miss_stub` straight to `b glue.poll`
+    /// retarget `slow_offset + 4` from `b ic_miss_stub` straight to `b glue.l2_probe`
     /// (when `inline_l1_indirect` already probed L1!) or `b glue.indirect_exit`
     /// (`B → B`, CMODX-safe) so polymorphic misses skip `ic_miss_stub`, `mov x17, #0`,
-    /// `ldr GLUE_EXIT`, `br`, and any redundant second L1 probe.
+    /// `ldr GLUE_EXIT`, `br`, and probe L2 + fill L1 directly in assembly.
     fn route_ic_slow_to_l1(&self, slow_site: u64) {
         let direct_target = if self.cfg.opts.inline_l1_indirect {
-            self.glue.poll
+            self.glue.l2_probe
         } else {
             self.glue.indirect_exit
         };
@@ -3087,7 +3155,7 @@ impl<H: Host> Cache<H> {
     /// `st` is the calling thread's registered state.
     pub unsafe fn fill_l1_native(&self, st: *mut CpuState, rip: u64, host: u64) {
         // SAFETY: the calling thread's own L1 table.
-        let e = &unsafe { l1_of(st) }[l1_index(rip)];
+        let e = pick_l1_way(unsafe { l1_of(st) }, rip, host);
         if e.guest.load(Ordering::Relaxed) == rip && e.host.load(Ordering::Relaxed) == host {
             return;
         }
@@ -3184,7 +3252,8 @@ impl<H: Host> Cache<H> {
                 reused.reset_for_reuse();
                 reused
             }
-            None => Thread::new(),
+            None => Thread::new_with_host(&self.host)
+                .map_err(|HostError(e)| Error::Internal(alloc::format!("ras alloc: {e}")))?,
         };
         let st: *mut CpuState = &mut *t.state;
         {
@@ -3278,7 +3347,10 @@ impl<H: Host> Cache<H> {
                     }
                 }
             }
-            drop(excess);
+            for mut ex in excess {
+                // SAFETY: `ex` is detached with zero active `each_thread` readers.
+                unsafe { ex.free_ras(&self.host) };
+            }
         } else {
             self.code.lock_with(|| {}).limbo_threads.push(t);
         }
@@ -3326,7 +3398,10 @@ impl<H: Host> Cache<H> {
         unsafe {
             word(st, W_RAS_EPOCH)
                 .fetch_max(self.ras_epoch.load(Ordering::Acquire), Ordering::AcqRel);
-            word(st, W_ISB_SEQ).store(self.pub_seq.load(Ordering::Acquire), Ordering::Relaxed);
+            word(st, W_ISB_SEQ).store(
+                self.shared.pub_seq.load(Ordering::Acquire),
+                Ordering::Relaxed,
+            );
             word(st, W_ACK_EPOCH).store(self.epoch.load(Ordering::Acquire), Ordering::Release);
         }
         self.stats.acks.fetch_add(1, Ordering::Relaxed);
@@ -3358,7 +3433,10 @@ impl<H: Host> Cache<H> {
             isb();
             // SAFETY: as above.
             unsafe {
-                word(st, W_ISB_SEQ).store(self.pub_seq.load(Ordering::Acquire), Ordering::Release)
+                word(st, W_ISB_SEQ).store(
+                    self.shared.pub_seq.load(Ordering::Acquire),
+                    Ordering::Release,
+                )
             };
         }
         if p & RAS_RESET != 0 {
@@ -3442,8 +3520,8 @@ impl<H: Host> Cache<H> {
         }
         // Code linked while we were out of simulation only needs an isb once
         // an arena has been reused (§3.6 step 7).
-        if self.has_reused.load(Ordering::Acquire) {
-            let cur = self.pub_seq.load(Ordering::Acquire);
+        if self.shared.has_reused.load(Ordering::Acquire) {
+            let cur = self.shared.pub_seq.load(Ordering::Acquire);
             // SAFETY: as above.
             let mine = unsafe { word(st, W_ISB_SEQ) };
             if mine.load(Ordering::Relaxed) < cur {
@@ -3463,7 +3541,7 @@ impl<H: Host> Cache<H> {
     fn l2(&self) -> &Table {
         // SAFETY: tables are freed only after an ack round; callers are in
         // simulation (or hold CodeLock).
-        unsafe { &*self.l2.load(Ordering::Acquire) }
+        unsafe { &*self.shared.l2.load(Ordering::Acquire) }
     }
 
     fn lock_code(&self, st: Option<*mut CpuState>) -> crate::sync::Guard<'_, Box<Inner>> {
@@ -3477,7 +3555,7 @@ impl<H: Host> Cache<H> {
 
     /// Entry of the live region at `guest`, if any.
     pub fn lookup(&self, guest: u64) -> Option<u64> {
-        self.l2().get(guest)
+        self.l2().get(guest).map(|h| h & !7)
     }
 
     fn lookup_unmasked(&self, st: *mut CpuState, guest: u64, masks: u8) -> Option<u64> {
@@ -3645,7 +3723,7 @@ impl<H: Host> Cache<H> {
             // The epoch before the lookup: links from the code we enter are
             // refused once it changes (§3.3).
             let e_top = self.epoch();
-            let seq = self.inval_seq.load(Ordering::Acquire);
+            let seq = self.shared.inval_seq.load(Ordering::Acquire);
             let found = if !unmasked {
                 self.lookup(rip)
             } else {
@@ -3819,22 +3897,25 @@ impl<H: Host> Cache<H> {
         let mine = unsafe { word(st, W_ISB_SEQ) };
         if reused && seq > mine.load(Ordering::Relaxed) {
             isb();
-            mine.store(self.pub_seq.load(Ordering::Acquire), Ordering::Release);
+            mine.store(
+                self.shared.pub_seq.load(Ordering::Acquire),
+                Ordering::Release,
+            );
         }
     }
 
     /// L1 fill (`rip` → the region's `poll` entry) with the invalidation re-check (§3.2).
     fn l1_fill(&self, st: *mut CpuState, rip: u64, poll: u64, seq: u64) {
         // SAFETY: the calling thread's state.
-        let e = &unsafe { l1_of(st) }[l1_index(rip)];
+        let e = pick_l1_way(unsafe { l1_of(st) }, rip, poll);
         if e.guest.load(Ordering::Relaxed) == rip && e.host.load(Ordering::Relaxed) == poll {
             return;
         }
         e.host.store(poll, Ordering::Relaxed);
         e.guest.store(rip, Ordering::Release);
         fence(Ordering::SeqCst);
-        if self.inval_seq.load(Ordering::Acquire) != seq {
-            e.guest.store(EMPTY, Ordering::Relaxed);
+        if self.shared.inval_seq.load(Ordering::Acquire) != seq {
+            e.guest.store(EMPTY, Ordering::Release);
         }
     }
 
@@ -4098,7 +4179,7 @@ impl<H: Host> Cache<H> {
             ro_hints_gen.is_some_and(|hgen| self.hints_gen.load(Ordering::Acquire) != hgen);
         let k = g.active;
         let reused = g.arenas[k].reused;
-        let seq = self.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let seq = self.shared.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let ix = &self.index.arenas[k];
         let mut ix_n = ix.len.load(Ordering::Relaxed);
         debug_assert_eq!(g.arenas[k].metas.len(), ix_n);
@@ -4246,7 +4327,9 @@ impl<H: Host> Cache<H> {
             last_end = last_end
                 .max(block + len as u64)
                 .max(place.cold + cold_len as u64);
-            batch_entries.push((r_rip, entry));
+            // SAFETY: `info_ptr` was just allocated in the active arena's slab.
+            let tagged = l2_tagged(entry, unsafe { &*info_ptr });
+            batch_entries.push((r_rip, tagged));
             batch_targets.insert(
                 r_rip,
                 (slot, entry, uses_fp, pure_x87, fp_entry, poll_entry),
@@ -4311,12 +4394,12 @@ impl<H: Host> Cache<H> {
                     .flush_icache(first_block as *const u8, (last_end - first_block) as usize);
             }
             ix.publish(ix_n);
-            for (r_rip, entry) in batch_entries {
-                if !self.l2().insert(r_rip, entry) {
+            for (r_rip, tagged_entry) in batch_entries {
+                if !self.l2().insert(r_rip, tagged_entry) {
                     let bigger = Box::into_raw(Box::new(self.l2().grown()));
                     // SAFETY: fresh table we own.
-                    unsafe { (*bigger).insert(r_rip, entry) };
-                    let old = self.l2.swap(bigger, Ordering::AcqRel);
+                    unsafe { (*bigger).insert(r_rip, tagged_entry) };
+                    let old = self.shared.l2.swap(bigger, Ordering::AcqRel);
                     g.limbo_l2.push(old);
                     self.stats.l2_grows.fetch_add(1, Ordering::Relaxed);
                 }
@@ -4988,7 +5071,7 @@ impl<H: Host> Cache<H> {
             pcs: &c.pcs,
             faults: &c.faults,
         });
-        let seq = self.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let seq = self.shared.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let mut hdr = [0u8; HEADER];
         hdr[..8].copy_from_slice(&(seq | (reused as u64) << 63).to_le_bytes());
         hdr[8..16].copy_from_slice(&(info_ptr as u64).to_le_bytes());
@@ -5021,11 +5104,13 @@ impl<H: Host> Cache<H> {
         ix.store(n, block);
         ix.publish(n + 1);
         if mxcsr_masks == MXCSR_ALL_MASKED {
-            if !self.l2().insert(rip, entry) {
+            // SAFETY: `info_ptr` was just allocated in the active arena's slab.
+            let tagged = l2_tagged(entry, unsafe { &*info_ptr });
+            if !self.l2().insert(rip, tagged) {
                 let bigger = Box::into_raw(Box::new(self.l2().grown()));
                 // SAFETY: fresh table we own.
-                unsafe { (*bigger).insert(rip, entry) };
-                let old = self.l2.swap(bigger, Ordering::AcqRel);
+                unsafe { (*bigger).insert(rip, tagged) };
+                let old = self.shared.l2.swap(bigger, Ordering::AcqRel);
                 g.limbo_l2.push(old);
                 self.stats.l2_grows.fetch_add(1, Ordering::Relaxed);
             }
@@ -6558,7 +6643,7 @@ impl<H: Host> Cache<H> {
                                 self.host.flush_icache(slow_site as *const u8, 4);
                             }
                             ic_slot.repatch_isb_seq =
-                                self.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                                self.shared.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
                         }
                     }
                 } else {
@@ -6574,7 +6659,7 @@ impl<H: Host> Cache<H> {
             //    Batch L2 tombstones without per-entry fences; the single SeqCst
             //    fence after the loop orders all tombstones before L1 clear / insert.
             if mxcsr_masks == MXCSR_ALL_MASKED {
-                self.l2().remove_no_fence(guest, entry);
+                self.l2().remove_no_fence_masked(guest, entry);
             } else if g.unmasked.get(&(guest, mxcsr_masks)) == Some(&entry) {
                 g.unmasked.remove(&(guest, mxcsr_masks));
             }
@@ -6591,9 +6676,9 @@ impl<H: Host> Cache<H> {
         }
         if !clear_l1.is_empty() {
             // 3. Single inval_seq bump + fence, then clear all matching L1 entries
-            //    and bump RAS epoch in a single live-thread pass (§3.3, §3.4).
+            //    (checking both ways of the 2-way set) and bump RAS epoch in one pass.
             fence(Ordering::SeqCst);
-            self.inval_seq.fetch_add(1, Ordering::SeqCst);
+            self.shared.inval_seq.fetch_add(1, Ordering::SeqCst);
             let ras = if bump_ras {
                 let ras = self.ras_epoch.fetch_add(1, Ordering::AcqRel) + 1;
                 if ras & 0xffff == 0 {
@@ -6607,11 +6692,14 @@ impl<H: Host> Cache<H> {
             self.each_thread(|p| unsafe {
                 let l1 = l1_of(p);
                 for &(guest, host) in &clear_l1 {
-                    let e = &l1[l1_index(guest)];
-                    if e.guest.load(Ordering::Acquire) == guest
-                        && e.host.load(Ordering::Relaxed) == host
-                    {
-                        e.guest.store(EMPTY, Ordering::Release);
+                    let base = l1_set_index(guest) * 2;
+                    for w in 0..2 {
+                        let e = &l1[base + w];
+                        if e.guest.load(Ordering::Acquire) == guest
+                            && e.host.load(Ordering::Relaxed) == host
+                        {
+                            e.guest.store(EMPTY, Ordering::Release);
+                        }
                     }
                 }
                 if bump_ras {
@@ -6701,7 +6789,7 @@ impl<H: Host> Cache<H> {
             self.index.arenas[next].restart_windows();
             a.reused = a.ever_used;
             if a.reused {
-                self.has_reused.store(true, Ordering::Release);
+                self.shared.has_reused.store(true, Ordering::Release);
             }
             a.ever_used = true;
             g.by_guest.clear();
@@ -6711,7 +6799,7 @@ impl<H: Host> Cache<H> {
             g.branch_veneers.clear();
             g.mxcsr_veneers.clear();
             let fresh = Box::into_raw(Box::new(Table::new(self.cfg.l2_log2)));
-            let old_l2 = self.l2.swap(fresh, Ordering::AcqRel);
+            let old_l2 = self.shared.l2.swap(fresh, Ordering::AcqRel);
             g.limbo_l2.push(old_l2);
             self.signal_all(FLUSH);
             e
@@ -6750,7 +6838,7 @@ impl<H: Host> Cache<H> {
                 drop(unsafe { Box::from_raw(t) });
             }
             g.limbo_slabs.clear();
-            g.limbo_threads.clear();
+            let limbo_threads = core::mem::take(&mut g.limbo_threads);
             let mut to_discard = Vec::new();
             for k in core::mem::take(&mut g.retired) {
                 if k != g.active {
@@ -6764,6 +6852,10 @@ impl<H: Host> Cache<H> {
             // Drop physical pages of retired arenas before handing them back to
             // `g.free`: keeps JIT RSS bounded to one active arena on Linux/Android.
             drop(g);
+            for mut lt in limbo_threads {
+                // SAFETY: all threads acked past the flush epoch; `lt` is unreferenced.
+                unsafe { lt.free_ras(&self.host) };
+            }
             for &(_, base) in &to_discard {
                 // SAFETY: all threads acked past the flush epoch; arena `k` is not
                 // yet in `g.free` so no thread can execute or allocate from it.
@@ -6841,14 +6933,20 @@ impl<H: Host> ForkGuard<'_, H> {
 
 impl<H: Host> Drop for Cache<H> {
     fn drop(&mut self) {
-        let g = self.code.lock_with(|| {});
+        let mut g = self.code.lock_with(|| {});
         for &t in &g.limbo_l2 {
             // SAFETY: owned tables, no readers left (the cache is going away).
             drop(unsafe { Box::from_raw(t) });
         }
+        let limbo_threads = core::mem::take(&mut g.limbo_threads);
         drop(g);
+        let free_threads = core::mem::take(&mut *self.free_threads.lock_with(|| {}));
+        for mut t in limbo_threads.into_iter().chain(free_threads) {
+            // SAFETY: cache is dropping; no readers remain.
+            unsafe { t.free_ras(&self.host) };
+        }
         // SAFETY: as above.
-        drop(unsafe { Box::from_raw(self.l2.load(Ordering::Acquire)) });
+        drop(unsafe { Box::from_raw(self.shared.l2.load(Ordering::Acquire)) });
     }
 }
 
@@ -7375,8 +7473,22 @@ mod tests {
                 BarrierMode::Fence
             }
             fn process_barrier(&self) {}
-            fn alloc(&self, _len: usize, _prot: Prot) -> Result<*mut u8, HostError> {
-                Err(HostError(-1))
+            fn alloc(&self, len: usize, _prot: Prot) -> Result<*mut u8, HostError> {
+                let layout =
+                    core::alloc::Layout::from_size_align(len, 4096).map_err(|_| HostError(-1))?;
+                // SAFETY: valid page-aligned non-zero layout.
+                let p = unsafe { alloc::alloc::alloc_zeroed(layout) };
+                if p.is_null() {
+                    Err(HostError(-1))
+                } else {
+                    Ok(p)
+                }
+            }
+            unsafe fn dealloc(&self, addr: *mut u8, len: usize) {
+                if let Ok(layout) = core::alloc::Layout::from_size_align(len, 4096) {
+                    // SAFETY: allocated by `DummyHost::alloc` with the same layout.
+                    unsafe { alloc::alloc::dealloc(addr, layout) };
+                }
             }
             fn protect(&self, _addr: u64, _len: usize, _prot: Prot) -> Result<Prot, HostError> {
                 Ok(Prot::ReadExec)
@@ -7438,11 +7550,11 @@ mod tests {
         }
         drop(g);
         let ras0 = cache.ras_epoch.load(Ordering::Acquire);
-        let inval0 = cache.inval_seq.load(Ordering::Acquire);
+        let inval0 = cache.shared.inval_seq.load(Ordering::Acquire);
         let n = cache.invalidate(None, 0x1000, 0x1040);
         assert_eq!(n, 3);
         assert_eq!(cache.ras_epoch.load(Ordering::Acquire), ras0 + 1);
-        assert_eq!(cache.inval_seq.load(Ordering::Acquire), inval0 + 1);
+        assert_eq!(cache.shared.inval_seq.load(Ordering::Acquire), inval0 + 1);
         assert_eq!(t1.state.rt[W_RAS_EPOCH], ras0 + 1);
         cache.detach(t1);
         assert_eq!(cache.threads_hi.load(Ordering::Acquire), 0);
@@ -7498,8 +7610,22 @@ mod tests {
             crate::host::BarrierMode::Fence
         }
         fn process_barrier(&self) {}
-        fn alloc(&self, _len: usize, _prot: Prot) -> Result<*mut u8, crate::host::HostError> {
-            Err(crate::host::HostError(-1))
+        fn alloc(&self, len: usize, _prot: Prot) -> Result<*mut u8, crate::host::HostError> {
+            let layout = core::alloc::Layout::from_size_align(len, 4096)
+                .map_err(|_| crate::host::HostError(-1))?;
+            // SAFETY: valid page-aligned non-zero layout.
+            let p = unsafe { alloc::alloc::alloc_zeroed(layout) };
+            if p.is_null() {
+                Err(crate::host::HostError(-1))
+            } else {
+                Ok(p)
+            }
+        }
+        unsafe fn dealloc(&self, addr: *mut u8, len: usize) {
+            if let Ok(layout) = core::alloc::Layout::from_size_align(len, 4096) {
+                // SAFETY: allocated by `ClockHost::alloc` with the same layout.
+                unsafe { alloc::alloc::dealloc(addr, layout) };
+            }
         }
         fn protect(
             &self,
@@ -8032,17 +8158,17 @@ mod tests {
             assert!(info.cold() <= trap && trap < s);
             assert_eq!(c.index().fault_stub(s), None);
             // L1, then unlink.
-            c.l1_fill(st, rip, s, c.inval_seq.load(Ordering::Acquire));
+            c.l1_fill(st, rip, s, c.shared.inval_seq.load(Ordering::Acquire));
             // SAFETY: this thread's L1.
-            let e = &unsafe { l1_of(st) }[l1_index(rip)];
+            let e = &unsafe { l1_of(st) }[l1_set_index(rip) * 2];
             assert_eq!(e.host.load(Ordering::Relaxed), s);
             let (ras0, inval0) = (
                 c.ras_epoch.load(Ordering::Acquire),
-                c.inval_seq.load(Ordering::Acquire),
+                c.shared.inval_seq.load(Ordering::Acquire),
             );
             assert_eq!(c.invalidate_st(Some(st), rip, rip + 1), 1);
             assert_eq!(e.guest.load(Ordering::Acquire), EMPTY);
-            assert_eq!(c.inval_seq.load(Ordering::Acquire), inval0 + 1);
+            assert_eq!(c.shared.inval_seq.load(Ordering::Acquire), inval0 + 1);
             assert_eq!(c.ras_epoch.load(Ordering::Acquire), ras0);
             c.detach(t);
         }
@@ -8538,9 +8664,9 @@ mod tests {
         let _st2 = &mut *t2.state as *mut CpuState;
 
         // Data-buffer `release_pages` misses bloom filters and avoids invalidation.
-        let inval_before = c.inval_seq.load(Ordering::Relaxed);
+        let inval_before = c.shared.inval_seq.load(Ordering::Relaxed);
         c.release_pages(0x7000_0000, 0x7000_2000);
-        assert_eq!(c.inval_seq.load(Ordering::Relaxed), inval_before);
+        assert_eq!(c.shared.inval_seq.load(Ordering::Relaxed), inval_before);
 
         // Quiesce for fork and prune every thread except `st1` in the simulated child.
         let g = c.quiesce_for_fork();

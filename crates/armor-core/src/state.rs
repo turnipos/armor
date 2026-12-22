@@ -205,27 +205,37 @@ pub const RT: u32 = 1504;
 /// Runtime-populated return address stack (spec §3.4) fields and glue entry
 /// points inside `CpuState.rt` (must match `armor_runtime::rt` / `thread`).
 /// Pointer to the thread's indirect-branch L1 (`armor_runtime::rt::W_L1`):
-/// [`L1_ENTRIES`] entries of `{ guest_rip: u64, host_code: u64 }`, indexed by
-/// `(rip ^ (rip >> 12)) & (L1_ENTRIES - 1)` (runtime spec §3.2). Only
-/// `Options.inline_l1_indirect` code reads it from translated code.
+/// [`L1_SETS`] sets × [`L1_WAYS`] ways (`L1_ENTRIES` = 1024 entries = 16 KiB)
+/// of `{ guest_rip: u64, host_code: u64 }`, indexed by
+/// `(crc32cx(0, rip) & L1_SET_MASK_BYTES)` (pinned in `x24`).
 pub const L1_PTR: u32 = RT + 8;
 /// The thread's poll word (`armor_runtime::rt::W_POLL`): non-zero when the
 /// runtime wants the thread back in the dispatcher (doorbell, flush, ...).
 /// Only `Options.inline_ras` code reads it from translated code.
 pub const POLL: u32 = RT;
-/// Entries in the runtime's L1 (`armor_runtime::thread::L1_ENTRIES`).
-pub const L1_ENTRIES: u64 = 4096;
+/// 2-way set-associative L1 geometry (`512 × 2 × 16 B = 16 KiB`).
+pub const L1_SETS: u64 = 512;
+pub const L1_WAYS: u64 = 2;
+/// Total entries in the runtime's L1 (`armor_runtime::thread::L1_ENTRIES`).
+pub const L1_ENTRIES: u64 = L1_SETS * L1_WAYS;
+/// Byte-offset mask for a 32-byte 2-way set (`511 << 5 = 0x3fe0`, single ARM64 `LogImm`).
+pub const L1_SET_MASK_BYTES: u64 = (L1_SETS - 1) << 5;
 pub const RAS_EPOCH: u32 = RT + 8 * 8;
-/// Base of the thread's return address stack: a ring of 16-byte entries,
-/// `1 << RAS_BITS` bytes, aligned to its size.
+/// Base of the thread's return address stack: guard-page bracketed buffer of
+/// `1 << RAS_BITS` bytes (`16 KiB = 1024 × 16 B`). Slot 0 holds sentinel
+/// `{RAS_EMPTY, 0}` so an empty RAS never underflow-faults on `RET`.
 pub const RAS_BASE: u32 = RT + 8 * 11;
-/// Address of the next free RAS entry. A push stores there and adds 16, a
-/// pop subtracts 16 first; both wrap with `bfxil sp, new, #0, #RAS_BITS`
-/// (the ring is aligned to its size).
+/// Address of the next free RAS entry (pinned in `x23` while executing
+/// translated code; synced back at glue/EC exit). Reset value is
+/// `RAS_BASE + RAS_INIT_OFF`.
 pub const RAS_SP: u32 = RT + 8 * 12;
-/// log2 of the RAS ring's bytes (1024 entries × 16 B).
+/// log2 of the RAS buffer's usable bytes (1024 entries × 16 B = 16 KiB).
 pub const RAS_BITS: u8 = 14;
-/// Byte-offset mask of an entry in the ring.
+/// Total usable bytes in the RAS buffer (between the lower and upper guard pages).
+pub const RAS_BYTES: u64 = 1 << RAS_BITS;
+/// Initial `RAS_SP` offset from `RAS_BASE` (slot 0 is the sentinel `{RAS_EMPTY, 0}`).
+pub const RAS_INIT_OFF: u64 = 16;
+/// Byte-offset mask of an entry in the RAS buffer.
 pub const RAS_MASK: u64 = (1 << RAS_BITS) - 16;
 pub const GLUE_RAS_PUSH: u32 = RT + 8 * 13;
 pub const GLUE_CALL: u32 = RT + 8 * 14;

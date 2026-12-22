@@ -46,7 +46,7 @@ use armor_runtime::rt::{
     W_ISB_SEQ, W_L1, W_POLL, W_RAS_EPOCH, W_RAS_SP, W_XPWL, off,
 };
 use armor_runtime::sync::SpinLock;
-use armor_runtime::thread::{L1_ENTRIES, RAS_BITS};
+use armor_runtime::thread::L1_SET_MASK_BYTES;
 use armor_runtime::unaligned::decode;
 use armor_runtime::{BarrierMode, Cache, Config, Stop, Thread};
 use core::arch::{asm, global_asm};
@@ -1433,6 +1433,7 @@ unsafe fn armor_run_loop(
 }
 
 global_asm!(
+    ".arch_extension crc",
     // ExitToX64: an exit thunk's `blr x16`; x9 = x64 target, lr = EC return.
     ".balign 16",
     "armor_ExitToX64:",
@@ -1554,27 +1555,30 @@ global_asm!(
     "  str xzr, [x28, #{w_inexact}]",
     "  ldr x11, [x28, #{w_ack_epoch}]",
     "  str x11, [x28, #{w_entered_epoch}]",
+    "  ldr x23, [x28, #{w_ras_sp}]",
+    "  ldr x24, [x28, #{w_l1}]",
     "  cbz x10, 24f",
-    "  ldr x12, [x28, #{w_ras_sp}]",
-    "  sub x11, x12, #16",
-    "  bfxil x12, x11, #0, #{ras_bits}",
-    "  ldp x13, x30, [x12]",
+    "  ldp x13, x30, [x23, #-16]",
     "  cbz x30, 24f",
     "  ldr x14, [x28, #{w_ras_epoch}]",
     "  eor x14, x9, x14, lsl #48",
     "  eor x15, x13, x14",
     "  cbnz x15, 24f",
-    "  str x12, [x28, #{w_ras_sp}]",
+    "  sub x23, x23, #16",
     "  mov x16, x9",
     "  ret x30",
     "24:",
-    "  ldr x11, [x28, #{w_l1}]",
-    "  eor x12, x9, x9, lsr #12",
-    "  and x12, x12, #{l1_mask}",
-    "  add x11, x11, x12, lsl #4",
+    "  crc32cx w12, wzr, x9",
+    "  and x12, x12, #{l1_set_mask}",
+    "  add x11, x24, x12",
     "  ldp x13, x30, [x11]",
+    "  ldp x14, x12, [x11, #16]",
     "  eor x13, x13, x9",
-    "  cbnz x13, 28f",
+    "  cbz x13, 25f",
+    "  eor x14, x14, x9",
+    "  cbnz x14, 28f",
+    "  mov x30, x12",
+    "25:",
     "  adrp x14, armor_ec_fast_exit",
     "  add x14, x14, :lo12:armor_ec_fast_exit",
     "  eor x14, x30, x14",
@@ -1711,6 +1715,7 @@ global_asm!(
     "  b.eq 38f",
     "  msr fpsr, x10",
     "38:",
+    "  str x23, [x28, #{w_ras_sp}]",
     "  add x15, x28, #{w_in_sim}",
     "  stlr xzr, [x15]",
     "  mov x9, x16",
@@ -1875,8 +1880,7 @@ global_asm!(
     off_fp_armed = const OFF_FP_ARMED,
     w_xpwl = const off(W_XPWL),
     w_ras_sp = const off(W_RAS_SP),
-    ras_bits = const RAS_BITS,
-    l1_mask = const (L1_ENTRIES - 1),
+    l1_set_mask = const L1_SET_MASK_BYTES,
     dispatch = sym armor_dispatch,
     dispatch_after_fast = sym armor_dispatch_after_fast,
     begin = sym armor_begin,
@@ -2628,6 +2632,38 @@ unsafe fn resume_smc_restore_guard(
     fatal("NtContinue failed", pc, "smc-guard");
 }
 
+#[cold]
+#[inline(never)]
+unsafe fn resume_ras_restore_guard(
+    a: *mut CpuArea,
+    arm: *const u8,
+    pc: u64,
+    new_x23: u64,
+    guard_page: u64,
+    prev: u8,
+) -> ! {
+    #[repr(C, align(16))]
+    struct ArmCtx([u8; ARM_CTX_SIZE]);
+    let mut copy = ArmCtx([0; ARM_CTX_SIZE]);
+    // SAFETY: `arm` is a valid `ARM64_NT_CONTEXT` (possibly residing on `guard_page`).
+    unsafe {
+        core::ptr::copy_nonoverlapping(arm, copy.0.as_mut_ptr(), ARM_CTX_SIZE);
+        (copy.0.as_mut_ptr().add(ARM_X0 + 8 * 23) as *mut u64).write_unaligned(new_x23);
+    }
+    let _ = crate::syscall::protect(guard_page, 4096, PAGE_READWRITE | PAGE_GUARD);
+    let t = teb();
+    // SAFETY: current thread's TEB; StackLimit sits at +0x10.
+    unsafe {
+        let lim = (t + TEB_STACK_LIMIT) as *mut u64;
+        if *lim < guard_page + 4096 {
+            *lim = guard_page + 4096;
+        }
+        (*a).in_syscall_callback = prev;
+        crate::syscall::nt_continue(copy.0.as_mut_ptr());
+    }
+    fatal("NtContinue failed", pc, "ras-guard");
+}
+
 /// Validate a Wine `setup_raise_exception` frame at `cand` built for an SMC
 /// write fault in translated code `[lo, hi)`.
 ///
@@ -2703,15 +2739,31 @@ unsafe fn try_recover_smc_stack_overflow(
                 (rec.add(0x20) as *const u64).read_unaligned(),
             )
         };
-        if arm_sp >= min_committed && info0 == 1 {
-            // SAFETY: this thread's CPU area.
-            let prev = unsafe { core::ptr::replace(&mut (*a).in_syscall_callback, 1) };
-            if smc_write_fault(addr) {
+        if arm_sp >= min_committed {
+            // Guard-page RAS overflow on a tight fiber stack (< 0x470 headroom):
+            // check before SMC so `x23` slides and retries cleanly.
+            // SAFETY: `arm` is valid; `x28` is this thread's live `CpuState`.
+            let st_ptr = unsafe { (arm.add(ARM_X0 + 8 * 28) as *const u64).read_unaligned() }
+                as *mut CpuState;
+            // SAFETY: `pc` is in `[lo, hi)` and `st_ptr` is this thread's `CpuState`.
+            if let Some(new_x23) =
+                unsafe { armor_runtime::thread::handle_ras_guard_fault(pc, addr, st_ptr, 4096) }
+            {
+                // SAFETY: this thread's CPU area.
+                let prev = unsafe { core::ptr::replace(&mut (*a).in_syscall_callback, 1) };
                 // SAFETY: `arm` is valid and `arm_sp >= guard_page + 4096`.
-                unsafe { resume_smc_restore_guard(a, arm, pc, addr, guard_page, prev) };
+                unsafe { resume_ras_restore_guard(a, arm, pc, new_x23, guard_page, prev) };
             }
-            // SAFETY: restore previous callback flag.
-            unsafe { (*a).in_syscall_callback = prev };
+            if info0 == 1 {
+                // SAFETY: this thread's CPU area.
+                let prev = unsafe { core::ptr::replace(&mut (*a).in_syscall_callback, 1) };
+                if smc_write_fault(addr) {
+                    // SAFETY: `arm` is valid and `arm_sp >= guard_page + 4096`.
+                    unsafe { resume_smc_restore_guard(a, arm, pc, addr, guard_page, prev) };
+                }
+                // SAFETY: restore previous callback flag.
+                unsafe { (*a).in_syscall_callback = prev };
+            }
         }
         return;
     }
@@ -3072,6 +3124,23 @@ unsafe extern "C" fn armor_reset_inner(rec: PVOID, x64: PVOID, arm: PVOID) -> NT
         fatal("NtContinue failed", pc, "late doorbell");
     }
     let (lo, hi) = cache().code_range();
+    // Guard-page RAS overflow/underflow (`x23 = RAS_SP`): check BEFORE SMC.
+    if code == 0xC000_0005 && (lo..hi).contains(&pc) {
+        // SAFETY: `arm` is Wine's native context; `x28` is this thread's `CpuState`.
+        let st_ptr =
+            unsafe { (arm.add(ARM_X0 + 8 * 28) as *const u64).read_unaligned() } as *mut CpuState;
+        // SAFETY: `pc` is inside our code cache and `st_ptr` is this thread's `CpuState`.
+        if let Some(new_x23) =
+            unsafe { armor_runtime::thread::handle_ras_guard_fault(pc, addr, st_ptr, 4096) }
+        {
+            // SAFETY: update `x23` in the native context and retry `pc`.
+            unsafe {
+                (arm.add(ARM_X0 + 8 * 23) as *mut u64).write_unaligned(new_x23);
+                crate::syscall::nt_continue(arm);
+            }
+            fatal("NtContinue failed", pc, "ras-guard");
+        }
+    }
     // Case 5 (§4.2): a write to a page the SMC tracker holds read-only, from
     // any PC. The tracker gives the page back and drops its translations;
     // the write then retries.

@@ -345,6 +345,13 @@ impl Host for MacHost {
         Ok(a as *mut u8)
     }
 
+    unsafe fn dealloc(&self, addr: *mut u8, len: usize) {
+        if !addr.is_null() && len != 0 {
+            // SAFETY: allocated by `MacHost::alloc` via `mach_vm_allocate`.
+            unsafe { mach_vm_deallocate(mach_task_self_, addr as u64, len as u64) };
+        }
+    }
+
     fn protect(&self, addr: u64, len: usize, prot: Prot) -> Result<Prot, HostError> {
         let p = match prot {
             Prot::None => 0,

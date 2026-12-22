@@ -256,12 +256,10 @@ impl Knobs {
     }
 
     /// `Options::inline_ras` for `mode`: `ARMOR_INLINE_RAS` if set, else on
-    /// for 64-bit and off for 32-bit. Snapdragon 8 Gen 2, 32-bit with it
-    /// off: LEGO SW III 1 % low 30.0 → 42.2 FPS, p99 34 → 17 ms,
-    /// −0.87 W; BO2 −0.66 W at the same FPS. The 8 + 13 words per call/ret
-    /// cost more L1i on the Cortex-X3 than the `glue` round trip saves.
-    pub fn inline_ras_for(&self, mode: Mode) -> bool {
-        self.inline_ras.unwrap_or(mode == Mode::X64)
+    /// for both 64-bit and 32-bit (with pinned `x23 = RAS_SP`, `Mode::X86`
+    /// uses 4 + 9 = 13 words = 52 B per call/ret pair, −38% L1i vs 84 B).
+    pub fn inline_ras_for(&self, _mode: Mode) -> bool {
+        self.inline_ras.unwrap_or(true)
     }
 
     /// `.pdata` frame proofs: on unless `ARMOR_PDATA=0`, and only under
@@ -539,19 +537,19 @@ mod tests {
         assert!(w.pdata() && w.pdata_whole);
     }
 
-    /// Inline RAS: on for 64-bit, off for 32-bit;
+    /// Inline RAS: on by default for both 64-bit and 32-bit;
     /// `ARMOR_INLINE_RAS=1/0` overrides both; other values fall through.
     #[test]
     fn inline_ras_defaults_per_mode() {
         let d = knobs(&[]);
         assert_eq!(d.inline_ras, None);
-        assert!(d.inline_ras_for(Mode::X64) && !d.inline_ras_for(Mode::X86));
+        assert!(d.inline_ras_for(Mode::X64) && d.inline_ras_for(Mode::X86));
         let on = knobs(&[("ARMOR_INLINE_RAS", "1")]);
         assert!(on.inline_ras_for(Mode::X64) && on.inline_ras_for(Mode::X86));
         let off = knobs(&[("ARMOR_INLINE_RAS", "0")]);
         assert!(!off.inline_ras_for(Mode::X64) && !off.inline_ras_for(Mode::X86));
         let other = knobs(&[("ARMOR_INLINE_RAS", "yes")]);
-        assert!(other.inline_ras_for(Mode::X64) && !other.inline_ras_for(Mode::X86));
+        assert!(other.inline_ras_for(Mode::X64) && other.inline_ras_for(Mode::X86));
     }
 
     /// Typical launcher FEX presets and fallback steps as Armor sees them.

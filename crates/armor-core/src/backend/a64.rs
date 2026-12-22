@@ -764,6 +764,13 @@ pub enum Inst<R> {
         rn: R,
         off: i16,
     },
+    /// Post-indexed 64-bit pair store: `stp rt, rt2, [rn], #off`.
+    StpXPost {
+        rt: R,
+        rt2: R,
+        rn: R,
+        off: i16,
+    },
     /// Pair of 64-bit FP registers `d<d1>`, `d<d2>` (callee-saved spills).
     LdpD {
         d1: u8,
@@ -1591,6 +1598,12 @@ impl<R: Copy> Inst<R> {
                 rt: f(rt, Use),
                 rt2: f(rt2, Use),
                 rn: f(rn, Use),
+                off,
+            },
+            StpXPost { rt, rt2, rn, off } => StpXPost {
+                rt: f(rt, Use),
+                rt2: f(rt2, Use),
+                rn: f(rn, UseDef),
                 off,
             },
             LdpD { d1, d2, rn, off } => LdpD {
@@ -2812,6 +2825,9 @@ impl Inst<PReg> {
             }
             StpX { rt, rt2, rn, off } => {
                 pair(0xA900_0000, off, 8)? | z(rt2)? << 10 | s(rn)? << 5 | z(rt)?
+            }
+            StpXPost { rt, rt2, rn, off } => {
+                pair(0xA880_0000, off, 8)? | z(rt2)? << 10 | s(rn)? << 5 | z(rt)?
             }
             LdpD { d1, d2, rn, off } => {
                 check(d1 < 32 && d2 < 32)?;

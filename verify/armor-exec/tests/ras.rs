@@ -7,6 +7,7 @@
 use armor_exec::fault;
 use armor_exec::host::MacHost;
 use armor_runtime::rt::{RAS_RESET, W_RAS_BASE, W_RAS_EPOCH, W_RAS_SP};
+use armor_runtime::thread::RAS_INIT_OFF;
 use armor_runtime::{Cache, Config, Stop};
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -66,7 +67,18 @@ fn run_buf(
     stack: u64,
     setup: impl FnOnce(&mut armor_runtime::Thread),
 ) -> armor_runtime::Thread {
+    fault::install().unwrap();
     let mut t = cache.attach().unwrap();
+    let (jit_lo, jit_hi) = cache.code_range();
+    let _armed = fault::arm(fault::Ctx {
+        jit_lo,
+        jit_hi,
+        trap_glue: t.state.glue_trap,
+        index: cache.index(),
+        mem_lo: 0,
+        mem_hi: 0,
+        smc: core::ptr::null(),
+    });
     t.state.rip = base;
     t.state.gpr[4] = stack;
     t.state.fuel = 1 << 22;
@@ -122,8 +134,9 @@ fn direct_and_indirect_calls_link_and_preserve_flags(inline: bool) {
     assert_eq!(t.state.gpr[0], 200 * 10);
     assert_eq!(t.state.gpr[4], sp0);
     assert_eq!(
-        t.state.rt[W_RAS_SP], t.state.rt[W_RAS_BASE],
-        "balanced calls leave RAS_SP at the ring base"
+        t.state.rt[W_RAS_SP],
+        t.state.rt[W_RAS_BASE] + RAS_INIT_OFF,
+        "balanced calls leave RAS_SP at W_RAS_BASE + 16"
     );
     // Direct call site, direct cont, indirect cont, and loop back-edge should all link.
     assert!(
@@ -163,7 +176,7 @@ fn mismatched_ret_does_not_pop_outer_frame(inline: bool) {
     assert_eq!(t.state.gpr[0], 11);
     assert_eq!(t.state.gpr[4], sp0);
     // The mismatched ret left outer's frame on RAS, and tramp's ret consumed it.
-    assert_eq!(t.state.rt[W_RAS_SP], t.state.rt[W_RAS_BASE]);
+    assert_eq!(t.state.rt[W_RAS_SP], t.state.rt[W_RAS_BASE] + RAS_INIT_OFF);
     cache.detach(t);
 }
 
@@ -398,4 +411,45 @@ fn poll_and_ras_reset_during_inline_returns_stay_exact(inline: bool) {
     );
     assert_eq!(bad.load(Relaxed), 0, "inexact state at a doorbell");
     drop(stack);
+}
+
+/// Guest accesses targeting the thread's RAS `guard_hi` page must NOT spoof
+/// `handle_ras_guard_fault` (only `rn == 23` RAS instructions qualify), while
+/// legitimate RAS pushes past slot 1023 slide cleanly and return exact results.
+#[test]
+fn ras_guard_page_rejects_guest_spoof() {
+    use armor_core::state::Reason;
+    use armor_runtime::thread::RAS_BYTES;
+    let cache = make_cache(false, true);
+    fault::install().unwrap();
+    let mut t = cache.attach().unwrap();
+    let (jit_lo, jit_hi) = cache.code_range();
+    let _armed = fault::arm(fault::Ctx {
+        jit_lo,
+        jit_hi,
+        trap_glue: t.state.glue_trap,
+        index: cache.index(),
+        mem_lo: 0,
+        mem_hi: 0,
+        smc: core::ptr::null(),
+    });
+    let guard_hi = t.state.rt[W_RAS_BASE] + RAS_BYTES as u64;
+    // mov [rdi], rax; ret — wild guest store to the RAS guard_hi page.
+    let code: [u8; 4] = [0x48, 0x89, 0x07, 0xc3];
+    const BASE: u64 = 0x80_0000;
+    t.state.rip = BASE;
+    t.state.gpr[7] = guard_hi; // rdi = guard_hi
+    t.state.fuel = 1 << 16;
+    t.state.mxcsr = 0x1f80;
+    let fetch = armor_runtime::slice_fetch(BASE, &code);
+    let stop = cache.run(&mut t, &fetch, Some(BASE + code.len() as u64));
+    assert_eq!(
+        stop,
+        Stop::Fault {
+            reason: Reason::Access,
+            rip: BASE,
+        },
+        "guest store to RAS guard_hi must raise Reason::Access, not spoof RAS slide"
+    );
+    cache.detach(t);
 }

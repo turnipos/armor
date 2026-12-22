@@ -125,6 +125,13 @@ pub trait Host: Sync {
     fn process_barrier(&self);
     /// Fresh memory for runtime data (direct syscalls under Wine, I6/I11).
     fn alloc(&self, len: usize, prot: Prot) -> Result<*mut u8, HostError>;
+    /// Release memory previously returned by [`Self::alloc`] (e.g. per-thread
+    /// guard-page RAS allocations on thread detach / cache drop).
+    ///
+    /// # Safety
+    /// `[addr, addr + len)` was returned by [`Self::alloc`] and is no longer
+    /// accessed by any thread.
+    unsafe fn dealloc(&self, _addr: *mut u8, _len: usize) {}
     /// Change protection; returns the old protection of the first page.
     fn protect(&self, addr: u64, len: usize, prot: Prot) -> Result<Prot, HostError>;
     fn query(&self, addr: u64) -> Option<MemInfo>;

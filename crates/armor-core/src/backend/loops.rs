@@ -2101,16 +2101,16 @@ impl Lower<'_> {
     ) -> Vec<Value> {
         let f = self.f;
         let n = f.insts.len();
-        // Keep ample scratch headroom (12 scratch GPRs + up to 7 dead guest GPRs
+        // Keep ample scratch headroom (10 scratch GPRs + up to 7 dead guest GPRs
         // in 32-bit Mode::X86; trip takes 1, fuel_base 1, entry_rsp 1, hoisted
-        // x87_fp takes 3, entry_nzcv 1).
+        // x87_fp takes 1, entry_nzcv 1).
         let used_pre = 1
             + usize::from(self.fuel_poll)
             + usize::from(self.entry_rsp.is_some())
-            + if hoist_x87_fp { 3 } else { 0 }
+            + usize::from(hoist_x87_fp)
             + usize::from(needs_entry_nzcv);
         let extra_dead = (0..16).filter(|&g| super::dead_gpr(f, g)).count();
-        let cap = 5 + extra_dead.min(4);
+        let cap = 3 + extra_dead.min(4);
         let budget = cap.saturating_sub(used_pre);
         if budget == 0 {
             return Vec::new();
