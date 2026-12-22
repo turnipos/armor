@@ -30,14 +30,17 @@ impl Tr {
         match m {
             M::Vzeroupper => {
                 let z = self.vzero();
-                for n in 0..16 {
+                let nxmm = if self.x86 { 8 } else { 16 };
+                for n in 0..nxmm {
                     self.ymm_hi[n] = Some(z);
                 }
                 return Ok(Some(Flow::Next));
             }
             M::Vzeroall => {
                 let z = self.vzero();
-                for n in 0..16 {
+                // In Mode::X86, v8..v15 are pinned x87 homes: only XMM0..7 exist.
+                let nxmm = if self.x86 { 8 } else { 16 };
+                for n in 0..nxmm {
                     self.xmm[n] = Some(z);
                     self.ymm_hi[n] = Some(z);
                 }
@@ -1200,17 +1203,18 @@ impl Tr {
         Ok(true)
     }
 
-    fn avx_dot_128(&mut self, i: &Instruction, esz: u8, a: Value, b: Value, imm: u8) -> Value {
+    pub(super) fn avx_dot_128(
+        &mut self,
+        i: &Instruction,
+        esz: u8,
+        a: Value,
+        b: Value,
+        imm: u8,
+    ) -> Value {
         let n = 16u8 >> esz;
-        let zero = self.vzero();
-        let pick = |bits: u8| -> [u8; 8] {
-            let mut sel = [0u8; 8];
-            for (k, s) in sel.iter_mut().enumerate().take(n as usize) {
-                *s = if bits >> k & 1 == 1 { k as u8 } else { n };
-            }
-            sel
-        };
-        let sel_in = pick(imm >> 4);
+        let all_mask = (1u8 << n) - 1;
+        let in_mask = (imm >> 4) & all_mask;
+        let out_mask = imm & all_mask;
         let shuf = |t: &mut Self, x: Value, y: Value, sel: [u8; 8]| {
             t.push(
                 Op::VShuffle {
@@ -1222,10 +1226,33 @@ impl Tr {
                 Ty::V128,
             )
         };
-        let am = shuf(self, a, zero, sel_in);
-        let bm = shuf(self, b, zero, sel_in);
+        let pick = |bits: u8| -> [u8; 8] {
+            let mut sel = [0u8; 8];
+            for (k, s) in sel.iter_mut().enumerate().take(n as usize) {
+                *s = if bits >> k & 1 == 1 { k as u8 } else { n };
+            }
+            sel
+        };
+        let zero = if in_mask != all_mask || out_mask != all_mask {
+            Some(self.vzero())
+        } else {
+            None
+        };
+        let (am, bm) = if in_mask == all_mask {
+            (a, b)
+        } else {
+            let z = zero.unwrap();
+            let sel_in = pick(in_mask);
+            let am = shuf(self, a, z, sel_in);
+            let bm = if a == b { am } else { shuf(self, b, z, sel_in) };
+            (am, bm)
+        };
         let fbin = |t: &mut Self, op: FOp, scalar: bool, x: Value, y: Value| {
-            let de = t.denorm(Denorm::Two, esz, scalar, x, y);
+            let de = if op == FOp::Addp {
+                t.denorm_addp(esz, x, y)
+            } else {
+                t.denorm(Denorm::Two, esz, scalar, x, y)
+            };
             let r = t.push(
                 Op::FBin {
                     op,
@@ -1239,24 +1266,72 @@ impl Tr {
             t.check_xm(i, scalar, de);
             r
         };
-        let mut p = fbin(self, FOp::Mul, false, am, bm);
+        let p = fbin(self, FOp::Mul, false, am, bm);
         if esz == 2 {
-            // One UZP1 / UZP2 with the zero vector (as `dot_product`).
-            let x = shuf(self, p, zero, [0, 2, 4, 6, 0, 0, 0, 0]);
-            let y = shuf(self, p, zero, [1, 3, 5, 7, 0, 0, 0, 0]);
-            p = fbin(self, FOp::Add, false, x, y);
+            if out_mask == all_mask {
+                // `faddp(p, p)` -> [p0+p1, p2+p3, p0+p1, p2+p3]; second `faddp` broadcasts
+                // `(p0+p1)+(p2+p3)` to all 4 lanes in exact SDM order (no output shuffle).
+                let p1 = fbin(self, FOp::Addp, false, p, p);
+                return fbin(self, FOp::Addp, false, p1, p1);
+            }
+            let z = zero.unwrap();
+            let p1 = fbin(self, FOp::Addp, false, p, z);
+            if out_mask == 1 {
+                // Lane 0 is `(p0+p1)+(p2+p3)`; lanes 1..3 are `+0.0 + +0.0 = +0.0`.
+                return fbin(self, FOp::Addp, false, p1, z);
+            }
+            let s = fbin(self, FOp::Addp, false, p1, z);
+            let mut sel_out = [0u8; 8];
+            for (k, o) in sel_out.iter_mut().enumerate().take(4) {
+                *o = if out_mask >> k & 1 == 1 { 0 } else { 4 };
+            }
+            shuf(self, s, z, sel_out)
+        } else {
+            if out_mask == all_mask {
+                return fbin(self, FOp::Addp, false, p, p);
+            }
+            let z = zero.unwrap();
+            if out_mask == 1 {
+                return fbin(self, FOp::Addp, false, p, z);
+            }
+            let s = fbin(self, FOp::Addp, false, p, z);
+            let mut sel_out = [0u8; 8];
+            for (k, o) in sel_out.iter_mut().enumerate().take(2) {
+                *o = if out_mask >> k & 1 == 1 { 0 } else { 2 };
+            }
+            shuf(self, s, z, sel_out)
         }
-        // The scalar add reads only lane 0 of `hi`: one DUP.
-        let hi = shuf(self, p, p, [1, 1, 1, 1, 0, 0, 0, 0]);
-        let s = fbin(self, FOp::Add, true, p, hi);
-        let mut sel_out = [0u8; 8];
-        for (k, o) in sel_out.iter_mut().enumerate().take(n as usize) {
-            *o = if imm >> k & 1 == 1 { 0 } else { n };
+    }
+
+    pub(super) fn denorm_addp(&mut self, esz: u8, a: Value, b: Value) -> Option<Value> {
+        if !self.denormal_flag {
+            return None;
         }
-        shuf(self, s, zero, sel_out)
+        let (even, odd) = if esz == 2 {
+            ([0, 2, 4, 6, 0, 0, 0, 0], [1, 3, 5, 7, 0, 0, 0, 0])
+        } else {
+            ([0, 2, 0, 0, 0, 0, 0, 0], [1, 3, 0, 0, 0, 0, 0, 0])
+        };
+        let x = self.push(Op::VShuffle { esz, a, b, sel: even }, Ty::V128);
+        let y = self.push(Op::VShuffle { esz, a, b, sel: odd }, Ty::V128);
+        self.denorm(Denorm::Two, esz, false, x, y)
     }
 
     fn avx_haddsub_128(&mut self, op: FOp, esz: u8, a: Value, b: Value) -> (Value, Option<Value>) {
+        if op == FOp::Add {
+            let de = self.denorm_addp(esz, a, b);
+            let v = self.push(
+                Op::FBin {
+                    op: FOp::Addp,
+                    esz,
+                    scalar: false,
+                    a,
+                    b,
+                },
+                Ty::V128,
+            );
+            return (v, de);
+        }
         let (even, odd) = if esz == 2 {
             ([0, 2, 4, 6, 0, 0, 0, 0], [1, 3, 5, 7, 0, 0, 0, 0])
         } else {

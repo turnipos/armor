@@ -1322,8 +1322,9 @@ struct Tr {
     x87_cmp_bits: Option<(Value, Value, Value, bool)>,
     /// `fnstsw ax` of that compare: the `RAX` value it wrote, operands, and signaling flag.
     x87_sw_ax: Option<(Value, Value, Value, bool)>,
-    /// Flags from `test ah, imm` (`Some(imm)`) or `sahf` (`None`) on that `AX`.
-    x87_flags: Option<(Value, Value, Value, Option<u8>, bool)>,
+    /// Flags from `test ah, imm` (`X87FlagSrc::Test`), `sahf` (`Sahf`), or
+    /// `fcomi`/`fucomi` (`Fcomi`) on an x87 compare.
+    x87_flags: Option<(Value, Value, Value, x87::X87FlagSrc, bool)>,
     /// [`Func::x87_top`]: entry reads of the x87 homes (`GetX87Home`).
     x87_entry_home: [Option<Value>; 8],
     /// [`Func::x87_top`]: some stack index needed a dynamic `TOP`; the build

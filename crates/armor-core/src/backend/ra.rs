@@ -1242,7 +1242,9 @@ pub(super) fn allocate_loop(
                                 | Inst::LdQ { .. }
                                 | Inst::LdRegQ { .. }
                                 | Inst::LdD { .. }
+                                | Inst::LdRegD { .. }
                                 | Inst::LdS { .. }
+                                | Inst::LdRegS { .. }
                                 | Inst::Atomic { .. }
                         )
                     })

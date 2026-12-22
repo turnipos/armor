@@ -262,7 +262,8 @@ cvtss2sd xmm0,xmm1 | 1 insts | 4 bytes
     fcvt d0, s1
 cvtsi2sd xmm0,rax | 1 insts | 4 bytes
     scvtf d0, x8
-cvttsd2si eax,xmm0 | 2 insts | 8 bytes
+cvttsd2si eax,xmm0 | 3 insts | 12 bytes
+    movi v16.2d, #0000000000000000
     frint32z d16, d0
     fcvtzs w8, d16
 comiss xmm0,xmm1 | 5 insts | 20 bytes
@@ -340,4 +341,4 @@ pmovmskb eax,xmm0 | 7 insts | 28 bytes
 movhlps xmm0,xmm1 | 1 insts | 4 bytes
     mov v0.d[0], v1.d[1]
 
-total 265 insts over 73 guest instructions
+total 266 insts over 73 guest instructions

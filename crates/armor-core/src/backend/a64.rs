@@ -277,6 +277,7 @@ pub enum V3Op {
     Sshl,
     Ushl,
     Addp,
+    Faddp,
     Uzp1,
     Uzp2,
     Zip1,
@@ -330,6 +331,7 @@ impl V3Op {
             Sshl => int(0, 0b01000, 3),
             Ushl => int(1, 0b01000, 3),
             Addp => int(0, 0b10111, 3),
+            Faddp => fp(1, 0, 0b11010),
             Uzp1 => perm(0b001),
             Trn1 => perm(0b010),
             Zip1 => perm(0b011),
@@ -344,7 +346,7 @@ impl V3Op {
         use V3Op::*;
         matches!(
             self,
-            Fadd | Fsub | Fmul | Fdiv | Fmax | Fmin | Fcmeq | Fcmge | Fcmgt
+            Fadd | Fsub | Fmul | Fdiv | Fmax | Fmin | Fcmeq | Fcmge | Fcmgt | Faddp
         )
     }
 }
@@ -539,6 +541,10 @@ pub enum FS1 {
     Frintz,
     Frintx,
     Frinti,
+    /// Scalar `frecpe sd, sn` (`esz == 2`, 12-bit with RPRES + `FPCR.AH`).
+    Frecpe,
+    /// Scalar `frsqrte sd, sn` (`esz == 2`, 12-bit with RPRES + `FPCR.AH`).
+    Frsqrte,
 }
 
 /// FP control/status registers.
@@ -893,10 +899,26 @@ pub enum Inst<R> {
         rn: R,
         off: i32,
     },
+    /// Register-offset 64-bit FP load: `ldr dt, [rn, rm, <ext> #s]`.
+    LdRegD {
+        rt: R,
+        rn: R,
+        rm: R,
+        ext: MemExt,
+        scaled: bool,
+    },
     StD {
         rt: R,
         rn: R,
         off: i32,
+    },
+    /// Register-offset 64-bit FP store: `str dt, [rn, rm, <ext> #s]`.
+    StRegD {
+        rt: R,
+        rn: R,
+        rm: R,
+        ext: MemExt,
+        scaled: bool,
     },
     /// `ldr/ldur s` (32-bit FP load/store, for relaxed scalar FP guest data).
     LdS {
@@ -904,10 +926,26 @@ pub enum Inst<R> {
         rn: R,
         off: i32,
     },
+    /// Register-offset 32-bit FP load: `ldr st, [rn, rm, <ext> #s]`.
+    LdRegS {
+        rt: R,
+        rn: R,
+        rm: R,
+        ext: MemExt,
+        scaled: bool,
+    },
     StS {
         rt: R,
         rn: R,
         off: i32,
+    },
+    /// Register-offset 32-bit FP store: `str st, [rn, rm, <ext> #s]`.
+    StRegS {
+        rt: R,
+        rn: R,
+        rm: R,
+        ext: MemExt,
+        scaled: bool,
     },
     VLogic {
         op: VLog,
@@ -1716,10 +1754,39 @@ impl<R: Copy> Inst<R> {
                     off,
                 }
             }
+            LdRegD {
+                rt,
+                rn,
+                rm,
+                ext,
+                scaled,
+            } => {
+                let (rn, rm) = (f(rn, Use), f(rm, Use));
+                LdRegD {
+                    rt: f(rt, Def),
+                    rn,
+                    rm,
+                    ext,
+                    scaled,
+                }
+            }
             StD { rt, rn, off } => StD {
                 rt: f(rt, Use),
                 rn: f(rn, Use),
                 off,
+            },
+            StRegD {
+                rt,
+                rn,
+                rm,
+                ext,
+                scaled,
+            } => StRegD {
+                rt: f(rt, Use),
+                rn: f(rn, Use),
+                rm: f(rm, Use),
+                ext,
+                scaled,
             },
             LdS { rt, rn, off } => {
                 let rn = f(rn, Use);
@@ -1729,10 +1796,39 @@ impl<R: Copy> Inst<R> {
                     off,
                 }
             }
+            LdRegS {
+                rt,
+                rn,
+                rm,
+                ext,
+                scaled,
+            } => {
+                let (rn, rm) = (f(rn, Use), f(rm, Use));
+                LdRegS {
+                    rt: f(rt, Def),
+                    rn,
+                    rm,
+                    ext,
+                    scaled,
+                }
+            }
             StS { rt, rn, off } => StS {
                 rt: f(rt, Use),
                 rn: f(rn, Use),
                 off,
+            },
+            StRegS {
+                rt,
+                rn,
+                rm,
+                ext,
+                scaled,
+            } => StRegS {
+                rt: f(rt, Use),
+                rn: f(rn, Use),
+                rm: f(rm, Use),
+                ext,
+                scaled,
             },
             VLogic { op, rd, rn, rm } => {
                 let (rn, rm) = (f(rn, Use), f(rm, Use));
@@ -2827,9 +2923,65 @@ impl Inst<PReg> {
                     | q(rt)?
             }
             LdD { rt, rn, off } => dmem(0xFD40_0000, 0xFC40_0000, off)? | s(rn)? << 5 | q(rt)?,
+            LdRegD {
+                rt,
+                rn,
+                rm,
+                ext,
+                scaled,
+            } => {
+                0xFC60_0800
+                    | z(rm)? << 16
+                    | (ext as u32) << 13
+                    | (scaled as u32) << 12
+                    | s(rn)? << 5
+                    | q(rt)?
+            }
             StD { rt, rn, off } => dmem(0xFD00_0000, 0xFC00_0000, off)? | s(rn)? << 5 | q(rt)?,
+            StRegD {
+                rt,
+                rn,
+                rm,
+                ext,
+                scaled,
+            } => {
+                0xFC20_0800
+                    | z(rm)? << 16
+                    | (ext as u32) << 13
+                    | (scaled as u32) << 12
+                    | s(rn)? << 5
+                    | q(rt)?
+            }
             LdS { rt, rn, off } => smem(0xBD40_0000, 0xBC40_0000, off)? | s(rn)? << 5 | q(rt)?,
+            LdRegS {
+                rt,
+                rn,
+                rm,
+                ext,
+                scaled,
+            } => {
+                0xBC60_0800
+                    | z(rm)? << 16
+                    | (ext as u32) << 13
+                    | (scaled as u32) << 12
+                    | s(rn)? << 5
+                    | q(rt)?
+            }
             StS { rt, rn, off } => smem(0xBD00_0000, 0xBC00_0000, off)? | s(rn)? << 5 | q(rt)?,
+            StRegS {
+                rt,
+                rn,
+                rm,
+                ext,
+                scaled,
+            } => {
+                0xBC20_0800
+                    | z(rm)? << 16
+                    | (ext as u32) << 13
+                    | (scaled as u32) << 12
+                    | s(rn)? << 5
+                    | q(rt)?
+            }
             VLogic { op, rd, rn, rm } => {
                 let base = match op {
                     VLog::And => 0x4E20_1C00,
@@ -3089,6 +3241,14 @@ impl Inst<PReg> {
                 op, esz, rd, rn, ..
             } => {
                 check(matches!(esz, 2 | 3))?;
+                if matches!(op, FS1::Frecpe | FS1::Frsqrte) {
+                    let base = if matches!(op, FS1::Frecpe) {
+                        0x5EA1_D800
+                    } else {
+                        0x7EA1_D800
+                    };
+                    return Ok(base | (esz as u32 - 2) << 22 | q(rn)? << 5 | q(rd)?);
+                }
                 let opc = match op {
                     FS1::Abs => 0b000001,
                     FS1::Neg => 0b000010,
@@ -3105,6 +3265,7 @@ impl Inst<PReg> {
                     FS1::Frintz => 0b001011,
                     FS1::Frintx => 0b001110,
                     FS1::Frinti => 0b001111,
+                    FS1::Frecpe | FS1::Frsqrte => unreachable!(),
                 };
                 0x1E20_4000 | (esz as u32 - 2) << 22 | opc << 15 | q(rn)? << 5 | q(rd)?
             }
