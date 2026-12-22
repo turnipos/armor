@@ -867,11 +867,15 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
         rn: x(12),
         off: 0,
     });
+    // On RAS miss (e.g. coroutine switch or `push target; ret` loop), poll
+    // W_XPWL before probing L1 so `skip_l1_poll` leaf-Ret regions can never
+    // form an unpolled cross-process SMC loop.
+    let ret_miss = a.label();
     a.push(Inst::Cbz {
         nz: false,
         sz: Sz::X,
         rt: lr,
-        target: l1_probe,
+        target: ret_miss,
     });
     a.push(ldr(x(10), STATE, off(W_RAS_EPOCH)));
     a.push(Inst::Alu {
@@ -896,10 +900,20 @@ pub fn build_full(afp: bool, check_fuel: bool, x87_homes: bool) -> Result<Built,
         nz: true,
         sz: Sz::X,
         rt: x(9),
-        target: l1_probe,
+        target: ret_miss,
     });
     a.push(str(x(12), STATE, off(W_RAS_SP)));
     a.push(Inst::Ret(lr));
+    a.bind(ret_miss);
+    a.push(ldr(x(9), STATE, off(W_XPWL)));
+    a.push(ldr32(x(9), x(9), 0));
+    a.push(Inst::Cbz {
+        nz: true,
+        sz: Sz::W,
+        rt: x(9),
+        target: miss,
+    });
+    a.push(Inst::B(l1_probe));
 
     // arm_fp (in-register FPCR arming for live-FPSR mode, §5b): called via
     // `bl glue.arm_fp` from a region's ARM_FP_STUB (offset 8), so lr points

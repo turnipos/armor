@@ -250,7 +250,10 @@ const RI_HAS_CALL: u8 = 1 << 1;
 const RI_USES_FP: u8 = 1 << 2;
 const RI_SETS_MXCSR: u8 = 1 << 3;
 const RI_WIDE_TABLES: u8 = 1 << 4;
-const RI_INLINE_CHECK: u8 = 1 << 5;
+/// Dual-use bit (mutually exclusive on `RI_CHECKED`):
+/// - When `RI_CHECKED != 0`: cold part ends with a [`glue::checked_stub`].
+/// - When `RI_CHECKED == 0`: acyclic leaf/backward-direct region (`Compiled::skip_l1_poll`).
+const RI_CHECK_OR_SKIP: u8 = 1 << 5;
 const RI_NO_XPWL: u8 = 1 << 6;
 const RI_PURE_X87: u8 = 1 << 7;
 
@@ -345,16 +348,24 @@ impl RegionInfo {
     /// too many bytes, `ARMOR_CHECKED_INLINE=0`): those verify only in the
     /// dispatcher.
     pub fn check_entry(&self) -> Option<u64> {
-        (self.flags & RI_INLINE_CHECK != 0).then(|| {
+        (self.checked() && self.flags & RI_CHECK_OR_SKIP != 0).then(|| {
             self.cold_end() - glue::checked_stub_code_len(self.guest_bytes_len as usize) as u64
         })
     }
 
-    /// Where L1 maps this region's guest address: the poll entry, or a
-    /// Checked region's [`Self::check_entry`]. `None`: never in L1.
+    /// Acyclic leaf/backward-direct region safe to skip `poll_entry` on L1 / IC entry.
+    pub fn skip_l1_poll(&self) -> bool {
+        !self.checked() && self.flags & RI_CHECK_OR_SKIP != 0
+    }
+
+    /// Where L1 maps this region's guest address: `fp_entry` for acyclic
+    /// `skip_l1_poll` leaves, `poll_entry` for general regions, or a Checked
+    /// region's [`Self::check_entry`]. `None`: never in L1.
     pub fn l1_host(&self) -> Option<u64> {
         if self.checked() {
             self.check_entry()
+        } else if self.skip_l1_poll() {
+            Some(self.fp_entry())
         } else {
             Some(self.poll_entry())
         }
@@ -556,6 +567,7 @@ struct RegionSpec<'a> {
     has_call: bool,
     uses_fp: bool,
     pure_x87: bool,
+    skip_l1_poll: bool,
     has_xpwl: bool,
     sets_mxcsr: bool,
     mxcsr_masks: u8,
@@ -618,12 +630,17 @@ impl MetaSlab {
         let base_words = self.used_words;
         self.used_words += need_words;
 
+        let bit5 = if spec.checked {
+            spec.inline_check
+        } else {
+            spec.skip_l1_poll
+        };
         let flags = (u8::from(spec.checked) * RI_CHECKED)
             | (u8::from(spec.has_call) * RI_HAS_CALL)
             | (u8::from(spec.uses_fp) * RI_USES_FP)
             | (u8::from(spec.sets_mxcsr) * RI_SETS_MXCSR)
             | (u8::from(wide) * RI_WIDE_TABLES)
-            | (u8::from(spec.inline_check) * RI_INLINE_CHECK)
+            | (u8::from(bit5) * RI_CHECK_OR_SKIP)
             | (u8::from(!spec.has_xpwl) * RI_NO_XPWL)
             | (u8::from(spec.pure_x87) * RI_PURE_X87);
 
@@ -3997,6 +4014,7 @@ impl<H: Host> Cache<H> {
                 has_call: false,
                 uses_fp,
                 pure_x87,
+                skip_l1_poll: c.skip_l1_poll,
                 has_xpwl,
                 sets_mxcsr,
                 mxcsr_masks: MXCSR_ALL_MASKED,
@@ -4733,6 +4751,7 @@ impl<H: Host> Cache<H> {
             has_call,
             uses_fp,
             pure_x87,
+            skip_l1_poll: c.skip_l1_poll,
             has_xpwl,
             sets_mxcsr,
             mxcsr_masks,
@@ -5031,7 +5050,7 @@ impl<H: Host> Cache<H> {
         // A Checked region is entered only through its inline check.
         let target = if dst_info.checked() {
             dst_l1
-        } else if dst_info.guest > src_guest {
+        } else if dst_info.guest > src_guest || dst_info.skip_l1_poll() {
             if dst_info.uses_fp()
                 && (src_has_call || !src_uses_fp || src_pure_x87 != dst_info.pure_x87())
             {
@@ -6635,6 +6654,7 @@ mod tests {
             has_call: false,
             uses_fp: false,
             pure_x87: false,
+            skip_l1_poll: false,
             has_xpwl: true,
             sets_mxcsr: false,
             mxcsr_masks: MXCSR_ALL_MASKED,
@@ -6672,6 +6692,7 @@ mod tests {
             has_call: true,
             uses_fp: true,
             pure_x87: false,
+            skip_l1_poll: false,
             has_xpwl: true,
             sets_mxcsr: false,
             mxcsr_masks: MXCSR_ALL_MASKED,
@@ -6710,6 +6731,7 @@ mod tests {
             has_call: false,
             uses_fp: false,
             pure_x87: false,
+            skip_l1_poll: false,
             has_xpwl: true,
             sets_mxcsr: true,
             mxcsr_masks: 0x15,
@@ -6754,6 +6776,7 @@ mod tests {
                 has_call: false,
                 uses_fp: false,
                 pure_x87: false,
+                skip_l1_poll: false,
                 has_xpwl: true,
                 sets_mxcsr: false,
                 mxcsr_masks: MXCSR_ALL_MASKED,
