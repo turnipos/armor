@@ -1928,13 +1928,21 @@ impl Process {
         if vfork && unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
             return Err(-errno());
         }
+        // Quiesce all Cache spinlocks across fork() so the child inherits no
+        // held locks, then prune dead parent threads and reset DiskCache staging
+        // in the child so it cannot corrupt parent `.armorcache` appends or hang
+        // on future arena flushes.
+        let fork_guard = super::cache().quiesce_for_fork();
         // SAFETY: fork in the calling thread; the child only continues the
         // guest on this thread.
         let pid = unsafe { libc::fork() };
         if pid < 0 {
+            drop(fork_guard);
             return Err(-errno());
         }
         if pid == 0 {
+            // SAFETY: single-threaded child process; `st` is the surviving thread's CpuState.
+            unsafe { fork_guard.after_fork_child(st as *mut CpuState) };
             // Syscall User Dispatch isn't inherited across fork (prctl(2)).
             ctx.sud = crate::signal::Sud::default();
             if c.flags & crate::abi::x86_64::CLONE_CLEAR_SIGHAND != 0 {

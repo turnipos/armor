@@ -140,6 +140,12 @@ pub fn build_cfg(code: &[u8], pc: u64, max_insts: usize, cfg: Cfg) -> Result<Fun
 pub struct Scratch {
     tr: Option<Box<Tr>>,
     func: Option<Func>,
+    /// Decoded `(ip, Instruction)` cache populated by `discover_cfg_in` and
+    /// consumed by `build_straight`/`build_dag` within a single compile call.
+    decoded: Vec<(u64, Instruction)>,
+    /// Result of `discover_cfg_in` from `loop_budget_in`, valid only for the
+    /// same `translate_probed` call (cleared on entry/exit of `translate_probed`).
+    cached_starts: Option<(u64, usize, u32, Starts)>,
     /// Input: in-region loop candidates keep x87 state cached across internal
     /// edges and side exits, and write it back only before the back-edge.
     /// Off (default): they write it back at every internal edge and side
@@ -164,6 +170,31 @@ impl core::fmt::Debug for Scratch {
 }
 
 impl Scratch {
+    /// Clear any per-call CFG/decode cache (must be called before and after
+    /// using [`loop_budget_in`] so SMC bytes at the same `pc` are never reused
+    /// across compiles).
+    pub(crate) fn clear_decode_cache(&mut self) {
+        self.cached_starts = None;
+        self.decoded.clear();
+    }
+
+    /// Look up a cached decoded instruction at `ip` using advancing cursor `cur`.
+    #[inline]
+    fn cached_inst(&self, ip: u64, cur: &mut usize) -> Option<Instruction> {
+        let d = &self.decoded;
+        if let Some(&(p, ins)) = d.get(*cur)
+            && p == ip
+        {
+            *cur += 1;
+            return Some(ins);
+        }
+        if let Ok(i) = d.binary_search_by_key(&ip, |&(p, _)| p) {
+            *cur = i + 1;
+            return Some(d[i].1);
+        }
+        None
+    }
+
     /// Keep the buffers of a [`Func`] nobody needs any more for the next build.
     pub fn recycle(&mut self, f: Func) {
         self.func = Some(f);
@@ -311,10 +342,14 @@ pub fn build_cfg_in(
     max_insts: usize,
     cfg: Cfg,
 ) -> Result<Func, Error> {
-    let mut starts = discover_cfg(code, pc, max_insts, cfg.bitness());
+    let bits = cfg.bitness();
+    let mut starts = match s.cached_starts.take() {
+        Some((c_pc, c_max, c_bits, st)) if c_pc == pc && c_max == max_insts && c_bits == bits => st,
+        _ => discover_cfg_in(&mut s.decoded, code, pc, max_insts, bits),
+    };
     let stop_ip = starts
         .last_backedge_ip
-        .map(|back_end| post_loop_stop_ip(code, pc, back_end, cfg.bitness()));
+        .map(|back_end| post_loop_stop_ip(code, pc, back_end, bits));
     if let Some(end) = stop_ip {
         // Bound cold post-loop epilogue code past the last back-edge to `pc`
         // so cold `fldt`/outer-loop code never bloats or disqualifies the hot loop.
@@ -347,17 +382,58 @@ const LOOP_EXTEND_FACTOR: usize = 2;
 /// `LOOP_EXTEND_FACTOR × max_insts`. `None` when the region already closes
 /// a loop, ends before the cap, or no back-edge is in reach.
 pub fn loop_budget(code: &[u8], pc: u64, max_insts: usize, x86: bool) -> Option<usize> {
+    let mut dummy = Vec::new();
     let bits = if x86 { 32 } else { 64 };
-    let s = discover_cfg(code, pc, max_insts, bits);
-    if s.loops || s.used < max_insts {
+    let st = discover_cfg_in(&mut dummy, code, pc, max_insts, bits);
+    if st.loops || st.used < max_insts {
         return None;
     }
-    let ext = discover_cfg(code, pc, max_insts.saturating_mul(LOOP_EXTEND_FACTOR), bits);
+    let ext = discover_cfg_in(
+        &mut dummy,
+        code,
+        pc,
+        max_insts.saturating_mul(LOOP_EXTEND_FACTOR),
+        bits,
+    );
     ext.loop_at.filter(|&k| k > max_insts)
 }
 
-/// The sorted set of block starts [`discover_cfg`] finds (at most
+/// Like [`loop_budget`], caching `discover_cfg_in`'s result and decoded
+/// instructions in `s` so the immediately following [`build_cfg_in`] avoids
+/// re-decoding the same bytes.
+pub(crate) fn loop_budget_in(
+    s: &mut Scratch,
+    code: &[u8],
+    pc: u64,
+    max_insts: usize,
+    x86: bool,
+) -> Option<usize> {
+    let bits = if x86 { 32 } else { 64 };
+    let st = discover_cfg_in(&mut s.decoded, code, pc, max_insts, bits);
+    if st.loops || st.used < max_insts {
+        s.cached_starts = Some((pc, max_insts, bits, st));
+        return None;
+    }
+    let ext = discover_cfg_in(
+        &mut s.decoded,
+        code,
+        pc,
+        max_insts.saturating_mul(LOOP_EXTEND_FACTOR),
+        bits,
+    );
+    if let Some(k) = ext.loop_at.filter(|&k| k > max_insts) {
+        s.cached_starts = None;
+        return Some(k);
+    }
+    // No loop found: keep `st`? `s.decoded` now holds the extended decode, which
+    // is a superset of `st`, so `build_cfg_in` still hits `s.decoded` in 1 pass!
+    s.cached_starts = Some((pc, max_insts, bits, st));
+    None
+}
+
+/// The sorted set of block starts [`discover_cfg_in`] finds (at most
 /// [`MAX_CFG_BLOCKS`]), inline so straight traces never allocate.
+#[derive(Clone, Copy)]
 struct Starts {
     a: [u64; MAX_CFG_BLOCKS],
     n: usize,
@@ -420,9 +496,17 @@ impl Starts {
 }
 
 /// Phase 1: discover reachable forward acyclic CFG block start PCs in strictly
-/// ascending guest-PC order (guaranteed topological / cycle-free).
+/// ascending guest-PC order (guaranteed topological / cycle-free), caching
+/// decoded valid instructions into `decoded` for Phase 2.
 #[inline(never)]
-fn discover_cfg(code: &[u8], pc: u64, max_insts: usize, bitness: u32) -> Starts {
+fn discover_cfg_in(
+    decoded: &mut Vec<(u64, Instruction)>,
+    code: &[u8],
+    pc: u64,
+    max_insts: usize,
+    bitness: u32,
+) -> Starts {
+    decoded.clear();
     if max_insts <= 1 || code.is_empty() {
         return Starts::one(pc);
     }
@@ -431,6 +515,7 @@ fn discover_cfg(code: &[u8], pc: u64, max_insts: usize, bitness: u32) -> Starts 
     let mut next_min = pc;
     let mut budget = 0usize;
     let mut ins = Instruction::default();
+    let mut sorted = true;
     while let Some(b_pc) = discovered.first_in(next_min, u64::MAX) {
         next_min = b_pc.saturating_add(1);
         if budget >= max_insts {
@@ -457,6 +542,12 @@ fn discover_cfg(code: &[u8], pc: u64, max_insts: usize, bitness: u32) -> Starts 
             if next_ip > pc.saturating_add(code.len() as u64) {
                 break;
             }
+            if let Some(&(prev_ip, _)) = decoded.last()
+                && cur_ip <= prev_ip
+            {
+                sorted = false;
+            }
+            decoded.push((cur_ip, ins));
             budget += 1;
             // If this instruction straddles an already-discovered block start,
             // stop here so no instruction PC is ever decoded in two blocks.
@@ -569,6 +660,10 @@ fn discover_cfg(code: &[u8], pc: u64, max_insts: usize, bitness: u32) -> Starts 
             cur_ip = next_ip;
         }
     }
+    if !sorted {
+        decoded.sort_unstable_by_key(|&(ip, _)| ip);
+        decoded.dedup_by_key(|e| e.0);
+    }
     discovered.used = budget;
     discovered
 }
@@ -589,37 +684,49 @@ fn build_straight(
     t.linux_syscall = s.linux_syscall;
     t.x87_loop_candidate = loops;
     t.x87_loop = loops && !s.x87_cache_loops;
+    let code_end = pc.saturating_add(code.len() as u64);
     let mut dec = Decoder::with_ip(cfg.bitness(), code, pc, DecoderOptions::NONE);
+    let mut dec_ip = pc;
+    let mut cache_cur = 0usize;
     let mut ins = Instruction::default();
     let mut n = 0;
     let mut next = pc;
     loop {
-        if n >= max_insts || !dec.can_decode() || stop_ip.is_some_and(|e| next >= e) {
+        if n >= max_insts || next >= code_end || stop_ip.is_some_and(|e| next >= e) {
             t.exit(ExitKind::Direct {
                 target: next,
                 backedge: false,
             });
             break;
         }
-        dec.decode_out(&mut ins);
-        if ins.is_invalid() {
-            if dec.last_error() == DecoderError::NoMoreBytes {
-                if n == 0 {
-                    return Err(Error::Truncated { pc: next });
-                }
-                t.exit(ExitKind::Direct {
-                    target: next,
-                    backedge: false,
-                });
-            } else {
-                t.exit(ExitKind::Trap {
-                    kind: TrapKind::InvalidOpcode,
-                    pc: next,
-                });
-                next = ins.next_ip();
-                n += 1;
+        if let Some(cached) = s.cached_inst(next, &mut cache_cur) {
+            ins = cached;
+        } else {
+            if dec_ip != next {
+                let off = (next - pc) as usize;
+                dec = Decoder::with_ip(cfg.bitness(), &code[off..], next, DecoderOptions::NONE);
             }
-            break;
+            dec.decode_out(&mut ins);
+            dec_ip = ins.next_ip();
+            if ins.is_invalid() {
+                if dec.last_error() == DecoderError::NoMoreBytes {
+                    if n == 0 {
+                        return Err(Error::Truncated { pc: next });
+                    }
+                    t.exit(ExitKind::Direct {
+                        target: next,
+                        backedge: false,
+                    });
+                } else {
+                    t.exit(ExitKind::Trap {
+                        kind: TrapKind::InvalidOpcode,
+                        pc: next,
+                    });
+                    next = ins.next_ip();
+                    n += 1;
+                }
+                break;
+            }
         }
         let cp = t.checkpoint();
         let arena = t.f.insts.len();
@@ -710,6 +817,7 @@ fn build_dag(
 
     let mut incoming: Vec<Vec<IncomingEdge>> = (0..starts.len()).map(|_| Vec::new()).collect();
     let mut ins = Instruction::default();
+    let mut cache_cur = 0usize;
     let mut n = 0usize;
     let mut max_next_ip = pc;
 
@@ -859,7 +967,7 @@ fn build_dag(
             });
             continue;
         }
-        let mut dec = Decoder::with_ip(cfg.bitness(), &code[off..], b_pc, DecoderOptions::NONE);
+        let mut dec: Option<(Decoder<'_>, u64)> = None;
         let mut cur_ip = b_pc;
         let next_start = starts.get(k + 1).copied();
 
@@ -872,7 +980,7 @@ fn build_dag(
                 break;
             }
             if n >= max_insts
-                || !dec.can_decode()
+                || cur_ip >= code_end
                 || (k > 0 && cur_ip >= span_end)
                 || stop_ip.is_some_and(|e| cur_ip >= e)
             {
@@ -882,32 +990,53 @@ fn build_dag(
                 });
                 break;
             }
-            dec.decode_out(&mut ins);
-            if ins.is_invalid() {
-                if dec.last_error() == DecoderError::NoMoreBytes {
-                    if n == 0 {
-                        return Err(Error::Truncated { pc: cur_ip });
+            if let Some(cached) = s.cached_inst(cur_ip, &mut cache_cur) {
+                ins = cached;
+            } else {
+                let (d, ip) = match &mut dec {
+                    Some((d, ip)) if *ip == cur_ip => (d, ip),
+                    slot => {
+                        let o = (cur_ip - pc) as usize;
+                        let (d, ip) = slot.insert((
+                            Decoder::with_ip(
+                                cfg.bitness(),
+                                &code[o..],
+                                cur_ip,
+                                DecoderOptions::NONE,
+                            ),
+                            cur_ip,
+                        ));
+                        (d, ip)
                     }
-                    t.exit(ExitKind::Direct {
-                        target: cur_ip,
-                        backedge: false,
-                    });
-                } else if k == 0 {
-                    t.exit(ExitKind::Trap {
-                        kind: TrapKind::InvalidOpcode,
-                        pc: cur_ip,
-                    });
-                    max_next_ip = max_next_ip.max(ins.next_ip());
-                    n += 1;
-                } else {
-                    // Defer non-entry #UD traps to a direct exit so cold invalid bytes
-                    // never expand `guest_len` or execute unless reached.
-                    t.exit(ExitKind::Direct {
-                        target: cur_ip,
-                        backedge: false,
-                    });
+                };
+                d.decode_out(&mut ins);
+                *ip = ins.next_ip();
+                if ins.is_invalid() {
+                    if d.last_error() == DecoderError::NoMoreBytes {
+                        if n == 0 {
+                            return Err(Error::Truncated { pc: cur_ip });
+                        }
+                        t.exit(ExitKind::Direct {
+                            target: cur_ip,
+                            backedge: false,
+                        });
+                    } else if k == 0 {
+                        t.exit(ExitKind::Trap {
+                            kind: TrapKind::InvalidOpcode,
+                            pc: cur_ip,
+                        });
+                        max_next_ip = max_next_ip.max(ins.next_ip());
+                        n += 1;
+                    } else {
+                        // Defer non-entry #UD traps to a direct exit so cold invalid bytes
+                        // never expand `guest_len` or execute unless reached.
+                        t.exit(ExitKind::Direct {
+                            target: cur_ip,
+                            backedge: false,
+                        });
+                    }
+                    break;
                 }
-                break;
             }
             let next_ip = ins.next_ip();
             if next_ip > code_end {

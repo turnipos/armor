@@ -203,8 +203,8 @@ fn fold_trivial_brif(f: &mut Func) -> bool {
             }
         }
         let mut merged = false;
-        for bi in 0..nb {
-            if !reach[bi] {
+        for (bi, &is_reach) in reach.iter().enumerate() {
+            if !is_reach {
                 continue;
             }
             let Some(Term::Br(target, args)) = f.blocks[bi].term.clone() else {

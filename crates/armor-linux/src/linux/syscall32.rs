@@ -784,8 +784,9 @@ fn fcntl32(is64: bool, a: [u64; 6]) -> Option<Result<u64, i64>> {
         // i386 flock: short type, short whence, off32 start, off32 len, pid (16);
         // flock64: short, short, off64 start, off64 len, pid (24, packed 4).
         let n = if wide { 24 } else { 16 };
-        let mut g = vec![0u8; n];
-        mem::read(a[2], &mut g)?;
+        let mut g_buf = [0u8; 24];
+        let g = &mut g_buf[..n];
+        mem::read(a[2], g)?;
         let (start, len, pid) = if wide {
             (
                 u64::from_le_bytes(g[4..12].try_into().unwrap_or([0; 8])),
@@ -824,7 +825,7 @@ fn fcntl32(is64: bool, a: [u64; 6]) -> Option<Result<u64, i64>> {
                 g[8..12].copy_from_slice(&(l as u32).to_le_bytes());
                 g[12..16].copy_from_slice(&h[24..28]);
             }
-            mem::write(a[2], &g)?;
+            mem::write(a[2], g)?;
         }
         Ok(r)
     })())

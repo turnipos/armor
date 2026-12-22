@@ -1247,10 +1247,12 @@ fn decode_record(c: &mut Cursor<'_>, base: u64, img_size: u32) -> Option<DiskReg
     let relocs_len = c.u16()? as usize;
     let pad2 = c.u16()?;
 
+    #[allow(clippy::bad_bit_mask)]
+    let unknown_flags = (flags & !FLAGS_KNOWN) != 0;
     if guest_len == 0
         || guest_len as u64 > MAX_GUEST
         || guest_insts == 0
-        || (flags & !FLAGS_KNOWN) != 0
+        || unknown_flags
         || pad != 0
         || rip_rva.checked_add(guest_len as u32)? > img_size
         || code_len < 4
@@ -1400,6 +1402,12 @@ pub(crate) type LoadClaim = (
     Option<(PeIdentity, String, Vec<AddrRange>, Vec<AddrRange>)>,
 );
 
+/// Tombstone offset in [`Lazy::index`] for a record that failed verification.
+const LAZY_TOMBSTONE: u32 = u32::MAX;
+/// Drop a module's lazy store early after this many verification failures with
+/// zero verified hits (e.g. a packed executable whose decrypted bytes shifted).
+const LAZY_FAIL_FAST_STREAK: u32 = 64;
+
 /// A module's verified records from its file, waiting for a miss at their
 /// RIP ([`DiskCacheTable::verified_candidate`]): one encoded blob and an
 /// index sorted by RVA, so a warm boot holds about the file's size, not a
@@ -1407,8 +1415,14 @@ pub(crate) type LoadClaim = (
 #[derive(Debug, Default)]
 pub(crate) struct Lazy {
     blob: Vec<u8>,
-    /// `(rip_rva, offset into blob)`, sorted by RVA.
+    /// `(rip_rva, offset into blob)`, sorted by RVA (`LAZY_TOMBSTONE` = dropped).
     index: Vec<(u32, u32)>,
+    /// Live (non-tombstoned) entries remaining in `index`.
+    live: usize,
+    /// Candidates handed out minus failures (0 while every candidate failed).
+    hits: u32,
+    /// Consecutive `verify_failed` calls with `hits == 0`.
+    miss_streak: u32,
     /// Last hit (or the load), for [`DiskCacheTable::release_idle_lazy`].
     last_use_ns: u64,
 }
@@ -1879,6 +1893,7 @@ impl DiskCacheTable {
         drop(loaded);
         if !lazy.index.is_empty() {
             lazy.index.sort_unstable_by_key(|&(rva, _)| rva);
+            lazy.live = lazy.index.len();
             lazy.blob.shrink_to_fit();
             m.lazy = Some(lazy);
         }
@@ -2260,6 +2275,27 @@ impl DiskCacheTable {
         self.total_staged_bytes = self.total_staged_bytes.saturating_sub(superseded);
     }
 
+    /// Reset all staged/dirty/in-flight state in a forked child process so it
+    /// never duplicates or corrupts parent `.armorcache` appends/checkpoints.
+    pub fn reset_after_fork(&mut self) {
+        self.total_staged_bytes = 0;
+        self.deferred = 0;
+        for m in self.modules.values_mut() {
+            m.pending.clear();
+            m.pending_bytes = 0;
+            m.invalidated.clear();
+            m.unaligned_new.clear();
+            m.dirty = false;
+            m.compact = false;
+            m.last_dirty_ns = 0;
+            m.first_unsaved_ns = 0;
+            m.file_len = None;
+            if m.state == LoadState::Loading {
+                m.state = LoadState::Unloaded;
+            }
+        }
+    }
+
     /// The verified record for a miss at `rip`, with its module's base, if the
     /// module's lazy store has one. The caller checks it against the live
     /// bytes and hints ([`Verify::matches`]) and reports a mismatch through
@@ -2269,18 +2305,25 @@ impl DiskCacheTable {
         let lazy = m.lazy.as_mut()?;
         let rva = u32::try_from(rip.checked_sub(base)?).ok()?;
         let i = lazy.index.binary_search_by_key(&rva, |&(r, _)| r).ok()?;
+        let off = lazy.index[i].1;
+        if off == LAZY_TOMBSTONE {
+            return None;
+        }
         let mut c = Cursor {
             buf: &lazy.blob,
-            pos: lazy.index[i].1 as usize,
+            pos: off as usize,
         };
         let r = decode_record(&mut c, base, m.identity.size_of_image)?;
         lazy.last_use_ns = now_ns.max(1);
+        lazy.hits = lazy.hits.saturating_add(1);
         Some((base, r))
     }
 
     /// A verified record at `rip` did not match this process (other bytes or
-    /// hints): drop it from the lazy store and from the RVAs known on disk, so
-    /// the region compiled instead is staged and replaces it in the file.
+    /// hints): tombstone it in O(1) in the lazy store and drop it from the RVAs
+    /// known on disk, so the region compiled instead is staged and replaces it.
+    /// Drops the module's lazy store immediately if 64 consecutive candidates
+    /// fail with zero verified hits (packed executable fail-fast).
     pub fn verify_failed(&mut self, rip: u64) {
         let Some((&base, m)) = self.modules.range_mut(..=rip).next_back() else {
             return;
@@ -2290,9 +2333,17 @@ impl DiskCacheTable {
         };
         if let Some(lazy) = m.lazy.as_mut()
             && let Ok(i) = lazy.index.binary_search_by_key(&rva, |&(r, _)| r)
+            && lazy.index[i].1 != LAZY_TOMBSTONE
         {
-            lazy.index.remove(i);
-            if lazy.index.is_empty() {
+            lazy.index[i].1 = LAZY_TOMBSTONE;
+            lazy.live = lazy.live.saturating_sub(1);
+            lazy.hits = lazy.hits.saturating_sub(1);
+            if lazy.hits == 0 {
+                lazy.miss_streak = lazy.miss_streak.saturating_add(1);
+            } else {
+                lazy.miss_streak = 0;
+            }
+            if lazy.live == 0 || (lazy.hits == 0 && lazy.miss_streak >= LAZY_FAIL_FAST_STREAK) {
                 m.lazy = None;
             }
         }
@@ -4039,5 +4090,64 @@ mod tests {
         assert_eq!(snaps.len(), 1);
         assert!(snaps[0].append_at.is_some());
         assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 0);
+    }
+
+    #[test]
+    fn reset_after_fork_and_lazy_fail_fast_streak() {
+        // 1. `reset_after_fork` clears staged pending regions, dirty flag, and Loading state.
+        let mut tbl = table_with_module();
+        let _claim = tbl.begin_load_for_pc(MOD_BASE + 0x1000).unwrap();
+        tbl.record_compiled(
+            MOD_BASE + 0x1000,
+            &nop_compiled(MOD_BASE + 0x1000),
+            false,
+            false,
+            false,
+            1_000,
+        );
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 1);
+        tbl.reset_after_fork();
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 0);
+        assert!(tbl.take_dirty_snapshots().is_empty());
+        // Loading state returned to Unloaded so child can cleanly load if needed.
+        assert!(
+            tbl.begin_load_for_pc(MOD_BASE + 0x1000)
+                .unwrap()
+                .2
+                .is_some()
+        );
+
+        // 2. Lazy verified store tombstones failed candidates in O(1) and drops
+        //    the entire lazy blob after 64 consecutive failures with 0 hits.
+        let mut t2 = DiskCacheTable::default();
+        t2.register_module_code(
+            sample_id(MOD_BASE),
+            MOD_BASE + 0x40_000,
+            Vec::new(),
+            vec![AddrRange::new(MOD_BASE + 0x1000, MOD_BASE + 0x40_000)],
+        );
+        let mut loaded = Vec::new();
+        for i in 0..80u32 {
+            let mut r = nop_region(MOD_BASE, 0x1000 + i * 0x10);
+            r.verify = Some(Verify {
+                hints: 42,
+                bytes: vec![0x90, 0x90, 0x90, 0xc3],
+            });
+            loaded.push(r);
+        }
+        t2.begin_load_for_pc(MOD_BASE + 0x1000).unwrap();
+        t2.finish_load(MOD_BASE, loaded, Vec::new(), None, Vec::new());
+        assert!(t2.has_lazy());
+        for i in 0..LAZY_FAIL_FAST_STREAK {
+            let rip = MOD_BASE + 0x1000 + (i * 0x10) as u64;
+            assert!(t2.verified_candidate(rip, 100 + i as u64).is_some());
+            t2.verify_failed(rip);
+            // Tombstoned entry is immediately gone.
+            assert!(t2.verified_candidate(rip, 200 + i as u64).is_none());
+        }
+        assert!(
+            !t2.has_lazy(),
+            "lazy store must fail-fast after 64 consecutive mismatches with 0 hits"
+        );
     }
 }

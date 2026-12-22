@@ -4567,19 +4567,24 @@ fn rep_string_erms_chunks_poll_fuel_on_every_tier() {
     }
 }
 
-/// Count `dmb ish` words in translated code.
-fn count_dmb_ish(code: &[u8]) -> usize {
-    code.as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|w| u32::from_le_bytes(**w) == 0xd503_3bbf)
-        .count()
+/// Count `dmb ish` (`0xd503_3bbf`) and `dmb ishst` (`0xd503_3abf`) words in translated code.
+fn count_dmb(code: &[u8]) -> (usize, usize) {
+    let mut ish = 0;
+    let mut ishst = 0;
+    for w in code.as_chunks::<4>().0 {
+        match u32::from_le_bytes(*w) {
+            0xd503_3bbf => ish += 1,
+            0xd503_3abf => ishst += 1,
+            _ => {}
+        }
+    }
+    (ish, ishst)
 }
 
 /// Every `rep` form compiles with zero spills in x64 and `Mode::X86`
 /// (`guest_base == 0`), the bulk tiers use plain `ldr q`/`str q` under one
-/// `dmb ish` per entry and exit (no per-iteration barrier), and they need no
-/// `LRCPC2`.
+/// `dmb ish` per entry and one exit barrier (`dmb ish` for `movs`, `dmb ishst`
+/// for `stos`; no per-iteration barrier), and they need no `LRCPC2`.
 #[test]
 fn rep_string_erms_codegen_is_barrier_bracketed_in_both_modes() {
     use armor_core::Mode;
@@ -4602,12 +4607,23 @@ fn rep_string_erms_codegen_is_barrier_bracketed_in_both_modes() {
                 )
                 .unwrap();
                 assert_eq!(c.spills, 0, "{name} {mode:?}");
-                counts.push((name, count_dmb_ish(&c.code)));
+                counts.push((name, count_dmb(&c.code)));
             }
-            for (name, n) in counts {
-                // Hot path: 1 entry barrier per bulk tier (aligned 64B/16B, unaligned 64B/16B)
-                // + 1 per exit (tail, fuel chunk, unaligned page-bridge); the cold fault stub adds an 8th.
-                assert_eq!(n, 8, "{name} {mode:?} afp={}: dmb ish count", features.afp);
+            for (name, (ish, ishst)) in counts {
+                // Hot path: 1 `dmb ish` per entry (aligned 64B/16B, unaligned 64B/16B)
+                // + 1 exit barrier (tail, fuel chunk, unaligned page-bridge: `dmb ishst`
+                // for store-only `stos`, `dmb ish` for `movs`); the cold fault stub adds an 8th.
+                let expected = if name.contains("stos") {
+                    (5, 3)
+                } else {
+                    (8, 0)
+                };
+                assert_eq!(
+                    (ish, ishst),
+                    expected,
+                    "{name} {mode:?} afp={}: (dmb ish, dmb ishst) count",
+                    features.afp
+                );
             }
         }
     }

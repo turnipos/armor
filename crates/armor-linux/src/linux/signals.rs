@@ -72,6 +72,12 @@ fn cur() -> Option<&'static ThreadSig> {
     CUR.with(|c| unsafe { c.get().as_ref() })
 }
 
+/// Fast-path flag: set by `host_handler` whenever any host signal has been
+/// queued on any thread, allowing `after_syscall` to skip TLS + mask work on
+/// the common signal-free path.
+static ANY_SIGNAL_QUEUED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 extern "C" fn host_handler(signo: libc::c_int, info: *mut libc::siginfo_t, _uc: *mut libc::c_void) {
     let Some(ts) = cur() else { return };
     let i = ((signo - 1) & 63) as usize;
@@ -81,6 +87,7 @@ extern "C" fn host_handler(signo: libc::c_int, info: *mut libc::siginfo_t, _uc: 
         core::ptr::copy_nonoverlapping(info as *const u8, (*ts.infos.get())[i].as_mut_ptr(), 128);
     }
     ts.pending.fetch_or(1 << i, Ordering::Release);
+    ANY_SIGNAL_QUEUED.store(true, Ordering::Release);
     let st = ts.state.load(Ordering::Acquire);
     if !st.is_null() {
         // SAFETY: the thread's registered CpuState; W_POLL is atomic.
@@ -336,6 +343,9 @@ pub fn after_syscall(
     ret: u64,
     restartable: bool,
 ) {
+    if !ANY_SIGNAL_QUEUED.load(Ordering::Relaxed) {
+        return;
+    }
     let pend = pending_unblocked(ctx.sigmask);
     if pend == 0 {
         return;

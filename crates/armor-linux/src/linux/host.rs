@@ -44,13 +44,39 @@ pub fn errno() -> i64 {
 
 /// Raw syscall returning the kernel's `-errno` convention as `u64`.
 ///
+/// Uses inline `svc #0` on Linux/aarch64 to bypass libc's PLT wrapper and TLS
+/// `errno` store/load on every guest syscall.
+///
 /// # Safety
 /// The arguments are valid for syscall `nr` (pointers point where the
 /// kernel will read/write).
+#[inline]
 pub unsafe fn sys(nr: libc::c_long, a: [u64; 6]) -> u64 {
-    // SAFETY: caller's contract.
-    let r = unsafe { libc::syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5]) };
-    if r == -1 { (-errno()) as u64 } else { r as u64 }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let r: u64;
+        // SAFETY: caller guarantees `nr` and `a[0..6]` satisfy the Linux aarch64 syscall ABI.
+        unsafe {
+            core::arch::asm!(
+                "svc #0",
+                in("x8") nr as u64,
+                inlateout("x0") a[0] => r,
+                in("x1") a[1],
+                in("x2") a[2],
+                in("x3") a[3],
+                in("x4") a[4],
+                in("x5") a[5],
+                options(nostack),
+            );
+        }
+        r
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        // SAFETY: caller's contract.
+        let r = unsafe { libc::syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5]) };
+        if r == -1 { (-errno()) as u64 } else { r as u64 }
+    }
 }
 
 #[derive(Debug)]
@@ -582,6 +608,7 @@ impl Host for LinuxHost {
 
     fn cache_append(&self, name: &str, expected_len: usize, data: &[u8]) -> bool {
         use std::io::Write;
+        use std::os::unix::io::AsRawFd;
         let Some(dir) = &self.cache_dir else {
             return false;
         };
@@ -591,7 +618,17 @@ impl Host for LinuxHost {
         else {
             return false;
         };
-        f.metadata().is_ok_and(|m| m.len() == expected_len as u64) && f.write_all(data).is_ok()
+        // Serialize multi-process `.armorcache` segment appends with an advisory
+        // exclusive flock so sibling processes never interleave segments.
+        // SAFETY: `f.as_raw_fd()` is a valid open file descriptor; `LOCK_EX` blocks until held.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return false;
+        }
+        let ok =
+            f.metadata().is_ok_and(|m| m.len() == expected_len as u64) && f.write_all(data).is_ok();
+        // SAFETY: releasing the flock acquired above before close.
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+        ok
     }
 
     fn trace(&self, what: &'static str, a: u64, b: u64) {

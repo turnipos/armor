@@ -19,6 +19,7 @@ fn main() {
             x86: false,
             guest_base: 0,
             x87_top: None,
+            cpu_count: 1,
         };
         let mut f = armor_core::frontend::build_cfg(&i.code, PC, opts.max_insts, cfg).unwrap();
         let n0 = f.insts.len();

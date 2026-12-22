@@ -445,6 +445,28 @@ impl Host for Wow64Host {
         })
     }
 
+    unsafe fn discard_code(&self, exec: *const u8, len: usize) {
+        const MADVISE: u64 = 233;
+        const MADV_DONTNEED: u64 = 4;
+        if len == 0 {
+            return;
+        }
+        let _r: i64;
+        // SAFETY: caller guarantees no thread executes or reads `[exec, exec+len)`;
+        // Linux `madvise(MADV_DONTNEED)` drops physical backing pages while
+        // keeping the RWX mapping intact (fixes retired-arena RSS/OOM).
+        unsafe {
+            core::arch::asm!(
+                "svc #0",
+                in("x8") MADVISE,
+                inlateout("x0") exec as u64 => _r,
+                in("x1") len as u64,
+                in("x2") MADV_DONTNEED,
+                options(nostack),
+            );
+        }
+    }
+
     unsafe fn write_code(&self, exec: *const u8, bytes: &[u8]) {
         // SAFETY: the caller owns this range of the RWX cache; 4/8-byte
         // aligned patches are single-copy-atomic stores.
@@ -593,10 +615,17 @@ impl Host for Wow64Host {
     }
 
     fn drain(&self) {
-        // SAFETY: wow64's own drain; returns at once when the list is empty.
-        unsafe { Wow64ProcessPendingCrossProcessItems() };
-        // Remote alloc/protect/free work just ran in this process.
-        vm_invalidate_all();
+        let need = match sim::xpwl_word() {
+            // SAFETY: `w` points to the process's live `CHPE_WORK_LIST` head word.
+            Some(w) => unsafe { (*w).load(Ordering::Acquire) != 0 },
+            None => true,
+        };
+        if need {
+            // SAFETY: wow64's own drain; returns at once when the list is empty.
+            unsafe { Wow64ProcessPendingCrossProcessItems() };
+            // Remote alloc/protect/free work just ran in this process.
+            vm_invalidate_all();
+        }
         bridge::settle_fpsr();
     }
 

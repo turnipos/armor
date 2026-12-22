@@ -154,7 +154,10 @@ fn ntdll_redir_insert(rip: u64, dst: u64) -> bool {
     if cur == rip {
         return true;
     }
-    if cur != 0 {
+    // Re-activating a tombstoned slot with the exact same `ec_dst` is race-free
+    // because any concurrent reader that matched the old `rip` still reads the
+    // identical `ec_dst`.
+    if cur != 0 && !(cur == NTDLL_REDIR_TOMBSTONE && slot.ec_dst.load(Ordering::Relaxed) == dst) {
         return false;
     }
     slot.ec_dst.store(dst, Ordering::Relaxed);
@@ -1077,6 +1080,12 @@ fn in_drain() -> bool {
 /// `Notify*` exports for each entry. Only at boundaries with no Armor lock
 /// held and `InSimulation = 1` (§4.4 drain conditions).
 pub fn drain() {
+    if let Some(w) = xpwl_word() {
+        // SAFETY: `w` points to the process's live `CHPE_WORK_LIST` head word.
+        if unsafe { (*w).load(Ordering::Acquire) } == 0 {
+            return;
+        }
+    }
     let a = cpu_area();
     if !a.is_null() {
         // SAFETY: this thread's own CPU area.
@@ -1768,12 +1777,11 @@ global_asm!(
     "  mov x16, x9",
     "4:",
     "  ldr x17, [x18, #{teb_area}]",
-    "  strb wzr, [x17]",
-    // A suspend that saw InSimulation=1 after the last poll: trap, so
-    // ResetToConsistentState serves it here (spec §5.5 late check, §5.1 case 2).
-    "  dmb ish",
+    // Sequentially consistent Store-Release (InSimulation=0) -> Load-Acquire (doorbell)
+    // enforces the §5.5 late suspend check without a pipeline-draining `dmb ish`.
+    "  stlrb wzr, [x17]",
     "  ldr x17, [x17, #{area_doorbell}]",
-    "  ldr w17, [x17]",
+    "  ldar w17, [x17]",
     "  cbz w17, 5f",
     ".globl armor_ec_late",
     "armor_ec_late:",

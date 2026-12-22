@@ -22,6 +22,7 @@ use crate::ir::{
     TrapKind, Ty, UnOp, Value, X87Ctrl, X87Snapshot, X87UnOp,
 };
 use crate::state::{self, Reason};
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -178,12 +179,28 @@ pub(super) struct LoopInfo {
 impl Lower<'_> {
     /// Inspect `self.f` after `analyse()` and build [`LoopInfo`] when the region
     /// is eligible for in-region inner-loop compilation.
-    pub(super) fn detect_loop(&mut self, preds_list: &[Vec<usize>]) -> Option<LoopInfo> {
+    #[inline(never)]
+    pub(super) fn detect_loop(&mut self, preds_list: &[Vec<usize>]) -> Option<Box<LoopInfo>> {
         let f = self.f;
         let nb = f.blocks.len();
         // Side-exit x87 payloads only exist in regions without a back-edge;
         // code for one `TOP` can't run an iteration that starts at another.
-        if nb == 0 || !f.x87_exits.is_empty() || (f.x87_guard && f.x87_top_moves) {
+        if nb == 0
+            || !f.x87_exits.is_empty()
+            || (f.x87_guard && f.x87_top_moves)
+            || !f.blocks.iter().any(|b| {
+                matches!(
+                    b.term,
+                    Some(Term::Exit {
+                        kind: ExitKind::Direct {
+                            target,
+                            backedge: true,
+                        },
+                        ..
+                    }) if target == f.pc
+                )
+            })
+        {
             return None;
         }
 
@@ -467,7 +484,7 @@ impl Lower<'_> {
 
         let loop_top = self.label();
         let trip_sz = if self.fuel_poll { Sz::X } else { Sz::W };
-        Some(LoopInfo {
+        Some(Box::new(LoopInfo {
             in_loop,
             is_backedge,
             loop_top,
@@ -491,7 +508,7 @@ impl Lower<'_> {
             post_unwritten_ymm,
             saved_scalar_xmm: Vec::new(),
             shufb_masks,
-        })
+        }))
     }
 
     /// Classify whether `Op::GetFlags` is dead, cold-only reconstructible, NZCV-only, or hot-live.
@@ -2267,6 +2284,7 @@ impl Lower<'_> {
 
     /// Emit the loop preheader (before `MInst::LoopHeader; Label(loop_top)`).
     /// Preserves hardware `NZCV` (0 flag-setting instructions) and all guest homes.
+    #[inline(never)]
     pub(super) fn emit_loop_preheader(&mut self) -> Result<(), Error> {
         let Some(mut info) = self.loop_info.take() else {
             return Ok(());

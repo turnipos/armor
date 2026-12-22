@@ -1159,7 +1159,12 @@ pub unsafe extern "system" fn NotifyMemoryAlloc(
     let f = hit(F::NotifyMemoryAlloc);
     maybe_dump();
     if ARMOR.load(Relaxed) && !a.is_null() {
-        syscall::vm_cache_invalidate_range_or_all(a as u64, s);
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESET: u32 = 0x8_0000;
+        // Pure MEM_RESERVE cannot alter any committed `vm_cacheable` mapping.
+        if ty & (MEM_COMMIT | MEM_RESET) != 0 {
+            syscall::vm_cache_invalidate_range_or_all(a as u64, s);
+        }
         // A commit over committed pages is a protect Wine reports only here:
         // V8 flips its JIT pages W^X with `VirtualAlloc(MEM_COMMIT, prot)`
         // and rewrites them in between (FEX invalidates on it too,
@@ -1172,6 +1177,8 @@ pub unsafe extern "system" fn NotifyMemoryAlloc(
             } else {
                 ec::end_commit(a as u64, s, st >= 0, prot);
             }
+        } else if ty & MEM_RESET != 0 && after != 0 && st >= 0 {
+            ec::invalidate(a as u64, s);
         }
     }
     if f != 0 {

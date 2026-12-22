@@ -191,6 +191,8 @@ impl Host for WineHost {
     /// view is the exec view.
     fn code_mem(&self, len: usize) -> Result<CodeMem, HostError> {
         armor_runtime::sync::set_yield_hook(nt_yield);
+        // SAFETY: `code_base` was returned by `virt_alloc` (`MEM_COMMIT|MEM_RESERVE`)
+        // and `flush_icache` handles cache maintenance.
         let p = virt_alloc(len, PAGE_EXECUTE_READWRITE, true)?;
         hugepage_advise(p as u64, len);
         Ok(CodeMem {
@@ -198,6 +200,28 @@ impl Host for WineHost {
             write: p,
             len,
         })
+    }
+
+    unsafe fn discard_code(&self, exec: *const u8, len: usize) {
+        const MADVISE: u64 = 233;
+        const MADV_DONTNEED: u64 = 4;
+        if len == 0 {
+            return;
+        }
+        let _r: i64;
+        // SAFETY: caller guarantees no thread executes or reads `[exec, exec+len)`;
+        // Linux `madvise(MADV_DONTNEED)` drops physical backing pages while
+        // keeping the RWX EC_CODE mapping intact (fixes retired-arena RSS/OOM).
+        unsafe {
+            core::arch::asm!(
+                "svc #0",
+                in("x8") MADVISE,
+                inlateout("x0") exec as u64 => _r,
+                in("x1") len as u64,
+                in("x2") MADV_DONTNEED,
+                options(nostack),
+            );
+        }
     }
 
     unsafe fn write_code(&self, exec: *const u8, bytes: &[u8]) {
