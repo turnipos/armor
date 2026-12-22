@@ -159,7 +159,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// Monotonic codegen / policy revision mixed into [`DEFAULT_BUILD_TAG`].
 /// Bump whenever codegen or `.pdata` analysis changes invalidate old cached
 /// machine code without changing ABI offsets or [`FORMAT_VERSION`].
-pub const CODEGEN_REV: u64 = 9;
+pub const CODEGEN_REV: u64 = 10;
 
 /// Default build tag mixing crate version, format version, [`CODEGEN_REV`],
 /// optional `ARMOR_BUILD_TAG`, and runtime/core ABI layout constants.
@@ -238,7 +238,9 @@ impl CacheKey {
             | (u32::from(cfg.opts.relax_stack_tso) << 17)
             // Bit 20: `Options::tso_forward` (it acts under `Proven` only).
             | (u32::from(cfg.opts.tso_forward && cfg.opts.policy == Policy::Proven) << 20)
-            | (u32::from(rpres) << 21);
+            | (u32::from(rpres) << 21)
+            // Bits 22..=29: guest-visible logical CPU count (1..=255) for CPUID.
+            | (u32::from(cfg.opts.cpu_count.max(1)) << 22);
         let policy_bits: u32 = match cfg.opts.policy {
             Policy::Strict => 0,
             Policy::Proven => 1,

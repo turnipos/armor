@@ -59,17 +59,22 @@ impl Tr {
         let tbl = crate::cpuid::table(self.avx);
         let crypto_ecx1 = crate::cpuid::leaf1_ecx_crypto(self.aes, self.pmull);
         let crypto_ebx7 = crate::cpuid::leaf7_ebx_crypto(self.sha);
+        let ncpu = self.cpu_count.max(1);
         let out: [Value; 4] = match (known(self, eax), known(self, ecx)) {
             (Some(leaf), sub)
-                if tbl.iter().all(|e| e.0 != leaf || e.1.is_none()) || sub.is_some() =>
+                if (leaf != 4
+                    && leaf != 0x0b
+                    && tbl.iter().all(|e| e.0 != leaf || e.1.is_none()))
+                    || sub.is_some() =>
             {
-                let r = crate::cpuid::query_with_features(
+                let r = crate::cpuid::query_full(
                     leaf,
                     sub.unwrap_or(0),
                     self.avx,
                     self.aes,
                     self.pmull,
                     self.sha,
+                    ncpu,
                 );
                 r.map(|x| self.konst(Ty::I32, x as u64))
             }
@@ -81,28 +86,48 @@ impl Tr {
                 let key = self.bin(BinOp::Or, hi, c64);
                 let zero = self.konst(Ty::I32, 0);
                 let mut out = [zero; 4];
-                for &(leaf, sub, mut vals) in tbl {
-                    if leaf == 1 {
-                        vals[2] |= crypto_ecx1;
-                    } else if leaf == 7 && sub == Some(0) {
-                        vals[1] |= crypto_ebx7;
-                    }
+                let topo_entries = [
+                    (4u32, Some(0u32), crate::cpuid::leaf4(0, ncpu)),
+                    (4, Some(1), crate::cpuid::leaf4(1, ncpu)),
+                    (4, Some(2), crate::cpuid::leaf4(2, ncpu)),
+                    (4, Some(3), crate::cpuid::leaf4(3, ncpu)),
+                    (0x0b, Some(0), crate::cpuid::leaf0b(0, ncpu)),
+                    (0x0b, Some(1), crate::cpuid::leaf0b(1, ncpu)),
+                ];
+                let mut emit_entry = |t: &mut Self, leaf: u32, sub: Option<u32>, vals: [u32; 4]| {
                     let c = match sub {
                         Some(s) => {
-                            let k = self.konst(Ty::I64, (leaf as u64) << 32 | s as u64);
-                            self.push(Op::Icmp(IntCc::Eq, key, k), Ty::B1)
+                            let k = t.konst(Ty::I64, (leaf as u64) << 32 | s as u64);
+                            t.push(Op::Icmp(IntCc::Eq, key, k), Ty::B1)
                         }
                         None => {
-                            let k = self.konst(Ty::I32, leaf as u64);
-                            self.push(Op::Icmp(IntCc::Eq, eax, k), Ty::B1)
+                            let k = t.konst(Ty::I32, leaf as u64);
+                            t.push(Op::Icmp(IntCc::Eq, eax, k), Ty::B1)
                         }
                     };
                     for (o, v) in out.iter_mut().zip(vals) {
                         if v != 0 {
-                            let k = self.konst(Ty::I32, v as u64);
-                            *o = self.push(Op::Select(c, k, *o), Ty::I32);
+                            let k = t.konst(Ty::I32, v as u64);
+                            *o = t.push(Op::Select(c, k, *o), Ty::I32);
                         }
                     }
+                };
+                for &(leaf, sub, mut vals) in tbl {
+                    if leaf == 1 {
+                        vals[1] = (vals[1] & !0x00ff_0000) | ((ncpu as u32) << 16);
+                        vals[2] |= crypto_ecx1;
+                        if ncpu > 1 {
+                            vals[3] |= crate::cpuid::edx1::HTT;
+                        }
+                    } else if leaf == 7 && sub == Some(0) {
+                        vals[1] |= crypto_ebx7;
+                    } else if leaf == 0x8000_0008 {
+                        vals[2] = (ncpu as u32 - 1) & 0xff;
+                    }
+                    emit_entry(self, leaf, sub, vals);
+                }
+                for (leaf, sub, vals) in topo_entries {
+                    emit_entry(self, leaf, sub, vals);
                 }
                 out
             }

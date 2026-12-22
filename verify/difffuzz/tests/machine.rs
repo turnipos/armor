@@ -45,8 +45,14 @@ fn cpuid_reads_the_phase2_table() {
     let leaves = [
         (0, 0),
         (1, 0),
+        (4, 0),
+        (4, 3),
+        (4, 4),
         (7, 0),
         (7, 1),
+        (0x0b, 0),
+        (0x0b, 1),
+        (0x0b, 2),
         (0xd, 0),
         (0xd, 1),
         (0x15, 0),
@@ -54,6 +60,7 @@ fn cpuid_reads_the_phase2_table() {
         (0x8000_0001, 0),
         (0x8000_0002, 0),
         (0x8000_0007, 0),
+        (0x8000_0008, 0),
         (0x4000_0000, 0),
     ];
     for (leaf, sub) in leaves {
@@ -108,6 +115,48 @@ fn xgetbv_reads_xcr0_and_rejects_other_registers() {
     c.gpr[RCX] = 1;
     let e = f.run(&c).unwrap_err();
     assert_eq!((e.kind, e.rip), (FaultKind::Access, Some(CODE_BASE)));
+}
+
+#[test]
+fn vmcall_and_vmmcall_trap_as_ud() {
+    let (_g, mut f) = armor();
+    // VMCALL (0F 01 C1) and VMMCALL (0F 01 D9) must translate to cached #UD,
+    // not Error::Unsupported.
+    for bytes in [
+        &[0x90u8, 0x0f, 0x01, 0xc1, 0x90][..],
+        &[0x90, 0x0f, 0x01, 0xd9, 0x90],
+    ] {
+        let e = f.run(&case(bytes)).unwrap_err();
+        assert_eq!(
+            (e.kind, e.rip),
+            (FaultKind::InvalidOpcode, Some(CODE_BASE + 1))
+        );
+    }
+}
+
+#[test]
+fn cpuid_reports_configured_cpu_count() {
+    let (_g, mut f) = armor_with(armor_exec::Options {
+        cpu_count: 8,
+        avx: true,
+        ..armor_exec::Options::default()
+    });
+    for (leaf, sub) in [
+        (1u32, 0u32),
+        (4, 0),
+        (4, 3),
+        (0x0b, 0),
+        (0x0b, 1),
+        (0x8000_0008, 0),
+    ] {
+        let mut c = case(&[0x0f, 0xa2]);
+        c.gpr[RAX] = leaf as u64;
+        c.gpr[RCX] = sub as u64;
+        let s = f.run(&c).unwrap();
+        let got = [s.gpr[RAX], s.gpr[RBX], s.gpr[RCX], s.gpr[RDX]];
+        let want = cpuid::query_full(leaf, sub, true, false, false, false, 8).map(u64::from);
+        assert_eq!(got, want, "dynamic leaf {leaf:#x}.{sub}");
+    }
 }
 
 #[test]

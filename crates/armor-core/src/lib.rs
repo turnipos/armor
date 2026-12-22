@@ -290,6 +290,10 @@ pub struct Options {
     /// so the runtime arms `FPCR` (with `AH`, no `NEP`) and isolates `FPSR`
     /// once across contiguous x87 regions (default `false`).
     pub x87_fp_armed: bool,
+    /// Guest-visible logical CPU count advertised by CPUID Leaf 1 (`EBX[23:16]`
+    /// and `EDX[28]` HTT), Leaf 4, Leaf `0x0B`, and Leaf `0x8000_0008`
+    /// (clamped to `1..=255`; default `1`).
+    pub cpu_count: u8,
 }
 
 /// Bytes past 4 GiB a [`Options::wrap_guard`] host keeps inaccessible (and
@@ -322,6 +326,7 @@ impl Default for Options {
             x87_top: None,
             wrap_guard: false,
             x87_fp_armed: false,
+            cpu_count: 1,
         }
     }
 }
@@ -464,6 +469,7 @@ pub fn translate_probed(
                     0
                 },
                 x87_top,
+                cpu_count: opts.cpu_count.max(1),
             },
         );
         if x87_top.is_some() && s.0.frontend.x87_pin_failed {

@@ -540,6 +540,7 @@ fn core_options(
         tso_forward: k.tso_forward,
         wrap_guard: wrap_guard && k.wrap_guard,
         linux_syscall: true,
+        cpu_count: syscall::online_cpus().clamp(1, 255) as u8,
         ..armor_core::Options::default()
     }
 }
@@ -695,6 +696,10 @@ pub fn run(opts: &Options) -> i32 {
         disk_cache,
         strace: opts.strace,
         i386,
+        avx: core_opts.avx,
+        aes: core_opts.features.aes,
+        pmull: core_opts.features.pmull,
+        sha: core_opts.features.sha,
         armor_flags: opts.armor_flags(),
         seccomp_sync: Mutex::new((None, 0)),
         seccomp_gen: std::sync::atomic::AtomicU64::new(0),

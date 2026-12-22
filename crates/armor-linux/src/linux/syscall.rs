@@ -22,7 +22,7 @@ use crate::abi::x86_64::{CloneArgs, arch_prctl, nr, reg};
 use crate::abi::{is_err, neg};
 use crate::layout::{BRK_MAX, Layout, MAP_32BIT_HI, MAP_32BIT_LO, PAGE, page_up};
 use crate::maps::{Mapping, Maps, Name, dev_split};
-use crate::rootfs::{HostView, Resolved, RootFs, VirtualFile, cpuinfo};
+use crate::rootfs::{HostView, Resolved, RootFs, VirtualFile, cpuinfo_with};
 use crate::vma::Vma;
 use armor_core::state::CpuState;
 use std::ffi::CString;
@@ -321,6 +321,11 @@ pub struct Process {
     /// An i386 (`ELFCLASS32`) guest: `Mode::X86`, `int 0x80` syscalls,
     /// 32-bit signal frames.
     pub i386: bool,
+    /// Guest-visible CPUID AVX and host crypto feature bits (for `/proc/cpuinfo`).
+    pub avx: bool,
+    pub aes: bool,
+    pub pmull: bool,
+    pub sha: bool,
     /// Armor's own flags for an `execve` re-exec.
     pub armor_flags: Vec<String>,
     /// `SECCOMP_FILTER_FLAG_TSYNC`: the list every thread adopts at its next
@@ -968,7 +973,10 @@ impl Process {
         let hflags = flags::x86_64_to_aarch64_open_flags(gflags);
         let p = self.path(dirfd, path, gflags & flags::x86::O_NOFOLLOW == 0)?;
         if let PathArg::Virtual(VirtualFile::CpuInfo) = p {
-            return memfd_with(b"cpuinfo", cpuinfo(online_cpus()).as_bytes());
+            return memfd_with(
+                b"cpuinfo",
+                cpuinfo_with(online_cpus(), self.avx, self.aes, self.pmull, self.sha).as_bytes(),
+            );
         }
         if let PathArg::Virtual(
             v @ (VirtualFile::Maps

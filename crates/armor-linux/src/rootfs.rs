@@ -300,9 +300,15 @@ impl RootFs {
 /// An x86-64 `/proc/cpuinfo` for `ncpu` CPUs from Armor's CPUID (vendor,
 /// brand, the feature leaves glibc and games parse for `flags`).
 pub fn cpuinfo(ncpu: usize) -> String {
-    let flags = cpu_flags();
+    cpuinfo_with(ncpu, false, false, false, false)
+}
+
+/// [`cpuinfo`] parameterized with the active AVX and host crypto feature bits.
+pub fn cpuinfo_with(ncpu: usize, avx: bool, aes: bool, pmull: bool, sha: bool) -> String {
+    let n = ncpu.max(1);
+    let flags = cpu_flags(n, avx, aes, pmull, sha);
     let mut s = String::new();
-    for i in 0..ncpu.max(1) {
+    for i in 0..n {
         s.push_str(&format!(
             "processor\t: {i}\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 44\n\
              model name\t: Armor x86-64 SSE4.2 @ 1.00GHz\nstepping\t: 2\ncpu MHz\t\t: 1000.000\n\
@@ -311,7 +317,6 @@ pub fn cpuinfo(ncpu: usize) -> String {
              cpuid level\t: 22\nwp\t\t: yes\nflags\t\t: {flags}\nbogomips\t: 2000.00\n\
              clflush size\t: 64\ncache_alignment\t: 64\n\
              address sizes\t: 40 bits physical, 48 bits virtual\npower management:\n\n",
-            n = ncpu.max(1),
         ));
     }
     s
@@ -319,19 +324,15 @@ pub fn cpuinfo(ncpu: usize) -> String {
 
 /// Linux `flags` names for the CPUID leaf 1 / 7 / 0x80000001 bits Armor
 /// reports (`arch/x86/include/asm/cpufeatures.h` names).
-fn cpu_flags() -> String {
+fn cpu_flags(ncpu: usize, avx: bool, aes: bool, pmull: bool, sha: bool) -> String {
     use armor_core::cpuid;
-    let edx1 = cpuid::EDX1;
-    let leaf = |l: u32| {
-        cpuid::TABLE
-            .iter()
-            .find(|&&(lf, sub, _)| lf == l && sub.is_none_or(|s| s == 0))
-            .map(|&(_, _, r)| r)
-            .unwrap_or([0; 4])
-    };
-    let ecx1 = leaf(1)[2];
-    let ebx7 = leaf(7)[1];
-    let ext = leaf(0x8000_0001);
+    let count = ncpu.clamp(1, 255) as u8;
+    let l1 = cpuid::query_full(1, 0, avx, aes, pmull, sha, count);
+    let l7 = cpuid::query_full(7, 0, avx, aes, pmull, sha, count);
+    let ext = cpuid::query_full(0x8000_0001, 0, avx, aes, pmull, sha, count);
+    let edx1 = l1[3];
+    let ecx1 = l1[2];
+    let ebx7 = l7[1];
     const EDX1: &[(u32, &str)] = &[
         (0, "fpu"),
         (1, "vme"),
@@ -379,6 +380,8 @@ fn cpu_flags() -> String {
         (5, "avx2"),
         (8, "bmi2"),
         (9, "erms"),
+        (19, "adx"),
+        (29, "sha_ni"),
     ];
     const EXT_EDX: &[(u32, &str)] = &[(11, "syscall"), (20, "nx"), (27, "rdtscp"), (29, "lm")];
     const EXT_ECX: &[(u32, &str)] = &[(0, "lahf_lm"), (5, "abm"), (8, "3dnowprefetch")];

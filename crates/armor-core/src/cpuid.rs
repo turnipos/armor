@@ -34,6 +34,11 @@ pub mod ebx7 {
     pub const SHA: u32 = 1 << 29;
 }
 
+/// Leaf 1 EDX bits.
+pub mod edx1 {
+    pub const HTT: u32 = 1 << 28;
+}
+
 /// Leaf 1 EDX: FPU VME DE PSE TSC MSR PAE MCE CX8 APIC SEP MTRR PGE MCA CMOV
 /// PAT PSE36 CLFSH MMX FXSR SSE SSE2.
 pub const EDX1: u32 = 0x078B_FBFF;
@@ -195,10 +200,56 @@ pub const fn leaf7_ebx_crypto(sha: bool) -> u32 {
 
 /// CPUID for `leaf`/`subleaf`, optionally advertising AVX/AVX2/FMA3/F16C/BMI1/BMI2.
 pub fn query_with_avx(leaf: u32, subleaf: u32, avx: bool) -> [u32; 4] {
+    if leaf == 4 {
+        return leaf4(subleaf, 1);
+    }
+    if leaf == 0x0b {
+        return leaf0b(subleaf, 1);
+    }
     table(avx)
         .iter()
         .find(|(l, s, _)| *l == leaf && s.is_none_or(|s| s == subleaf))
         .map_or([0; 4], |e| e.2)
+}
+
+/// Leaf 4 (Deterministic Cache Parameters) for `subleaf` and `cpu_count`
+/// logical cores (1..=255): L1d 32 KiB, L1i 32 KiB, L2 256 KiB (private),
+/// L3 8 MiB (shared across all `n` cores), 64-byte line.
+pub const fn leaf4(subleaf: u32, cpu_count: u8) -> [u32; 4] {
+    let n = if cpu_count == 0 { 1 } else { cpu_count as u32 };
+    let cores_m1 = (if n > 64 { 63 } else { n - 1 }) << 26;
+    let share_all = (n - 1) << 14;
+    match subleaf {
+        // L1d: 32 KiB, 8-way, 64B line, 64 sets, self-init, private.
+        0 => [0x121 | cores_m1, (7 << 22) | 63, 63, 0],
+        // L1i: 32 KiB, 8-way, 64B line, 64 sets, self-init, private.
+        1 => [0x122 | cores_m1, (7 << 22) | 63, 63, 0],
+        // L2 unified: 256 KiB, 8-way, 64B line, 512 sets, self-init, private.
+        2 => [0x143 | cores_m1, (7 << 22) | 63, 511, 0],
+        // L3 unified: 8 MiB, 16-way, 64B line, 8192 sets, inclusive, shared.
+        3 => [0x163 | share_all | cores_m1, (15 << 22) | 63, 8191, 2],
+        _ => [0; 4],
+    }
+}
+
+/// Leaf 0x0B (Extended Topology Enumeration) for `subleaf` and `cpu_count`
+/// logical cores (1..=255): 1 thread/core (SMT level), `n` cores (Core level).
+pub const fn leaf0b(subleaf: u32, cpu_count: u8) -> [u32; 4] {
+    let n = if cpu_count == 0 { 1 } else { cpu_count as u32 };
+    match subleaf {
+        // Level 0: SMT (1 logical processor per core, shift 0).
+        0 => [0, 1, 0x0100, 0],
+        // Level 1: Core (`n` logical processors per package, shift = ceil(log2(n))).
+        1 => {
+            let shift = if n <= 1 {
+                0
+            } else {
+                32 - (n - 1).leading_zeros()
+            };
+            [shift, n, 0x0201, 0]
+        }
+        _ => [0; 4],
+    }
 }
 
 /// CPUID for `leaf`/`subleaf`, optionally advertising AVX and host crypto (`aes`/`pmull`/`sha`).
@@ -210,11 +261,37 @@ pub fn query_with_features(
     pmull: bool,
     sha: bool,
 ) -> [u32; 4] {
+    query_full(leaf, subleaf, avx, aes, pmull, sha, 1)
+}
+
+/// CPUID for `leaf`/`subleaf` with AVX, host crypto, and logical `cpu_count` (1..=255).
+pub fn query_full(
+    leaf: u32,
+    subleaf: u32,
+    avx: bool,
+    aes: bool,
+    pmull: bool,
+    sha: bool,
+    cpu_count: u8,
+) -> [u32; 4] {
+    let n = cpu_count.max(1) as u32;
+    if leaf == 4 {
+        return leaf4(subleaf, cpu_count);
+    }
+    if leaf == 0x0b {
+        return leaf0b(subleaf, cpu_count);
+    }
     let mut r = query_with_avx(leaf, subleaf, avx);
     if leaf == 1 {
+        r[1] = (r[1] & !0x00ff_0000) | (n << 16);
         r[2] |= leaf1_ecx_crypto(aes, pmull);
+        if n > 1 {
+            r[3] |= edx1::HTT;
+        }
     } else if leaf == 7 && subleaf == 0 {
         r[1] |= leaf7_ebx_crypto(sha);
+    } else if leaf == 0x8000_0008 {
+        r[2] = (n - 1) & 0xff;
     }
     r
 }
@@ -303,5 +380,46 @@ mod tests {
             // Leaf 7 subleaf != 0 must stay zero even when sha == true.
             assert_eq!(query_with_features(7, 1, avx, true, true, true), [0; 4]);
         }
+    }
+
+    #[test]
+    fn cpu_count_and_topology_leaves() {
+        // 1 core preserves legacy Leaf 1 EBX/EDX and Leaf 0x8000_0008 ECX.
+        let l1_1 = query_full(1, 0, true, false, false, false, 1);
+        assert_eq!((l1_1[1] >> 16) & 0xff, 1);
+        assert_eq!(l1_1[3] & edx1::HTT, 0);
+        assert_eq!(
+            query_full(0x8000_0008, 0, true, false, false, false, 1)[2],
+            0
+        );
+        // 8 cores sets EBX[23:16]=8, HTT=1, Leaf 4 cores-1=7, Leaf 0x0B shift=3/n=8, NC=7.
+        let l1_8 = query_full(1, 0, true, false, false, false, 8);
+        assert_eq!((l1_8[1] >> 16) & 0xff, 8);
+        assert_ne!(l1_8[3] & edx1::HTT, 0);
+        assert_eq!(
+            query_full(0x8000_0008, 0, true, false, false, false, 8)[2],
+            7
+        );
+        let l4_0 = query_full(4, 0, true, false, false, false, 8);
+        assert_eq!(l4_0[0] & 0x1f, 1); // L1d
+        assert_eq!((l4_0[0] >> 26) & 0x3f, 7);
+        let l4_3 = query_full(4, 3, true, false, false, false, 8);
+        assert_eq!(l4_3[0] & 0x1f, 3); // L3 unified
+        assert_eq!((l4_3[0] >> 14) & 0xfff, 7); // shared across 8 logical CPUs
+        assert_eq!(query_full(4, 4, true, false, false, false, 8), [0; 4]);
+        assert_eq!(
+            query_full(0x0b, 0, true, false, false, false, 8),
+            [0, 1, 0x0100, 0]
+        );
+        assert_eq!(
+            query_full(0x0b, 1, true, false, false, false, 8),
+            [3, 8, 0x0201, 0]
+        );
+        assert_eq!(query_full(0x0b, 2, true, false, false, false, 8), [0; 4]);
+        // Non-power-of-two (12 cores) rounds shift up to 4.
+        assert_eq!(
+            query_full(0x0b, 1, false, false, false, false, 12),
+            [4, 12, 0x0201, 0]
+        );
     }
 }

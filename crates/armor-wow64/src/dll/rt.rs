@@ -127,6 +127,32 @@ pub fn teb() -> usize {
     t
 }
 
+/// Logical CPU count from `KUSER_SHARED_DATA.ActiveProcessorCount` (+0x3c0),
+/// falling back to `PEB64.NumberOfProcessors` (+0xb8), clamped to `1..=255`.
+pub fn host_cpu_count() -> u8 {
+    // SAFETY: KUSER_SHARED_DATA (+0x3c0) and the current thread's TEB64->PEB64 (+0xb8)
+    // are mapped for the lifetime of the Windows/Wine process.
+    let n = unsafe {
+        let kusd = core::ptr::read_volatile(0x7ffe_03c0 as *const u32);
+        if kusd != 0 {
+            kusd
+        } else {
+            let t = teb();
+            let peb = if t != 0 {
+                *((t + TEB_PEB) as *const usize)
+            } else {
+                0
+            };
+            if peb != 0 {
+                *((peb + 0xb8) as *const u32)
+            } else {
+                1
+            }
+        }
+    };
+    n.clamp(1, 255) as u8
+}
+
 /// TEB64 offsets (Wine `include/winternl.h`, f62d10f7).
 pub const TEB_PEB: usize = 0x60;
 pub const TEB_CLIENT_PID: usize = 0x40;

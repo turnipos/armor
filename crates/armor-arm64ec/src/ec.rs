@@ -694,6 +694,7 @@ pub fn process_init(host: WineHost) -> Result<Entries, &'static str> {
             inline_ras,
             avx,
             tso_forward: k.tso_forward,
+            cpu_count: crate::host_cpu_count(),
             ..armor_core::Options::default()
         },
         smc: true,
