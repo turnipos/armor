@@ -118,9 +118,39 @@ impl Tr {
             M::Iretq if !self.x86 && i.code() == Code::Iretq => {
                 return self.iretq();
             }
-            M::Ud2 | M::Hlt => {
-                // HLT is privileged: #GP in user mode.
-                let kind = if m == M::Hlt {
+            M::Ud2
+            | M::Vmcall
+            | M::Vmmcall
+            | M::Vmlaunch
+            | M::Vmresume
+            | M::Vmxon
+            | M::Vmxoff
+            | M::Vmread
+            | M::Vmwrite
+            | M::Vmptrld
+            | M::Vmclear
+            | M::Invept
+            | M::Invvpid
+            | M::Vmrun
+            | M::Vmload
+            | M::Vmsave
+            | M::Stgi
+            | M::Clgi
+            | M::Skinit
+            | M::Invlpga
+            | M::Hlt
+            | M::Rdmsr
+            | M::Wrmsr
+            | M::Invd
+            | M::Wbinvd
+            | M::Xsetbv
+            | M::Swapgs => {
+                // Ring-0 instructions raise #GP in user mode; VMX/SVM ops
+                // (VMCALL/VMMCALL, etc.) raise #UD when VMX/SVM are absent.
+                let kind = if matches!(
+                    m,
+                    M::Hlt | M::Rdmsr | M::Wrmsr | M::Invd | M::Wbinvd | M::Xsetbv | M::Swapgs
+                ) {
                     TrapKind::Protection
                 } else {
                     TrapKind::InvalidOpcode

@@ -985,7 +985,34 @@ unsafe fn NtCurrentProcess() -> HANDLE {
 static DUMP_EVERY: AtomicU64 = AtomicU64::new(0);
 static DUMP_NEXT: AtomicU64 = AtomicU64::new(0);
 fn now_100ns() -> u64 {
+    // SAFETY: KUSER_SHARED_DATA (0x7ffe_0000) is always mapped read-only in Windows/Wine processes.
     unsafe { core::ptr::read_volatile(0x7ffe_0008 as *const u64) }
+}
+
+/// Logical CPU count from `KUSER_SHARED_DATA.ActiveProcessorCount` (+0x3c0),
+/// falling back to `PEB64.NumberOfProcessors` (+0xb8), clamped to `1..=255`.
+pub(crate) fn host_cpu_count() -> u8 {
+    // SAFETY: KUSER_SHARED_DATA (+0x3c0) and the current thread's TEB64->PEB64 (+0xb8)
+    // are mapped for the lifetime of the Windows/Wine process.
+    let n = unsafe {
+        let kusd = core::ptr::read_volatile(0x7ffe_03c0 as *const u32);
+        if kusd != 0 {
+            kusd
+        } else {
+            let t = teb();
+            let peb = if t != 0 {
+                *((t + 0x60) as *const usize)
+            } else {
+                0
+            };
+            if peb != 0 {
+                *((peb + 0xb8) as *const u32)
+            } else {
+                1
+            }
+        }
+    };
+    n.clamp(1, 255) as u8
 }
 #[inline(always)]
 fn maybe_dump() {

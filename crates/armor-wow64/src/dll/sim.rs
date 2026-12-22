@@ -139,6 +139,7 @@ pub fn process_init() -> Result<(), &'static str> {
         return log_fail("no 32-bit translator options");
     };
     opts.wrap_guard &= guard;
+    opts.cpu_count = rt::host_cpu_count();
     let cache_dir = diskio::resolve_cache_dir();
     let disk_cache = cache_dir.is_some();
     let host = Wow64Host {

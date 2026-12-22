@@ -93,6 +93,7 @@ pub fn build_full(
             x86: false,
             guest_base: 0,
             x87_top: None,
+            cpu_count: 1,
         },
     )
 }
@@ -119,6 +120,8 @@ pub struct Cfg {
     /// [`crate::Mode::X86`]: the x87 `TOP` at region entry
     /// ([`crate::Options::x87_top`]); `Some` keeps x87 slots in their homes.
     pub x87_top: Option<u8>,
+    /// Guest-visible logical CPU count for CPUID topology (1..=255; 0 treated as 1).
+    pub cpu_count: u8,
 }
 
 impl Cfg {
@@ -516,6 +519,31 @@ fn discover_cfg(code: &[u8], pc: u64, max_insts: usize, bitness: u32) -> Starts 
                     | Mnemonic::Iret
                     | Mnemonic::Ud2
                     | Mnemonic::Hlt
+                    | Mnemonic::Vmcall
+                    | Mnemonic::Vmmcall
+                    | Mnemonic::Vmlaunch
+                    | Mnemonic::Vmresume
+                    | Mnemonic::Vmxon
+                    | Mnemonic::Vmxoff
+                    | Mnemonic::Vmread
+                    | Mnemonic::Vmwrite
+                    | Mnemonic::Vmptrld
+                    | Mnemonic::Vmclear
+                    | Mnemonic::Invept
+                    | Mnemonic::Invvpid
+                    | Mnemonic::Vmrun
+                    | Mnemonic::Vmload
+                    | Mnemonic::Vmsave
+                    | Mnemonic::Stgi
+                    | Mnemonic::Clgi
+                    | Mnemonic::Skinit
+                    | Mnemonic::Invlpga
+                    | Mnemonic::Rdmsr
+                    | Mnemonic::Wrmsr
+                    | Mnemonic::Invd
+                    | Mnemonic::Wbinvd
+                    | Mnemonic::Xsetbv
+                    | Mnemonic::Swapgs
                     | Mnemonic::Int
                     | Mnemonic::Int3
                     | Mnemonic::Int1
@@ -1321,6 +1349,8 @@ struct Tr {
     pmull: bool,
     /// Translate SHA-NI (`SHA1*` / `SHA256*`) and advertise `ebx7::SHA` in CPUID.
     sha: bool,
+    /// Guest-visible logical CPU count for CPUID (1..=255).
+    cpu_count: u8,
     /// Sorted internal CFG block entry PCs (empty for single-block traces).
     internal_targets: Vec<u64>,
     /// True when the current instruction may emit an internal forward edge.
@@ -1400,6 +1430,7 @@ impl Tr {
             aes: false,
             pmull: false,
             sha: false,
+            cpu_count: 1,
             internal_targets: Vec::new(),
             allow_internal_branch: false,
             x86: false,
@@ -1416,6 +1447,7 @@ impl Tr {
         self.aes = cfg.aes;
         self.pmull = cfg.pmull;
         self.sha = cfg.sha;
+        self.cpu_count = cfg.cpu_count.max(1);
         self.x86 = cfg.x86;
         self.guest_base = if cfg.x86 { cfg.guest_base } else { 0 };
         self.f.x86 = self.x86;

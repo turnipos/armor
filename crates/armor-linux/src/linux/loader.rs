@@ -457,12 +457,18 @@ pub fn load(
             egid: libc::getegid(),
         }
     };
+    let hwcap = armor_core::cpuid::EDX1
+        | if super::syscall::online_cpus() > 1 {
+            armor_core::cpuid::edx1::HTT
+        } else {
+            0
+        };
     let mut aux = elf::auxv(
         &main,
         bias,
         interp.as_ref().map(|i| i.elf.span().0.wrapping_add(i.bias)),
         ids,
-        u64::from(armor_core::cpuid::EDX1),
+        u64::from(hwcap),
     );
     if vdso != 0 {
         aux.push((elf::at::SYSINFO_EHDR, vdso));
