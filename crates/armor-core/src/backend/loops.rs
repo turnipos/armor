@@ -26,9 +26,12 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// Maximum in-region loop iterations before yielding when `fuel_poll` or
-/// `checked_loop` (Checked SMC page) is active.
+/// Maximum in-region loop iterations before yielding when `fuel_poll` is active.
 pub(super) const LOOP_CHUNK: u16 = 64;
+/// Maximum in-region loop iterations before yielding on a `Checked` SMC page
+/// when `fuel_poll` is off: 512 iterations amortizes `checked_stub` 8× while
+/// keeping cross-thread rewrite visibility sub-microsecond (~150–300 ns).
+pub(super) const LOOP_CHUNK_CHECKED: u16 = 512;
 /// Maximum in-region loop iterations before yielding when `fuel_poll` and
 /// `checked_loop` are both off: 4096 = `1 << 12`, encoding in one `movz` and
 /// one `sub w, w, #1, lsl #12` while amortizing preheader/x87/yield cost 64x.
@@ -2246,10 +2249,13 @@ impl Lower<'_> {
     }
 
     /// Active in-region loop yield chunk `(movz_imm16, sub_imm12, sub_lsl12)`:
-    /// `64` when `fuel_poll` or `checked_loop` is set; `4096` (`1 << 12`) otherwise.
+    /// `64` when `fuel_poll` is set; `512` when `checked_loop` is set; `4096`
+    /// (`1 << 12`) otherwise.
     pub(super) fn loop_chunk(&self) -> (u16, u16, bool) {
-        if self.fuel_poll || self.checked_loop {
+        if self.fuel_poll {
             (LOOP_CHUNK, LOOP_CHUNK, false)
+        } else if self.checked_loop {
+            (LOOP_CHUNK_CHECKED, LOOP_CHUNK_CHECKED, false)
         } else {
             (LOOP_CHUNK_FAST, 1, true)
         }
