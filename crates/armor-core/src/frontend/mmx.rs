@@ -126,7 +126,8 @@ impl Tr {
                 let s = Self::mm_reg(i, i.op1_register())?;
                 let a = self.addr(i)?;
                 let v64 = self.mmx_read_reg(s);
-                self.store_fp(a, v64);
+                let st = self.store_fp(a, v64);
+                self.mark_nontemporal(st);
                 self.mmx_mark_read();
                 return Ok(());
             }
@@ -514,7 +515,9 @@ impl Tr {
             _ => return Err(unsupported(i, "MMX mov destination size")),
         };
         match dst {
-            Loc::Mem(a, _) => self.store_fp(a, out),
+            Loc::Mem(a, _) => {
+                self.store_fp(a, out);
+            }
             Loc::Reg(_) => self.put(i, dst, out)?,
         }
         self.mmx_mark_read();
