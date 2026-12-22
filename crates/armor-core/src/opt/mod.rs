@@ -118,11 +118,316 @@ pub fn run_with(f: &mut Func, s: &mut Scratch) {
 /// [`run_with`] with the extra passes `cfg` turns on.
 #[inline(never)]
 pub fn run_cfg(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
+    fold_const_cf_merges(f);
     dce_with(f, s);
     optimize(f, s, cfg);
     prune_snapshots(f, s);
+    dce_with(f, s);
+    if fold_trivial_brif(f) {
+        dce_with(f, s);
+    }
     defer_join_flags(f);
     dce_with(f, s);
+}
+
+/// SimplifyCFG for degenerate diamonds: when `BrIf { then, els }` has both
+/// arms trivially jumping to the same target with identical arguments (for
+/// instance after folding a no-op arm like `add rax, 0` once dead flags are
+/// eliminated), replace `BrIf` with `Br`, prune unreachable blocks, and merge
+/// single-predecessor `Br` continuations.
+fn fold_trivial_brif(f: &mut Func) -> bool {
+    let nb = f.blocks.len();
+    if nb < 3 {
+        return false;
+    }
+    let mut changed = false;
+    for bi in 0..nb {
+        let Some(Term::BrIf { then, els, .. }) = f.blocks[bi].term else {
+            continue;
+        };
+        let (ti, ei) = (then.0 as usize, els.0 as usize);
+        if ti == ei {
+            f.blocks[bi].term = Some(Term::Br(then, Vec::new()));
+            changed = true;
+            continue;
+        }
+        let trivial_br = |idx: usize| -> Option<(crate::ir::Block, Vec<Value>)> {
+            let blk = &f.blocks[idx];
+            if !blk.params.is_empty()
+                || !blk
+                    .insts
+                    .iter()
+                    .all(|&v| matches!(f.insts[v.0 as usize].op, Op::GuestPc(_)))
+                || f.x87_exit(crate::ir::Block(idx as u32)).is_some()
+            {
+                return None;
+            }
+            match &blk.term {
+                Some(Term::Br(t, args)) => Some((*t, args.clone())),
+                _ => None,
+            }
+        };
+        let replacement = match (trivial_br(ti), trivial_br(ei)) {
+            (Some((t1, a1)), Some((t2, a2))) if t1 == t2 && a1 == a2 => Some((t1, a1)),
+            (Some((t1, a1)), None) if t1 == els && a1.is_empty() => Some((els, Vec::new())),
+            (None, Some((t2, a2))) if t2 == then && a2.is_empty() => Some((then, Vec::new())),
+            _ => None,
+        };
+        if let Some((target, args)) = replacement {
+            f.blocks[bi].term = Some(Term::Br(target, args));
+            changed = true;
+        }
+    }
+    if !changed {
+        return false;
+    }
+
+    // Merge single-predecessor unconditional `Br(succ, args)` continuations
+    // (preserving forward numbering and eliminating redundant join params).
+    loop {
+        let nb = f.blocks.len();
+        let mut pred_cnt = alloc::vec![0u32; nb];
+        let mut reach = alloc::vec![false; nb];
+        let mut stack = alloc::vec![0usize];
+        reach[0] = true;
+        while let Some(bi) = stack.pop() {
+            if let Some(t) = &f.blocks[bi].term {
+                for s in t.succs() {
+                    let si = s.0 as usize;
+                    pred_cnt[si] += 1;
+                    if !reach[si] {
+                        reach[si] = true;
+                        stack.push(si);
+                    }
+                }
+            }
+        }
+        let mut merged = false;
+        for bi in 0..nb {
+            if !reach[bi] {
+                continue;
+            }
+            let Some(Term::Br(target, args)) = f.blocks[bi].term.clone() else {
+                continue;
+            };
+            let ti = target.0 as usize;
+            if ti == 0
+                || ti == bi
+                || pred_cnt[ti] != 1
+                || f.x87_exit(crate::ir::Block(bi as u32)).is_some()
+                || f.x87_exit(target).is_some()
+            {
+                continue;
+            }
+            let params = core::mem::take(&mut f.blocks[ti].params);
+            if params.len() != args.len() {
+                f.blocks[ti].params = params;
+                continue;
+            }
+            if !params.is_empty() {
+                let subst = |v: Value| -> Value {
+                    params.iter().position(|&p| p == v).map_or(v, |k| args[k])
+                };
+                for inst in &mut f.insts {
+                    map_op_args(&mut inst.op, subst);
+                }
+                for blk in &mut f.blocks {
+                    if let Some(t) = &mut blk.term {
+                        map_term_uses(t, subst);
+                    }
+                }
+                for (_, st) in &mut f.snapshots {
+                    map_exit_state(st, subst);
+                }
+                for (_, xs) in &mut f.x87_exits {
+                    map_x87_snapshot(xs, subst);
+                }
+            }
+            let mut insts = core::mem::take(&mut f.blocks[ti].insts);
+            let term = f.blocks[ti].term.take();
+            f.blocks[bi].insts.append(&mut insts);
+            f.blocks[bi].term = term;
+            merged = true;
+            break;
+        }
+        if !merged {
+            break;
+        }
+    }
+
+    // Compact reachable blocks and remap `Block` indices everywhere.
+    let nb = f.blocks.len();
+    let mut reach = alloc::vec![false; nb];
+    let mut stack = alloc::vec![0usize];
+    reach[0] = true;
+    while let Some(bi) = stack.pop() {
+        if let Some(t) = &f.blocks[bi].term {
+            for s in t.succs() {
+                let si = s.0 as usize;
+                if !reach[si] {
+                    reach[si] = true;
+                    stack.push(si);
+                }
+            }
+        }
+    }
+    let mut remap = alloc::vec![u32::MAX; nb];
+    let mut new_blocks = Vec::with_capacity(nb);
+    for (bi, blk) in core::mem::take(&mut f.blocks).into_iter().enumerate() {
+        if reach[bi] {
+            remap[bi] = new_blocks.len() as u32;
+            new_blocks.push(blk);
+        }
+    }
+    f.blocks = new_blocks;
+    for blk in &mut f.blocks {
+        match &mut blk.term {
+            Some(Term::Br(t, _)) => *t = crate::ir::Block(remap[t.0 as usize]),
+            Some(Term::BrIf { then, els, .. }) => {
+                *then = crate::ir::Block(remap[then.0 as usize]);
+                *els = crate::ir::Block(remap[els.0 as usize]);
+            }
+            _ => {}
+        }
+    }
+    for inst in &mut f.insts {
+        if let Op::Param(b, i) = inst.op {
+            let nb_id = remap[b.0 as usize];
+            if nb_id != u32::MAX {
+                inst.op = Op::Param(crate::ir::Block(nb_id), i);
+            }
+        }
+    }
+    f.x87_exits.retain_mut(|(b, _)| {
+        let nb_id = remap[b.0 as usize];
+        if nb_id != u32::MAX {
+            *b = crate::ir::Block(nb_id);
+            true
+        } else {
+            false
+        }
+    });
+    true
+}
+
+/// True when `v` (`Ty::Flags`) is guaranteed to have `CF == 0`:
+/// - `FlagOp::Logic` (`AND`/`OR`/`XOR`/`TEST`) always clears `CF`.
+/// - `FlagOp::Add` with either operand `0` never carries.
+/// - `FlagOp::Sub` with RHS `0` never borrows.
+/// - `FlagsMerge` / `FlagsSel` / `Param` whose relevant incoming sources all have `CF == 0`.
+fn flags_cf_is_zero(f: &Func, v: Value, depth: u32) -> bool {
+    match f.insts[v.0 as usize].op {
+        Op::Flags {
+            op: FlagOp::Logic, ..
+        } => true,
+        Op::Flags {
+            op: FlagOp::Add,
+            a,
+            b,
+            ..
+        } => konst(f, a) == Some(0) || konst(f, b) == Some(0),
+        Op::Flags {
+            op: FlagOp::Sub, b, ..
+        } => konst(f, b) == Some(0),
+        Op::FlagsMerge { mask, new, old } if depth > 0 => {
+            if mask.has(crate::ir::Flag::Cf) {
+                flags_cf_is_zero(f, new, depth - 1)
+            } else {
+                flags_cf_is_zero(f, old, depth - 1)
+            }
+        }
+        Op::FlagsSel { new, old, .. } if depth > 0 => {
+            flags_cf_is_zero(f, new, depth - 1) && flags_cf_is_zero(f, old, depth - 1)
+        }
+        Op::Param(b, i) if depth > 0 => {
+            let mut any = false;
+            for blk in &f.blocks {
+                let Some(t) = &blk.term else { continue };
+                let arg = match t {
+                    Term::Br(to, args) if *to == b => args.get(i as usize).copied(),
+                    _ if t.succs().any(|s| s == b) => return false,
+                    _ => continue,
+                };
+                match arg {
+                    Some(a) if a == v => {}
+                    Some(a) if flags_cf_is_zero(f, a, depth - 1) => any = true,
+                    _ => return false,
+                }
+            }
+            any
+        }
+        _ => false,
+    }
+}
+
+/// Decouple `FlagsMerge { mask: !CF, new, old }` (e.g. `inc`/`dec` preserving
+/// `CF`) from dead flag producers and `Ty::Flags` join parameters whenever
+/// `old` provably produces `CF == 0`. Replacing `old` with a zero-dependency
+/// `FlagOp::Logic` lets DCE remove dead `Ty::Flags` block params, unlock
+/// `cbz`/`tbz` branch fusion, and keep in-region loops on the backward-`cbnz`
+/// yield path.
+fn fold_const_cf_merges(f: &mut Func) {
+    let not_cf = crate::ir::FlagSet(crate::ir::FlagSet::ALL.0 & !crate::ir::FlagSet::CF.0);
+    let mut zero_cf: Option<Value> = None;
+    let n = f.insts.len();
+    for vi in 0..n {
+        let Op::FlagsMerge { mask, new, old } = f.insts[vi].op else {
+            continue;
+        };
+        if mask != not_cf {
+            continue;
+        }
+        // Only rewrite when `old` is a Param, merge/select, or non-Logic op;
+        // a direct `FlagOp::Logic` (like `test; dec`) is already decoupled.
+        if matches!(
+            f.insts[old.0 as usize].op,
+            Op::Flags {
+                op: FlagOp::Logic,
+                ..
+            }
+        ) {
+            continue;
+        }
+        if !flags_cf_is_zero(f, old, 4) {
+            continue;
+        }
+        let zfl = *zero_cf.get_or_insert_with(|| {
+            let z = f.make(Op::Const(0), Ty::I64);
+            let fl = f.make(
+                Op::Flags {
+                    op: FlagOp::Logic,
+                    a: z,
+                    b: z,
+                    r: z,
+                },
+                Ty::Flags,
+            );
+            // Insert right after Block(0)'s prologue entry reads so `z`/`fl`
+            // dominate every instruction in every block (including Block(0)).
+            let pos = f.blocks[0]
+                .insts
+                .iter()
+                .position(|&v| {
+                    !matches!(
+                        f.insts[v.0 as usize].op,
+                        Op::GetReg(_)
+                            | Op::GetXmm(_)
+                            | Op::GetYmmHi(_)
+                            | Op::GetFlags
+                            | Op::GetX87Home(_)
+                    )
+                })
+                .unwrap_or(f.blocks[0].insts.len());
+            f.blocks[0].insts.insert(pos, fl);
+            f.blocks[0].insts.insert(pos, z);
+            fl
+        });
+        f.insts[vi].op = Op::FlagsMerge {
+            mask,
+            new,
+            old: zfl,
+        };
+    }
 }
 
 /// Incoming flags DAGs a join may clone (all joins together).
@@ -2862,5 +3167,60 @@ mod tests {
         // mov eax, [ecx]; mov [ecx-2], edx (overlaps); mov esi, [ecx]
         let straddle = [0x8b, 0x01, 0x89, 0x51, 0xfe, 0x8b, 0x31];
         assert_eq!(loads_left(&straddle, true, false, &h, true), 2);
+    }
+
+    #[test]
+    fn fold_const_cf_and_trivial_diamond() {
+        // Real diamond where both arms have CF = 0 before `dec ecx; jnz 1b`:
+        // 1: add rax, rcx; test cl, 1; jz 2f; add rax, 1; 2: dec ecx; jnz 1b; ret
+        // `add rax, 1` can carry, so the `Ty::Flags` param must stay.
+        let real_carry = [
+            0x48, 0x01, 0xc8, 0xf6, 0xc1, 0x01, 0x74, 0x04, 0x48, 0x83, 0xc0, 0x01, 0xff, 0xc9,
+            0x75, 0xf0, 0xc3,
+        ];
+        let mut f_carry = crate::frontend::build(&real_carry, 0x1000, 64).unwrap();
+        run(&mut f_carry);
+        assert!(
+            f_carry
+                .blocks
+                .iter()
+                .any(|b| b.params.iter().any(|&p| f_carry.ty(p) == Ty::Flags)),
+            "add rax, 1 may set CF: join flags param must stay"
+        );
+
+        // Real diamond where both arms guarantee CF = 0 (`test` + `or rax, 1`):
+        // join `Ty::Flags` param is eliminated while keeping the diamond blocks.
+        let real_zero_cf = [
+            0x48, 0x01, 0xc8, 0xf6, 0xc1, 0x01, 0x74, 0x04, 0x48, 0x83, 0xc8, 0x01, 0xff, 0xc9,
+            0x75, 0xf0, 0xc3,
+        ];
+        let mut f_zcf = crate::frontend::build(&real_zero_cf, 0x1000, 64).unwrap();
+        run(&mut f_zcf);
+        assert!(
+            f_zcf
+                .blocks
+                .iter()
+                .all(|b| b.params.iter().all(|&p| f_zcf.ty(p) != Ty::Flags)),
+            "test + or both clear CF: join flags param must be eliminated"
+        );
+
+        // Checked-loop split diamond (`add rax, 0` arm): constant CF=0 + empty arm
+        // collapses to a single-block loop.
+        let split = [
+            0x48, 0x01, 0xc8, 0xf6, 0xc1, 0x01, 0x74, 0x04, 0x48, 0x83, 0xc0, 0x00, 0xff, 0xc9,
+            0x75, 0xf0, 0xc3,
+        ];
+        let mut f_split = crate::frontend::build(&split, 0x1000, 64).unwrap();
+        run(&mut f_split);
+        // Only the loop's `jnz` back-edge + `ret` remain (3 blocks, 0 join params).
+        assert_eq!(
+            f_split.blocks.len(),
+            3,
+            "degenerate diamond collapses out of the loop body"
+        );
+        assert!(
+            f_split.blocks.iter().all(|b| b.params.is_empty()),
+            "collapsed loop has no join params"
+        );
     }
 }
