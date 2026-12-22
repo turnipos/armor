@@ -8,7 +8,6 @@ use super::{MInst, Reg, STATE, ZR};
 use crate::Error;
 use crate::ir::{BinOp, Cc, Flag, FlagOp, FlagSet, Gpr, Op, Ty, Value};
 use crate::state;
-use alloc::vec::Vec;
 
 fn internal(what: &str) -> Error {
     Error::Internal(alloc::format!("flags: {what}"))
@@ -311,13 +310,25 @@ impl Lower<'_> {
             return self.test_bit(b, neg);
         }
         let need = pos.reads();
-        let srcs: Vec<Value> = Flag::ALL
-            .iter()
-            .filter(|&&fl| need.has(fl))
-            .map(|&fl| self.src(f, fl))
-            .collect();
-        let s = srcs[0];
-        if srcs.iter().all(|&x| x == s) && self.direct(s) {
+        let mut first: Option<Value> = None;
+        let mut all_same = true;
+        for &fl in &Flag::ALL {
+            if need.has(fl) {
+                let src = self.src(f, fl);
+                match first {
+                    None => first = Some(src),
+                    Some(prev) if prev == src => {}
+                    Some(_) => {
+                        all_same = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(s) = first
+            && all_same
+            && self.direct(s)
+        {
             let mut form = self.ensure_nzcv(s)?;
             if form == Form::Fcmp {
                 // CF = less or unordered (N != V); CF|ZF adds equal.

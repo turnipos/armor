@@ -1312,8 +1312,24 @@ impl Tr {
         } else {
             ([0, 2, 0, 0, 0, 0, 0, 0], [1, 3, 0, 0, 0, 0, 0, 0])
         };
-        let x = self.push(Op::VShuffle { esz, a, b, sel: even }, Ty::V128);
-        let y = self.push(Op::VShuffle { esz, a, b, sel: odd }, Ty::V128);
+        let x = self.push(
+            Op::VShuffle {
+                esz,
+                a,
+                b,
+                sel: even,
+            },
+            Ty::V128,
+        );
+        let y = self.push(
+            Op::VShuffle {
+                esz,
+                a,
+                b,
+                sel: odd,
+            },
+            Ty::V128,
+        );
         self.denorm(Denorm::Two, esz, false, x, y)
     }
 

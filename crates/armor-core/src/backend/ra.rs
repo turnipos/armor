@@ -13,7 +13,6 @@ use crate::Error;
 use crate::state::{SPILL, SPILL_SLOTS, VSPILL, VSPILL_SLOTS};
 use alloc::boxed::Box;
 use alloc::format;
-use alloc::vec;
 use alloc::vec::Vec;
 
 /// Allocated code.
@@ -232,12 +231,14 @@ struct Alloc {
     block_ends: Vec<usize>,
     /// Per RA block: start index in `low.code`.
     block_starts: Vec<usize>,
-    /// Per RA block: vregs live-in to the block (empty for single-trace mode).
-    live_in: Vec<Vec<bool>>,
-    /// Per RA block: outer vregs live-out of the block (empty for single-trace mode).
-    live_out: Vec<Vec<bool>>,
-    /// Per RA block: whether vreg `v` is a block param of this block.
-    is_param_of: Vec<Vec<bool>>,
+    /// Words per block row in `live_in`, `live_out`, and `is_param_of` (`n.div_ceil(64)`).
+    live_words: usize,
+    /// Flat bitset (`nrb * live_words`): vregs live-in to each block (empty in single-trace mode).
+    live_in: Vec<u64>,
+    /// Flat bitset (`nrb * live_words`): outer vregs live-out of each block (empty in single-trace mode).
+    live_out: Vec<u64>,
+    /// Flat bitset (`nrb * live_words`): whether vreg `v` is a block param of each block.
+    is_param_of: Vec<u64>,
     /// Per RA block: number of incoming edges.
     block_preds: Vec<u32>,
     /// Every `Edge` move from a vreg: (target RA block, param, source).
@@ -326,6 +327,7 @@ impl Alloc {
             hot_loop_active: false,
             block_ends: Vec::new(),
             block_starts: Vec::new(),
+            live_words: 0,
             live_in: Vec::new(),
             live_out: Vec::new(),
             is_param_of: Vec::new(),
@@ -344,9 +346,16 @@ impl Alloc {
             .map_or(usize::MAX, |&x| x as usize)
     }
 
+    #[inline]
+    fn bit_in(bits: &[u64], words: usize, rb: usize, v: usize) -> bool {
+        (bits[rb * words + (v >> 6)] >> (v & 63)) & 1 != 0
+    }
+
     /// True if `v` has no further uses on any path after instruction `i` in `cur_rb`.
     fn dies_at(&self, v: u32, i: usize, cur_rb: usize) -> bool {
-        if !self.live_out.is_empty() && self.live_out[cur_rb][v as usize] {
+        if !self.live_out.is_empty()
+            && Self::bit_in(&self.live_out, self.live_words, cur_rb, v as usize)
+        {
             return false;
         }
         let end = self.block_ends[cur_rb];
@@ -435,18 +444,23 @@ impl Alloc {
     ) -> Result<(), Error> {
         let outer_live = &mut b.outer_live;
         outer_live.clear();
-        outer_live.extend(
-            (0..n)
-                .filter(|&w| self.live_in[to_rb][w] && !self.is_param_of[to_rb][w])
-                .map(|w| w as u32),
-        );
+        let row = to_rb * self.live_words;
+        for w in 0..self.live_words {
+            let mut bits = self.live_in[row + w] & !self.is_param_of[row + w];
+            while bits != 0 {
+                let v = (w << 6) as u32 + bits.trailing_zeros();
+                bits &= bits - 1;
+                if (v as usize) < n {
+                    outer_live.push(v);
+                }
+            }
+        }
         let live_params = &mut b.live_params;
         live_params.clear();
         live_params.extend(
-            moves
-                .iter()
-                .copied()
-                .filter(|&(pv, _)| self.live_in[to_rb][pv as usize]),
+            moves.iter().copied().filter(|&(pv, _)| {
+                Self::bit_in(&self.live_in, self.live_words, to_rb, pv as usize)
+            }),
         );
 
         // First incoming edge defines `block_entry[to_rb]`.
@@ -671,8 +685,14 @@ impl Alloc {
                 None => return Ok((h, None)),
                 Some(old_v)
                     if !(self.lock_active && self.locked[h.0 as usize])
-                        && self.live_out.get(cur_rb).is_none_or(|lo| !lo[old_v as usize])
-                        && self.uses.last(old_v).is_some_and(|u| (u as usize) < hint_limit) =>
+                        && (self.live_out.is_empty()
+                            || !Self::bit_in(
+                                &self.live_out,
+                                self.live_words,
+                                cur_rb,
+                                old_v as usize,
+                            ))
+                        && self.uses.last(old_v).is_some_and(|u| u < hint_limit) =>
                 {
                     self.free(old_v);
                     return Ok((h, Some(old_v)));
@@ -780,7 +800,7 @@ impl Saved {
         s
     }
 
-    fn take_pruned(&mut self, st: &State, live: &[bool]) -> Box<State> {
+    fn take_pruned(&mut self, st: &State, live: &[u64]) -> Box<State> {
         let mut b = self.spare.pop().unwrap_or_else(|| Box::new(State::new()));
         b.copy_from(st);
         prune_in_place(&mut b, live);
@@ -792,21 +812,29 @@ impl Saved {
     }
 }
 
-/// Prune allocation state `st` to keep only vregs in `live` (in place; big
-/// `State` temporaries would push `allocate_loop` past `__chkstk`).
-fn prune_in_place(st: &mut State, live: &[bool]) {
+/// Prune allocation state `st` to keep only vregs whose bit in `live` is set
+/// (in place; big `State` temporaries would push `allocate_loop` past `__chkstk`).
+fn prune_in_place(st: &mut State, live: &[u64]) {
     st.occ.fill(None);
-    for v in 0..st.loc.len() {
-        if live.get(v).copied().unwrap_or(false) {
-            if let Some(p) = st.loc[v] {
-                st.occ[p.0 as usize] = Some(v as u32);
-            }
-        } else {
+    for k in 0..st.held.len() {
+        let keep = live.get(k).copied().unwrap_or(0);
+        let mut drop_bits = st.held[k] & !keep;
+        while drop_bits != 0 {
+            let v = (k << 6) + drop_bits.trailing_zeros() as usize;
+            drop_bits &= drop_bits - 1;
             st.loc[v] = None;
             st.stored[v] = false;
         }
+        let mut kept = st.held[k] & keep;
+        st.held[k] = kept;
+        while kept != 0 {
+            let v = (k << 6) + kept.trailing_zeros() as usize;
+            kept &= kept - 1;
+            if let Some(p) = st.loc[v] {
+                st.occ[p.0 as usize] = Some(v as u32);
+            }
+        }
     }
-    st.rebuild_held();
 }
 
 /// An empty `Vec` with `v`'s capacity.
@@ -824,18 +852,6 @@ fn filled<T: Clone>(v: &mut Vec<T>, n: usize, x: T) -> Vec<T> {
     v
 }
 
-/// `vec![vec![false; n]; rows]` reusing `v`'s rows.
-fn grid(v: &mut Vec<Vec<bool>>, rows: usize, n: usize) -> Vec<Vec<bool>> {
-    let mut v = core::mem::take(v);
-    v.truncate(rows);
-    for r in &mut v {
-        r.clear();
-        r.resize(n, false);
-    }
-    v.resize_with(rows, || vec![false; n]);
-    v
-}
-
 /// Buffers the allocator reuses across compiles (part of [`super::Scratch`]).
 #[derive(Default)]
 pub(super) struct RaBufs {
@@ -847,7 +863,7 @@ pub(super) struct RaBufs {
     pin_home: Vec<Option<PReg>>,
     dead: Vec<bool>,
     raw_uses: Vec<(u32, u32)>,
-    live: Vec<bool>,
+    live: Vec<u64>,
     block_entry: Vec<Option<Box<State>>>,
     saved: Saved,
     traps: Vec<AInst>,
@@ -935,13 +951,15 @@ pub(super) fn allocate_loop(
     ra_succs.resize_with(nrb, Vec::new);
     let mut block_preds: Vec<u32> = filled(&mut a.block_preds, nrb, 0);
     let mut edge_srcs = empty(&mut a.edge_srcs);
-    let mut is_param_of: Vec<Vec<bool>> =
-        grid(&mut a.is_param_of, if is_multi { nrb } else { 0 }, n);
+    let words = n.div_ceil(64);
+    let rows = if is_multi { nrb } else { 0 };
+    let mut is_param_of: Vec<u64> = filled(&mut a.is_param_of, rows * words, 0u64);
     if has_loop {
         ra_succs[0].push(1);
         block_preds[1] += 1;
         for &(v, _) in &low.pinned {
-            is_param_of[1][v as usize] = true;
+            let vi = v as usize;
+            is_param_of[words + (vi >> 6)] |= 1u64 << (vi & 63);
         }
     }
     if is_multi {
@@ -953,7 +971,8 @@ pub(super) fn allocate_loop(
                         ra_succs[rb].push(to_rb);
                         block_preds[to_rb] += 1;
                         for &(pv, src) in moves {
-                            is_param_of[to_rb][pv as usize] = true;
+                            let pi = pv as usize;
+                            is_param_of[to_rb * words + (pi >> 6)] |= 1u64 << (pi & 63);
                             if let Reg::V(sv) = src {
                                 edge_srcs.push((to_rb as u32, pv, sv));
                             }
@@ -1016,9 +1035,8 @@ pub(super) fn allocate_loop(
     let mut raw_uses: Vec<(u32, u32)> = empty(&mut bufs.raw_uses);
     let mut hint: Vec<Option<PReg>> = empty(&mut a.hint);
     let mut hot_hint: Vec<Option<PReg>> = empty(&mut a.hot_hint);
-    let rows = if is_multi { nrb } else { 0 };
-    let mut live_in: Vec<Vec<bool>> = grid(&mut a.live_in, rows, n);
-    let mut live_out: Vec<Vec<bool>> = grid(&mut a.live_out, rows, n);
+    let mut live_in: Vec<u64> = filled(&mut a.live_in, rows * words, 0u64);
+    let mut live_out: Vec<u64> = filled(&mut a.live_out, rows * words, 0u64);
 
     // For in-region loops, the pass repeats until block liveness reaches a
     // fixed point (2 passes: the back-edge feeds the header's live-in back
@@ -1038,16 +1056,16 @@ pub(super) fn allocate_loop(
         hot_hint.resize(n, None);
         for rb in (0..nrb).rev() {
             live.clear();
-            live.resize(n, false);
+            live.resize(words, 0u64);
             if is_multi {
                 for &s in &ra_succs[rb] {
-                    for v in 0..n {
-                        if live_in[s][v] && !is_param_of[s][v] {
-                            live[v] = true;
-                        }
+                    let s_row = s * words;
+                    for w in 0..words {
+                        live[w] |= live_in[s_row + w] & !is_param_of[s_row + w];
                     }
                 }
-                live_out[rb].clone_from(&live);
+                let out_row = rb * words;
+                live_out[out_row..out_row + words].copy_from_slice(&live);
             }
             for i in (block_starts[rb]..block_ends[rb]).rev() {
                 match &code[i] {
@@ -1058,19 +1076,21 @@ pub(super) fn allocate_loop(
                         let (us, kills, usedefs) = operands(inst);
                         if inst.is_pure()
                             && !(kills.is_empty() && usedefs.is_empty())
-                            && kills
-                                .iter()
-                                .chain(usedefs.iter())
-                                .all(|&d| !live[d as usize])
+                            && kills.iter().chain(usedefs.iter()).all(|&d| {
+                                let di = d as usize;
+                                (live[di >> 6] >> (di & 63)) & 1 == 0
+                            })
                         {
                             dead[i] = true;
                             continue;
                         }
                         for &d in kills.iter() {
-                            live[d as usize] = false;
+                            let di = d as usize;
+                            live[di >> 6] &= !(1u64 << (di & 63));
                         }
                         for &u in us.iter() {
-                            live[u as usize] = true;
+                            let ui = u as usize;
+                            live[ui >> 6] |= 1u64 << (ui & 63);
                             raw_uses.push((u, i as u32));
                         }
                     }
@@ -1079,11 +1099,12 @@ pub(super) fn allocate_loop(
                             &low.par_moves[*start as usize..*start as usize + *len as usize];
                         for &(dst, src) in moves {
                             if let Reg::V(v) = src {
-                                live[v as usize] = true;
+                                let vi = v as usize;
+                                live[vi >> 6] |= 1u64 << (vi & 63);
                                 raw_uses.push((v, i as u32));
-                                hint[v as usize].get_or_insert(dst);
+                                hint[vi].get_or_insert(dst);
                                 if in_fault == 0 {
-                                    hot_hint[v as usize].get_or_insert(dst);
+                                    hot_hint[vi].get_or_insert(dst);
                                 }
                             }
                         }
@@ -1091,32 +1112,37 @@ pub(super) fn allocate_loop(
                     MInst::Edge { to, moves } => {
                         let to_rb = ir_to_ra[*to as usize];
                         for &(pv, src) in moves {
-                            if live_in[to_rb][pv as usize]
+                            if Alloc::bit_in(&live_in, words, to_rb, pv as usize)
                                 && let Reg::V(v) = src
                             {
-                                live[v as usize] = true;
+                                let vi = v as usize;
+                                live[vi >> 6] |= 1u64 << (vi & 63);
                                 raw_uses.push((v, i as u32));
                                 if let Some(h) = hint[pv as usize] {
-                                    hint[v as usize].get_or_insert(h);
+                                    hint[vi].get_or_insert(h);
                                 }
                                 if in_fault == 0
                                     && let Some(h) = hot_hint[pv as usize]
                                 {
-                                    hot_hint[v as usize].get_or_insert(h);
+                                    hot_hint[vi].get_or_insert(h);
                                 }
                             }
                         }
                     }
                     MInst::LoopDec { trip, .. } => {
-                        live[*trip as usize] = true;
+                        let ti = *trip as usize;
+                        live[ti >> 6] |= 1u64 << (ti & 63);
                         raw_uses.push((*trip, i as u32));
                     }
                     _ => {}
                 }
             }
-            if is_multi && live_in[rb] != live {
-                live_in[rb].clone_from(&live);
-                changed = true;
+            if is_multi {
+                let in_row = rb * words;
+                if live_in[in_row..in_row + words] != live[..] {
+                    live_in[in_row..in_row + words].copy_from_slice(&live);
+                    changed = true;
+                }
             }
         }
         if !has_loop || !changed {
@@ -1179,6 +1205,7 @@ pub(super) fn allocate_loop(
     a.hot_loop_active = has_loop;
     a.block_ends = block_ends;
     a.block_starts = block_starts;
+    a.live_words = words;
     a.live_in = live_in;
     a.live_out = live_out;
     a.is_param_of = is_param_of;
@@ -1297,14 +1324,8 @@ pub(super) fn allocate_loop(
                     _ => None,
                 };
                 for &d in defs.iter() {
-                    let (p, clob) = a.take_with_hint_limit(
-                        i,
-                        cur_rb,
-                        d,
-                        &keep,
-                        fault_hint_limit,
-                        copy_prefer,
-                    )?;
+                    let (p, clob) =
+                        a.take_with_hint_limit(i, cur_rb, d, &keep, fault_hint_limit, copy_prefer)?;
                     if let Some(old_v) = clob {
                         fault_clobbered = Some((old_v, p, d));
                     }
@@ -1391,13 +1412,19 @@ pub(super) fn allocate_loop(
                 in_loop_body = a.in_loop_ra[1];
                 a.lock_active = in_loop_body && cold_depth == 0;
                 a.hot_loop_active = in_hot_loop && cold_depth == 0;
-                prune_in_place(&mut a.st, &a.live_in[1]);
-                for v in 0..n {
-                    if a.live_in[1][v] && !a.is_param_of[1][v] {
-                        let Some(p) = a.st.loc[v] else {
-                            return Err(Error::RegAlloc);
-                        };
-                        a.locked[p.0 as usize] = true;
+                let hdr_row = a.live_words;
+                prune_in_place(&mut a.st, &a.live_in[hdr_row..hdr_row + a.live_words]);
+                for w in 0..a.live_words {
+                    let mut bits = a.live_in[hdr_row + w] & !a.is_param_of[hdr_row + w];
+                    while bits != 0 {
+                        let v = (w << 6) + bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        if v < n {
+                            let Some(p) = a.st.loc[v] else {
+                                return Err(Error::RegAlloc);
+                            };
+                            a.locked[p.0 as usize] = true;
+                        }
                     }
                 }
                 for &(v, p) in &low.pinned {
@@ -1440,7 +1467,9 @@ pub(super) fn allocate_loop(
             MInst::Fork { targets } => {
                 for &t in targets {
                     let t_rb = ir_to_ra[t as usize];
-                    block_entry[t_rb] = Some(saved.take_pruned(&a.st, &a.live_in[t_rb]));
+                    let row = t_rb * a.live_words;
+                    block_entry[t_rb] =
+                        Some(saved.take_pruned(&a.st, &a.live_in[row..row + a.live_words]));
                 }
             }
             MInst::Edge { to, moves } => {
@@ -1771,7 +1800,7 @@ mod tests {
             labels: 1,
             exits: Vec::new(),
             ic_sites: Vec::new(),
-            vec: vec![false; nv as usize],
+            vec: alloc::vec![false; nv as usize],
             reserved: Vec::new(),
             is_loop: false,
             pure_x87: false,

@@ -430,10 +430,17 @@ pub fn translate_probed(
         });
     }
     let base_max = opts.max_insts.max(1);
+    s.0.frontend.clear_decode_cache();
     // A loop that closes just past the cap: grow the region to its back-edge
     // and keep the result only if it compiles as an in-region loop.
     let mut extended = if opts.in_region_loops && base_max > 1 {
-        frontend::loop_budget(code, pc, base_max, opts.mode == Mode::X86)
+        frontend::loop_budget_in(
+            &mut s.0.frontend,
+            code,
+            pc,
+            base_max,
+            opts.mode == Mode::X86,
+        )
     } else {
         None
     };

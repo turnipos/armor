@@ -1019,6 +1019,7 @@ pub fn reset_to_consistent_state(ptrs: *mut ExceptionPointers) -> NTSTATUS {
         let mut r = unsafe { regs.read_unaligned() };
         // SAFETY: `r` is the faulting thread's register file at `pc`.
         if unsafe { c.on_patch_fault(addr, pc, &mut r) }.is_some() {
+            pdata_writable(addr, addr.saturating_add(16));
             // SAFETY: the native context; resume after the emulated store.
             unsafe {
                 regs.write_unaligned(r);
@@ -1034,6 +1035,7 @@ pub fn reset_to_consistent_state(ptrs: *mut ExceptionPointers) -> NTSTATUS {
         && kind == bridge::ACCESS_WRITE
         && c.on_write_fault(addr)
     {
+        pdata_writable(addr, addr.saturating_add(16));
         // Inline SMC: the store rewrote its own region. Resume at its
         // recovery stub (exact state before the store); the dispatcher reruns
         // it as a one-instruction region.

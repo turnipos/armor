@@ -19,6 +19,7 @@ use crate::ir::{
 };
 use crate::state::{self, Reason};
 use crate::{Error, Features};
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
 
@@ -126,7 +127,7 @@ pub(super) struct LowerBufs {
     block_labels: Vec<Label>,
     preds: Vec<u32>,
     preds_list: Vec<Vec<usize>>,
-    ab: AnalyseBufs,
+    ab: Option<Box<AnalyseBufs>>,
     mark_stack: Vec<(Value, FlagSet)>,
 }
 
@@ -433,8 +434,10 @@ pub(super) struct Lower<'a> {
     x87_sync: bool,
     /// Region can safely skip `poll_entry` on L1 / IC entry (`Compiled::skip_l1_poll`).
     skip_l1_poll: bool,
+    /// True when the region contains scalar FP ops that query `dead_upper_lane` on `afp`.
+    has_scalar_fp_ops: bool,
     /// Active in-region inner-loop metadata (`Options.in_region_loops`).
-    pub(super) loop_info: Option<LoopInfo>,
+    pub(super) loop_info: Option<Box<LoopInfo>>,
     /// True while lowering inside `in_loop` blocks (fuel & loop x87_fp still active).
     pub(super) in_loop_active: bool,
     /// True while lowering inside a cold loop exit, yield, or fault stub
@@ -453,7 +456,7 @@ pub(super) struct Lower<'a> {
     dag_block_out: Vec<Option<PathState>>,
     upper_root: Vec<Option<(u8, u8)>>,
     upper_dem: Vec<u8>,
-    ab: AnalyseBufs,
+    ab: Option<Box<AnalyseBufs>>,
     mark_stack: Vec<(Value, FlagSet)>,
 }
 
@@ -592,6 +595,7 @@ impl<'a> Lower<'a> {
             pure_x87: opts.x87_fp_armed && Self::is_pure_x87(f),
             x87_sync: Self::needs_x87_sync(f),
             skip_l1_poll: Self::is_skip_l1_poll(f),
+            has_scalar_fp_ops: false,
             loop_info: None,
             in_loop_active: false,
             in_loop_cold_exit: false,
@@ -606,7 +610,7 @@ impl<'a> Lower<'a> {
             dag_block_out: empty(&mut bufs.dag_block_out),
             upper_root: empty(&mut bufs.upper_root),
             upper_dem: empty(&mut bufs.upper_dem),
-            ab: core::mem::take(&mut bufs.ab),
+            ab: bufs.ab.take(),
             mark_stack: empty(&mut bufs.mark_stack),
         }
     }
@@ -649,7 +653,9 @@ pub(super) fn lower(
         }
     }
     let is_loop = l.loop_info.is_some();
-    l.analyse_upper_lanes();
+    if !l.feat.afp || l.has_scalar_fp_ops {
+        l.analyse_upper_lanes();
+    }
     l.emit_x87_top_guard();
     if l.x87_mem {
         l.x87_homes_mem(true, SCRATCH0);
@@ -995,7 +1001,7 @@ impl<'a> Lower<'a> {
         let n = f.insts.len();
 
         // Identify cold side-exit trap blocks (`BrIf` whose `then` is a trap exit).
-        let mut ab = core::mem::take(&mut self.ab);
+        let mut ab = self.ab.take().unwrap_or_default();
         let mut cold_trap_block = filled(&mut ab.cold_trap_block, f.blocks.len(), false);
         // Side exits that write cached x87 state back (`f.x87_exits`) leave x87
         // compare-and-branch code: their state (`fnstsw` AX, `test`/`sahf` flags)
@@ -1279,6 +1285,14 @@ impl<'a> Lower<'a> {
                         } =>
                     {
                         self.fold[x.0 as usize] = true;
+                    }
+                    Op::FSqrt { scalar: true, .. }
+                    | Op::FRound { scalar: true, .. }
+                    | Op::FRecip { scalar: true, .. }
+                    | Op::FCvt { .. }
+                    | Op::FFromInt { .. }
+                    | Op::FFma { scalar: true, .. } => {
+                        self.has_scalar_fp_ops = true;
                     }
                     Op::VBin(VOp::Or, a, b)
                         if self.uses[a.0 as usize] == 1 && self.uses[b.0 as usize] == 1 =>
@@ -2017,18 +2031,15 @@ impl<'a> Lower<'a> {
             }
         }
         self.analyse_x87_fp_params();
-        self.ab = AnalyseBufs {
-            cold_trap_block,
-            sroot,
-            idom,
-            preds: core::mem::take(&mut ab.preds),
-            low32: core::mem::take(&mut ab.low32),
-            work,
-            shl_fold_uses,
-            br_preds,
-            def_block,
-            memo,
-        };
+        ab.cold_trap_block = cold_trap_block;
+        ab.sroot = sroot;
+        ab.idom = idom;
+        ab.work = work;
+        ab.shl_fold_uses = shl_fold_uses;
+        ab.br_preds = br_preds;
+        ab.def_block = def_block;
+        ab.memo = memo;
+        self.ab = Some(ab);
     }
 
     /// x87 values that only travel (pinned homes at exits, block parameters
@@ -10843,10 +10854,12 @@ impl<'a> Lower<'a> {
                     let bit_b1 = if matches!(cc, Cc::E | Cc::Ne) {
                         // ZF lives at bit 6: `Shl(Cast(Zext, b1), 6)` or `Or(Shl(Cast(Zext, b1), 6), _)`.
                         let peel_shl6 = |v: Value| match self.f.op(v) {
-                            Op::Bin(BinOp::Shl, x, k) if self.konst(k) == Some(6) => match self.f.op(x) {
-                                Op::Cast(Cast::Zext, b1) if self.f.ty(b1) == Ty::B1 => Some(b1),
-                                _ => None,
-                            },
+                            Op::Bin(BinOp::Shl, x, k) if self.konst(k) == Some(6) => {
+                                match self.f.op(x) {
+                                    Op::Cast(Cast::Zext, b1) if self.f.ty(b1) == Ty::B1 => Some(b1),
+                                    _ => None,
+                                }
+                            }
                             _ => None,
                         };
                         peel_shl6(raw).or_else(|| match self.f.op(raw) {
@@ -10874,15 +10887,17 @@ impl<'a> Lower<'a> {
                             _ => raw,
                         };
                         let bit_src = match self.f.op(unwrapped) {
-                            Op::Bin(BinOp::And, inner, m) if self.konst(m) == Some(1) => match self.f.op(inner) {
-                                Op::Bin(BinOp::Lshr, x, k)
-                                    if let Some(sh) = self.konst(k)
-                                        && sh < self.f.ty(x).bits() as u64 =>
-                                {
-                                    Some((x, sh as u8))
+                            Op::Bin(BinOp::And, inner, m) if self.konst(m) == Some(1) => {
+                                match self.f.op(inner) {
+                                    Op::Bin(BinOp::Lshr, x, k)
+                                        if let Some(sh) = self.konst(k)
+                                            && sh < self.f.ty(x).bits() as u64 =>
+                                    {
+                                        Some((x, sh as u8))
+                                    }
+                                    _ => Some((inner, 0)),
                                 }
-                                _ => Some((inner, 0)),
-                            },
+                            }
                             _ => None,
                         };
                         if let Some((x, bit)) = bit_src {
@@ -10963,8 +10978,7 @@ impl<'a> Lower<'a> {
                             // `test reg, reg; jz/jnz` -> single `cbz`/`cbnz` when NZCV doesn't
                             // already hold `fl_src` and `r` wasn't fused into `ands`.
                             let rty = self.f.ty(r);
-                            let can_cbz =
-                                matches!(rty, Ty::I32 | Ty::I64) || self.zx[r.0 as usize];
+                            let can_cbz = matches!(rty, Ty::I32 | Ty::I64) || self.zx[r.0 as usize];
                             if can_cbz
                                 && !self.fold[r.0 as usize]
                                 && self.nzcv.map(|(f, _)| f) != Some(fl_src)
@@ -11029,8 +11043,7 @@ impl<'a> Lower<'a> {
                             }
                             // `cmp m, 0; je/jne` -> `cbz`/`cbnz` when NZCV doesn't already hold `fl_src`.
                             let mty = self.f.ty(m);
-                            let can_cbz =
-                                matches!(mty, Ty::I32 | Ty::I64) || self.zx[m.0 as usize];
+                            let can_cbz = matches!(mty, Ty::I32 | Ty::I64) || self.zx[m.0 as usize];
                             if can_cbz
                                 && self.konst(k) == Some(0)
                                 && self.nzcv.map(|(f, _)| f) != Some(fl_src)
@@ -11127,7 +11140,7 @@ impl<'a> Lower<'a> {
                     op: FlagOp::FCmp { .. },
                     ..
                 }
-            ) && self.nzcv.map(|(x, f)| (x, f)) != Some((s, Form::Sub))
+            ) && self.nzcv != Some((s, Form::Sub))
             {
                 self.fcmp(s)?;
                 let want_zf = (cc == Cc::E) == on_true;

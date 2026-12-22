@@ -261,11 +261,14 @@ pub extern "system" fn BTCpuNotifyMemoryAlloc(
     st: NTSTATUS,
 ) {
     if sim::active() {
-        // Fresh memory holds no translations (a free dropped them), but a
-        // commit over committed pages changes their protection. Skip before
-        // the kernel chooses an address (`after == 0 && a == null`) and on
-        // failed allocations (`after != 0 && st < 0`).
-        if (after == 0 && !a.is_null()) || (after != 0 && st >= 0) {
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESET: u32 = 0x8_0000;
+        // Pure MEM_RESERVE cannot alter any committed `vm_cacheable` mapping.
+        // Skip before the kernel chooses an address (`after == 0 && a == null`)
+        // and on failed allocations (`after != 0 && st < 0`).
+        if ty & (MEM_COMMIT | MEM_RESET) != 0
+            && ((after == 0 && !a.is_null()) || (after != 0 && st >= 0))
+        {
             host::vm_invalidate_range_or_all(a as u64, s as u64);
         }
         // That protect change drops translations too (V8's W^X JIT pages;
@@ -277,6 +280,8 @@ pub extern "system" fn BTCpuNotifyMemoryAlloc(
             } else {
                 sim::end_commit(a as u64, s as u64, st >= 0, prot);
             }
+        } else if !a.is_null() && ty & MEM_RESET != 0 && after != 0 && st >= 0 {
+            sim::invalidate(a as u64, s as u64);
         }
         return;
     }

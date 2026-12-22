@@ -27,7 +27,7 @@ pub mod thread;
 pub mod unaligned;
 pub mod xstate;
 
-pub use cache::{Cache, CodeIndex, Config, RegionInfo, Stop};
+pub use cache::{Cache, CodeIndex, Config, ForkGuard, RegionInfo, Stop};
 pub use host::{BarrierMode, CodeMem, Host, HostError, HostFeatures, MemInfo, Prot};
 pub use thread::Thread;
 

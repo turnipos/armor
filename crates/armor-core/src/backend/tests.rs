@@ -3244,7 +3244,10 @@ fn fp_sse_avx_x87_perf_patterns() {
         .collect();
     let l = disassemble(&hot).unwrap().join("\n");
     assert!(l.contains("v0.2d"), "x86 vzeroall:\n{l}");
-    assert!(!l.contains("v8.2d"), "x86 vzeroall must not clobber v8:\n{l}");
+    assert!(
+        !l.contains("v8.2d"),
+        "x86 vzeroall must not clobber v8:\n{l}"
+    );
 }
 
 #[test]
@@ -3259,10 +3262,10 @@ fn int_flags_rep_and_dispatch_perf_patterns() {
     // 2. `cmp eax, -1; jne +2; xor ecx, ecx; add eax, 1; ret` uses `cmn w8, #1`.
     let l = listing(&[
         0x83, 0xf8, 0xff, // cmp eax, -1
-        0x75, 0x02,       // jne +2
-        0x31, 0xc9,       // xor ecx, ecx
+        0x75, 0x02, // jne +2
+        0x31, 0xc9, // xor ecx, ecx
         0x83, 0xc0, 0x01, // add eax, 1
-        0xc3,             // ret
+        0xc3, // ret
     ])
     .unwrap();
     assert!(l.contains("cmn"), "cmp -1 -> cmn:\n{l}");
@@ -3270,17 +3273,20 @@ fn int_flags_rep_and_dispatch_perf_patterns() {
     // 3. `bt eax, 5; jc +2; xor ecx, ecx; add eax, 1; ret` unpacks FlagOp::Raw to `tbnz`.
     let l = listing(&[
         0x0f, 0xba, 0xe0, 0x05, // bt eax, 5
-        0x72, 0x02,             // jc +2
-        0x31, 0xc9,             // xor ecx, ecx
-        0x83, 0xc0, 0x01,       // add eax, 1
-        0xc3,                   // ret
+        0x72, 0x02, // jc +2
+        0x31, 0xc9, // xor ecx, ecx
+        0x83, 0xc0, 0x01, // add eax, 1
+        0xc3, // ret
     ])
     .unwrap();
     assert!(l.contains("tbnz"), "bt+jc -> tbnz:\n{l}");
 
     // 4. `rep movsb` emits paired `ldp q`/`stp q` in 64B bulk tiers.
     let l = listing(&[0xf3, 0xa4]).unwrap();
-    assert!(l.contains("ldp q28, q29") && l.contains("stp q28, q29"), "rep movsb:\n{l}");
+    assert!(
+        l.contains("ldp q28, q29") && l.contains("stp q28, q29"),
+        "rep movsb:\n{l}"
+    );
 
     // 5. Leaf `ret` sets `skip_l1_poll`, while indirect jumps do not.
     let c_ret = translate(&[0x48, 0x01, 0xd8, 0xc3], PC, &Options::default()).unwrap();
@@ -3299,10 +3305,13 @@ fn int_flags_rep_and_dispatch_perf_patterns() {
         },
     )
     .unwrap();
-    let hot_words: Vec<u32> = c_ic.code[..c_ic.hot() as usize]
+    let hot_words: Vec<u32> = c_ic.code[..c_ic.hot()]
         .chunks(4)
         .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
         .collect();
     let hl = disassemble(&hot_words).unwrap().join("\n");
-    assert!(hl.contains("ldp x9, x30") && hl.contains("br x30"), "hot ic L1:\n{hl}");
+    assert!(
+        hl.contains("ldp x9, x30") && hl.contains("br x30"),
+        "hot ic L1:\n{hl}"
+    );
 }

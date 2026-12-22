@@ -1520,6 +1520,9 @@ pub struct Func {
     /// A back-edge to `pc` leaves another `TOP` than `x87_top`: with
     /// `x87_guard`, the next iteration needs other code (no in-region loop).
     pub x87_top_moves: bool,
+    /// Recycled `BlockData` buffers retained across [`Func::reset`] so
+    /// multi-block compiles avoid reallocating `blocks[1..]`'s `Vec`s.
+    recycled_blocks: Vec<BlockData>,
 }
 
 impl Func {
@@ -1536,10 +1539,16 @@ impl Func {
         }
     }
 
-    /// `Func::new(pc)`, keeping `self`'s buffers (first block and side tables).
+    /// `Func::new(pc)`, keeping `self`'s buffers (blocks and side tables).
     pub fn reset(mut self, pc: u64) -> Func {
         self.insts.clear();
-        self.blocks.truncate(1);
+        while self.blocks.len() > 1 {
+            let mut b = self.blocks.pop().unwrap();
+            b.params.clear();
+            b.insts.clear();
+            b.term = None;
+            self.recycled_blocks.push(b);
+        }
         match self.blocks.first_mut() {
             Some(b) => {
                 b.params.clear();
@@ -1579,7 +1588,8 @@ impl Func {
     }
 
     pub fn new_block(&mut self) -> Block {
-        self.blocks.push(BlockData::default());
+        let b = self.recycled_blocks.pop().unwrap_or_default();
+        self.blocks.push(b);
         Block(self.blocks.len() as u32 - 1)
     }
 

@@ -27,7 +27,7 @@ use crate::rt::{
     RAS_RESET, W_ACK_EPOCH, W_ENTERED_EPOCH, W_GLUE_CALL, W_GLUE_POLL, W_GLUE_RAS_PUSH, W_GLUE_RET,
     W_IN_SIM, W_INEXACT, W_ISB_SEQ, W_POLL, W_RAS_EPOCH, W_XPWL, ZERO_XPWL, isb, word,
 };
-use crate::sync::SpinLock;
+use crate::sync::{Guard, SpinLock};
 use crate::thread::{Thread, l1_index, l1_of, pop_ras_if, reset_ras};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -1479,6 +1479,13 @@ pub struct Cache<H: Host> {
     /// The SMC page tracker (`PageLock`, §4.1), by page address. Order:
     /// CodeLock before PageLock.
     pages: CachePadded<SpinLock<BTreeMap<u64, PageRec>>>,
+    /// Lock-free 512-bit 1 MiB granule bloom filter of pages ever tracked in
+    /// `pages`: lets `release_pages` (`NtReadFile`) skip all locks in O(1) on
+    /// pure data buffers.
+    page_bloom: [AtomicU64; 8],
+    /// Lock-free 512-bit 1 MiB granule bloom filter of PE modules registered
+    /// via `add_pe_hints` (covering both `hints` and `disk` module ranges).
+    module_bloom: [AtomicU64; 8],
     /// Preallocated 2-page snapshot buffer for [`Self::on_patch_fault`], avoiding
     /// heap allocation inside signal/exception handlers (locked only under `PageLock`).
     patch_buf: SpinLock<Box<[u8]>>,
@@ -2083,6 +2090,8 @@ impl<H: Host> Cache<H> {
             x87_top_misses: SpinLock::new(BTreeMap::new()),
             has_x87_top_misses: AtomicBool::new(false),
             pages: CachePadded(SpinLock::new(BTreeMap::new())),
+            page_bloom: core::array::from_fn(|_| AtomicU64::new(0)),
+            module_bloom: core::array::from_fn(|_| AtomicU64::new(0)),
             patch_buf: SpinLock::new(patch_buf),
             page_gen_seed: AtomicU64::new(1),
             single: SpinLock::new(BTreeSet::new()),
@@ -2109,10 +2118,67 @@ impl<H: Host> Cache<H> {
         }
     }
 
+    fn bloom_mark(bloom: &[AtomicU64; 8], lo: u64, hi: u64) {
+        if lo >= hi {
+            return;
+        }
+        let first = lo >> 20;
+        let last = hi.saturating_sub(1) >> 20;
+        if last.saturating_sub(first) >= 512 {
+            for w in bloom {
+                w.store(u64::MAX, Ordering::Release);
+            }
+            return;
+        }
+        for g in first..=last {
+            let bit = (g & 511) as usize;
+            bloom[bit >> 6].fetch_or(1u64 << (bit & 63), Ordering::Release);
+        }
+    }
+
+    fn bloom_may_hit(bloom: &[AtomicU64; 8], lo: u64, hi: u64) -> bool {
+        if lo >= hi {
+            return false;
+        }
+        let first = lo >> 20;
+        let last = hi.saturating_sub(1) >> 20;
+        if last.saturating_sub(first) >= 512 {
+            return bloom.iter().any(|w| w.load(Ordering::Acquire) != 0);
+        }
+        for g in first..=last {
+            let bit = (g & 511) as usize;
+            if (bloom[bit >> 6].load(Ordering::Acquire) >> (bit & 63)) & 1 != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Quiesce all cache locks in canonical order (`disk_io` -> `thread_lock` ->
+    /// `code` -> `pages` -> `disk`) around a POSIX `fork()` so the child inherits
+    /// a lock-free, consistent cache. Call [`ForkGuard::after_fork_child`] in the
+    /// child, or drop the guard in the parent.
+    pub fn quiesce_for_fork(&self) -> ForkGuard<'_, H> {
+        let disk_io = self.disk_io.lock_with(|| {});
+        let thread_lock = self.thread_lock.lock_with(|| {});
+        let code = self.code.lock_with(|| {});
+        let pages = self.pages.lock_with(|| {});
+        let disk = self.disk.lock_with(|| {});
+        ForkGuard {
+            cache: self,
+            _disk_io: disk_io,
+            _thread_lock: thread_lock,
+            _code: code,
+            _pages: pages,
+            disk,
+        }
+    }
+
     /// Register parsed PE64 hints (`.rdata` + `/volatileMetadata`) and immutable
     /// executable ranges for a mapped module so `Policy::Proven` and `.armorcache`
     /// can optimize and persist translations for it.
     pub fn add_pe_hints(&self, mut module: crate::hints::ModuleHints) {
+        Self::bloom_mark(&self.module_bloom, module.identity.image_base, module.end);
         if !self.cfg.volatile_metadata {
             // Nothing relaxes on metadata, so nothing needs its fences.
             module.metadata_ranges.clear();
@@ -4359,7 +4425,11 @@ impl<H: Host> Cache<H> {
                             self.stats
                                 .disk_verify_misses
                                 .fetch_add(1, Ordering::Relaxed);
-                            self.disk.lock_with(|| {}).verify_failed(rip);
+                            let mut d = self.disk.lock_with(|| {});
+                            d.verify_failed(rip);
+                            if !d.has_lazy() {
+                                self.has_verified.store(false, Ordering::Release);
+                            }
                         }
                         ok.then(|| r.to_compiled(base))
                     }
@@ -5387,9 +5457,12 @@ impl<H: Host> Cache<H> {
                     let Some(info) = info[i] else {
                         continue;
                     };
-                    let rec = g.entry(p).or_insert_with(|| PageRec {
-                        generation: self.page_gen_seed.fetch_add(1, Ordering::Relaxed),
-                        ..PageRec::default()
+                    let rec = g.entry(p).or_insert_with(|| {
+                        Self::bloom_mark(&self.page_bloom, p, p.saturating_add(ps));
+                        PageRec {
+                            generation: self.page_gen_seed.fetch_add(1, Ordering::Relaxed),
+                            ..PageRec::default()
+                        }
                     });
                     if rec.busy || rec.protect_pending != 0 || self.is_protect_pending(p) {
                         // Raised since step 1 without a generation bump: no
@@ -5845,7 +5918,16 @@ impl<H: Host> Cache<H> {
     /// (§4.3): give back its own protection first, so Wine sees and reports
     /// it, and drop the translations there.
     pub fn release_pages(&self, lo: u64, hi: u64) {
-        self.forget_proofs(lo, hi);
+        if lo >= hi {
+            return;
+        }
+        let mod_hit = Self::bloom_may_hit(&self.module_bloom, lo, hi);
+        if self.cfg.smc && !mod_hit && !Self::bloom_may_hit(&self.page_bloom, lo, hi) {
+            return;
+        }
+        if mod_hit {
+            self.forget_proofs(lo, hi);
+        }
         let (first, ps) = self.page_of(lo);
         let mut had_tracked = false;
         {
@@ -5868,7 +5950,7 @@ impl<H: Host> Cache<H> {
                 g.remove(&p);
             }
         }
-        if had_tracked || self.cfg.disk_cache {
+        if had_tracked || !self.cfg.smc || (self.cfg.disk_cache && mod_hit) {
             self.invalidate_st(None, lo, hi);
         }
     }
@@ -5898,9 +5980,12 @@ impl<H: Host> Cache<H> {
             if from_xproc && hi.saturating_sub(first) <= 16 << 20 {
                 let mut p = first;
                 while p < hi {
-                    let rec = g.entry(p).or_insert_with(|| PageRec {
-                        generation: self.page_gen_seed.fetch_add(1, Ordering::Relaxed),
-                        ..PageRec::default()
+                    let rec = g.entry(p).or_insert_with(|| {
+                        Self::bloom_mark(&self.page_bloom, p, p.saturating_add(ps));
+                        PageRec {
+                            generation: self.page_gen_seed.fetch_add(1, Ordering::Relaxed),
+                            ..PageRec::default()
+                        }
                     });
                     rec.guest.take();
                     rec.xproc_write_until = rec.xproc_write_until.max(hold);
@@ -5929,7 +6014,11 @@ impl<H: Host> Cache<H> {
                 }
             }
         }
-        if had_tracked || from_xproc || self.cfg.disk_cache {
+        if had_tracked
+            || from_xproc
+            || !self.cfg.smc
+            || (self.cfg.disk_cache && Self::bloom_may_hit(&self.module_bloom, lo, hi))
+        {
             self.invalidate_st(None, lo, hi);
         }
     }
@@ -5952,9 +6041,12 @@ impl<H: Host> Cache<H> {
             if hold != 0 && hi.saturating_sub(first) <= 16 << 20 {
                 let mut p = first;
                 while p < hi {
-                    let rec = g.entry(p).or_insert_with(|| PageRec {
-                        generation: self.page_gen_seed.fetch_add(1, Ordering::Relaxed),
-                        ..PageRec::default()
+                    let rec = g.entry(p).or_insert_with(|| {
+                        Self::bloom_mark(&self.page_bloom, p, p.saturating_add(ps));
+                        PageRec {
+                            generation: self.page_gen_seed.fetch_add(1, Ordering::Relaxed),
+                            ..PageRec::default()
+                        }
                     });
                     rec.xproc_write_until = rec.xproc_write_until.max(hold);
                     rec.generation += 1;
@@ -5989,7 +6081,12 @@ impl<H: Host> Cache<H> {
                 self.has_pending_protects.store(false, Ordering::Release);
             }
         }
-        if ok && (had_tracked || from_xproc || self.cfg.disk_cache) {
+        if ok
+            && (had_tracked
+                || from_xproc
+                || !self.cfg.smc
+                || (self.cfg.disk_cache && Self::bloom_may_hit(&self.module_bloom, lo, hi)))
+        {
             self.invalidate_st(None, lo, hi);
         }
     }
@@ -6101,22 +6198,39 @@ impl<H: Host> Cache<H> {
 
     /// Drop tracked page state without calling `host.protect` (remote free
     /// already unmapped the range, or a drained cross-process write changed
-    /// it).
+    /// it). Evicts idle `PageRec`s so VMA churn never leaks page entries.
     pub fn drop_pages(&self, lo: u64, hi: u64) {
-        self.forget_proofs(lo, hi);
+        if lo >= hi {
+            return;
+        }
+        let mod_hit = Self::bloom_may_hit(&self.module_bloom, lo, hi);
+        if mod_hit {
+            self.forget_proofs(lo, hi);
+        }
         let (first, _) = self.page_of(lo);
+        let mut had_tracked = false;
         {
             let mut g = self.lock_pages_quiet(first, hi);
-            for (_, rec) in g.range_mut(first..hi) {
+            let mut evict = Vec::new();
+            for (&p, rec) in g.range_mut(first..hi) {
+                had_tracked = true;
                 rec.guest = None;
                 rec.xproc_write_until = 0;
                 rec.checked = false;
                 rec.fault_count = 0;
                 rec.demotions = 0;
                 rec.generation += 1;
+                if rec.protect_pending == 0 && !rec.busy {
+                    evict.push(p);
+                }
+            }
+            for p in evict {
+                g.remove(&p);
             }
         }
-        self.invalidate_st(None, lo, hi);
+        if had_tracked || !self.cfg.smc || (self.cfg.disk_cache && mod_hit) {
+            self.invalidate_st(None, lo, hi);
+        }
     }
 
     /// The access of the guest instruction at `rip` crossed 16 bytes and
@@ -6512,6 +6626,53 @@ impl<H: Host> Cache<H> {
 /// is the arena's hot bump offset, which runs ahead of its cold parts.
 fn disk_load_fits(used: usize, need: usize, arena_size: usize) -> bool {
     used.saturating_add(need) <= arena_size / 2
+}
+
+/// RAII lock guard returned by [`Cache::quiesce_for_fork`].
+///
+/// Holds all cache spinlocks across `fork()` in canonical lock order
+/// (`disk_io` -> `thread_lock` -> `code` -> `pages` -> `disk`). Drop in the
+/// parent to release; call [`Self::after_fork_child`] in the child to prune
+/// dead parent threads and reset inherited `.armorcache` staging state.
+pub struct ForkGuard<'a, H: Host> {
+    cache: &'a Cache<H>,
+    _disk_io: Guard<'a, ()>,
+    _thread_lock: Guard<'a, ()>,
+    _code: Guard<'a, Box<Inner>>,
+    _pages: Guard<'a, BTreeMap<u64, PageRec>>,
+    disk: Guard<'a, crate::diskcache::DiskCacheTable>,
+}
+
+impl<H: Host> core::fmt::Debug for ForkGuard<'_, H> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ForkGuard").finish_non_exhaustive()
+    }
+}
+
+impl<H: Host> ForkGuard<'_, H> {
+    /// Clean up inherited multi-thread and disk-cache state in the child
+    /// process immediately after `fork()`, keeping only `keep_st` registered
+    /// in [`Cache::threads`] so future flushes never wait on dead parent
+    /// threads.
+    ///
+    /// # Safety
+    /// Must only be called in the newly forked child process (single-threaded)
+    /// with `keep_st` pointing to the surviving thread's `CpuState`.
+    pub unsafe fn after_fork_child(mut self, keep_st: *mut CpuState) {
+        self.disk.reset_after_fork();
+        let mut hi = 0usize;
+        for (idx, slot) in self.cache.threads.iter().enumerate() {
+            let p = slot.load(Ordering::Relaxed);
+            if p == keep_st {
+                hi = idx + 1;
+            } else if !p.is_null() {
+                slot.store(core::ptr::null_mut(), Ordering::Relaxed);
+            }
+        }
+        self.cache.threads_hi.store(hi, Ordering::Relaxed);
+        self.cache.each_thread_readers.store(0, Ordering::Relaxed);
+        self.cache.flush_owner.store(false, Ordering::Relaxed);
+    }
 }
 
 impl<H: Host> Drop for Cache<H> {
@@ -7521,7 +7682,10 @@ mod tests {
         );
         promote(&c, st, p, t0);
         c.drop_pages(p, p + 0x1000);
-        assert_eq!(c.pages.lock_with(|| {}).get(&p).unwrap().demotions, 0);
+        assert_eq!(
+            c.pages.lock_with(|| {}).get(&p).map_or(0, |r| r.demotions),
+            0
+        );
         c.detach(t);
     }
 
@@ -8199,5 +8363,34 @@ mod tests {
                 ix.windows[w + 1].load(Ordering::Relaxed)
             );
         }
+    }
+
+    #[test]
+    fn fork_guard_prunes_dead_threads_and_bloom_filters_data_reads() {
+        let c = jit_cache();
+        let mut t1 = c.attach().unwrap();
+        let mut t2 = c.attach().unwrap();
+        let st1 = &mut *t1.state as *mut CpuState;
+        let _st2 = &mut *t2.state as *mut CpuState;
+
+        // Data-buffer `release_pages` misses bloom filters and avoids invalidation.
+        let inval_before = c.inval_seq.load(Ordering::Relaxed);
+        c.release_pages(0x7000_0000, 0x7000_2000);
+        assert_eq!(c.inval_seq.load(Ordering::Relaxed), inval_before);
+
+        // Quiesce for fork and prune every thread except `st1` in the simulated child.
+        let g = c.quiesce_for_fork();
+        // SAFETY: test exercises single-threaded child cleanup keeping only `st1`.
+        unsafe { g.after_fork_child(st1) };
+        let live: Vec<*mut CpuState> = c
+            .threads
+            .iter()
+            .map(|s| s.load(Ordering::Relaxed))
+            .filter(|p| !p.is_null())
+            .collect();
+        assert_eq!(live, alloc::vec![st1]);
+        c.detach(t1);
+        // `t2` was pruned as a dead parent thread; drop it directly.
+        drop(t2);
     }
 }
