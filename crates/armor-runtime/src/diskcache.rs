@@ -122,13 +122,16 @@ const FLAG_VERIFIED: u8 = 1 << 4;
 const FLAG_PURE_X87: u8 = 1 << 5;
 /// Region inspects/mutates `X87_FCW` or `X87_FSW.IE` (`Compiled::x87_sync`).
 const FLAG_X87_SYNC: u8 = 1 << 6;
+/// Acyclic leaf/backward-direct region safe to enter via `fp_entry()` on L1 (`Compiled::skip_l1_poll`).
+const FLAG_SKIP_L1_POLL: u8 = 1 << 7;
 const FLAGS_KNOWN: u8 = FLAG_SETS_MXCSR
     | FLAG_USED_RO_HINT
     | FLAG_COMPILED_LOOP
     | FLAG_SPLIT
     | FLAG_VERIFIED
     | FLAG_PURE_X87
-    | FLAG_X87_SYNC;
+    | FLAG_X87_SYNC
+    | FLAG_SKIP_L1_POLL;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -159,7 +162,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// Monotonic codegen / policy revision mixed into [`DEFAULT_BUILD_TAG`].
 /// Bump whenever codegen or `.pdata` analysis changes invalidate old cached
 /// machine code without changing ABI offsets or [`FORMAT_VERSION`].
-pub const CODEGEN_REV: u64 = 10;
+pub const CODEGEN_REV: u64 = 11;
 
 /// Default build tag mixing crate version, format version, [`CODEGEN_REV`],
 /// optional `ARMOR_BUILD_TAG`, and runtime/core ABI layout constants.
@@ -316,6 +319,7 @@ pub struct DiskRegion {
     pub sets_mxcsr: bool,
     pub pure_x87: bool,
     pub x87_sync: bool,
+    pub skip_l1_poll: bool,
     pub used_ro_hint: bool,
     pub compiled_loop: bool,
     /// Compiled with split accesses (`FLAG_SPLIT`).
@@ -433,6 +437,7 @@ impl DiskRegion {
             sets_mxcsr: c.sets_mxcsr,
             pure_x87: c.pure_x87,
             x87_sync: c.x87_sync,
+            skip_l1_poll: c.skip_l1_poll,
             used_ro_hint,
             compiled_loop,
             split: false,
@@ -480,6 +485,7 @@ impl DiskRegion {
             sets_mxcsr: self.sets_mxcsr,
             pure_x87: self.pure_x87,
             x87_sync: self.x87_sync,
+            skip_l1_poll: self.skip_l1_poll,
         }
     }
 }
@@ -494,7 +500,8 @@ fn encode_record(out: &mut Vec<u8>, r: &DiskRegion) {
         | (u8::from(r.split) * FLAG_SPLIT)
         | (u8::from(r.verify.is_some()) * FLAG_VERIFIED)
         | (u8::from(r.pure_x87) * FLAG_PURE_X87)
-        | (u8::from(r.x87_sync) * FLAG_X87_SYNC);
+        | (u8::from(r.x87_sync) * FLAG_X87_SYNC)
+        | (u8::from(r.skip_l1_poll) * FLAG_SKIP_L1_POLL);
     out.push(flags);
     out.push(0); // pad
     out.extend_from_slice(&(r.exits.len() as u16).to_le_bytes());
@@ -1364,6 +1371,7 @@ fn decode_record(c: &mut Cursor<'_>, base: u64, img_size: u32) -> Option<DiskReg
         sets_mxcsr: (flags & FLAG_SETS_MXCSR) != 0,
         pure_x87: (flags & FLAG_PURE_X87) != 0,
         x87_sync: (flags & FLAG_X87_SYNC) != 0,
+        skip_l1_poll: (flags & FLAG_SKIP_L1_POLL) != 0,
         used_ro_hint: (flags & FLAG_USED_RO_HINT) != 0,
         compiled_loop: (flags & FLAG_COMPILED_LOOP) != 0,
         split: (flags & FLAG_SPLIT) != 0,
@@ -2455,6 +2463,7 @@ mod tests {
             sets_mxcsr: false,
             pure_x87: false,
             x87_sync: false,
+            skip_l1_poll: false,
         };
         DiskRegion::from_compiled(base, 0x10_000, base + 0x1000, &c, true, true).unwrap()
     }
@@ -2928,6 +2937,7 @@ mod tests {
             sets_mxcsr: false,
             pure_x87: false,
             x87_sync: false,
+            skip_l1_poll: false,
             relaxed: Vec::new(),
             spills: 0,
         };
@@ -3007,6 +3017,7 @@ mod tests {
             sets_mxcsr: false,
             pure_x87: false,
             x87_sync: false,
+            skip_l1_poll: false,
             relaxed: Vec::new(),
             spills: 0,
         }

@@ -239,7 +239,7 @@ strlen loop: movzx eax,byte ptr [rcx+rdx]; inc rdx; test al,al; jne short 000000
     movk x16, #128, lsl #32
     ldr x30, [x28, #184]
     br x30
-vector push_back: mov eax,[rcx+10h]; cmp eax,[rcx+14h]; jae short 0000008000000016h; lea edx,[rax+1]; mov [rcx+10h],edx; mov rax,[rcx+8]; mov [rax+rdx*8],r8 | 7 guest → 24 host insts (+19 in fault stubs) | 0 spill accesses
+vector push_back: mov eax,[rcx+10h]; cmp eax,[rcx+14h]; jae short 0000008000000016h; lea edx,[rax+1]; mov [rcx+10h],edx; mov rax,[rcx+8]; mov [rax+rdx*8],r8 | 7 guest → 23 host insts (+16 in fault stubs) | 0 spill accesses
     ldapur w8, [x0, #16]
     ldapur w9, [x0, #20]
     eor x10, x8, x9
@@ -248,13 +248,12 @@ vector push_back: mov eax,[rcx+10h]; cmp eax,[rcx+14h]; jae short 00000080000000
     eor x9, x10, x9
     strb w9, [x28, #201]
     cfinv
-    b.lo #60
+    b.lo #56
     add w1, w8, #1
     stlur w1, [x0, #16]
-    ldapur x9, [x0, #8]
-    add x10, x9, x1, lsl #3
-    stlur x2, [x10]
-    mov x8, x9
+    ldapur x8, [x0, #8]
+    add x9, x8, x1, lsl #3
+    stlur x2, [x9]
     b #12
     adr x17, #28
     b #8
@@ -285,4 +284,4 @@ refcount release: mov eax,0FFFFFFFFh; lock xadd [rcx+8],eax; cmp eax,1; jne shor
     ldr x30, [x28, #184]
     br x30
 
-total 272 host insts over 11 blocks
+total 271 host insts over 11 blocks

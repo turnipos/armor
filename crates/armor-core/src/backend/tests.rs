@@ -2158,9 +2158,9 @@ fn no_afp_dead_upper_lane_bif_and_deferred_align_codegen() {
     assert_eq!(mm.len(), 20, "vec_minmax [BASE]:\n{}", mm.join("\n"));
     assert!(!mm.iter().any(|l| l.contains(".s[0]")));
 
-    // 3. fp64_inner [BASELINE]: 83 -> 65 insns (11 -> 1 `.d[0]` insert, vs 64 MODERN).
+    // 3. fp64_inner [BASELINE]: 83 -> 65 -> 64 insns (11 -> 1 `.d[0]` insert, matching 64 MODERN).
     let fp = body_dis(fp64_inner, Features::BASELINE);
-    assert_eq!(fp.len(), 65, "fp64_inner [BASE]:\n{}", fp.join("\n"));
+    assert_eq!(fp.len(), 64, "fp64_inner [BASE]:\n{}", fp.join("\n"));
     assert_eq!(fp.iter().filter(|l| l.contains(".d[0]")).count(), 1);
 
     // 4. sse_fp [BASELINE]: 100 -> 92 -> 72 -> 64 insns (0 align checks, 0 dpps InsLane0, 0 extra
@@ -3245,4 +3245,64 @@ fn fp_sse_avx_x87_perf_patterns() {
     let l = disassemble(&hot).unwrap().join("\n");
     assert!(l.contains("v0.2d"), "x86 vzeroall:\n{l}");
     assert!(!l.contains("v8.2d"), "x86 vzeroall must not clobber v8:\n{l}");
+}
+
+#[test]
+fn int_flags_rep_and_dispatch_perf_patterns() {
+    let Some(_) = super::a64::tests::llvm_mc() else {
+        return;
+    };
+    // 1. `(eax >> 2) & 0xf` followed by flag-clobbering `add ebx, eax` folds into single `ubfx`.
+    let l = listing(&[0xc1, 0xe8, 0x02, 0x83, 0xe0, 0x0f, 0x01, 0xc3, 0xc3]).unwrap();
+    assert!(l.contains("ubfx"), "ubfx:\n{l}");
+
+    // 2. `cmp eax, -1; jne +2; xor ecx, ecx; add eax, 1; ret` uses `cmn w8, #1`.
+    let l = listing(&[
+        0x83, 0xf8, 0xff, // cmp eax, -1
+        0x75, 0x02,       // jne +2
+        0x31, 0xc9,       // xor ecx, ecx
+        0x83, 0xc0, 0x01, // add eax, 1
+        0xc3,             // ret
+    ])
+    .unwrap();
+    assert!(l.contains("cmn"), "cmp -1 -> cmn:\n{l}");
+
+    // 3. `bt eax, 5; jc +2; xor ecx, ecx; add eax, 1; ret` unpacks FlagOp::Raw to `tbnz`.
+    let l = listing(&[
+        0x0f, 0xba, 0xe0, 0x05, // bt eax, 5
+        0x72, 0x02,             // jc +2
+        0x31, 0xc9,             // xor ecx, ecx
+        0x83, 0xc0, 0x01,       // add eax, 1
+        0xc3,                   // ret
+    ])
+    .unwrap();
+    assert!(l.contains("tbnz"), "bt+jc -> tbnz:\n{l}");
+
+    // 4. `rep movsb` emits paired `ldp q`/`stp q` in 64B bulk tiers.
+    let l = listing(&[0xf3, 0xa4]).unwrap();
+    assert!(l.contains("ldp q28, q29") && l.contains("stp q28, q29"), "rep movsb:\n{l}");
+
+    // 5. Leaf `ret` sets `skip_l1_poll`, while indirect jumps do not.
+    let c_ret = translate(&[0x48, 0x01, 0xd8, 0xc3], PC, &Options::default()).unwrap();
+    assert!(c_ret.skip_l1_poll);
+    let c_ind = translate(&[0xff, 0xe0], PC, &Options::default()).unwrap();
+    assert!(!c_ind.skip_l1_poll);
+
+    // 6. Combined `indirect_ic && inline_l1_indirect` places L1 probe in HOT code.
+    let c_ic = translate(
+        &[0xff, 0xe0],
+        PC,
+        &Options {
+            indirect_ic: true,
+            inline_l1_indirect: true,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let hot_words: Vec<u32> = c_ic.code[..c_ic.hot() as usize]
+        .chunks(4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .collect();
+    let hl = disassemble(&hot_words).unwrap().join("\n");
+    assert!(hl.contains("ldp x9, x30") && hl.contains("br x30"), "hot ic L1:\n{hl}");
 }

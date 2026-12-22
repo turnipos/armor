@@ -623,22 +623,30 @@ impl Alloc {
     /// with the furthest next use if needed. `keep`: registers in use by
     /// the current instruction.
     fn take(&mut self, i: usize, v: u32, keep: &[PReg]) -> Result<PReg, Error> {
-        self.take_with_hint_limit(i, v, keep, i, None)
+        self.take_with_hint_limit(i, 0, v, keep, i, None)
+            .map(|(p, _)| p)
     }
 
-    /// Like [`Alloc::take`], also allowing an unoccupied exit-home hint whose
+    /// Like [`Alloc::take`], also allowing an exit-home hint whose
     /// `reserved_until` ends before `hint_limit` (used for the `rt` of a
     /// faulting load/atomic whose own immediate fault stub is the last site
     /// reserving that home, since ARM64 precise aborts leave `rt` untouched),
     /// and an optional `prefer` register (used to coalesce dead-source `copy_q`).
+    ///
+    /// When `h` is occupied by an older value `old_v` whose ONLY remaining uses
+    /// lie strictly inside `[i + 1, hint_limit)` (the faulting instruction's own
+    /// immediate fault stub!) and `old_v` is not live-out of `cur_rb` nor in
+    /// `keep`, returns `(h, Some(old_v))` so `old_v` is restored into `h` for
+    /// that immediate fault stub and freed on the hot path.
     fn take_with_hint_limit(
         &mut self,
         i: usize,
+        cur_rb: usize,
         v: u32,
         keep: &[PReg],
         hint_limit: usize,
         prefer: Option<PReg>,
-    ) -> Result<PReg, Error> {
+    ) -> Result<(PReg, Option<u32>), Error> {
         let base: &[u8] = if self.vec[v as usize] { &VPOOL } else { &POOL };
         let until = &self.reserved_until;
         let pool = || {
@@ -651,25 +659,36 @@ impl Alloc {
             && until[h.0 as usize].is_none_or(|u| u < i)
             && self.st.occ[h.0 as usize].is_none()
         {
-            return Ok(h);
+            return Ok((h, None));
         }
         if hint_limit > i
             && let Some(h) = self.hot_hint[v as usize]
             && base.contains(&h.0)
             && until[h.0 as usize].is_none_or(|u| u < hint_limit)
-            && self.st.occ[h.0 as usize].is_none()
+            && !keep.contains(&h)
         {
-            return Ok(h);
+            match self.st.occ[h.0 as usize] {
+                None => return Ok((h, None)),
+                Some(old_v)
+                    if !(self.lock_active && self.locked[h.0 as usize])
+                        && self.live_out.get(cur_rb).is_none_or(|lo| !lo[old_v as usize])
+                        && self.uses.last(old_v).is_some_and(|u| (u as usize) < hint_limit) =>
+                {
+                    self.free(old_v);
+                    return Ok((h, Some(old_v)));
+                }
+                _ => {}
+            }
         }
         if let Some(p) = prefer
             && base.contains(&p.0)
             && until[p.0 as usize].is_none_or(|u| u < i)
             && self.st.occ[p.0 as usize].is_none()
         {
-            return Ok(p);
+            return Ok((p, None));
         }
         if let Some(p) = pool().find(|&p| self.st.occ[p as usize].is_none()) {
-            return Ok(PReg(p));
+            return Ok((PReg(p), None));
         }
         let victim = pool()
             .map(PReg)
@@ -679,7 +698,7 @@ impl Alloc {
         if let Some(v) = self.st.occ[victim.0 as usize] {
             self.spill(v, victim)?;
         }
-        Ok(victim)
+        Ok((victim, None))
     }
 
     fn spill(&mut self, v: u32, p: PReg) -> Result<(), Error> {
@@ -1201,6 +1220,7 @@ pub(super) fn allocate_loop(
     let mut in_hot_loop = has_loop;
     let mut in_loop_body = false;
     let mut fault = None;
+    let mut fault_clobbered: Option<(u32, PReg, u32)> = None;
     let mut hot_end = None;
     for (i, m) in code.iter().enumerate() {
         if i == low.cold_at {
@@ -1277,7 +1297,17 @@ pub(super) fn allocate_loop(
                     _ => None,
                 };
                 for &d in defs.iter() {
-                    let p = a.take_with_hint_limit(i, d, &keep, fault_hint_limit, copy_prefer)?;
+                    let (p, clob) = a.take_with_hint_limit(
+                        i,
+                        cur_rb,
+                        d,
+                        &keep,
+                        fault_hint_limit,
+                        copy_prefer,
+                    )?;
+                    if let Some(old_v) = clob {
+                        fault_clobbered = Some((old_v, p, d));
+                    }
                     a.st.loc[d as usize] = Some(p);
                     a.st.occ[p.0 as usize] = Some(d);
                     a.st.stored[d as usize] = false;
@@ -1433,6 +1463,18 @@ pub(super) fn allocate_loop(
                     a.lock_active = false;
                 }
                 saved.push(&a.st);
+                if *m == MInst::FaultBegin
+                    && let Some((old_v, p, new_d)) = fault_clobbered.take()
+                {
+                    // On ARM64 precise abort, `p` still holds `old_v` rather than `new_d`.
+                    if a.st.loc[new_d as usize] == Some(p) {
+                        a.st.loc[new_d as usize] = None;
+                        a.st.sync(new_d as usize);
+                    }
+                    a.st.loc[old_v as usize] = Some(p);
+                    a.st.occ[p.0 as usize] = Some(old_v);
+                    a.st.sync(old_v as usize);
+                }
             }
             MInst::SideExitEnd | MInst::TrapEnd | MInst::FaultEnd => {
                 let mut entry = saved
@@ -1734,6 +1776,7 @@ mod tests {
             is_loop: false,
             pure_x87: false,
             x87_sync: false,
+            skip_l1_poll: false,
             unaligned_fallback: None,
             cold_at,
         };

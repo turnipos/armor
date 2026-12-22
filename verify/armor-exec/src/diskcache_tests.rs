@@ -1212,6 +1212,7 @@ fn bench_region(base: u64, i: u32) -> armor_runtime::diskcache::DiskRegion {
         sets_mxcsr: false,
         pure_x87: false,
         x87_sync: false,
+        skip_l1_poll: false,
         used_ro_hint: false,
         compiled_loop: false,
         split: false,

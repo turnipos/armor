@@ -235,6 +235,12 @@ pub struct Compiled {
     /// `fnclex`, `fninit`, `fldcw`, `fxsave`/`fnsave`/`frstor`/MMX) and must
     /// therefore leave lazy x87 FP mode (`OFF_X87_ARMED`) before executing.
     pub x87_sync: bool,
+    /// True iff the region is acyclic and every exit is `Ret`, a strictly
+    /// backward `Direct` edge (`target < guest`, guaranteed to enter
+    /// `poll_entry`), or `Trap`. Such a region cannot participate in an
+    /// unpolled cycle, so L1 / indirect IC entries can enter `fp_entry()`
+    /// directly without paying `poll_entry()` twice per dispatch.
+    pub skip_l1_poll: bool,
 }
 
 impl Compiled {
@@ -589,6 +595,7 @@ fn assemble(
         sets_mxcsr,
         pure_x87: low.pure_x87,
         x87_sync: low.x87_sync,
+        skip_l1_poll: low.skip_l1_poll,
     })
 }
 

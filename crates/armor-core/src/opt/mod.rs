@@ -2519,12 +2519,15 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
                     mem.retain(|&(k_addr, _), e| {
                         e.readonly || proven_disjoint(s_addr, s_sz, k_addr, e.size)
                     });
-                    if fwd && matches!(ord, Ordering::TsoSplit | Ordering::TsoChecked) {
-                        // `dmb ish; stur`: a full barrier ends every reuse.
+                    if fwd && ord == Ordering::TsoChecked {
+                        // Checked store may branch to a full barrier; end non-private reuse.
                         epoch = epoch.wrapping_add(1);
                         mem.retain(|_, e| e.proven_private);
                     }
-                    if ord == Ordering::Plain || (fwd && ord == Ordering::Tso) {
+                    if ord == Ordering::Plain
+                        || (fwd && matches!(ord, Ordering::Tso | Ordering::TsoSplit))
+                    {
+                        let tso = matches!(ord, Ordering::Tso | Ordering::TsoSplit);
                         mem.insert(
                             (s_addr, ty_id(s_ty)),
                             MemEntry {
@@ -2532,7 +2535,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
                                 size: s_sz,
                                 proven_private: proven_private[vi],
                                 readonly: false,
-                                tso_ok: ord == Ordering::Tso || proven_private[vi],
+                                tso_ok: tso || proven_private[vi],
                                 epoch,
                                 guest_idx,
                             },
@@ -2572,7 +2575,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
                                 guest_idx,
                             },
                         );
-                    } else if fwd && ord == Ordering::Tso {
+                    } else if fwd && matches!(ord, Ordering::Tso | Ordering::TsoSplit) {
                         // No ordered load since the entry: this load may run right
                         // after the access that made it and see the same value.
                         if let Some(&e) = mem.get(&(l_addr, l_tid))
@@ -2611,18 +2614,21 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
                     mem.retain(|&(k_addr, _), e| {
                         e.readonly || proven_disjoint(s_addr, 32, k_addr, e.size)
                     });
-                    if fwd && matches!(ord, Ordering::TsoSplit | Ordering::TsoChecked) {
+                    if fwd && ord == Ordering::TsoChecked {
                         epoch = epoch.wrapping_add(1);
                         mem.retain(|_, e| e.proven_private);
                     }
-                    if ord == Ordering::Plain || (fwd && ord == Ordering::Tso) {
+                    if ord == Ordering::Plain
+                        || (fwd && matches!(ord, Ordering::Tso | Ordering::TsoSplit))
+                    {
                         let v128_tid = ty_id(Ty::V128);
+                        let tso = matches!(ord, Ordering::Tso | Ordering::TsoSplit);
                         let entry = |val| MemEntry {
                             val,
                             size: 16,
                             proven_private: proven_private[vi],
                             readonly: false,
-                            tso_ok: ord == Ordering::Tso || proven_private[vi],
+                            tso_ok: tso || proven_private[vi],
                             epoch,
                             guest_idx,
                         };
