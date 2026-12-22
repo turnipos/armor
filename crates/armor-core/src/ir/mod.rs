@@ -1502,6 +1502,12 @@ pub struct Func {
     /// `Push`/`Pop`, `OpcodeDispatcher.h:1603`, `:2720-2746`). Only
     /// `Options::relax_stack_tso` reads it.
     pub stack_accesses: Vec<Value>,
+    /// Non-temporal stores (`MOVNTI`/`MOVNTQ`/`MOVNTPS`/`MOVNTPD`/`MOVNTDQ`/
+    /// `VMOVNTPS`/`VMOVNTPD`/`VMOVNTDQ`), ascending: weakly ordered on x86
+    /// (Intel SDM Vol. 3A §12.10.2) until `SFENCE`/`MFENCE`/`LOCK`, so
+    /// [`crate::policy::Policy::Proven`] relaxes them to `Ordering::Plain`
+    /// with `PROOF_NONTEMPORAL`.
+    pub nontemporal_stores: Vec<Value>,
     /// Stores and atomics of code no `.pdata` covers that may take a fault
     /// x86 wouldn't (SMC write protection, a misaligned atomic), ascending:
     /// lowering runs them with SP moved down by a gap, so Wine's fault frames
@@ -1568,6 +1574,7 @@ impl Func {
         self.guest_base = 0;
         self.x86_esp_after.clear();
         self.stack_accesses.clear();
+        self.nontemporal_stores.clear();
         self.unwindless_gapped.clear();
         self.x87_top = None;
         self.x87_guard = false;

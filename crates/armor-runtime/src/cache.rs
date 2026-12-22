@@ -176,10 +176,11 @@ pub struct Config {
     pub build_tag: u64,
     /// Relax the unlisted accesses inside PE `/volatileMetadata` ranges under
     /// `Policy::Proven`, fencing the listed ones (FEX patch 0002 semantics).
-    /// Off by default (`ARMOR_VMETA=1` or the FEX-compatible
-    /// `FEX_VOLATILEMETADATAFULL=1` turn it on): with it off
-    /// [`Cache::add_pe_hints`] drops the metadata. Mixed into `.armorcache`
-    /// validation keys.
+    /// Enabled by default in frontend [`crate::knobs::Knobs`] under
+    /// `Policy::Proven` (`ARMOR_VMETA=0` or `ARMOR_TSO=strict` disable it);
+    /// `Config::default()` keeps it `false` (matches `Policy::Strict`). With
+    /// it off [`Cache::add_pe_hints`] drops the metadata. Mixed into
+    /// `.armorcache` validation keys.
     pub volatile_metadata: bool,
     /// `Mode::X86`: compile each region for the x87 `TOP` it is entered with
     /// (`Options::x87_top`, slots in `d8..d15`). Off (`ARMOR_X87_PIN=0`):

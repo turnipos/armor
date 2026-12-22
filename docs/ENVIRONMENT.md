@@ -8,12 +8,12 @@ The Wine DLLs read variables at `ProcessInit` through `RtlQueryEnvironmentVariab
 
 | Switch | `ARMOR_*` | FEX fallback (first match) | Default |
 |---|---|---|---|
-| TSO policy | `ARMOR_TSO=strict` → `Strict` (also turns off every relaxation below and volatile metadata) | none | `Proven` |
-| Vector TSO relaxation | `ARMOR_VECTOR_TSO=0` relaxes, `=1` keeps TSO | `FEX_VECTORTSOENABLED=0/1`; `FEX_TSOENABLED=0` relaxes | off |
-| `REP MOVS`/`STOS` relaxation | `ARMOR_MEMCPY_TSO=0` relaxes, `=1` keeps TSO | `FEX_MEMCPYSETTSOENABLED=0/1`; `FEX_TSOENABLED=0` relaxes | off |
+| TSO policy / preset | `ARMOR_TSO=strict` → `Strict` (turns off every relaxation below and volatile metadata); `ARMOR_TSO=game` (or `ARMOR_PROFILE=game`) → `Proven` with vector + `REP` memcpy TSO relaxed (FEX game parity); `ARMOR_TSO=proven` → `Proven` with strict vector/memcpy defaults | none | `Proven` |
+| Vector TSO relaxation | `ARMOR_VECTOR_TSO=0` relaxes, `=1` keeps TSO; `ARMOR_TSO=game` / `ARMOR_PROFILE=game` relaxes by default | `FEX_VECTORTSOENABLED=0/1`; `FEX_TSOENABLED=0` relaxes | off (`on` in `game` preset) |
+| `REP MOVS`/`STOS` relaxation | `ARMOR_MEMCPY_TSO=0` relaxes, `=1` keeps TSO; `ARMOR_TSO=game` / `ARMOR_PROFILE=game` relaxes by default | `FEX_MEMCPYSETTSOENABLED=0/1`; `FEX_TSOENABLED=0` relaxes | off (`on` in `game` preset) |
 | Stack relaxation: accesses whose base or index is RSP/ESP, and `push`/`pop`/`call`/`ret`/`enter`/`leave`/`pushad`/`popad`/`pushf`/`popf`, as plain `ldr`/`str`. Heap accesses, a copy of RSP in another register and `bt*` memory forms keep TSO; `lock`/`xchg` stay atomic | `ARMOR_STACK_TSO=1` keeps TSO, `=0` relaxes | none | on |
 | Load reuse: a later `Tso` load takes the value an earlier `Tso` load or store of the same address holds when no ordered load, fence, atomic or possibly aliasing access runs between (litmus: [TESTING.md](TESTING.md#litmus-on-armor-litmus-n-armor-native-arm64-weakly-ordered)) | `ARMOR_TSO_FORWARD=0` off | none | on (`Proven` only) |
-| PE `/volatileMetadata`: unlisted accesses in its ranges relax, listed ones keep TSO with fences | `ARMOR_VMETA=1` on, `=0` off | `FEX_VOLATILEMETADATA=0` off; `FEX_VOLATILEMETADATAFULL=1` on | off |
+| PE `/volatileMetadata`: unlisted accesses in its ranges relax, listed ones keep TSO with fences | `ARMOR_VMETA=1` on, `=0` off | `FEX_VOLATILEMETADATA=0` / `FEX_VOLATILEMETADATAFULL=0` off | on (`Proven` only) |
 | `.pdata` frame proofs ([ARCHITECTURE.md](ARCHITECTURE.md#pdata-stack-escape)) | `ARMOR_PDATA=0` off; `=whole` uses the whole-frame escape model instead of per-slot escape | none | on (`Proven` only) |
 | Full x87 precision (logged only; see below) | `ARMOR_X87=full`, `=reduced` | `FEX_X87REDUCEDPRECISION=0` | reduced |
 | AVX, AVX2, FMA3, F16C, BMI1/2 | `ARMOR_AVX=0` off, `=1` on | `FEX_HOSTFEATURES` token `disableavx` | on in ARM64EC and Linux; [WoW64 disables AVX](../crates/armor-wow64/src/engine.rs#L35-L65) |

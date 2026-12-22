@@ -7,11 +7,11 @@
 //!
 //! | Armor switch | `ARMOR_*` | FEX fallback | Default |
 //! |---|---|---|---|
-//! | `strict_tso` | `ARMOR_TSO=strict` | none: Armor's `Proven` already keeps TSO | off |
-//! | `relax_vector_tso` | `ARMOR_VECTOR_TSO=0/1` | `FEX_VECTORTSOENABLED=0/1`, then `FEX_TSOENABLED=0` | off |
-//! | `relax_memcpy_tso` | `ARMOR_MEMCPY_TSO=0/1` | `FEX_MEMCPYSETTSOENABLED=0/1`, then `FEX_TSOENABLED=0` | off |
+//! | `strict_tso` | `ARMOR_TSO=strict` (`=proven`, `=game` preset) | none: Armor's `Proven` already keeps TSO | off |
+//! | `relax_vector_tso` | `ARMOR_VECTOR_TSO=0/1`, or `ARMOR_TSO=game` / `ARMOR_PROFILE=game` | `FEX_VECTORTSOENABLED=0/1`, then `FEX_TSOENABLED=0` | off (`on` in `game` preset) |
+//! | `relax_memcpy_tso` | `ARMOR_MEMCPY_TSO=0/1`, or `ARMOR_TSO=game` / `ARMOR_PROFILE=game` | `FEX_MEMCPYSETTSOENABLED=0/1`, then `FEX_TSOENABLED=0` | off (`on` in `game` preset) |
 //! | `relax_stack_tso` | `ARMOR_STACK_TSO=0/1` | none (FEX always relaxes RSP accesses, `IsNonTSOReg`) | on |
-//! | `volatile_metadata` | `ARMOR_VMETA=1/0` | `FEX_VOLATILEMETADATA=0` off, then `FEX_VOLATILEMETADATAFULL=1` on | off |
+//! | `volatile_metadata` | `ARMOR_VMETA=1/0` | `FEX_VOLATILEMETADATA=0` / `FEX_VOLATILEMETADATAFULL=0` off | on (`Proven` only) |
 //! | `x87_full` | `ARMOR_X87=full/reduced` | `FEX_X87REDUCEDPRECISION=0` | off |
 //! | `avx` | `ARMOR_AVX=0/1` | `FEX_HOSTFEATURES` has `disableavx` | on |
 //! | `no_afp` | `ARMOR_NO_AFP=1/0` | `FEX_HOSTFEATURES` has `disableafp` | off |
@@ -112,14 +112,16 @@ pub struct Knobs {
 }
 
 impl Default for Knobs {
-    /// Every variable unset.
+    /// Every variable unset (`Policy::Proven` with sound `/volatileMetadata`
+    /// default-on and strict vector/memcpy TSO unless the `game` preset or an
+    /// explicit switch relaxes them).
     fn default() -> Self {
         Knobs {
             strict_tso: false,
             relax_vector_tso: false,
             relax_memcpy_tso: false,
             relax_stack_tso: true,
-            volatile_metadata: false,
+            volatile_metadata: true,
             x87_full: false,
             avx: true,
             no_afp: false,
@@ -158,21 +160,46 @@ fn host_feature(get: Getter<'_>, token: &str) -> bool {
 }
 
 impl Knobs {
+    /// Game-profile preset (`ARMOR_TSO=game` / `ARMOR_PROFILE=game`): `Proven`
+    /// with `/volatileMetadata`, stack relaxation, and FEX-parity vector +
+    /// `REP` memcpy TSO relaxation enabled.
+    pub fn game_preset() -> Self {
+        Knobs {
+            relax_vector_tso: true,
+            relax_memcpy_tso: true,
+            ..Knobs::default()
+        }
+    }
+
     /// Resolve every switch from `get` (see the module table).
     pub fn from_env(get: Getter<'_>) -> Knobs {
-        let strict_tso = get("ARMOR_TSO").as_deref() == Some("strict");
+        let tso_env = get("ARMOR_TSO");
+        let strict_tso = tso_env.as_deref() == Some("strict");
+        // `ARMOR_TSO=game` or `ARMOR_PROFILE=game` enables FEX-parity default
+        // vector + memcpy TSO relaxation; `ARMOR_TSO=proven` explicitly selects
+        // strict vector/memcpy defaults even if `ARMOR_PROFILE=game` is set.
+        let game_preset = !strict_tso
+            && match tso_env.as_deref() {
+                Some("game") => true,
+                Some("proven") => false,
+                _ => get("ARMOR_PROFILE").as_deref() == Some("game"),
+            };
         // FEX's TSOEnabled=0 also drops its vector and memcpy TSO.
         let fex_tso_off = flag(get, "FEX_TSOENABLED", "0", "1") == Some(true);
         let relax = |armor: &str, fex: &str| {
             !strict_tso
                 && flag(get, armor, "0", "1")
                     .or_else(|| flag(get, fex, "0", "1"))
-                    .unwrap_or(fex_tso_off)
+                    .unwrap_or(game_preset || fex_tso_off)
         };
+        // PE `/volatileMetadata` is sound under `Policy::Proven` (MSVC compiler
+        // contract; listed volatile accesses stay TSO with load/store fences)
+        // and enabled by default. `ARMOR_VMETA=0`, `FEX_VOLATILEMETADATA=0`,
+        // `FEX_VOLATILEMETADATAFULL=0`, or `ARMOR_TSO=strict` disable it.
         let volatile_metadata = !strict_tso
             && flag(get, "ARMOR_VMETA", "1", "0").unwrap_or_else(|| {
                 flag(get, "FEX_VOLATILEMETADATA", "1", "0") != Some(false)
-                    && flag(get, "FEX_VOLATILEMETADATAFULL", "1", "0") == Some(true)
+                    && flag(get, "FEX_VOLATILEMETADATAFULL", "1", "0") != Some(false)
             });
         Knobs {
             strict_tso,
@@ -252,10 +279,34 @@ mod tests {
         assert_eq!(k, Knobs::default());
         assert_eq!(k.policy(), Policy::Proven);
         assert!(k.pdata());
-        assert!(!k.volatile_metadata && !k.x87_full && k.avx && !k.no_afp);
+        assert!(k.volatile_metadata && !k.x87_full && k.avx && !k.no_afp);
+        assert!(!k.relax_vector_tso && !k.relax_memcpy_tso && k.relax_stack_tso);
         assert!(k.x87_pin);
         assert!(!knobs(&[("ARMOR_X87_PIN", "0")]).x87_pin);
         assert!(knobs(&[("ARMOR_X87_PIN", "1")]).x87_pin);
+    }
+
+    #[test]
+    fn game_preset_enables_fex_parity_vector_and_memcpy_relaxations() {
+        for preset in [("ARMOR_TSO", "game"), ("ARMOR_PROFILE", "game")] {
+            let k = knobs(&[preset]);
+            assert_eq!(k, Knobs::game_preset());
+            assert_eq!(k.policy(), Policy::Proven);
+            assert!(k.relax_vector_tso && k.relax_memcpy_tso && k.volatile_metadata);
+            // Explicit overrides keep vector or memcpy TSO strict inside the preset.
+            let kv = knobs(&[preset, ("ARMOR_VECTOR_TSO", "1")]);
+            assert!(!kv.relax_vector_tso && kv.relax_memcpy_tso);
+            let km = knobs(&[preset, ("FEX_MEMCPYSETTSOENABLED", "1")]);
+            assert!(km.relax_vector_tso && !km.relax_memcpy_tso);
+        }
+        // ARMOR_TSO=strict always beats ARMOR_PROFILE=game.
+        let ks = knobs(&[("ARMOR_PROFILE", "game"), ("ARMOR_TSO", "strict")]);
+        assert_eq!(ks.policy(), Policy::Strict);
+        assert!(!ks.relax_vector_tso && !ks.relax_memcpy_tso && !ks.volatile_metadata);
+        // ARMOR_TSO=proven overrides ARMOR_PROFILE=game.
+        let kp = knobs(&[("ARMOR_PROFILE", "game"), ("ARMOR_TSO", "proven")]);
+        assert_eq!(kp.policy(), Policy::Proven);
+        assert!(!kp.relax_vector_tso && !kp.relax_memcpy_tso && kp.volatile_metadata);
     }
 
     /// The order every relaxation shares: `ARMOR_TSO=strict`, `ARMOR_*`, the
@@ -393,12 +444,14 @@ mod tests {
         assert!(!knobs(&[("ARMOR_SAMPLE_RIP", "yes")]).sample_rip);
     }
 
-    /// FEX's `FEX_VOLATILEMETADATAFULL=1` reaches Armor; `=0` (or
-    /// `FEX_VOLATILEMETADATA=0`) drops it again.
+    /// PE `/volatileMetadata` is on by default under `Policy::Proven`;
+    /// `ARMOR_VMETA=0`, `FEX_VOLATILEMETADATA=0`, `FEX_VOLATILEMETADATAFULL=0`,
+    /// or `ARMOR_TSO=strict` disable it.
     #[test]
-    fn volatile_metadata_is_opt_in() {
-        assert!(!knobs(&[]).volatile_metadata);
+    fn volatile_metadata_defaults_on_under_proven() {
+        assert!(knobs(&[]).volatile_metadata);
         assert!(knobs(&[("ARMOR_VMETA", "1")]).volatile_metadata);
+        assert!(!knobs(&[("ARMOR_VMETA", "0")]).volatile_metadata);
         assert!(knobs(&[("FEX_VOLATILEMETADATAFULL", "1")]).volatile_metadata);
         assert!(!knobs(&[("FEX_VOLATILEMETADATAFULL", "0")]).volatile_metadata);
         // FEX's VolatileMetadata=0 turns its metadata off altogether.
@@ -416,6 +469,7 @@ mod tests {
         assert!(knobs(&[("ARMOR_VMETA", "1"), ("FEX_VOLATILEMETADATA", "0")]).volatile_metadata);
         // Strict TSO has no relaxations at all.
         assert!(!knobs(&[("ARMOR_TSO", "strict"), ("ARMOR_VMETA", "1")]).volatile_metadata);
+        assert!(!knobs(&[("ARMOR_TSO", "strict")]).volatile_metadata);
     }
 
     /// The crash ladder's x87 step (`FEX_X87REDUCEDPRECISION=0`) and
@@ -497,7 +551,7 @@ mod tests {
         let k = knobs(&performance_tso);
         assert_eq!(k.policy(), Policy::Proven);
         assert!(k.relax_vector_tso && k.relax_memcpy_tso);
-        assert!(!k.x87_full && k.in_region_loops && !k.volatile_metadata);
+        assert!(!k.x87_full && k.in_region_loops && k.volatile_metadata);
 
         // Compatibility: vector + memcpy TSO back on, full x87 precision.
         let mut compat = performance_tso;

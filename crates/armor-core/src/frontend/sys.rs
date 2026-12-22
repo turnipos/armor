@@ -30,19 +30,22 @@ impl Tr {
         Ok(Flow::End)
     }
 
-    /// MOVNTI/MOVNTPS/MOVNTPD/MOVNTDQ: plain stores (TSO is stronger than
-    /// the weak ordering x86 allows for them). The 16-byte forms need alignment.
+    /// MOVNTI/MOVNTPS/MOVNTPD/MOVNTDQ: weakly-ordered WC stores on x86
+    /// (Intel SDM Vol. 3A §12.10.2), relaxed under `Policy::Proven` via
+    /// `PROOF_NONTEMPORAL`. The 16-byte forms need alignment.
     pub(super) fn movnt(&mut self, i: &Instruction, m: M) -> Result<(), Error> {
         if m == M::Movnti {
             let v = self.read_src(i, 1)?;
             let a = self.addr(i)?;
-            self.store(a, v);
+            let s = self.store(a, v);
+            self.mark_nontemporal(s);
             return Ok(());
         }
         let s = Self::xmm_reg(i, i.op1_register())?;
         let a = self.m128(i, true)?;
         let v = self.xmm_val(s);
-        self.store(a, v);
+        let st = self.store(a, v);
+        self.mark_nontemporal(st);
         Ok(())
     }
 

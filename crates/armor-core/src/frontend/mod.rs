@@ -1748,6 +1748,14 @@ impl Tr {
         v
     }
 
+    /// List the non-temporal store `v` in [`Func::nontemporal_stores`].
+    pub(super) fn mark_nontemporal(&mut self, v: Value) -> Value {
+        if self.f.nontemporal_stores.last() != Some(&v) {
+            self.f.nontemporal_stores.push(v);
+        }
+        v
+    }
+
     fn konst(&mut self, ty: Ty, v: u64) -> Value {
         self.push(Op::Const(v & ty.mask()), ty)
     }
@@ -2200,7 +2208,7 @@ impl Tr {
     }
 
     /// A guest store (`Tso`, see [`Tr::load`]).
-    fn store(&mut self, addr: Value, v: Value) {
+    fn store(&mut self, addr: Value, v: Value) -> Value {
         self.push(
             Op::Store {
                 addr,
@@ -2209,7 +2217,7 @@ impl Tr {
                 fp: false,
             },
             Ty::Unit,
-        );
+        )
     }
 
     /// An implicit stack load (`pop`, `ret`, `leave`, ...): [`Tr::load`],
@@ -2249,7 +2257,7 @@ impl Tr {
     }
 
     /// A guest store of x87/XMM/YMM/MM data (see [`Tr::load_fp`]).
-    fn store_fp(&mut self, addr: Value, v: Value) {
+    fn store_fp(&mut self, addr: Value, v: Value) -> Value {
         self.push(
             Op::Store {
                 addr,
@@ -2258,7 +2266,7 @@ impl Tr {
                 fp: true,
             },
             Ty::Unit,
-        );
+        )
     }
 
     fn get(&mut self, i: &Instruction, l: Loc) -> Result<Value, Error> {

@@ -29,6 +29,11 @@ pub const PROOF_FRAME_SLOT: u32 = 3;
 /// whole frame never escapes; relies on pointer provenance (`armor-pdata`).
 pub const PROOF_FRAME_DERIVED: u32 = 4;
 
+/// Proof id: non-temporal store (`MOVNTI`/`MOVNTQ`/`MOVNTPS`/`MOVNTPD`/
+/// `MOVNTDQ`/`VMOVNTPS`/`VMOVNTPD`/`VMOVNTDQ`), weakly ordered on x86 until
+/// `SFENCE`/`MFENCE`/`LOCK` (Intel SDM Vol. 3A §12.10.2).
+pub const PROOF_NONTEMPORAL: u32 = 5;
+
 /// Maximum magnitude of tracked 64-bit `entry_rsp` offsets (1 GiB) to stay well
 /// away from 64-bit address wraparound.
 const MAX_RSP_OFF: i64 = 1 << 30;
@@ -224,6 +229,7 @@ pub fn apply_with_relax(f: &mut Func, p: Policy, hints: &PolicyHints<'_>, relax:
 #[derive(Default)]
 pub struct Scratch {
     const_val: Vec<Option<u64>>,
+    addr_range: Vec<Option<(u64, u64)>>,
     sp_track: Vec<Option<SpTrack>>,
     rsp_taint: Vec<bool>,
     preds: Vec<u32>,
@@ -357,6 +363,12 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
         Gpr::RSP
     };
     let mut const_val: Vec<Option<u64>> = filled(&mut s.const_val, n, None);
+    let track_ro = !hints.readonly_ranges.is_empty();
+    let mut addr_range: Vec<Option<(u64, u64)>> = if track_ro {
+        filled(&mut s.addr_range, n, None)
+    } else {
+        core::mem::take(&mut s.addr_range)
+    };
     let mut sp_track: Vec<Option<SpTrack>> = filled(&mut s.sp_track, n, None);
     let mut rsp_taint: Vec<bool> = filled(&mut s.rsp_taint, n, false);
 
@@ -396,6 +408,9 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
             match op {
                 Op::Const(c) => {
                     const_val[vi] = Some(c);
+                    if track_ro {
+                        addr_range[vi] = Some((c, c));
+                    }
                 }
                 Op::GetReg(g) if g == sp_gpr => {
                     sp_track[vi] = Some(SpTrack::Guest(0));
@@ -405,6 +420,13 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                     let (ai, bi_) = (a.0 as usize, b.0 as usize);
                     if let (Some(ca), Some(cb)) = (const_val[ai], const_val[bi_]) {
                         const_val[vi] = Some(ca.wrapping_add(cb) & ty.mask());
+                    }
+                    if track_ro
+                        && let (Some((la, ha)), Some((lb, hb))) = (addr_range[ai], addr_range[bi_])
+                        && let Some(hi) = ha.checked_add(hb)
+                        && hi <= ty.mask()
+                    {
+                        addr_range[vi] = Some((la + lb, hi));
                     }
                     if !x86 {
                         if ty == Ty::I64 {
@@ -464,6 +486,9 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                     if let (Some(ca), Some(cb)) = (const_val[ai], const_val[bi_]) {
                         const_val[vi] = Some(ca.wrapping_sub(cb) & ty.mask());
                     }
+                    if track_ro && let Some(c) = const_val[vi] {
+                        addr_range[vi] = Some((c, c));
+                    }
                     if !x86 {
                         if ty == Ty::I64
                             && let (Some(SpTrack::Guest(oa)), Some(cb)) =
@@ -487,6 +512,51 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                     }
                     rsp_taint[vi] = rsp_taint[ai] || rsp_taint[bi_];
                 }
+                Op::Bin(BinOp::And, a, b) => {
+                    let (ai, bi_) = (a.0 as usize, b.0 as usize);
+                    if let (Some(ca), Some(cb)) = (const_val[ai], const_val[bi_]) {
+                        const_val[vi] = Some((ca & cb) & ty.mask());
+                    }
+                    if track_ro {
+                        let bound = match (
+                            const_val[ai],
+                            const_val[bi_],
+                            addr_range[ai],
+                            addr_range[bi_],
+                        ) {
+                            (Some(ca), Some(cb), _, _) => {
+                                Some(((ca & cb) & ty.mask(), (ca & cb) & ty.mask()))
+                            }
+                            (_, Some(m), Some((_, ha)), _) => Some((0, (m & ty.mask()).min(ha))),
+                            (Some(m), _, _, Some((_, hb))) => Some((0, (m & ty.mask()).min(hb))),
+                            (_, Some(m), _, _) | (Some(m), _, _, _) => Some((0, m & ty.mask())),
+                            _ => None,
+                        };
+                        addr_range[vi] = bound;
+                    }
+                    rsp_taint[vi] = rsp_taint[ai] || rsp_taint[bi_];
+                }
+                Op::Bin(BinOp::Shl, a, b) => {
+                    let (ai, bi_) = (a.0 as usize, b.0 as usize);
+                    if track_ro
+                        && let (Some((la, ha)), Some(sh)) = (addr_range[ai], const_val[bi_])
+                        && sh < u64::from(ty.bits())
+                        && ha <= (ty.mask() >> sh)
+                    {
+                        addr_range[vi] = Some((la << sh, ha << sh));
+                    }
+                    rsp_taint[vi] = rsp_taint[ai] || rsp_taint[bi_];
+                }
+                Op::Bin(BinOp::Lshr, a, b) => {
+                    let (ai, bi_) = (a.0 as usize, b.0 as usize);
+                    if track_ro
+                        && let (Some((la, ha)), Some(sh)) = (addr_range[ai], const_val[bi_])
+                        && sh < u64::from(ty.bits())
+                    {
+                        addr_range[vi] = Some((la >> sh, ha >> sh));
+                    }
+                    rsp_taint[vi] = rsp_taint[ai] || rsp_taint[bi_];
+                }
                 Op::Cast(c, a) => {
                     let ai = a.0 as usize;
                     let from = f.insts[ai].ty;
@@ -496,6 +566,21 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                             Cast::Sext => sext_const(ca, from, ty),
                             Cast::Trunc => ca & ty.mask(),
                         });
+                    }
+                    if track_ro {
+                        addr_range[vi] = match c {
+                            Cast::Zext if from.bits() <= 32 => match addr_range[ai] {
+                                Some((la, ha)) if ha <= from.mask() => Some((la, ha)),
+                                _ => Some((0, from.mask())),
+                            },
+                            Cast::Trunc => match addr_range[ai] {
+                                Some((la, ha)) if ha <= ty.mask() => Some((la, ha)),
+                                _ if ty.bits() <= 32 => Some((0, ty.mask())),
+                                _ => None,
+                            },
+                            Cast::Sext => const_val[vi].map(|v| (v, v)),
+                            _ => None,
+                        };
                     }
                     if x86 {
                         sp_track[vi] = match (c, from, ty, sp_track[ai]) {
@@ -547,6 +632,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
     }
 
     debug_assert!(f.stack_accesses.is_sorted());
+    debug_assert!(f.nontemporal_stores.is_sorted());
     // Pass 2: track active SP bounds, escapes, and classify every guest access.
     let mut prov = core::mem::take(&mut f.provenance);
     prov.clear();
@@ -646,23 +732,29 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                                 off >= cur && off.checked_add(size).is_some_and(|end| end <= 0)
                             })
                     });
-                let guest_caddr = const_val[addr.0 as usize].and_then(|c| {
-                    if guest_base != 0 {
-                        c.checked_sub(guest_base)
-                    } else {
-                        Some(c)
-                    }
-                });
+                let readonly_proven = track_ro
+                    && is_load
+                    && size > 0
+                    && addr_range[addr.0 as usize].is_some_and(|(lo, hi)| {
+                        let Some(glo) = lo.checked_sub(guest_base) else {
+                            return false;
+                        };
+                        let Some(ghi) = hi.checked_sub(guest_base) else {
+                            return false;
+                        };
+                        let Some(span) = (ghi - glo).checked_add(size as u64) else {
+                            return false;
+                        };
+                        find_range(hints.readonly_ranges, glo, span).is_some()
+                    });
                 let listed = !hints.volatile_ranges.is_empty()
                     && find_range(hints.volatile_ranges, pc, 1).is_some();
-                let why = if is_load
-                    && size > 0
-                    && let Some(caddr) = guest_caddr
-                    && find_range(hints.readonly_ranges, caddr, size as u64).is_some()
-                {
+                let why = if readonly_proven {
                     Some(Provenance::Proof(PROOF_READONLY_PAGE))
                 } else if local_stack {
                     Some(Provenance::Proof(PROOF_LOCAL_STACK))
+                } else if !is_load && !listed && f.nontemporal_stores.binary_search(&v).is_ok() {
+                    Some(Provenance::Proof(PROOF_NONTEMPORAL))
                 } else if find_range(hints.frame_ranges, pc, 1).is_some() {
                     Some(Provenance::Proof(PROOF_FRAME_SLOT))
                 } else if find_range(hints.frame_derived_ranges, pc, 1).is_some() {
@@ -765,6 +857,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
     fence_listed(f, &fenced);
     *s = Scratch {
         const_val,
+        addr_range,
         sp_track,
         rsp_taint,
         preds,
@@ -3004,5 +3097,85 @@ mod tests {
             );
             assert!(prev.starts_with("stl"), "{lines:#?}");
         }
+    }
+
+    #[test]
+    fn nontemporal_stores_relax_only_under_proven() {
+        // movnti [rbx], eax; movntdq [rcx], xmm0; mov [rdx], eax
+        #[rustfmt::skip]
+        let code = [
+            0x0f, 0xc3, 0x03,       // 0x7000: movnti [rbx], eax
+            0x66, 0x0f, 0xe7, 0x01, // 0x7003: movntdq [rcx], xmm0
+            0x89, 0x02,             // 0x7007: mov [rdx], eax
+        ];
+        let mut strict = build(&code, 0x7000, 64).unwrap();
+        apply(&mut strict, Policy::Strict);
+        assert!(strict.provenance.is_empty());
+        assert!(
+            access_ords(&strict)
+                .iter()
+                .all(|&(_, o)| o == Ordering::Tso)
+        );
+
+        let proven = apply_proven_ir(&code, 0x7000, &PolicyHints::EMPTY);
+        let ords = access_ords(&proven);
+        assert_eq!(
+            ords,
+            [
+                (0x7000, Ordering::Plain),
+                (0x7003, Ordering::Plain),
+                (0x7007, Ordering::Tso),
+            ]
+        );
+        assert_eq!(proven.provenance.len(), 2);
+        assert!(
+            proven
+                .provenance
+                .iter()
+                .all(|r| r.why == Provenance::Proof(PROOF_NONTEMPORAL))
+        );
+    }
+
+    #[test]
+    fn bounded_index_rdata_lut_load_relaxes_under_proven() {
+        // lea rcx, [rip + 0x1000] (= 0x9007); and eax, 0xff; mov edx, [rcx + rax*4]; mov esi, [rcx + rbx*4]
+        #[rustfmt::skip]
+        let code = [
+            0x48, 0x8d, 0x0d, 0x00, 0x10, 0x00, 0x00, // 0x8000: lea rcx, [rip+0x1000] -> 0x9007
+            0x25, 0xff, 0x00, 0x00, 0x00,             // 0x8007: and eax, 0xff
+            0x8b, 0x14, 0x81,                         // 0x800c: mov edx, [rcx + rax*4] (bounded [0x9007, 0x9407))
+            0x8b, 0x34, 0x99,                         // 0x800f: mov esi, [rcx + rbx*4] (unbounded)
+        ];
+        // Table covers full [0x9007, 0x9407): first load relaxes, second stays Tso.
+        let ro_fit = [AddrRange::new(0x9000, 0x9407)];
+        let f = apply_proven_ir(
+            &code,
+            0x8000,
+            &PolicyHints {
+                readonly_ranges: &ro_fit,
+                ..PolicyHints::EMPTY
+            },
+        );
+        assert_eq!(
+            access_ords(&f),
+            [(0x800c, Ordering::Plain), (0x800f, Ordering::Tso)]
+        );
+        assert_eq!(f.provenance.len(), 1);
+        assert_eq!(f.provenance[0].why, Provenance::Proof(PROOF_READONLY_PAGE));
+
+        // 1 byte too short ([0x9000, 0x9406)): must stay Tso.
+        let ro_short = [AddrRange::new(0x9000, 0x9406)];
+        let f_short = apply_proven_ir(
+            &code,
+            0x8000,
+            &PolicyHints {
+                readonly_ranges: &ro_short,
+                ..PolicyHints::EMPTY
+            },
+        );
+        assert_eq!(
+            access_ords(&f_short),
+            [(0x800c, Ordering::Tso), (0x800f, Ordering::Tso)]
+        );
     }
 }

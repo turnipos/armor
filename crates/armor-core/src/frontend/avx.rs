@@ -133,20 +133,18 @@ impl Tr {
     }
 
     /// Store 128-bit or 256-bit vector to `addr` (`Store256` ensures I3 atomicity).
-    fn store_vec(&mut self, addr: Value, lo: Value, hi: Option<Value>) {
+    fn store_vec(&mut self, addr: Value, lo: Value, hi: Option<Value>) -> Value {
         match hi {
             None => self.store(addr, lo),
-            Some(hi) => {
-                self.push(
-                    Op::Store256 {
-                        addr,
-                        lo,
-                        hi,
-                        ord: Ordering::Tso,
-                    },
-                    Ty::Unit,
-                );
-            }
+            Some(hi) => self.push(
+                Op::Store256 {
+                    addr,
+                    lo,
+                    hi,
+                    ord: Ordering::Tso,
+                },
+                Ty::Unit,
+            ),
         }
     }
 
@@ -204,7 +202,8 @@ impl Tr {
                 };
                 let lo = self.xmm_val(s);
                 let hi = is256.then(|| self.ymm_hi_val(s));
-                self.store_vec(a, lo, hi);
+                let st = self.store_vec(a, lo, hi);
+                self.mark_nontemporal(st);
             }
             M::Vmovss | M::Vmovsd => {
                 let (esz, ty) = if m == M::Vmovss {
