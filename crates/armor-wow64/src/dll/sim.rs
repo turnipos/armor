@@ -98,6 +98,22 @@ fn log_fail(what: &'static str) -> Result<(), &'static str> {
     Err(what)
 }
 
+/// Synchronously transition the code cache out of single-thread TSO mode
+/// (e.g. on a writable shared view mapping).
+pub fn force_multi_thread() {
+    if !CACHE.load(Acquire).is_null() {
+        cache().force_multi_thread(None);
+    }
+}
+
+#[inline(never)]
+fn new_cache_boxed(host: Wow64Host, cfg: Config) -> Result<*mut Cache<Wow64Host>, &'static str> {
+    let Ok(c) = Cache::new(host, cfg) else {
+        return Err("code cache");
+    };
+    Ok(Box::into_raw(Box::new(c)))
+}
+
 /// Bring Armor up for this process. `Err(why)`: the caller proxies to FEX (or, standalone, dies).
 #[inline(never)]
 pub fn process_init() -> Result<(), &'static str> {
@@ -139,6 +155,7 @@ pub fn process_init() -> Result<(), &'static str> {
         return log_fail("no 32-bit translator options");
     };
     opts.wrap_guard &= guard;
+    opts.hw_tso = !knobs.strict_tso && knobs.hw_tso && features.hw_tso;
     opts.cpu_count = rt::host_cpu_count();
     let cache_dir = diskio::resolve_cache_dir();
     let disk_cache = cache_dir.is_some();
@@ -168,17 +185,19 @@ pub fn process_init() -> Result<(), &'static str> {
         stats_log: knobs.stats,
         patch_smc: knobs.patch_smc,
         checked_inline: knobs.checked_inline,
+        st_tso: knobs.st_tso,
         ..Config::default()
     };
-    let Ok(c) = Cache::new(host, cfg) else {
+    let Ok(c_ptr) = new_cache_boxed(host, cfg) else {
         return log_fail("code cache");
     };
-    let (lo, hi) = c.code_range();
+    // SAFETY: `new_cache_boxed` just leaked a live `Cache<Wow64Host>`.
+    let (lo, hi) = unsafe { (*c_ptr).code_range() };
     if !mem::is_high(lo, hi - lo) {
         return log_fail("code cache below 4 GiB");
     }
     pdata_init(knobs.pdata(), knobs.pdata_whole);
-    CACHE.store(Box::into_raw(Box::new(c)), Release);
+    CACHE.store(c_ptr, Release);
     let Ok(b) = host::alloc_bridge(&bridge::BRIDGE_CODE) else {
         return log_fail("bridge page");
     };

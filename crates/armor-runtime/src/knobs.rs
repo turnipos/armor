@@ -26,6 +26,8 @@
 //! | `pdata_whole` | `ARMOR_PDATA=whole` (whole-frame escape model, before 2026-12-12) | none | off |
 //! | `x87_pin` | `ARMOR_X87_PIN=0/1` | none | on |
 //! | `tso_forward` | `ARMOR_TSO_FORWARD=0` | none | on (`Policy::Proven` only) |
+//! | `st_tso` | `ARMOR_ST_TSO=0/1` | none | on (`Policy::Proven` only) |
+//! | `hw_tso` | `ARMOR_HW_TSO=0/1` | none | on when host supports HW TSO (`Policy::Proven` only) |
 //! | `stats` | `ARMOR_STATS=1` | none | off |
 //! | `sample_rip` | `ARMOR_SAMPLE_RIP=1` | none | off |
 //!
@@ -102,6 +104,12 @@ pub struct Knobs {
     /// later `Tso` load where x86-TSO can't tell (`ARMOR_TSO_FORWARD=0`
     /// turns it off). `Policy::Proven` only.
     pub tso_forward: bool,
+    /// `Config::st_tso`: sound dynamic single-thread TSO bypass while OS
+    /// thread count == 1 (`ARMOR_ST_TSO=0` or `ARMOR_TSO=strict` disable it).
+    pub st_tso: bool,
+    /// `Options::hw_tso`: use host hardware TSO when supported (`ARMOR_HW_TSO=0`
+    /// or `ARMOR_TSO=strict` disable it).
+    pub hw_tso: bool,
     /// `Config::stats_log`: a stats line (compiles, misses, flushes, cache,
     /// checkpoint and compile stall times) every 5 s while compiling and at
     /// exit.
@@ -136,6 +144,8 @@ impl Default for Knobs {
             pdata_whole: false,
             x87_pin: true,
             tso_forward: true,
+            st_tso: true,
+            hw_tso: true,
             stats: false,
             sample_rip: false,
         }
@@ -227,6 +237,8 @@ impl Knobs {
             wrap_guard: get("ARMOR_WRAP_GUARD").as_deref() != Some("0"),
             x87_pin: get("ARMOR_X87_PIN").as_deref() != Some("0"),
             tso_forward: get("ARMOR_TSO_FORWARD").as_deref() != Some("0"),
+            st_tso: !strict_tso && get("ARMOR_ST_TSO").as_deref() != Some("0"),
+            hw_tso: !strict_tso && get("ARMOR_HW_TSO").as_deref() != Some("0"),
             pdata_hints: get("ARMOR_PDATA").as_deref() != Some("0"),
             pdata_whole: get("ARMOR_PDATA").as_deref() == Some("whole"),
             stats: get("ARMOR_STATS").as_deref() == Some("1"),
@@ -281,6 +293,11 @@ mod tests {
         assert!(k.pdata());
         assert!(k.volatile_metadata && !k.x87_full && k.avx && !k.no_afp);
         assert!(!k.relax_vector_tso && !k.relax_memcpy_tso && k.relax_stack_tso);
+        assert!(k.st_tso && k.hw_tso);
+        assert!(!knobs(&[("ARMOR_ST_TSO", "0")]).st_tso);
+        assert!(!knobs(&[("ARMOR_HW_TSO", "0")]).hw_tso);
+        assert!(!knobs(&[("ARMOR_TSO", "strict")]).st_tso);
+        assert!(!knobs(&[("ARMOR_TSO", "strict")]).hw_tso);
         assert!(k.x87_pin);
         assert!(!knobs(&[("ARMOR_X87_PIN", "0")]).x87_pin);
         assert!(knobs(&[("ARMOR_X87_PIN", "1")]).x87_pin);

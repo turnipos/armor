@@ -1262,6 +1262,9 @@ pub unsafe extern "system" fn NotifyMapViewOfSection(
     let f = hit(F::NotifyMapViewOfSection);
     maybe_dump();
     if ARMOR.load(Relaxed) {
+        if matches!(prot & 0xff, 0x04 | 0x08 | 0x40 | 0x80) {
+            ec::force_multi_thread();
+        }
         syscall::vm_cache_invalidate_range_or_all(a as u64, s);
         if !a.is_null() {
             ec::register_module_hints(a as u64);

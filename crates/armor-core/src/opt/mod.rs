@@ -49,7 +49,7 @@ pub struct Scratch {
     subst: Vec<Value>,
     live: Vec<bool>,
     work: Vec<u32>,
-    flags: [Vec<bool>; 6],
+    flags: [Vec<bool>; 7],
     preds: Vec<u32>,
     dom_children: Vec<u32>,
     unique_pred: Vec<Option<usize>>,
@@ -2296,6 +2296,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
         proven_private,
         proven_readonly,
         eliminated,
+        hw_tso_access,
     ] = &mut s.flags;
 
     // Compute hot liveness (excluding cold fault snapshots and cold trap side exits)
@@ -2376,8 +2377,12 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
 
     // Provenance lookup for `PROOF_LOCAL_STACK` / `PROOF_READONLY_PAGE` accesses
     // (and, with `tso_forward`, the frame proofs: slots no other thread sees).
+    // `PROOF_SINGLE_THREAD` is thread-private while active; `PROOF_HW_TSO` uses
+    // hardware TSO on plain instructions and MUST still respect x86-TSO load
+    // ordering (e.g. never fold `Load [x]` across a disjoint `Load [y]`).
     let mut proven_private = filled(proven_private, n, false);
     let mut proven_readonly = filled(proven_readonly, n, false);
+    let mut hw_tso_access = filled(hw_tso_access, n, false);
     for r in &f.provenance {
         if (r.value.0 as usize) >= n {
             continue;
@@ -2387,11 +2392,14 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
                 proven_private[r.value.0 as usize] = true;
                 proven_readonly[r.value.0 as usize] = true;
             }
-            Provenance::Proof(PROOF_LOCAL_STACK) => {
+            Provenance::Proof(PROOF_LOCAL_STACK | crate::policy::PROOF_SINGLE_THREAD) => {
                 proven_private[r.value.0 as usize] = true;
             }
             Provenance::Proof(PROOF_FRAME_SLOT | PROOF_FRAME_DERIVED) if fwd => {
                 proven_private[r.value.0 as usize] = true;
+            }
+            Provenance::Proof(crate::policy::PROOF_HW_TSO) => {
+                hw_tso_access[r.value.0 as usize] = true;
             }
             _ => {}
         }
@@ -2516,18 +2524,23 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
                     let s_addr = canon_addr_in(f, addr, wrap32);
                     let s_ty = f.insts[val.0 as usize].ty;
                     let s_sz = (s_ty.bits() / 8) as i64;
+                    let eff_ord = if ord == Ordering::Plain && hw_tso_access[vi] {
+                        Ordering::Tso
+                    } else {
+                        ord
+                    };
                     mem.retain(|&(k_addr, _), e| {
                         e.readonly || proven_disjoint(s_addr, s_sz, k_addr, e.size)
                     });
-                    if fwd && ord == Ordering::TsoChecked {
+                    if fwd && eff_ord == Ordering::TsoChecked {
                         // Checked store may branch to a full barrier; end non-private reuse.
                         epoch = epoch.wrapping_add(1);
                         mem.retain(|_, e| e.proven_private);
                     }
-                    if ord == Ordering::Plain
-                        || (fwd && matches!(ord, Ordering::Tso | Ordering::TsoSplit))
+                    if eff_ord == Ordering::Plain
+                        || (fwd && matches!(eff_ord, Ordering::Tso | Ordering::TsoSplit))
                     {
-                        let tso = matches!(ord, Ordering::Tso | Ordering::TsoSplit);
+                        let tso = matches!(eff_ord, Ordering::Tso | Ordering::TsoSplit);
                         mem.insert(
                             (s_addr, ty_id(s_ty)),
                             MemEntry {
@@ -2547,7 +2560,12 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
                     let l_addr = canon_addr_in(f, addr, wrap32);
                     let l_tid = ty_id(ty);
                     let l_sz = (ty.bits() / 8) as i64;
-                    if ord == Ordering::Plain {
+                    let eff_ord = if ord == Ordering::Plain && hw_tso_access[vi] {
+                        Ordering::Tso
+                    } else {
+                        ord
+                    };
+                    if eff_ord == Ordering::Plain {
                         if let Some(&e) = mem.get(&(l_addr, l_tid))
                             && window(&e)
                         {
@@ -2575,7 +2593,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
                                 guest_idx,
                             },
                         );
-                    } else if fwd && matches!(ord, Ordering::Tso | Ordering::TsoSplit) {
+                    } else if fwd && matches!(eff_ord, Ordering::Tso | Ordering::TsoSplit) {
                         // No ordered load since the entry: this load may run right
                         // after the access that made it and see the same value.
                         if let Some(&e) = mem.get(&(l_addr, l_tid))
@@ -2611,18 +2629,23 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
                 }
                 Op::Store256 { addr, lo, hi, ord } => {
                     let s_addr = canon_addr_in(f, addr, wrap32);
+                    let eff_ord = if ord == Ordering::Plain && hw_tso_access[vi] {
+                        Ordering::Tso
+                    } else {
+                        ord
+                    };
                     mem.retain(|&(k_addr, _), e| {
                         e.readonly || proven_disjoint(s_addr, 32, k_addr, e.size)
                     });
-                    if fwd && ord == Ordering::TsoChecked {
+                    if fwd && eff_ord == Ordering::TsoChecked {
                         epoch = epoch.wrapping_add(1);
                         mem.retain(|_, e| e.proven_private);
                     }
-                    if ord == Ordering::Plain
-                        || (fwd && matches!(ord, Ordering::Tso | Ordering::TsoSplit))
+                    if eff_ord == Ordering::Plain
+                        || (fwd && matches!(eff_ord, Ordering::Tso | Ordering::TsoSplit))
                     {
                         let v128_tid = ty_id(Ty::V128);
-                        let tso = matches!(ord, Ordering::Tso | Ordering::TsoSplit);
+                        let tso = matches!(eff_ord, Ordering::Tso | Ordering::TsoSplit);
                         let entry = |val| MemEntry {
                             val,
                             size: 16,
@@ -2643,7 +2666,12 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
                     continue;
                 }
                 Op::CondLoad { ord, .. } => {
-                    if ord != Ordering::Plain {
+                    let eff_ord = if ord == Ordering::Plain && hw_tso_access[vi] {
+                        Ordering::Tso
+                    } else {
+                        ord
+                    };
+                    if eff_ord != Ordering::Plain {
                         epoch = epoch.wrapping_add(1);
                         mem.retain(|_, e| e.proven_private);
                     } else if fwd && !proven_private[vi] {
@@ -2715,6 +2743,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
         proven_private,
         proven_readonly,
         eliminated,
+        hw_tso_access,
     ];
     s.work = work;
     s.preds = preds;
@@ -3227,6 +3256,69 @@ mod tests {
         assert!(
             f_split.blocks.iter().all(|b| b.params.is_empty()),
             "collapsed loop has no join params"
+        );
+    }
+
+    /// Under multi-threaded `PROOF_HW_TSO`, `Load [x]; Load [y]; Load [x]`
+    /// MUST keep both loads of `[x]` (MP+reload x86-TSO rule), whereas under
+    /// `PROOF_SINGLE_THREAD` the second load of `[x]` folds cleanly.
+    #[test]
+    fn hw_tso_preserves_mp_reload_while_single_thread_folds() {
+        // mov eax, [rbx]; mov ecx, [rbx+8]; mov edx, [rbx]
+        #[rustfmt::skip]
+        let code = [
+            0x8b, 0x03,       // mov eax, [rbx]
+            0x8b, 0x4b, 0x08, // mov ecx, [rbx+8]
+            0x8b, 0x13,       // mov edx, [rbx]
+        ];
+        let count_loads = |f: &Func| -> usize {
+            f.blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .filter(|&&v| matches!(f.op(v), Op::Load { .. }))
+                .count()
+        };
+
+        let mut f_hw = build(&code, 0x1000, 64).unwrap();
+        crate::policy::apply_with_relax(
+            &mut f_hw,
+            Policy::Proven,
+            &PolicyHints::EMPTY,
+            crate::policy::Relax {
+                hw_tso: true,
+                ..crate::policy::Relax::NONE
+            },
+        );
+        run_cfg(
+            &mut f_hw,
+            &mut Scratch::default(),
+            Cfg { tso_forward: true },
+        );
+        assert_eq!(
+            count_loads(&f_hw),
+            3,
+            "PROOF_HW_TSO must not fold across Load [y]"
+        );
+
+        let mut f_st = build(&code, 0x1000, 64).unwrap();
+        crate::policy::apply_with_relax(
+            &mut f_st,
+            Policy::Proven,
+            &PolicyHints::EMPTY,
+            crate::policy::Relax {
+                single_thread: true,
+                ..crate::policy::Relax::NONE
+            },
+        );
+        run_cfg(
+            &mut f_st,
+            &mut Scratch::default(),
+            Cfg { tso_forward: true },
+        );
+        assert_eq!(
+            count_loads(&f_st),
+            2,
+            "PROOF_SINGLE_THREAD may fold redundant Load [x]"
         );
     }
 }

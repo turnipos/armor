@@ -205,6 +205,12 @@ pub struct Config {
     /// `ARMOR_STATS=1`: log [`Stats::line`] at most every 5 s while
     /// compiling and on `ProcessTerm` ([`Cache::log_stats`]).
     pub stats_log: bool,
+    /// Dynamic single-thread TSO bypass (`ST-TSO`, `Policy::Proven` only):
+    /// skip TSO barriers while `Host::os_thread_count() == Some(1)` and
+    /// synchronously flush before a 2nd thread enters translated code. Never
+    /// persisted to `.armorcache`. Default `false` here; frontends enable via
+    /// `Knobs::st_tso`.
+    pub st_tso: bool,
 }
 
 impl Default for Config {
@@ -229,6 +235,7 @@ impl Default for Config {
             patch_burst: 64,
             checked_inline: true,
             stats_log: false,
+            st_tso: false,
         }
     }
 }
@@ -249,6 +256,11 @@ pub enum Stop {
 const RI_CHECKED: u8 = 1 << 0;
 const RI_HAS_CALL: u8 = 1 << 1;
 const RI_USES_FP: u8 = 1 << 2;
+
+/// Monotonic ST-TSO -> MT transition states (`Cache::mt_state`).
+const ST_ACTIVE: u8 = 0;
+const MT_TRANSITIONING: u8 = 1;
+const MT_READY: u8 = 2;
 const RI_SETS_MXCSR: u8 = 1 << 3;
 const RI_WIDE_TABLES: u8 = 1 << 4;
 /// Dual-use bit (mutually exclusive on `RI_CHECKED`):
@@ -1031,6 +1043,10 @@ struct Inner {
     limbo_l2: Vec<*mut Table>,
     limbo_slabs: Vec<MetaSlab>,
     limbo_threads: Vec<Thread>,
+    /// Number of `PROOF_SINGLE_THREAD` blocks published in the active arena.
+    st_blocks: u64,
+    /// Max flush epoch that retired an arena containing `st_blocks > 0`.
+    retired_st_epoch: u64,
 }
 
 // SAFETY: raw L2 table and `RegionInfo` pointers are owned by `Inner` / its slabs
@@ -1357,6 +1373,12 @@ pub struct Stats {
     /// longest (ns): what a game thread waits for on a miss.
     pub compile_ns: AtomicU64,
     pub compile_max_ns: AtomicU64,
+    /// Dynamic single-thread TSO (`ST-TSO`) compiles, 1T→MT transition flushes,
+    /// blocks flushed by the transition, and transition flush latency (ns).
+    pub st_tso_compiles: AtomicU64,
+    pub st_tso_flushes: AtomicU64,
+    pub st_tso_flushed_blocks: AtomicU64,
+    pub st_tso_flush_ns: AtomicU64,
 }
 
 impl Stats {
@@ -1376,7 +1398,7 @@ impl Stats {
              disk_files_loaded={} disk_segments_loaded={} disk_load_ms={} disk_saved={} disk_files_saved={} \
              ckpts={} ckpt_ms={} ckpt_max_ms={} disk_appends={} disk_tombstones={} ckpt_fresh={} \
              ckpt_deferred={} disk_rewrites={} disk_verified_loaded={} disk_verified={} disk_verify_miss={} \
-             hot_kb={} cold_kb={}\n",
+             hot_kb={} cold_kb={} st_compiles={} st_flushes={} st_flushed={} st_flush_ms={}\n",
             r(&self.compiles),
             r(&self.translations),
             r(&self.discarded),
@@ -1414,6 +1436,10 @@ impl Stats {
             r(&self.disk_verify_misses),
             r(&self.hot_bytes) >> 10,
             r(&self.cold_bytes) >> 10,
+            r(&self.st_tso_compiles),
+            r(&self.st_tso_flushes),
+            r(&self.st_tso_flushed_blocks),
+            ms(&self.st_tso_flush_ns),
         )
     }
 }
@@ -1455,11 +1481,20 @@ pub struct Cache<H: Host> {
     pending_protects: SpinLock<Vec<(u64, u64)>>,
     has_pending_protects: AtomicBool,
     epoch: AtomicU64,
+    /// Highest flush epoch whose Step 3 ack round has finished (every thread
+    /// in simulation has acked and left retired arenas).
+    completed_epoch: AtomicU64,
     pub_seq: AtomicU64,
     inval_seq: AtomicU64,
     ras_epoch: AtomicU64,
     has_reused: AtomicBool,
     flush_owner: AtomicBool,
+    /// Monotonic single-thread → multi-thread TSO state:
+    /// `0 = ST_ACTIVE`, `1 = MT_TRANSITIONING`, `2 = MT_READY` (sticky).
+    mt_state: core::sync::atomic::AtomicU8,
+    /// Monotonic count of [`Cache::attach`] calls so a 2nd thread always
+    /// transitions to `MT_READY` even if the 1st already detached.
+    ever_attached: AtomicUsize,
     l2: AtomicPtr<Table>,
     barrier: BarrierMode,
     /// Guest instructions whose access crossed 16 bytes (`unaligned_rips`,
@@ -2058,8 +2093,14 @@ impl<H: Host> Cache<H> {
             limbo_l2: Vec::new(),
             limbo_slabs: Vec::new(),
             limbo_threads: Vec::new(),
+            st_blocks: 0,
+            retired_st_epoch: 0,
         };
         let patch_buf = alloc::vec![0u8; 2 * host.page_size()].into_boxed_slice();
+        let st_eligible = cfg.st_tso
+            && cfg.opts.policy == armor_core::policy::Policy::Proven
+            && !cfg.opts.hw_tso
+            && host.os_thread_count() == Some(1);
         let cache = Cache {
             barrier: host.barrier_mode(),
             host,
@@ -2079,11 +2120,18 @@ impl<H: Host> Cache<H> {
             pending_protects: SpinLock::new(Vec::new()),
             has_pending_protects: AtomicBool::new(false),
             epoch: AtomicU64::new(1),
+            completed_epoch: AtomicU64::new(1),
             pub_seq: AtomicU64::new(0),
             inval_seq: AtomicU64::new(0),
             ras_epoch: AtomicU64::new(1),
             has_reused: AtomicBool::new(false),
             flush_owner: AtomicBool::new(false),
+            mt_state: core::sync::atomic::AtomicU8::new(if st_eligible {
+                ST_ACTIVE
+            } else {
+                MT_READY
+            }),
+            ever_attached: AtomicUsize::new(0),
             l2: AtomicPtr::new(Box::into_raw(Box::new(Table::new(cfg.l2_log2)))),
             unaligned: SpinLock::new(BTreeSet::new()),
             has_unaligned: AtomicBool::new(false),
@@ -3049,8 +3097,88 @@ impl<H: Host> Cache<H> {
 
     // ---- threads ----
 
+    /// Whether dynamic single-thread TSO bypass (`ST-TSO`) is currently active.
+    pub fn is_single_threaded(&self) -> bool {
+        self.mt_state.load(Ordering::Acquire) == ST_ACTIVE
+    }
+
+    /// Monotonically transition this cache from `ST_ACTIVE` to `MT_READY`,
+    /// synchronously flushing any `PROOF_SINGLE_THREAD` code and waiting until
+    /// every thread in simulation has acked out of retired arenas.
+    ///
+    /// Safe to call concurrently from multiple threads; once `MT_READY`, this
+    /// is a single `Acquire` load (zero locks, zero oscillation).
+    pub fn force_multi_thread(&self, st: Option<*mut CpuState>) {
+        if self.mt_state.load(Ordering::Acquire) == MT_READY {
+            return;
+        }
+        match self.mt_state.compare_exchange(
+            ST_ACTIVE,
+            MT_TRANSITIONING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                let t0 = self.host.now_ns();
+                let (st_blocks, retired_ep, seen_ep) = {
+                    let g = self.lock_code(st);
+                    (g.st_blocks, g.retired_st_epoch, self.epoch())
+                };
+                let wait_ep = if st_blocks > 0 {
+                    self.flush_st(st, seen_ep);
+                    seen_ep + 1
+                } else {
+                    retired_ep
+                };
+                // Wait even if a racing flush retired ST-TSO blocks before us.
+                while wait_ep != 0 && self.completed_epoch.load(Ordering::Acquire) < wait_ep {
+                    if let Some(st) = st {
+                        // SAFETY: caller's own registered state.
+                        unsafe { self.ack_if_flush(st) };
+                    }
+                    self.host.yield_now();
+                }
+                if st_blocks > 0 {
+                    if self.cfg.disk_cache {
+                        self.disk.lock_with(|| {}).reset_loaded_after_flush();
+                    }
+                    let dt = self.host.now_ns().saturating_sub(t0);
+                    self.stats.st_tso_flushes.fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .st_tso_flushed_blocks
+                        .fetch_add(st_blocks, Ordering::Relaxed);
+                    self.stats.st_tso_flush_ns.fetch_add(dt, Ordering::Relaxed);
+                }
+                self.mt_state.store(MT_READY, Ordering::Release);
+            }
+            Err(MT_READY) => {}
+            Err(_) => {
+                while self.mt_state.load(Ordering::Acquire) != MT_READY {
+                    if let Some(st) = st {
+                        // SAFETY: caller's own registered state.
+                        unsafe { self.ack_if_flush(st) };
+                    }
+                    self.host.yield_now();
+                }
+            }
+        }
+    }
+
     /// Register a new thread (§5.7). Detach it with [`Cache::detach`].
     pub fn attach(&self) -> Result<Thread, Error> {
+        if self.cfg.opts.policy == armor_core::policy::Policy::Proven
+            && self.cfg.opts.hw_tso
+            && self.host.features().hw_tso
+            && !self.host.enable_thread_hw_tso()
+        {
+            return Err(Error::Internal("enable_thread_hw_tso failed".into()));
+        }
+        let prev = self.ever_attached.fetch_add(1, Ordering::AcqRel);
+        if self.mt_state.load(Ordering::Acquire) != MT_READY
+            && (prev >= 1 || self.host.os_thread_count() != Some(1))
+        {
+            self.force_multi_thread(None);
+        }
         let mut t = match self.free_threads.lock_with(|| {}).pop() {
             Some(mut reused) => {
                 reused.reset_for_reuse();
@@ -4282,6 +4410,20 @@ impl<H: Host> Cache<H> {
                 opts.max_insts = 1;
             }
             opts.x87_top = self.x87_top_for(st, rip);
+            let mut st_tso = self.mt_state.load(Ordering::Acquire) == ST_ACTIVE
+                && opts.policy == armor_core::policy::Policy::Proven
+                && !opts.hw_tso
+                && !pre_checked
+                && masks == MXCSR_ALL_MASKED
+                && opts.max_insts == self.cfg.opts.max_insts;
+            if st_tso
+                && (self.stats.st_tso_compiles.load(Ordering::Relaxed) & 31) == 0
+                && self.host.os_thread_count() != Some(1)
+            {
+                self.force_multi_thread(Some(st));
+                st_tso = false;
+            }
+            opts.single_thread = st_tso;
             if self.has_single.load(Ordering::Acquire) {
                 let single = self.single.lock_with(|| {});
                 if single.contains(&rip) {
@@ -4402,8 +4544,10 @@ impl<H: Host> Cache<H> {
                 )
             };
             // The options a staged region was compiled with (below).
+            // NEVER persist `ST-TSO` blocks into `.armorcache`.
             let stageable = self.cfg.disk_cache
                 && !pre_checked
+                && !opts.single_thread
                 && masks == MXCSR_ALL_MASKED
                 && opts.max_insts == self.cfg.opts.max_insts;
             // A verified record (code a packed image may still rewrite) stands
@@ -4598,10 +4742,11 @@ impl<H: Host> Cache<H> {
                 h.mark_all_ro_cached();
             }
             let mut g = self.lock_code(Some(st));
-            // Step 3: discard if a flush ran, PE hints changed, or any source
-            // page's generation moved (write fault, protect, or icache flush)
-            // since step 1.
+            // Step 3: discard if a flush ran, ST-TSO transitioned to MT, PE
+            // hints changed, or any source page's generation moved (write
+            // fault, protect, or icache flush) since step 1.
             if self.epoch() != epoch
+                || (st_tso && self.mt_state.load(Ordering::Acquire) != ST_ACTIVE)
                 || self.hints_gen.load(Ordering::Acquire) != hints_gen
                 || !self.pages_unchanged(&tracked.pages[..tracked.len])
             {
@@ -4653,6 +4798,15 @@ impl<H: Host> Cache<H> {
                 // Already in the file.
                 self.stats.disk_verified.fetch_add(1, Ordering::Relaxed);
             } else if stageable && !checked {
+                debug_assert!(
+                    !opts.single_thread
+                        && !c.relaxed.iter().any(|r| {
+                            r.why
+                                == armor_core::policy::Provenance::Proof(
+                                    armor_core::policy::PROOF_SINGLE_THREAD,
+                                )
+                        })
+                );
                 let mut d = self.disk.lock_with(|| {});
                 // An invalidation reached this region's pages since this
                 // compile fetched its bytes: don't stage (the region may
@@ -4698,6 +4852,10 @@ impl<H: Host> Cache<H> {
                     error: Error::Internal("cold part out of branch range".into()),
                 });
             };
+            if st_tso {
+                g.st_blocks = g.st_blocks.saturating_add(1);
+                self.stats.st_tso_compiles.fetch_add(1, Ordering::Relaxed);
+            }
             if compiled_loop {
                 self.stats.loops_compiled.fetch_add(1, Ordering::Relaxed);
             }
@@ -6525,6 +6683,10 @@ impl<H: Host> Cache<H> {
         let e = {
             let mut g = self.lock_code(st);
             let e = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            if g.st_blocks > 0 {
+                g.retired_st_epoch = e;
+                g.st_blocks = 0;
+            }
             let old = g.active;
             g.retired.push(old);
             g.arenas[old].clear_control();
@@ -6578,6 +6740,7 @@ impl<H: Host> Cache<H> {
             ack();
             self.host.yield_now();
         }
+        self.completed_epoch.fetch_max(e, Ordering::Release);
         // Step 5.
         {
             let mut g = self.lock_code(st);

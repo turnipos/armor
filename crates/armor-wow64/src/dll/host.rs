@@ -312,6 +312,7 @@ fn id_regs() -> (u64, u64, u64, u64, u64) {
     (i0, i1, m1, m2, i2)
 }
 
+#[inline(never)]
 pub fn features() -> HostFeatures {
     let (i0, i1, m1, m2, i2) = id_regs();
     let f = |r: u64, lsb: u32| (r >> lsb) & 0xf;
@@ -338,8 +339,118 @@ pub fn features() -> HostFeatures {
         sha: !no_crypto && f(i0, 8) >= 1 && f(i0, 12) >= 1,
         frintts: f(i1, 32) >= 1,
         lse2: f(m2, 32) >= 1,
+        hw_tso: probe_hw_tso_raw(),
         page_size: 4096,
     }
+}
+
+const PR_GET_MEM_MODEL: u64 = 0x6d4d_444c;
+const PR_SET_MEM_MODEL: u64 = 0x4d4d_444c;
+const PR_SET_MEM_MODEL_TSO: u64 = 1;
+
+#[inline(never)]
+fn linux_proc_stat_threads() -> Option<usize> {
+    const SYS_OPENAT: u64 = 56;
+    const SYS_CLOSE: u64 = 57;
+    const SYS_READ: u64 = 63;
+    const AT_FDCWD: i64 = -100;
+    const O_RDONLY_CLOEXEC: u64 = 0x80000;
+    let path = b"/proc/self/stat\0";
+    let fd: i64;
+    // SAFETY: plain Linux `openat` on a static NUL-terminated path.
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") SYS_OPENAT,
+            inlateout("x0") AT_FDCWD => fd,
+            in("x1") path.as_ptr(),
+            in("x2") O_RDONLY_CLOEXEC,
+            in("x3") 0u64,
+            options(nostack),
+        );
+    }
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = [0u8; 256];
+    let n: i64;
+    // SAFETY: reading into our own stack buffer from a valid open fd.
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") SYS_READ,
+            inlateout("x0") fd => n,
+            in("x1") buf.as_mut_ptr(),
+            in("x2") buf.len() as u64,
+            options(nostack),
+        );
+    }
+    let _close_r: i64;
+    // SAFETY: closing the fd we just opened.
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") SYS_CLOSE,
+            inlateout("x0") fd => _close_r,
+            options(nostack),
+        );
+    }
+    if n <= 0 {
+        return None;
+    }
+    armor_runtime::host::parse_proc_stat_threads(&buf[..n as usize])
+}
+
+#[inline(never)]
+fn linux_enable_hw_tso() -> bool {
+    const SYS_PRCTL: u64 = 167;
+    let set_r: i64;
+    // SAFETY: plain Linux `prctl(PR_SET_MEM_MODEL, PR_SET_MEM_MODEL_TSO)` with no pointers.
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") SYS_PRCTL,
+            inlateout("x0") PR_SET_MEM_MODEL as i64 => set_r,
+            in("x1") PR_SET_MEM_MODEL_TSO,
+            in("x2") 0u64,
+            in("x3") 0u64,
+            in("x4") 0u64,
+            options(nostack),
+        );
+    }
+    if set_r != 0 {
+        return false;
+    }
+    let get_r: i64;
+    // SAFETY: plain Linux `prctl(PR_GET_MEM_MODEL)` with no pointers.
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") SYS_PRCTL,
+            inlateout("x0") PR_GET_MEM_MODEL as i64 => get_r,
+            in("x1") 0u64,
+            in("x2") 0u64,
+            in("x3") 0u64,
+            in("x4") 0u64,
+            options(nostack),
+        );
+    }
+    get_r == PR_SET_MEM_MODEL_TSO as i64
+}
+
+/// Probe hardware TSO before `HEAP.init()` using stack-only env checks.
+#[inline(never)]
+fn probe_hw_tso_raw() -> bool {
+    let mut v = [0u16; 64];
+    if matches!(env(super::rt::w!("ARMOR_TSO"), &mut v), Some(n) if v[..n].iter().copied().eq("strict".encode_utf16()))
+    {
+        return false;
+    }
+    if matches!(env(super::rt::w!("ARMOR_HW_TSO"), &mut v), Some(n) if v[..n].iter().copied().eq("0".encode_utf16()))
+    {
+        return false;
+    }
+    linux_enable_hw_tso()
 }
 
 /// [`armor_runtime::sync`] lock waiters' yield hook (already imported: `yield_now`).
@@ -656,6 +767,14 @@ impl Host for Wow64Host {
             return false;
         };
         diskio::append_file(dir, name, expected_len, data)
+    }
+
+    fn os_thread_count(&self) -> Option<usize> {
+        linux_proc_stat_threads()
+    }
+
+    fn enable_thread_hw_tso(&self) -> bool {
+        self.features.hw_tso && linux_enable_hw_tso()
     }
 
     /// Lazy i386 frame-escape proofs (`armor_pdata::i386`).

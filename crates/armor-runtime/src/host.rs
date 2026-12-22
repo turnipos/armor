@@ -23,6 +23,9 @@ pub struct HostFeatures {
     /// FEAT_FRINTTS (`frint32*`/`frint64*`, Armv8.5): `armor-core` lowers
     /// `cvt*2si` saturation with them unconditionally.
     pub frintts: bool,
+    /// Host hardware TSO mode (`PR_SET_MEM_MODEL_TSO` / Apple Silicon TSO)
+    /// probed and enabled for this process.
+    pub hw_tso: bool,
     pub page_size: usize,
 }
 
@@ -227,6 +230,17 @@ pub trait Host: Sync {
         let _ = (name, expected_len, data);
         false
     }
+    /// Current OS thread count of this process (`None` = unknown, fail-closed
+    /// to multi-thread TSO). Used by `ST-TSO` so multi-threaded processes
+    /// start directly in MT mode without compiling/flushing ST blocks.
+    fn os_thread_count(&self) -> Option<usize> {
+        None
+    }
+    /// Enable hardware TSO on the calling thread (`Cache::attach` when
+    /// `hw_tso` is enabled). Returns `true` when hardware TSO is active.
+    fn enable_thread_hw_tso(&self) -> bool {
+        false
+    }
     /// Lazily resolve whole-function PE `.pdata` stack-escape proof ranges for
     /// the function containing `pc`. Returns `(frame_ranges, frame_derived_ranges)`
     /// (sorted, non-overlapping) when available. Only called on cold compiles
@@ -240,6 +254,28 @@ pub trait Host: Sync {
     )> {
         None
     }
+}
+
+/// Parse Linux `/proc/self/stat` field 20 (`num_threads`, index 17 after the
+/// last `") "`) without allocating. Returns `None` on malformed input (fail-closed).
+pub fn parse_proc_stat_threads(buf: &[u8]) -> Option<usize> {
+    let close = buf.iter().rposition(|&b| b == b')')?;
+    let rest = buf.get(close + 2..)?;
+    if buf.get(close + 1) != Some(&b' ') {
+        return None;
+    }
+    let field = rest.split(|&b| b == b' ').nth(17)?;
+    if field.is_empty() {
+        return None;
+    }
+    let mut n = 0usize;
+    for &b in field {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
+    }
+    (n > 0).then_some(n)
 }
 
 /// A process image path (UTF-16, `\` or `/` separated) as one
@@ -304,5 +340,15 @@ mod tests {
         assert_eq!(image_token(&w("steam.exe")), "steam.exe");
         assert_eq!(image_token(&w(r"C:\dir\")), "");
         assert_eq!(image_token(&w(&"a".repeat(100))).len(), 64);
+    }
+
+    #[test]
+    fn parses_proc_stat_thread_count() {
+        let one = b"1234 (my (game) bin) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 1 0 99\n";
+        assert_eq!(super::parse_proc_stat_threads(one), Some(1));
+        let many = b"1234 (wine) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 12 0 99\n";
+        assert_eq!(super::parse_proc_stat_threads(many), Some(12));
+        assert_eq!(super::parse_proc_stat_threads(b"1234 (bad) S 1 2"), None);
+        assert_eq!(super::parse_proc_stat_threads(b""), None);
     }
 }

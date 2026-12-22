@@ -510,6 +510,7 @@ fn child_entry(p: &'static Process, st: CpuState, ctx: ThreadCtx) {
 /// no fuel polling, Linux syscalls on.
 fn core_options(
     features: armor_core::Features,
+    host_hw_tso: bool,
     mode: armor_core::Mode,
     wrap_guard: bool,
 ) -> armor_core::Options {
@@ -538,6 +539,7 @@ fn core_options(
         inline_ras: k.inline_ras_for(mode),
         avx: k.avx,
         tso_forward: k.tso_forward,
+        hw_tso: !k.strict_tso && k.hw_tso && host_hw_tso,
         wrap_guard: wrap_guard && k.wrap_guard,
         linux_syscall: true,
         cpu_count: syscall::online_cpus().clamp(1, 255) as u8,
@@ -634,8 +636,10 @@ pub fn run(opts: &Options) -> i32 {
         armor_core::Mode::X64
     };
     let wrap_guard = i386 && va_bits >= 40 && reserve_wrap_guard();
+    let host_features = armor_runtime::Host::features(&h);
     let core_opts = core_options(
-        armor_runtime::Host::features(&h).to_core(),
+        host_features.to_core(),
+        host_features.hw_tso,
         mode,
         wrap_guard,
     );
@@ -659,6 +663,7 @@ pub fn run(opts: &Options) -> i32 {
         stats_log: knobs.stats,
         patch_smc: knobs.patch_smc,
         checked_inline: knobs.checked_inline,
+        st_tso: knobs.st_tso,
         ..Config::default()
     };
     let cache = match Cache::new(h, cfg) {
