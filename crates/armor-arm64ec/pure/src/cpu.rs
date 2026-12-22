@@ -120,6 +120,7 @@ pub fn parse_features_from_id_regs(
         sha: !no_crypto && f(i0, 8) >= 1 && f(i0, 12) >= 1,
         frintts: f(i1, 32) >= 1,
         lse2: f(m2, 32) >= 1,
+        hw_tso: false,
         page_size: 4096,
     }
 }

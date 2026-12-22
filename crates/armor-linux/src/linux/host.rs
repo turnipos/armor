@@ -85,11 +85,32 @@ pub struct LinuxHost {
     hwcap: u64,
     hwcap2: u64,
     membarrier: bool,
+    hw_tso: bool,
     /// `ARMOR_LOG`-style debug tracing (`--strace` turns it on).
     pub trace: bool,
     /// `ARMOR_LINUX_CACHE`: where `.armorcache` files live.
     pub cache_dir: Option<std::path::PathBuf>,
     pub barriers: AtomicU64,
+}
+
+const PR_GET_MEM_MODEL: libc::c_long = 0x6d4d_444c;
+const PR_SET_MEM_MODEL: libc::c_long = 0x4d4d_444c;
+const PR_SET_MEM_MODEL_TSO: u64 = 1;
+
+fn enable_linux_hw_tso() -> bool {
+    // SAFETY: plain `prctl(PR_SET_MEM_MODEL, PR_SET_MEM_MODEL_TSO)` with no pointers.
+    let set_r = unsafe {
+        sys(
+            libc::SYS_prctl,
+            [PR_SET_MEM_MODEL as u64, PR_SET_MEM_MODEL_TSO, 0, 0, 0, 0],
+        )
+    } as i64;
+    if set_r != 0 {
+        return false;
+    }
+    // SAFETY: plain `prctl(PR_GET_MEM_MODEL)` with no pointers.
+    let get_r = unsafe { sys(libc::SYS_prctl, [PR_GET_MEM_MODEL as u64, 0, 0, 0, 0, 0]) } as i64;
+    get_r == PR_SET_MEM_MODEL_TSO as i64
 }
 
 impl Default for LinuxHost {
@@ -117,11 +138,14 @@ impl LinuxHost {
                 0,
             )
         } == 0;
+        let knobs = armor_runtime::knobs::Knobs::from_env(&|k| std::env::var(k).ok());
+        let hw_tso = knobs.hw_tso && !knobs.strict_tso && enable_linux_hw_tso();
         LinuxHost {
             page,
             hwcap,
             hwcap2,
             membarrier,
+            hw_tso,
             trace: false,
             cache_dir: None,
             barriers: AtomicU64::new(0),
@@ -367,6 +391,7 @@ impl Host for LinuxHost {
             aes: !no_crypto && self.hwcap & HWCAP_AES != 0,
             pmull: !no_crypto && self.hwcap & HWCAP_PMULL != 0,
             sha: !no_crypto && self.hwcap & HWCAP_SHA1 != 0 && self.hwcap & HWCAP_SHA2 != 0,
+            hw_tso: self.hw_tso,
             page_size: self.page,
         }
     }
@@ -548,6 +573,15 @@ impl Host for LinuxHost {
 
     fn has_xpwl(&self) -> bool {
         false
+    }
+
+    fn os_thread_count(&self) -> Option<usize> {
+        let bytes = std::fs::read("/proc/self/stat").ok()?;
+        armor_runtime::host::parse_proc_stat_threads(&bytes)
+    }
+
+    fn enable_thread_hw_tso(&self) -> bool {
+        self.hw_tso && enable_linux_hw_tso()
     }
 
     fn yield_now(&self) {

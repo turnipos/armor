@@ -60,6 +60,28 @@ fn sysctl_bool(name: &str) -> bool {
     r == 0 && v != 0
 }
 
+fn sysctl_set_tso_enable() -> bool {
+    let c = std::ffi::CString::new("kern.tso_enable").unwrap_or_default();
+    let one: i32 = 1;
+    let mut old: i32 = 0;
+    let mut old_len = std::mem::size_of::<i32>();
+    // SAFETY: attempts to enable per-thread Apple Silicon TSO (succeeds only on
+    // kernels exposing `kern.tso_enable`; returns ENOENT cleanly on stock macOS).
+    let r = unsafe {
+        libc::sysctlbyname(
+            c.as_ptr(),
+            (&mut old as *mut i32).cast(),
+            &mut old_len,
+            (&one as *const i32).cast::<c_void>() as *mut c_void,
+            std::mem::size_of::<i32>(),
+        )
+    };
+    if r != 0 {
+        return false;
+    }
+    sysctl_bool("kern.tso_enable")
+}
+
 /// One code mapping, both views.
 #[derive(Debug)]
 struct Dual {
@@ -125,6 +147,12 @@ pub struct MacHost {
     pub on_drain: Option<DrainHook>,
     /// Optional directory for persistent `.armorcache` disk code caching.
     pub cache_dir: Option<std::path::PathBuf>,
+    /// Simulated OS thread count for deterministic `ST-TSO` tests (`None` by
+    /// default so parallel `cargo test` runners fail closed to MT).
+    pub os_threads: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// Opt-in Apple Silicon hardware TSO probe (`false` by default so
+    /// `verify/litmus` negative controls stay weakly ordered).
+    pub enable_hw_tso: bool,
 }
 
 impl std::fmt::Debug for MacHost {
@@ -152,6 +180,20 @@ impl MacHost {
     pub fn with_cache_dir(dir: impl Into<std::path::PathBuf>) -> MacHost {
         let mut h = MacHost::default();
         h.cache_dir = Some(dir.into());
+        h
+    }
+
+    /// Host probing Apple Silicon hardware TSO (`kern.tso_enable`).
+    pub fn with_hw_tso() -> MacHost {
+        let mut h = MacHost::default();
+        h.enable_hw_tso = true;
+        h
+    }
+
+    /// Host with an injectable OS thread count for deterministic `ST-TSO` tests.
+    pub fn with_os_threads(n: Arc<std::sync::atomic::AtomicUsize>) -> MacHost {
+        let mut h = MacHost::default();
+        h.os_threads = Some(n);
         h
     }
 
@@ -199,8 +241,17 @@ impl Host for MacHost {
             sha: sysctl_bool("hw.optional.arm.FEAT_SHA1")
                 && sysctl_bool("hw.optional.arm.FEAT_SHA256"),
             frintts: sysctl_bool("hw.optional.arm.FEAT_FRINTTS"),
+            hw_tso: self.enable_hw_tso && sysctl_set_tso_enable(),
             page_size: self.page_size(),
         }
+    }
+
+    fn os_thread_count(&self) -> Option<usize> {
+        self.os_threads.as_ref().map(|n| n.load(Ordering::Acquire))
+    }
+
+    fn enable_thread_hw_tso(&self) -> bool {
+        self.enable_hw_tso && sysctl_set_tso_enable()
     }
 
     fn code_mem(&self, len: usize) -> Result<CodeMem, HostError> {

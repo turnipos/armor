@@ -290,6 +290,16 @@ pub struct Options {
     /// so the runtime arms `FPCR` (with `AH`, no `NEP`) and isolates `FPSR`
     /// once across contiguous x87 regions (default `false`).
     pub x87_fp_armed: bool,
+    /// Dynamic single-thread TSO bypass (`ST-TSO`, `Policy::Proven` only):
+    /// set per-compile by `armor-runtime` only while the process has 1 OS
+    /// thread and no shared writable mapping. Never persisted to `.armorcache`,
+    /// and flushed synchronously before a 2nd thread enters translated code.
+    pub single_thread: bool,
+    /// Host hardware TSO is active on every thread (`Policy::Proven` only,
+    /// e.g. `PR_SET_MEM_MODEL_TSO` or Apple Silicon HW TSO). Plain loads/stores
+    /// skip software barriers while atomics, `MFENCE`, and TSO-safe load reuse
+    /// semantics stay enforced.
+    pub hw_tso: bool,
     /// Guest-visible logical CPU count advertised by CPUID Leaf 1 (`EBX[23:16]`
     /// and `EDX[28]` HTT), Leaf 4, Leaf `0x0B`, and Leaf `0x8000_0008`
     /// (clamped to `1..=255`; default `1`).
@@ -326,6 +336,8 @@ impl Default for Options {
             x87_top: None,
             wrap_guard: false,
             x87_fp_armed: false,
+            single_thread: false,
+            hw_tso: false,
             cpu_count: 1,
         }
     }
@@ -504,6 +516,8 @@ pub fn translate_probed(
                 vector_tso: opts.relax_vector_tso,
                 memcpy_tso: opts.relax_memcpy_tso,
                 stack_tso: opts.relax_stack_tso,
+                single_thread: opts.single_thread,
+                hw_tso: opts.hw_tso,
             },
             &mut s.0.policy,
         );

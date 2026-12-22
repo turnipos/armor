@@ -34,6 +34,17 @@ pub const PROOF_FRAME_DERIVED: u32 = 4;
 /// `SFENCE`/`MFENCE`/`LOCK` (Intel SDM Vol. 3A §12.10.2).
 pub const PROOF_NONTEMPORAL: u32 = 5;
 
+/// Proof id: process has a single OS thread and no shared writable mapping
+/// (`Options::single_thread` under `Policy::Proven`); runtime synchronously
+/// flushes all `PROOF_SINGLE_THREAD` code before any 2nd thread enters
+/// translated code and never persists it to `.armorcache`.
+pub const PROOF_SINGLE_THREAD: u32 = 6;
+
+/// Proof id: host hardware TSO (`Options::hw_tso` under `Policy::Proven`,
+/// e.g. `PR_SET_MEM_MODEL_TSO` / Apple Silicon TSO) orders plain `ldr`/`str`
+/// in hardware while atomics and `MFENCE` stay ordered.
+pub const PROOF_HW_TSO: u32 = 7;
+
 /// Maximum magnitude of tracked 64-bit `entry_rsp` offsets (1 GiB) to stay well
 /// away from 64-bit address wraparound.
 const MAX_RSP_OFF: i64 = 1 << 30;
@@ -201,6 +212,10 @@ pub struct Relax {
     pub memcpy_tso: bool,
     /// `Options::relax_stack_tso`: [`Func::stack_accesses`].
     pub stack_tso: bool,
+    /// `Options::single_thread`: dynamic single-thread TSO bypass (`ST-TSO`).
+    pub single_thread: bool,
+    /// `Options::hw_tso`: host hardware TSO active on every thread.
+    pub hw_tso: bool,
 }
 
 impl Relax {
@@ -208,6 +223,8 @@ impl Relax {
         vector_tso: false,
         memcpy_tso: false,
         stack_tso: false,
+        single_thread: false,
+        hw_tso: false,
     };
 }
 
@@ -749,8 +766,17 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                     });
                 let listed = !hints.volatile_ranges.is_empty()
                     && find_range(hints.volatile_ranges, pc, 1).is_some();
+                // Windows `KUSER_SHARED_DATA` (`0x7ffe_0000..0x7ffe_1000`) is
+                // updated asynchronously by the kernel/wineserver using a
+                // seqlock (`High1Time`/`LowPart`/`High2Time`): keep it ordered
+                // even in single-thread mode so 1-thread Wine apps never tear.
+                let is_kuser_shared = const_val[addr.0 as usize]
+                    .and_then(|c| c.checked_sub(guest_base))
+                    .is_some_and(|ga| (0x7ffe_0000..0x7ffe_1000).contains(&ga));
                 let why = if readonly_proven {
                     Some(Provenance::Proof(PROOF_READONLY_PAGE))
+                } else if relax.single_thread && !is_kuser_shared {
+                    Some(Provenance::Proof(PROOF_SINGLE_THREAD))
                 } else if local_stack {
                     Some(Provenance::Proof(PROOF_LOCAL_STACK))
                 } else if !is_load && !listed && f.nontemporal_stores.binary_search(&v).is_ok() {
@@ -775,6 +801,8 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                 } else if relax.vector_tso && is_vector && !listed {
                     // FEX keeps a listed access TSO whatever its class.
                     Some(Provenance::VectorRelaxed)
+                } else if relax.hw_tso {
+                    Some(Provenance::Proof(PROOF_HW_TSO))
                 } else {
                     None
                 };
@@ -782,7 +810,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                     prov.push(Relaxed { value: v, pc, why });
                     Ordering::Plain
                 } else {
-                    if listed {
+                    if listed && !relax.single_thread && !relax.hw_tso {
                         fenced.push(Listed {
                             block: bi as u32,
                             at: k as u32,
@@ -826,7 +854,9 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                 kind: ExitKind::RepString { ord, pc: p, .. },
                 ..
             }) => {
-                let why = if let Some(r) = find_range(hints.metadata_ranges, *p, 1) {
+                let why = if relax.single_thread {
+                    Some(Provenance::Proof(PROOF_SINGLE_THREAD))
+                } else if let Some(r) = find_range(hints.metadata_ranges, *p, 1) {
                     Some(Provenance::MetadataRange {
                         start: r.start,
                         end: r.end,
@@ -836,8 +866,12 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                         start: r.start,
                         end: r.end,
                     })
+                } else if relax.memcpy_tso {
+                    Some(Provenance::MemcpyRelaxed)
+                } else if relax.hw_tso {
+                    Some(Provenance::Proof(PROOF_HW_TSO))
                 } else {
-                    relax.memcpy_tso.then_some(Provenance::MemcpyRelaxed)
+                    None
                 };
                 if let Some(why) = why {
                     *ord = Ordering::Plain;
@@ -2400,6 +2434,7 @@ mod tests {
         vector_tso: true,
         memcpy_tso: true,
         stack_tso: false,
+        ..Relax::NONE
     };
 
     #[test]
@@ -2593,6 +2628,7 @@ mod tests {
         vector_tso: false,
         memcpy_tso: false,
         stack_tso: true,
+        ..Relax::NONE
     };
 
     /// `Op::Rmw` / `Op::Cas` count: `lock`ed and `xchg` accesses.
@@ -3176,6 +3212,88 @@ mod tests {
         assert_eq!(
             access_ords(&f_short),
             [(0x800c, Ordering::Tso), (0x800f, Ordering::Tso)]
+        );
+    }
+
+    #[test]
+    fn single_thread_and_hw_tso_relax_only_under_proven() {
+        // mov rax, [rbx]; mov [rcx], rax; lock add [rdx], eax; mov eax, [0x7ffe0008]
+        #[rustfmt::skip]
+        let code = [
+            0x48, 0x8b, 0x03,                               // 0x9000: mov rax, [rbx]
+            0x48, 0x89, 0x01,                               // 0x9003: mov [rcx], rax
+            0xf0, 0x01, 0x02,                               // 0x9006: lock add [rdx], eax
+            0x8b, 0x04, 0x25, 0x08, 0x00, 0xfe, 0x7f,       // 0x9009: mov eax, [0x7ffe0008] (KUSER_SHARED_DATA)
+        ];
+        // Strict ignores both single_thread and hw_tso completely.
+        let mut strict = build(&code, 0x9000, 64).unwrap();
+        apply_with_relax(
+            &mut strict,
+            Policy::Strict,
+            &PolicyHints::EMPTY,
+            Relax {
+                single_thread: true,
+                hw_tso: true,
+                ..Relax::NONE
+            },
+        );
+        assert!(strict.provenance.is_empty());
+        assert!(
+            access_ords(&strict)
+                .iter()
+                .all(|&(_, o)| o == Ordering::Tso)
+        );
+
+        // Proven + single_thread: relaxes normal accesses with PROOF_SINGLE_THREAD,
+        // keeps KUSER_SHARED_DATA ordered (and atomics untouched).
+        let mut st = build(&code, 0x9000, 64).unwrap();
+        apply_with_relax(
+            &mut st,
+            Policy::Proven,
+            &PolicyHints::EMPTY,
+            Relax {
+                single_thread: true,
+                ..Relax::NONE
+            },
+        );
+        assert_eq!(
+            access_ords(&st),
+            [
+                (0x9000, Ordering::Plain),
+                (0x9003, Ordering::Plain),
+                (0x9009, Ordering::Tso),
+            ]
+        );
+        assert!(
+            st.provenance
+                .iter()
+                .all(|r| r.why == Provenance::Proof(PROOF_SINGLE_THREAD))
+        );
+
+        // Proven + hw_tso: relaxes all non-atomic accesses (incl. KUSER_SHARED_DATA,
+        // which HW TSO orders natively) with PROOF_HW_TSO.
+        let mut hw = build(&code, 0x9000, 64).unwrap();
+        apply_with_relax(
+            &mut hw,
+            Policy::Proven,
+            &PolicyHints::EMPTY,
+            Relax {
+                hw_tso: true,
+                ..Relax::NONE
+            },
+        );
+        assert_eq!(
+            access_ords(&hw),
+            [
+                (0x9000, Ordering::Plain),
+                (0x9003, Ordering::Plain),
+                (0x9009, Ordering::Plain),
+            ]
+        );
+        assert!(
+            hw.provenance
+                .iter()
+                .all(|r| r.why == Provenance::Proof(PROOF_HW_TSO))
         );
     }
 }

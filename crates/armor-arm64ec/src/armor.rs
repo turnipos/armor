@@ -60,13 +60,118 @@ fn id_regs() -> (u64, u64, u64, u64, u64) {
     (i0, i1, m1, m2, i2)
 }
 
+const PR_GET_MEM_MODEL: u64 = 0x6d4d_444c;
+const PR_SET_MEM_MODEL: u64 = 0x4d4d_444c;
+const PR_SET_MEM_MODEL_TSO: u64 = 1;
+
+/// Read `/proc/self/stat` via raw Linux syscalls (0 PE imports, 0 heap alloc,
+/// 512-byte stack buffer) to count all OS threads in this process (Windows and
+/// Wine unix/Vulkan pthreads alike). Fail-closed (`None`) on any error.
+#[inline(never)]
+fn linux_proc_stat_threads() -> Option<usize> {
+    const SYS_OPENAT: u64 = 56;
+    const SYS_CLOSE: u64 = 57;
+    const SYS_READ: u64 = 63;
+    const AT_FDCWD: i64 = -100;
+    const O_RDONLY_CLOEXEC: u64 = 0x80000;
+    let path = b"/proc/self/stat\0";
+    let fd: i64;
+    // SAFETY: plain Linux `openat` on a static NUL-terminated path.
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") SYS_OPENAT,
+            inlateout("x0") AT_FDCWD => fd,
+            in("x1") path.as_ptr(),
+            in("x2") O_RDONLY_CLOEXEC,
+            in("x3") 0u64,
+            options(nostack),
+        );
+    }
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = [0u8; 256];
+    let n: i64;
+    // SAFETY: reading into our own stack buffer from a valid open fd.
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") SYS_READ,
+            inlateout("x0") fd => n,
+            in("x1") buf.as_mut_ptr(),
+            in("x2") buf.len() as u64,
+            options(nostack),
+        );
+    }
+    let _close_r: i64;
+    // SAFETY: closing the fd we just opened.
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") SYS_CLOSE,
+            inlateout("x0") fd => _close_r,
+            options(nostack),
+        );
+    }
+    if n <= 0 {
+        return None;
+    }
+    armor_runtime::host::parse_proc_stat_threads(&buf[..n as usize])
+}
+
+/// Enable Linux `PR_SET_MEM_MODEL_TSO` on the calling thread via raw `svc #0`
+/// and verify read-back via `PR_GET_MEM_MODEL`. Returns `false` on kernels
+/// without hardware TSO support (`-EINVAL`).
+#[inline(never)]
+fn linux_enable_hw_tso() -> bool {
+    const SYS_PRCTL: u64 = 167;
+    let set_r: i64;
+    // SAFETY: plain Linux `prctl(PR_SET_MEM_MODEL, PR_SET_MEM_MODEL_TSO)` with no pointers.
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") SYS_PRCTL,
+            inlateout("x0") PR_SET_MEM_MODEL as i64 => set_r,
+            in("x1") PR_SET_MEM_MODEL_TSO,
+            in("x2") 0u64,
+            in("x3") 0u64,
+            in("x4") 0u64,
+            options(nostack),
+        );
+    }
+    if set_r != 0 {
+        return false;
+    }
+    let get_r: i64;
+    // SAFETY: plain Linux `prctl(PR_GET_MEM_MODEL)` with no pointers.
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") SYS_PRCTL,
+            inlateout("x0") PR_GET_MEM_MODEL as i64 => get_r,
+            in("x1") 0u64,
+            in("x2") 0u64,
+            in("x3") 0u64,
+            in("x4") 0u64,
+            options(nostack),
+        );
+    }
+    get_r == PR_SET_MEM_MODEL_TSO as i64
+}
+
+#[inline(never)]
 pub fn features() -> HostFeatures {
     let (i0, i1, m1, m2, i2) = id_regs();
     let mut env_buf = [0u16; 64];
     // ARMOR_NO_AFP=1, or FEX_HOSTFEATURES=disableafp (`armor_runtime::knobs`).
-    let no_afp = armor_runtime::knobs::Knobs::from_env(&super::env_string).no_afp;
+    let knobs = armor_runtime::knobs::Knobs::from_env(&super::env_string);
     let no_crypto = matches!(env(w!("ARMOR_NO_CRYPTO"), &mut env_buf), Some(n) if super::env_is(&env_buf[..n], "1"));
-    parse_features_from_id_regs(i0, i1, m1, m2, i2, no_afp, no_crypto)
+    let mut f = parse_features_from_id_regs(i0, i1, m1, m2, i2, knobs.no_afp, no_crypto);
+    if knobs.hw_tso && !knobs.strict_tso && linux_enable_hw_tso() {
+        f.hw_tso = true;
+    }
+    f
 }
 
 /// [`armor_runtime::sync`] lock waiters' yield hook (already imported: `yield_now`).
@@ -408,6 +513,14 @@ impl Host for WineHost {
             return false;
         };
         crate::diskio::append_file(dir, name, expected_len, data)
+    }
+
+    fn os_thread_count(&self) -> Option<usize> {
+        linux_proc_stat_threads()
+    }
+
+    fn enable_thread_hw_tso(&self) -> bool {
+        self.features.hw_tso && linux_enable_hw_tso()
     }
 
     fn pdata_hints(

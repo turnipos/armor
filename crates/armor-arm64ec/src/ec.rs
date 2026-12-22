@@ -697,6 +697,7 @@ pub fn process_init(host: WineHost) -> Result<Entries, &'static str> {
             inline_ras,
             avx,
             tso_forward: k.tso_forward,
+            hw_tso: k.hw_tso && host.features.hw_tso,
             cpu_count: crate::host_cpu_count(),
             ..armor_core::Options::default()
         },
@@ -710,6 +711,7 @@ pub fn process_init(host: WineHost) -> Result<Entries, &'static str> {
         pdata_whole: k.pdata_whole,
         volatile_metadata: k.volatile_metadata,
         stats_log: k.stats,
+        st_tso: k.st_tso,
         ..Config::default()
     };
     let cache = Box::leak(Box::new(Cache::new(host, cfg).map_err(|_| "code cache")?));
@@ -2418,6 +2420,14 @@ fn scan_loaded_modules() {
         register_module_hints(dll_base);
         false
     });
+}
+
+/// Synchronously transition the code cache out of single-thread TSO mode
+/// (e.g. when a writable shared section view is mapped).
+pub fn force_multi_thread() {
+    if !CACHE.load(Ordering::Acquire).is_null() {
+        cache().force_multi_thread(None);
+    }
 }
 
 /// Drop PE hints (and cached translations if present) for an unmapped view.

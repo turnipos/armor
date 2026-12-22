@@ -11427,3 +11427,188 @@ fn x87_fip_tracks_ops_and_roundtrips_fxsave64() {
     let restored_fip = u64::from_le_bytes(s.mem[0x608..0x610].try_into().unwrap());
     assert_eq!(restored_fip, 0x0000_1234_5678_9abc);
 }
+
+/// B3 `ST-TSO` verification:
+/// 1. Upfront multi-thread detection (`os_thread_count() == Some(2)`) starts in
+///    `MT_READY` with 0 ST-TSO compiles and 0 transition flushes (anti-stutter).
+/// 2. Single-thread (`os_thread_count() == Some(1)`) compiles `ST-TSO` blocks,
+///    never persists them into `.armorcache`, and synchronously flushes them the
+///    instant a 2nd thread calls `attach()` while Thread 1 is spinning in an
+///    ST-TSO loop — with 0 race failures and 0 mid-run re-flushes.
+#[test]
+fn st_tso_upfront_mt_and_concurrent_transition_with_disk_exclusion() {
+    use armor_core::policy::Policy;
+    use armor_runtime::{Cache, Config, Stop, slice_fetch};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AOrd};
+
+    // 1. Upfront MT process (`os_thread_count() == 2`): 0 ST compiles, 0 flushes.
+    {
+        let os_threads = Arc::new(AtomicUsize::new(2));
+        let host = MacHost::with_os_threads(Arc::clone(&os_threads));
+        let mut cfg = Config {
+            arena_size: 256 << 10,
+            arenas: 2,
+            l2_log2: 8,
+            max_threads: 8,
+            smc: false,
+            st_tso: true,
+            ..Config::default()
+        };
+        cfg.opts.policy = Policy::Proven;
+        cfg.opts.features = armor_runtime::Host::features(&host).to_core();
+        let cache = Cache::new(host, cfg).unwrap();
+        assert!(!cache.is_single_threaded());
+        let mut t = cache.attach().unwrap();
+        let code = [0x48, 0x89, 0x03, 0x48, 0x8b, 0x03, 0x90]; // mov [rbx], rax; mov rax, [rbx]; nop
+        let mut slot = 0u64;
+        t.state.rip = 0x10_0000;
+        t.state.gpr[3] = &mut slot as *mut u64 as u64;
+        t.state.gpr[0] = 0x55aa;
+        t.state.fuel = 10_000;
+        let stop = cache.run(&mut t, &slice_fetch(0x10_0000, &code), Some(0x10_0007));
+        assert_eq!(stop, Stop::Done);
+        assert_eq!(slot, 0x55aa);
+        assert_eq!(cache.stats.st_tso_compiles.load(AOrd::Relaxed), 0);
+        assert_eq!(cache.stats.st_tso_flushes.load(AOrd::Relaxed), 0);
+        cache.detach(t);
+    }
+
+    // 2. 1T -> concurrent 2nd thread attach + disk-cache exclusion + monotonic MT.
+    let tmp = std::env::temp_dir().join(format!("armor-st-tso-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let os_threads = Arc::new(AtomicUsize::new(1));
+    let mut host = MacHost::with_os_threads(Arc::clone(&os_threads));
+    host.cache_dir = Some(tmp.clone());
+    let mut cfg = Config {
+        arena_size: 256 << 10,
+        arenas: 2,
+        l2_log2: 8,
+        max_threads: 8,
+        smc: false,
+        disk_cache: true,
+        st_tso: true,
+        ..Config::default()
+    };
+    cfg.opts.policy = Policy::Proven;
+    cfg.opts.in_region_loops = true;
+    cfg.opts.features = armor_runtime::Host::features(&host).to_core();
+    let cache = Arc::new(Cache::new(host, cfg).unwrap());
+    assert!(cache.is_single_threaded());
+
+    // Register a synthetic PE module so `.armorcache` would stage if allowed.
+    const MOD_BASE: u64 = 0x20_0000;
+    cache.add_pe_hints(armor_runtime::hints::ModuleHints {
+        base: MOD_BASE,
+        end: MOD_BASE + 0x4000,
+        exec_ranges: vec![armor_core::policy::AddrRange::new(
+            MOD_BASE,
+            MOD_BASE + 0x4000,
+        )],
+        identity: armor_runtime::hints::PeIdentity {
+            image_base: MOD_BASE,
+            time_date_stamp: 1,
+            size_of_image: 0x4000,
+            checksum: 2,
+            header_hash: 3,
+        },
+        ..armor_runtime::hints::ModuleHints::default()
+    });
+
+    // Spin loop: mov eax, [rbx]; test eax, eax; jz -7; ret (stop at +7)
+    //   8b 03 | 85 c0 | 74 fa | 90
+    let spin_code: [u8; 7] = [0x8b, 0x03, 0x85, 0xc0, 0x74, 0xfa, 0x90];
+    let flag = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let t1_entered = Arc::new(AtomicBool::new(false));
+
+    let mut t1 = cache.attach().unwrap();
+    assert!(cache.is_single_threaded());
+    // Compile & run 16 distinct ST-TSO blocks first so we flush a real batch.
+    for i in 0..16u64 {
+        let pc = MOD_BASE + 0x100 + i * 0x10;
+        let blk = [0x48, 0x89, 0x03, 0x48, 0x8b, 0x03];
+        let mut cell = 0u64;
+        t1.state.rip = pc;
+        t1.state.gpr[3] = &mut cell as *mut u64 as u64;
+        t1.state.gpr[0] = i + 1;
+        t1.state.fuel = 10_000;
+        assert_eq!(
+            cache.run(&mut t1, &slice_fetch(pc, &blk), Some(pc + 6)),
+            Stop::Done
+        );
+        assert_eq!(cell, i + 1);
+    }
+    assert!(cache.stats.st_tso_compiles.load(AOrd::Relaxed) >= 16);
+    // Verify NEVER persisted to `.armorcache` while ST-TSO!
+    cache.save_disk_caches();
+    assert_eq!(
+        cache.stats.disk_saved.load(AOrd::Relaxed),
+        0,
+        "ST-TSO blocks must never persist to .armorcache"
+    );
+
+    // Now Thread 1 spins in an ST-TSO loop while Thread 2 attaches concurrently!
+    let c1 = Arc::clone(&cache);
+    let f1 = Arc::clone(&flag);
+    let e1 = Arc::clone(&t1_entered);
+    let h1 = std::thread::spawn(move || {
+        t1.state.rip = MOD_BASE + 0x400;
+        t1.state.gpr[3] = Arc::as_ptr(&f1) as u64;
+        t1.state.fuel = u64::MAX / 2;
+        e1.store(true, AOrd::Release);
+        let stop = c1.run(
+            &mut t1,
+            &slice_fetch(MOD_BASE + 0x400, &spin_code),
+            Some(MOD_BASE + 0x407),
+        );
+        assert_eq!(stop, Stop::Done);
+        assert_eq!(t1.state.gpr[0] as u32, 42);
+        c1.detach(t1);
+    });
+
+    while !t1_entered.load(AOrd::Acquire) {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    os_threads.store(2, AOrd::Release);
+
+    // 2nd thread attaches: MUST synchronously flush ST-TSO before returning!
+    let mut t2 = cache.attach().unwrap();
+    assert!(!cache.is_single_threaded());
+    assert_eq!(cache.stats.st_tso_flushes.load(AOrd::Relaxed), 1);
+    assert!(cache.stats.st_tso_flushed_blocks.load(AOrd::Relaxed) >= 16);
+    let flush_us = cache.stats.st_tso_flush_ns.load(AOrd::Relaxed) / 1_000;
+    assert!(
+        flush_us < 100_000,
+        "ST-TSO transition flush unexpectedly slow: {flush_us} us"
+    );
+
+    // Thread 2 runs translated code storing 42 into `flag` to release Thread 1.
+    let release_code = [0xc7, 0x03, 42, 0, 0, 0]; // mov dword [rbx], 42
+    t2.state.rip = MOD_BASE + 0x500;
+    t2.state.gpr[3] = Arc::as_ptr(&flag) as u64;
+    t2.state.fuel = 10_000;
+    assert_eq!(
+        cache.run(
+            &mut t2,
+            &slice_fetch(MOD_BASE + 0x500, &release_code),
+            Some(MOD_BASE + 0x506),
+        ),
+        Stop::Done
+    );
+    h1.join().unwrap();
+    cache.detach(t2);
+
+    // 3rd thread attach/detach must NOT re-flush (sticky MT_READY).
+    let t3 = cache.attach().unwrap();
+    assert!(!cache.is_single_threaded());
+    assert_eq!(cache.stats.st_tso_flushes.load(AOrd::Relaxed), 1);
+    cache.detach(t3);
+
+    // MT-compiled block (`MOD_BASE + 0x500`) CAN now persist to `.armorcache`.
+    cache.save_disk_caches();
+    assert!(cache.stats.disk_saved.load(AOrd::Relaxed) >= 1);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

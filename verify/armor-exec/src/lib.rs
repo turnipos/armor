@@ -71,6 +71,7 @@ impl Armor {
         let requested = cfg.opts.features;
         let detected = host.features();
         cfg.opts.features = afp::for_host(requested, detected);
+        cfg.opts.hw_tso &= detected.hw_tso;
         if cfg.opts.features != requested {
             static REPORT: std::sync::Once = std::sync::Once::new();
             REPORT.call_once(|| {

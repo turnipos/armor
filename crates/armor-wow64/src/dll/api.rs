@@ -389,6 +389,9 @@ pub extern "system" fn BTCpuNotifyMapViewOfSection(
     prot: u32,
 ) -> NTSTATUS {
     if sim::active() {
+        if matches!(prot & 0xff, 0x04 | 0x08 | 0x40 | 0x80) {
+            sim::force_multi_thread();
+        }
         host::vm_invalidate_range_or_all(a as u64, s as u64);
         sim::register_module_hints(a as u64);
         return STATUS_SUCCESS;

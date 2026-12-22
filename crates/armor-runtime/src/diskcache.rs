@@ -221,6 +221,7 @@ impl CacheKey {
         let sha = f.sha && host_features.sha;
         // `frecpe`/`frsqrte` for RCP*/RSQRT* need both.
         let rpres = afp && f.rpres && host_features.rpres;
+        let hw_tso = cfg.opts.hw_tso && host_features.hw_tso && cfg.opts.policy == Policy::Proven;
         let host_bits: u32 = u32::from(f.lse)
             | (u32::from(f.lse2) << 1)
             | (u32::from(f.lrcpc) << 2)
@@ -239,6 +240,8 @@ impl CacheKey {
             | (u32::from(cfg.pdata_hints && cfg.pdata_whole) << 15)
             | (u32::from(cfg.opts.wrap_guard && cfg.opts.mode == armor_core::Mode::X86) << 16)
             | (u32::from(cfg.opts.relax_stack_tso) << 17)
+            // Bit 18: hardware TSO active (`Policy::Proven` only).
+            | (u32::from(hw_tso) << 18)
             // Bit 20: `Options::tso_forward` (it acts under `Proven` only).
             | (u32::from(cfg.opts.tso_forward && cfg.opts.policy == Policy::Proven) << 20)
             | (u32::from(rpres) << 21)
@@ -2277,6 +2280,17 @@ impl DiskCacheTable {
 
     /// Reset all staged/dirty/in-flight state in a forked child process so it
     /// never duplicates or corrupts parent `.armorcache` appends/checkpoints.
+    /// Reset modules marked `Loaded` back to `Unloaded` after a full cache
+    /// flush (e.g. ST-TSO -> MT transition) so warm `.armorcache` files can
+    /// re-populate the new arena instead of cold-recompiling.
+    pub fn reset_loaded_after_flush(&mut self) {
+        for m in self.modules.values_mut() {
+            if m.state == LoadState::Loaded {
+                m.state = LoadState::Unloaded;
+            }
+        }
+    }
+
     pub fn reset_after_fork(&mut self) {
         self.total_staged_bytes = 0;
         self.deferred = 0;
@@ -4148,6 +4162,26 @@ mod tests {
         assert!(
             !t2.has_lazy(),
             "lazy store must fail-fast after 64 consecutive mismatches with 0 hits"
+        );
+    }
+
+    #[test]
+    fn hw_tso_sets_cache_key_bit_18_under_proven_only() {
+        let hf = HostFeatures {
+            hw_tso: true,
+            ..HostFeatures::default()
+        };
+        let key = |policy, hw_tso: bool| {
+            let mut cfg = Config::default();
+            cfg.opts.policy = policy;
+            cfg.opts.hw_tso = hw_tso;
+            CacheKey::for_module(DEFAULT_BUILD_TAG, &cfg, hf, sample_id(MOD_BASE))
+        };
+        let (off, on) = (key(Policy::Proven, false), key(Policy::Proven, true));
+        assert_eq!(off.host_features ^ on.host_features, 1 << 18);
+        assert_eq!(
+            key(Policy::Strict, false).host_features,
+            key(Policy::Strict, true).host_features
         );
     }
 }

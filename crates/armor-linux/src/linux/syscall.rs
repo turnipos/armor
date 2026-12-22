@@ -1398,6 +1398,9 @@ impl Process {
                 super::diskcache::register(super::cache(), id, off, addr, len);
             }
         }
+        if shared {
+            super::cache().force_multi_thread(None);
+        }
         if !shared && prot == flags::mmap::PROT_READ && len > 0 {
             super::register_readonly_range(super::cache(), addr, addr + len);
         }
@@ -1545,6 +1548,15 @@ impl Process {
         }
         if r.is_ok() {
             if prot & flags::mmap::PROT_WRITE != 0 {
+                let touches_shared = self
+                    .maps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .overlapping(lo, rx_hi)
+                    .any(|m| m.shared);
+                if touches_shared {
+                    cache.force_multi_thread(None);
+                }
                 cache.invalidate_readonly_hints(lo, rx_hi);
                 if self.disk_cache {
                     // No longer immutable code (TEXTREL, JIT reuse).
@@ -1659,6 +1671,7 @@ impl Process {
         // SAFETY: attaches at a guest-window address; `SHM_EXEC` stays in
         // the guest map (no host `PROT_EXEC` on guest memory).
         let r = chk(unsafe { sys(libc::SYS_shmat, [id, at, flg & !SHM_EXEC, 0, 0, 0]) })?;
+        super::cache().force_multi_thread(None);
         vma.reserve(r, len);
         let prot = flags::mmap::PROT_READ
             | if flg & SHM_RDONLY == 0 {
@@ -1844,6 +1857,9 @@ impl Process {
             }
         }
         if c.flags & CLONE_THREAD != 0 && c.flags & CLONE_VM != 0 {
+            // Transition out of single-thread TSO mode synchronously BEFORE
+            // spawning the 2nd thread so it never sees ST-TSO code.
+            super::cache().force_multi_thread(None);
             // Seccomp filters are inherited by new threads (and forks).
             let seccomp = (ctx.seccomp.clone(), ctx.seccomp_mode, ctx.seccomp_gen);
             let ready = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -2323,6 +2339,8 @@ pub(super) fn prctl(ctx: &mut ThreadCtx, a: [u64; 6]) -> Result<u64, i64> {
     const PR_SET_MM: u64 = 35;
     const PR_SET_SYSCALL_USER_DISPATCH: u64 = 59;
     const PR_GET_AUXV: u64 = 0x4155_5856;
+    const PR_GET_MEM_MODEL: u64 = 0x6d4d_444c;
+    const PR_SET_MEM_MODEL: u64 = 0x4d4d_444c;
     const PR_GET_DUMPABLE: u64 = 3;
     const PR_SET_DUMPABLE: u64 = 4;
     match a[0] {
@@ -2333,7 +2351,7 @@ pub(super) fn prctl(ctx: &mut ThreadCtx, a: [u64; 6]) -> Result<u64, i64> {
         // `syscall`): Wine/Proton use it to trap Windows programs' raw
         // syscalls. The host must never see it (it would trap Armor's own).
         PR_SET_SYSCALL_USER_DISPATCH => ctx.sud.set(a[1], a[2], a[3], a[4]).map(|_| 0),
-        PR_SET_MM | PR_GET_AUXV => Err(EINVAL),
+        PR_SET_MM | PR_GET_AUXV | PR_GET_MEM_MODEL | PR_SET_MEM_MODEL => Err(EINVAL),
         PR_GET_TID_ADDRESS => mem::write(a[1], &ctx.clear_child_tid.to_le_bytes()).map(|_| 0),
         // PR_SET_NAME, PR_GET_NAME, PR_SET_PDEATHSIG, PR_SET_TIMERSLACK,
         // PR_SET_NO_NEW_PRIVS, PR_CAPBSET_*, ...: host.
