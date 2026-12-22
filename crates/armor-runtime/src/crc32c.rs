@@ -46,6 +46,37 @@ fn update(crc: u32, bytes: &[u8]) -> u32 {
     }
 }
 
+/// Single-instruction hardware hash `crc32cx wd, wzr, v` (seed 0, NO `!0`
+/// init/final XOR). Bit-identical to translated code's inline L1 and asm L2
+/// probe hash (`crc32cx w9, wzr, rip`).
+#[inline]
+pub fn crc32cx_zero(v: u64) -> u32 {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "arm64ec"),
+        target_feature = "crc"
+    ))]
+    {
+        let out: u32;
+        // SAFETY: register-only `crc32cx` instruction; target enables `crc`.
+        unsafe {
+            core::arch::asm!(
+                "crc32cx {out:w}, wzr, {v}",
+                out = lateout(reg) out,
+                v = in(reg) v,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        out
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "arm64ec"),
+        target_feature = "crc"
+    )))]
+    {
+        update_sw(0, &v.to_le_bytes())
+    }
+}
+
 /// [`crc32c`] by the portable table loop on every target (tests compare
 /// the two).
 pub fn crc32c_soft(bytes: &[u8]) -> u32 {
@@ -256,6 +287,18 @@ mod tests {
                 let s = &big[off..off + len];
                 assert_eq!(crc32c(s), crc32c_soft(s), "big off {off} len {len}");
             }
+        }
+        // `crc32cx_zero` matches `update_sw(0, &v.to_le_bytes())` bit-for-bit.
+        for &v in &[
+            0u64,
+            1,
+            0x40_1000,
+            0x1_4000_1234,
+            0x7fff_8000_0010,
+            0xdead_beef_cafe_babe,
+            u64::MAX,
+        ] {
+            assert_eq!(crc32cx_zero(v), update_sw(0, &v.to_le_bytes()), "v={v:#x}");
         }
     }
 }

@@ -863,6 +863,16 @@ fn encodings_match_llvm_mc() {
             "stp x29, x30, [sp]"
         ),
         (
+            StpXPost {
+                rt: x(9),
+                rt2: x(10),
+                rn: x(23),
+                off: 16
+            },
+            0,
+            "stp x9, x10, [x23], #16"
+        ),
+        (
             StpD {
                 d1: 8,
                 d2: 9,

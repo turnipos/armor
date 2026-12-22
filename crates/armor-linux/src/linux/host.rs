@@ -504,6 +504,16 @@ impl Host for LinuxHost {
         Ok(p.cast())
     }
 
+    unsafe fn dealloc(&self, addr: *mut u8, len: usize) {
+        if addr.is_null() || len == 0 {
+            return;
+        }
+        // SAFETY: allocated by `LinuxHost::alloc` via `mmap`.
+        unsafe { libc::munmap(addr.cast(), len) };
+        let plen = crate::layout::page_up(len as u64);
+        host_maps_changed(addr as u64, addr as u64 + plen, MapChange::Unmap);
+    }
+
     fn protect(&self, addr: u64, len: usize, prot: Prot) -> Result<Prot, HostError> {
         // The runtime only protects guest pages (SMC holds and their
         // release) and ignores the returned old protection: skip the extra

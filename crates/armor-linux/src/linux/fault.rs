@@ -175,6 +175,22 @@ extern "C" fn handler(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
     };
     let (jit_lo, jit_hi) = cache.code_range();
     let in_cache = pc >= jit_lo && pc < jit_hi;
+    // Guard-page RAS overflow/underflow (`x23 = RAS_SP`): handle before SMC.
+    if sig == libc::SIGSEGV && in_cache {
+        let st = mc.regs[28] as *mut armor_core::state::CpuState;
+        // SAFETY: `pc` is inside the code cache and `mc.regs[28]` is the thread's `CpuState`.
+        if let Some(new_x23) = unsafe {
+            armor_runtime::thread::handle_ras_guard_fault(
+                pc,
+                addr,
+                st,
+                armor_runtime::Host::page_size(&cache.host),
+            )
+        } {
+            mc.regs[23] = new_x23;
+            return;
+        }
+    }
     for step in crate::signal::host_fault_steps(sig == libc::SIGBUS, in_cache) {
         match step {
             Step::Smc => {

@@ -647,6 +647,7 @@ pub extern "C" fn simulate() {
     td.thread.state.seg_base = [unsafe { rt::wow_teb(teb()) }, 0];
     td.cpu_area.in_simulation.store(1, Release);
     let c = cache();
+    c.reset_ras(&mut td.thread);
     loop {
         if armor_runtime::sampler::on() {
             let st: *mut CpuState = &mut *td.thread.state;
@@ -740,6 +741,10 @@ fn syscall(td: &mut ThreadData, area: &mut Wow64Context, native: bool) {
     bridge::settle_fpsr();
     // Context-replacing services (NtContinue) return the new EAX themselves.
     st.gpr[gpr::EAX] = u64::from(r as u32);
+    if native {
+        let ret_eip = st.rip;
+        cache().pop_ras_if(&mut td.thread, ret_eip);
+    }
 }
 
 /// Fast tier: EIP + the 8 GPRs only, reload only if someone changed them.
@@ -757,6 +762,8 @@ fn unixcall(td: &mut ThreadData, area: &mut Wow64Context) {
     td.sync.leave_fast(tok, st, &mut td.extra, area);
     bridge::settle_fpsr();
     st.gpr[gpr::EAX] = u64::from(r as u32);
+    let ret_eip = st.rip;
+    cache().pop_ras_if(&mut td.thread, ret_eip);
 }
 
 /// Deliver a guest exception through wow64 (it builds the 32-bit frame and
@@ -775,6 +782,7 @@ fn raise(td: &mut ThreadData, area: &mut Wow64Context, r: Raise) {
     unsafe { Wow64RaiseException(code, &mut rec) };
     td.cpu_area.in_simulation.store(1, Release);
     td.sync.reload(&mut td.thread.state, &mut td.extra, area);
+    cache().reset_ras(&mut td.thread);
     bridge::settle_fpsr();
     if !NTDLL_HINTED.swap(true, AcqRel)
         && let Some(mbi) = query_raw(td.thread.state.rip)
@@ -1025,6 +1033,23 @@ pub fn reset_to_consistent_state(ptrs: *mut ExceptionPointers) -> NTSTATUS {
     }
     let c = cache();
     let (lo, hi) = c.code_range();
+    // Guard-page RAS overflow/underflow (`x23 = RAS_SP`): check BEFORE SMC.
+    if code == bridge::STATUS_ACCESS_VIOLATION && (lo..hi).contains(&pc) {
+        // SAFETY: `arm` is ARM64_NT_CONTEXT; `x28` holds this thread's live `CpuState`.
+        let st_ptr =
+            unsafe { (arm.add(ARM_X0 + 8 * 28) as *const u64).read_unaligned() } as *mut CpuState;
+        // SAFETY: `pc` is inside our code cache and `st_ptr` is this thread's `CpuState`.
+        if let Some(new_x23) =
+            unsafe { armor_runtime::thread::handle_ras_guard_fault(pc, addr, st_ptr, 4096) }
+        {
+            // SAFETY: update `x23` in the native context and retry `pc`.
+            unsafe {
+                (arm.add(ARM_X0 + 8 * 23) as *mut u64).write_unaligned(new_x23);
+                NtContinue(arm, 0);
+            }
+            rt::fatal("NtContinue (ras-guard)", STATUS_NOT_IMPLEMENTED);
+        }
+    }
     // A small patch store from translated code into a page the SMC tracker
     // holds read-only (JIT call-site patching, §4.2a): finish it here and
     // step over it; the page stays protected and only the regions over the

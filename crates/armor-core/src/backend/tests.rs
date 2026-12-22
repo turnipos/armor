@@ -1074,24 +1074,21 @@ fn indirect_ic_emits_zero_nzcv_4inst_sites_and_aligned_literals() {
                     "{name}: ldr literal target mismatch"
                 );
             } else {
-                // `CallIndirect`: `bl after_cont; cont: b cont_stub; after_cont: ldr x16, lit; ...; cbnz x16, slow; b slow`
-                // with zero `blr`, zero `ret`, and inline software RAS push priming HW RSB with `&cont`.
+                // `CallIndirect`: `bl after_cont; cont: b cont_stub; after_cont: ldr x16, lit;
+                // ldr x9, [x28, #RAS_EPOCH]; eor x16, x17, x16; eor x9, x15, x9, lsl #48;
+                // stp x9, x30, [x23], #16; cbnz x16, slow; b slow` (9 insns, pinned x23 RAS_SP).
                 assert!(
-                    site.branch_offset >= 48,
+                    site.branch_offset >= 32,
                     "{name}: call IC branch_offset too small ({})",
                     site.branch_offset
                 );
-                let seq_start = (site.branch_offset - 48) as usize;
+                let seq_start = (site.branch_offset - 32) as usize;
                 let seq_words: Vec<u32> = c.code[seq_start..site.branch_offset as usize + 4]
                     .chunks(4)
                     .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
                     .collect();
                 let seq_dis = disassemble(&seq_words).unwrap();
-                assert_eq!(
-                    seq_dis.len(),
-                    13,
-                    "{name}: expected 13 call-IC instructions"
-                );
+                assert_eq!(seq_dis.len(), 9, "{name}: expected 9 call-IC instructions");
                 assert!(
                     seq_dis[0].starts_with("bl "),
                     "{name}: inst 0 must be `bl after_cont` to prime HW RSB, got {:?}",
@@ -1108,23 +1105,23 @@ fn indirect_ic_emits_zero_nzcv_4inst_sites_and_aligned_literals() {
                     seq_dis
                 );
                 assert_eq!(
-                    seq_dis[5], "eor x16, x17, x16",
-                    "{name}: inst 5 must be zero-NZCV `eor x16, x17, x16`, got {:?}",
+                    seq_dis[4], "eor x16, x17, x16",
+                    "{name}: inst 4 must be zero-NZCV `eor x16, x17, x16`, got {:?}",
                     seq_dis
                 );
                 assert_eq!(
-                    seq_dis[9], "bfxil x12, x11, #0, #14",
-                    "{name}: inst 9 must wrap RAS_SP in its ring, got {:?}",
+                    seq_dis[6], "stp x9, x30, [x23], #16",
+                    "{name}: inst 6 must push RAS via pinned x23, got {:?}",
                     seq_dis
                 );
                 assert!(
-                    seq_dis[11].starts_with("cbnz x16,"),
-                    "{name}: inst 11 must be `cbnz x16, slow`, got {:?}",
+                    seq_dis[7].starts_with("cbnz x16,"),
+                    "{name}: inst 7 must be `cbnz x16, slow`, got {:?}",
                     seq_dis
                 );
                 assert!(
-                    seq_dis[12].starts_with("b "),
-                    "{name}: inst 12 must be patchable `b slow`, got {:?}",
+                    seq_dis[8].starts_with("b "),
+                    "{name}: inst 8 must be patchable `b slow`, got {:?}",
                     seq_dis
                 );
                 assert!(
@@ -1153,7 +1150,6 @@ fn indirect_ic_emits_zero_nzcv_4inst_sites_and_aligned_literals() {
 
 #[test]
 fn inline_l1_indirect_emits_zero_nzcv_probe_standalone_and_with_ic() {
-    use alloc::format;
     let dis = |c: &crate::backend::Compiled| -> String {
         if super::a64::tests::llvm_mc().is_none() {
             return String::new();
@@ -1176,7 +1172,7 @@ fn inline_l1_indirect_emits_zero_nzcv_probe_standalone_and_with_ic() {
 
     for &(name, bytes, expected_kind) in cases {
         // Standalone inline L1 (`indirect_ic: false, inline_l1_indirect: true`):
-        // 0 ic_sites, 0 spills, emits `L1_PTR` load + `ldp` + `br x30`, never clobbers NZCV.
+        // 0 ic_sites, 0 spills, emits 2-way `crc32cx` probe on pinned `x24` + `ldp` + `br x30`, never clobbers NZCV.
         for fuel_poll in [false, true] {
             let c = translate(
                 bytes,
@@ -1197,12 +1193,12 @@ fn inline_l1_indirect_emits_zero_nzcv_probe_standalone_and_with_ic() {
             let d = dis(&c);
             if !d.is_empty() {
                 assert!(
-                    d.contains(&format!("#{}", crate::state::L1_PTR)),
-                    "{name} standalone fp={fuel_poll}: missing L1_PTR load:\n{d}"
+                    d.contains("crc32cx w9, wzr,") && d.contains("add x11, x24, x9"),
+                    "{name} standalone fp={fuel_poll}: missing crc32cx + pinned x24 L1 probe:\n{d}"
                 );
                 assert!(
-                    d.contains("ldp x9, x30,"),
-                    "{name} standalone fp={fuel_poll}: missing L1 ldp:\n{d}"
+                    d.contains("ldp x9, x30, [x11]") && d.contains("ldp x12, x11, [x11, #16]"),
+                    "{name} standalone fp={fuel_poll}: missing 2-way L1 ldp pair:\n{d}"
                 );
                 assert!(
                     d.contains("br x30"),
@@ -1257,12 +1253,12 @@ fn inline_l1_indirect_emits_zero_nzcv_probe_standalone_and_with_ic() {
             let db = dis(&c_both);
             if !db.is_empty() {
                 assert!(
-                    db.contains(&format!("#{}", crate::state::L1_PTR)),
-                    "{name} combined fp={fuel_poll}: missing L1_PTR load:\n{db}"
+                    db.contains("crc32cx w9, wzr,") && db.contains("add x11, x24, x9"),
+                    "{name} combined fp={fuel_poll}: missing crc32cx + pinned x24 L1 probe:\n{db}"
                 );
                 assert!(
-                    db.contains("ldp x9, x30,"),
-                    "{name} combined fp={fuel_poll}: missing L1 ldp:\n{db}"
+                    db.contains("ldp x9, x30, [x11]") && db.contains("ldp x12, x11, [x11, #16]"),
+                    "{name} combined fp={fuel_poll}: missing 2-way L1 ldp pair:\n{db}"
                 );
                 assert!(
                     !db.contains("subs ")
@@ -1288,7 +1284,7 @@ fn inline_l1_indirect_emits_zero_nzcv_probe_standalone_and_with_ic() {
         let du = dis(&c_unmasked);
         if !du.is_empty() {
             assert!(
-                !du.contains(&format!("#{}", crate::state::L1_PTR)),
+                !du.contains("crc32cx w9, wzr,"),
                 "{name} unmasked must suppress inline L1:\n{du}"
             );
         }
@@ -2680,9 +2676,13 @@ fn relocs_list_every_cross_part_branch_and_relocate_moves_them() {
 /// writes `NZCV`; unmasked MXCSR keeps the glue.
 #[test]
 fn inline_ras_pushes_and_pops_without_glue_or_flags() {
-    use crate::state::{FUEL, GLUE_RAS_PUSH, GLUE_RET, POLL, RAS_EPOCH, RAS_SP};
-    // bfxil x12, x11, #0, #14: wrap `RAS_SP` in its size-aligned ring.
-    const WRAP: u32 = 0xb340_356c;
+    use crate::state::{FUEL, GLUE_RAS_PUSH, GLUE_RET, POLL, RAS_EPOCH};
+    // stp x9, x10, [x23], #16
+    const STP_POST: u32 = 0xa881_2ae9;
+    // ldp x11, x30, [x23, #-16]
+    const LDP_NEG16: u32 = 0xa97f_7aeb;
+    // sub x23, x23, #16
+    const SUB_X23: u32 = 0xd100_42f7;
     let ldr_x28 = |rt: u32, off: u32| 0xf940_0000 | (off / 8) << 10 | 28 << 5 | rt;
     let words = |b: &[u8]| -> Vec<u32> {
         b.as_chunks::<4>()
@@ -2706,7 +2706,8 @@ fn inline_ras_pushes_and_pops_without_glue_or_flags() {
             || w & 0x7f20_0000 == 0x6a00_0000
             || w & 0xffff_ffe0 == 0xd51b_4200
     };
-    let opts = |inline_ras, fuel_poll, mxcsr_masks| Options {
+    let opts = |mode, inline_ras, fuel_poll, mxcsr_masks| Options {
+        mode,
         inline_ras,
         fuel_poll,
         mxcsr_masks,
@@ -2724,99 +2725,95 @@ fn inline_ras_pushes_and_pops_without_glue_or_flags() {
         assert!(sets_flags(w), "{w:#x}");
     }
     assert!(!sets_flags(0xd100_0400) && !sets_flags(0x8b02_0020) && !sets_flags(0x9240_0400));
-    for fuel_poll in [false, true] {
-        // call rel32 (+0x100): the push, then the patchable `bl` site.
-        let call = [0xe8, 0x00, 0x01, 0x00, 0x00];
-        let c = translate(&call, PC, &opts(true, fuel_poll, 0x3f)).unwrap();
-        let (hot, _) = split(&c);
-        assert!(
-            !hot.iter().any(|&w| w & 0xffff_fc1f == 0xd63f_0000),
-            "no blr"
-        );
-        assert!(!hot.contains(&ldr_x28(16, GLUE_RAS_PUSH)));
-        for w in [ldr_x28(9, RAS_EPOCH), ldr_x28(12, RAS_SP)] {
-            assert!(hot.contains(&w), "{w:#x}");
-        }
-        let stp = hot
-            .iter()
-            .position(|&w| w == 0xa900_2989)
-            .expect("stp x9, x10, [x12]");
-        assert_eq!(hot[stp + 1], 0x9100_418b, "add x11, x12, #16");
-        assert_eq!(hot[stp + 2], WRAP);
-        // `adr x10, cont` points at the word after the `bl` site.
-        let adr = hot
-            .iter()
-            .position(|&w| w & 0x9f00_001f == 0x1000_000a)
-            .unwrap();
-        let d = hot[adr];
-        let delta = (((d >> 5) & 0x7_ffff) << 2 | (d >> 29) & 3) as usize;
-        let cont = adr + delta / 4;
-        assert_eq!(
-            hot[cont - 1] & 0xfc00_0000,
-            0x9400_0000,
-            "bl site before cont"
-        );
-        assert!(stp + 3 < cont - 1);
-        assert_eq!(
-            hot[stp + 3],
-            0xf900_0000 | (RAS_SP / 8) << 10 | 28 << 5 | 12
-        );
-        // Eight words: ldr, ldr, adr, eor, stp, add, bfxil, str.
-        let first = hot
-            .iter()
-            .position(|&w| w == ldr_x28(9, RAS_EPOCH))
-            .unwrap();
-        assert_eq!(cont - 1 - first, 8);
-        assert!(
-            !hot.iter().any(|&w| sets_flags(w)),
-            "push must not write NZCV"
-        );
-        let glue = translate(&call, PC, &opts(false, fuel_poll, 0x3f)).unwrap();
-        assert!(split(&glue).0.contains(&ldr_x28(16, GLUE_RAS_PUSH)));
-        let unmasked = translate(&call, PC, &opts(true, fuel_poll, 0x3e)).unwrap();
-        assert!(split(&unmasked).0.contains(&ldr_x28(16, GLUE_RAS_PUSH)));
+    for mode in [crate::Mode::X64, crate::Mode::X86] {
+        let is_x64 = mode == crate::Mode::X64;
+        for fuel_poll in [false, true] {
+            // call rel32 (+0x100): 4-insn pinned-x23 push, then the patchable `bl` site.
+            let call = [0xe8, 0x00, 0x01, 0x00, 0x00];
+            let c = translate(&call, PC, &opts(mode, true, fuel_poll, 0x3f)).unwrap();
+            let (hot, _) = split(&c);
+            assert!(
+                !hot.iter().any(|&w| w & 0xffff_fc1f == 0xd63f_0000),
+                "no blr"
+            );
+            assert!(!hot.contains(&ldr_x28(16, GLUE_RAS_PUSH)));
+            assert!(hot.contains(&ldr_x28(9, RAS_EPOCH)));
+            let stp = hot
+                .iter()
+                .position(|&w| w == STP_POST)
+                .expect("stp x9, x10, [x23], #16");
+            // `adr x10, cont` points at the word after the `bl` site.
+            let adr = hot
+                .iter()
+                .position(|&w| w & 0x9f00_001f == 0x1000_000a)
+                .unwrap();
+            let d = hot[adr];
+            let delta = (((d >> 5) & 0x7_ffff) << 2 | (d >> 29) & 3) as usize;
+            let cont = adr + delta / 4;
+            assert_eq!(
+                hot[cont - 1] & 0xfc00_0000,
+                0x9400_0000,
+                "bl site before cont"
+            );
+            assert_eq!(stp + 1, cont - 1, "stp immediately precedes bl");
+            // Four words: ldr RAS_EPOCH, adr cont, eor tag, stp [x23], #16.
+            let first = hot
+                .iter()
+                .position(|&w| w == ldr_x28(9, RAS_EPOCH))
+                .unwrap();
+            assert_eq!(cont - 1 - first, 4);
+            assert!(
+                !hot.iter().any(|&w| sets_flags(w)),
+                "push must not write NZCV"
+            );
+            let glue = translate(&call, PC, &opts(mode, false, fuel_poll, 0x3f)).unwrap();
+            assert!(split(&glue).0.contains(&ldr_x28(16, GLUE_RAS_PUSH)));
+            let unmasked = translate(&call, PC, &opts(mode, true, fuel_poll, 0x3e)).unwrap();
+            assert!(split(&unmasked).0.contains(&ldr_x28(16, GLUE_RAS_PUSH)));
 
-        // ret: poll, pop, compare, `ret x30`; the slow path is cold.
-        let c = translate(&[0xc3], PC, &opts(true, fuel_poll, 0x3f)).unwrap();
-        let (hot, cold) = split(&c);
-        assert_eq!(hot.last(), Some(&0xd65f_03c0), "ret x30 ends the hot part");
-        assert!(
-            hot.contains(&ldr_x28(9, POLL)) && hot.contains(&0xa940_7989),
-            "poll + ldp x9, x30, [x12]"
-        );
-        assert!(hot.contains(&WRAP));
-        let poll = hot.iter().position(|&w| w == ldr_x28(9, POLL)).unwrap();
-        assert_eq!(
-            hot.len() - poll,
-            13 + 4 * usize::from(fuel_poll),
-            "the fast path, poll to ret"
-        );
-        assert_eq!(hot.contains(&ldr_x28(10, FUEL)), fuel_poll);
-        assert!(!hot.contains(&0xd61f_03c0) && !hot.contains(&ldr_x28(30, GLUE_RET)));
-        let slow = cold
-            .iter()
-            .position(|&w| w == ldr_x28(30, GLUE_RET))
-            .expect("cold glue_ret");
-        assert_eq!(cold[slow + 1], 0xd61f_03c0, "br x30");
-        assert!(
-            !hot.iter().any(|&w| sets_flags(w)),
-            "pop must not write NZCV"
-        );
-        // Every hot branch to the slow path is a cbz/cbnz with a relocation.
-        let n_cb = hot
-            .iter()
-            .filter(|&&w| w & 0x7e00_0000 == 0x3400_0000)
-            .count();
-        assert_eq!(
-            n_cb,
-            3 + usize::from(fuel_poll),
-            "poll, tag, empty slot (+ fuel)"
-        );
-        assert_eq!(c.relocs.len(), n_cb);
-        let glue = translate(&[0xc3], PC, &opts(false, fuel_poll, 0x3f)).unwrap();
-        assert!(split(&glue).0.contains(&ldr_x28(30, GLUE_RET)));
-        let unmasked = translate(&[0xc3], PC, &opts(true, fuel_poll, 0x3e)).unwrap();
-        assert!(split(&unmasked).0.contains(&ldr_x28(30, GLUE_RET)));
+            // ret: poll, ldp [x23, #-16], compare, sub x23, `ret x30`; slow path is cold.
+            let c = translate(&[0xc3], PC, &opts(mode, true, fuel_poll, 0x3f)).unwrap();
+            let (hot, cold) = split(&c);
+            assert_eq!(hot.last(), Some(&0xd65f_03c0), "ret x30 ends the hot part");
+            assert!(
+                hot.contains(&ldr_x28(9, POLL))
+                    && hot.contains(&LDP_NEG16)
+                    && hot.contains(&SUB_X23),
+                "poll + ldp [x23, #-16] + sub x23"
+            );
+            let poll = hot.iter().position(|&w| w == ldr_x28(9, POLL)).unwrap();
+            assert_eq!(
+                hot.len() - poll,
+                9 + usize::from(is_x64) + 4 * usize::from(fuel_poll),
+                "the fast path, poll to ret"
+            );
+            assert_eq!(hot.contains(&ldr_x28(10, FUEL)), fuel_poll);
+            assert!(!hot.contains(&0xd61f_03c0) && !hot.contains(&ldr_x28(30, GLUE_RET)));
+            let slow = cold
+                .iter()
+                .position(|&w| w == ldr_x28(30, GLUE_RET))
+                .expect("cold glue_ret");
+            assert_eq!(cold[slow + 1], 0xd61f_03c0, "br x30");
+            assert!(
+                !hot.iter().any(|&w| sets_flags(w)),
+                "pop must not write NZCV"
+            );
+            // Every hot branch to the slow path is a cbz/cbnz with a relocation.
+            let n_cb = hot
+                .iter()
+                .filter(|&&w| w & 0x7e00_0000 == 0x3400_0000)
+                .count();
+            assert_eq!(
+                n_cb,
+                1 + usize::from(is_x64) + usize::from(fuel_poll),
+                "poll|tag (+ empty slot on X64) (+ fuel)"
+            );
+            assert_eq!(c.relocs.len(), n_cb);
+            let glue = translate(&[0xc3], PC, &opts(mode, false, fuel_poll, 0x3f)).unwrap();
+            assert!(split(&glue).0.contains(&ldr_x28(30, GLUE_RET)));
+            let unmasked = translate(&[0xc3], PC, &opts(mode, true, fuel_poll, 0x3e)).unwrap();
+            assert!(split(&unmasked).0.contains(&ldr_x28(30, GLUE_RET)));
+        }
     }
 }
 

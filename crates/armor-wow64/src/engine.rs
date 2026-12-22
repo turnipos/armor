@@ -182,14 +182,14 @@ mod tests {
         assert_eq!(o.policy, Policy::Proven);
         assert!(!o.fuel_poll && !o.avx);
         assert!(o.in_region_loops && o.indirect_ic && o.inline_l1_indirect);
-        assert!(!o.inline_ras, "32-bit default: no inline RAS");
-        let ras = Knobs {
-            inline_ras: Some(true),
+        assert!(o.inline_ras, "32-bit default: pinned-x23 inline RAS on");
+        let no_ras = Knobs {
+            inline_ras: Some(false),
             ..Knobs::default()
         };
         assert!(
-            x86_options(base, ras).unwrap().inline_ras,
-            "ARMOR_INLINE_RAS=1"
+            !x86_options(base, no_ras).unwrap().inline_ras,
+            "ARMOR_INLINE_RAS=0"
         );
         assert!(o.tso_forward, "load reuse on by default");
         let no_fwd = Knobs {

@@ -26,9 +26,9 @@ pub(super) enum AInst {
 }
 
 /// Allocation order: scratch-only registers first, then guest homes.
-const POOL: [u8; 27] = [
-    9, 10, 11, 12, 13, 14, 15, 6, 7, 23, 24, 30, 0, 1, 2, 3, 4, 5, 8, 19, 20, 21, 22, 25, 26, 27,
-    29,
+/// `x23` (`RAS_SP_REG`) and `x24` (`L1_PTR_REG`) are pinned across regions.
+const POOL: [u8; 25] = [
+    9, 10, 11, 12, 13, 14, 15, 6, 7, 30, 0, 1, 2, 3, 4, 5, 8, 19, 20, 21, 22, 25, 26, 27, 29,
 ];
 /// SIMD&FP: v16–v30 first, then the XMM homes v0–v15 (v31 is move scratch).
 const VPOOL: [u8; 31] = [
@@ -1757,7 +1757,9 @@ mod tests {
             }));
             v
         };
-        let outer: Vec<u32> = (0..27).map(|k| mk_const(&mut code, &mut nv, k)).collect();
+        let outer: Vec<u32> = (0..POOL.len() as u16)
+            .map(|k| mk_const(&mut code, &mut nv, k))
+            .collect();
         let skip = Label(0);
         code.push(MInst::I(Inst::Cbz {
             nz: false,

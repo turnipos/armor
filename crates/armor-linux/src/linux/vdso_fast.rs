@@ -10,9 +10,10 @@
 //!
 //! ABI mapping: every SysV x86-64 / i386 cdecl callee-saved register sits in
 //! an AAPCS64 callee-saved register (`rbx=x27, rbp=x29, r12..r15=x19..x22`,
-//! `CpuState*=x28`, plus `rsi=x25, rdi=x26`, and unused scratch `x23, x24`).
-//! Hardware SP switches to `CpuState.host_sp - 16` across the host vDSO call
-//! so guest RSP (and its red zone / 8-mod-16 alignment) is never touched.
+//! `CpuState*=x28`, plus `rsi=x25, rdi=x26`, and pinned `x23=RAS_SP, x24=L1_PTR`).
+//! Hardware SP switches to `CpuState.host_sp - 32` across the host vDSO call
+//! (`[sp, #0..#16]` = timespec/timeval, `[sp, #16]` = saved guest SP,
+//! `[sp, #24]` = saved i386 `tp`), preserving callee-saved `x23, x24` per AAPCS64.
 
 use super::host::LinuxHost;
 use super::mem;
@@ -55,9 +56,10 @@ core::arch::global_asm!(
     "  add x17, x25, #16",
     "  lsr x17, x17, #47",
     "  cbnz x17, 9f",
-    "  mov x23, sp",
+    "  mov x16, sp",
     "  ldr x17, [x28, #{host_sp}]",
-    "  sub sp, x17, #16",
+    "  sub sp, x17, #32",
+    "  str x16, [sp, #16]",
     "  sxtw x0, w26",
     "  mov x1, sp",
     "  adrp x17, armor_vdso_host_cg",
@@ -70,19 +72,21 @@ core::arch::global_asm!(
     "armor_vdso_x64_cg_flt_lo:",
     "  stp x9, x10, [x25]",
     "2:",
-    "  ldr x16, [x23]",
+    "  ldr x17, [sp, #16]",
+    "  ldr x16, [x17]",
     ".globl armor_vdso_x64_cg_flt_hi",
     ".hidden armor_vdso_x64_cg_flt_hi",
     "armor_vdso_x64_cg_flt_hi:",
-    "  add x23, x23, #8",
-    "  mov sp, x23",
+    "  add x17, x17, #8",
+    "  mov sp, x17",
     "  mov x8, x0",
     "  ldr x30, [x28, #{w_glue_ret}]",
     "  br x30",
     ".globl armor_vdso_x64_cg_fixup",
     ".hidden armor_vdso_x64_cg_fixup",
     "armor_vdso_x64_cg_fixup:",
-    "  mov sp, x23",
+    "  ldr x17, [sp, #16]",
+    "  mov sp, x17",
     "9:",
     "  adrp x16, armor_vdso_guest_base",
     "  ldr x16, [x16, :lo12:armor_vdso_guest_base]",
@@ -103,9 +107,10 @@ core::arch::global_asm!(
     "  add x17, x26, #16",
     "  lsr x17, x17, #47",
     "  cbnz x17, 19f",
-    "  mov x23, sp",
+    "  mov x16, sp",
     "  ldr x17, [x28, #{host_sp}]",
-    "  sub sp, x17, #16",
+    "  sub sp, x17, #32",
+    "  str x16, [sp, #16]",
     "  mov x0, sp",
     "  mov x1, xzr",
     "  adrp x17, armor_vdso_host_gtod",
@@ -118,19 +123,21 @@ core::arch::global_asm!(
     "armor_vdso_x64_gtod_flt_lo:",
     "  stp x9, x10, [x26]",
     "12:",
-    "  ldr x16, [x23]",
+    "  ldr x17, [sp, #16]",
+    "  ldr x16, [x17]",
     ".globl armor_vdso_x64_gtod_flt_hi",
     ".hidden armor_vdso_x64_gtod_flt_hi",
     "armor_vdso_x64_gtod_flt_hi:",
-    "  add x23, x23, #8",
-    "  mov sp, x23",
+    "  add x17, x17, #8",
+    "  mov sp, x17",
     "  mov x8, x0",
     "  ldr x30, [x28, #{w_glue_ret}]",
     "  br x30",
     ".globl armor_vdso_x64_gtod_fixup",
     ".hidden armor_vdso_x64_gtod_fixup",
     "armor_vdso_x64_gtod_fixup:",
-    "  mov sp, x23",
+    "  ldr x17, [sp, #16]",
+    "  mov sp, x17",
     "19:",
     "  adrp x16, armor_vdso_guest_base",
     "  ldr x16, [x16, :lo12:armor_vdso_guest_base]",
@@ -151,9 +158,10 @@ core::arch::global_asm!(
     "  lsr x17, x17, #47",
     "  cbnz x17, 29f",
     "21:",
-    "  mov x23, sp",
+    "  mov x16, sp",
     "  ldr x17, [x28, #{host_sp}]",
-    "  sub sp, x17, #16",
+    "  sub sp, x17, #32",
+    "  str x16, [sp, #16]",
     "  mov x0, xzr",
     "  mov x1, sp",
     "  adrp x17, armor_vdso_host_cg",
@@ -167,19 +175,21 @@ core::arch::global_asm!(
     "armor_vdso_x64_time_flt_lo:",
     "  str x9, [x26]",
     "22:",
-    "  ldr x16, [x23]",
+    "  ldr x17, [sp, #16]",
+    "  ldr x16, [x17]",
     ".globl armor_vdso_x64_time_flt_hi",
     ".hidden armor_vdso_x64_time_flt_hi",
     "armor_vdso_x64_time_flt_hi:",
-    "  add x23, x23, #8",
-    "  mov sp, x23",
+    "  add x17, x17, #8",
+    "  mov sp, x17",
     "  mov x8, x9",
     "  ldr x30, [x28, #{w_glue_ret}]",
     "  br x30",
     ".globl armor_vdso_x64_time_fixup",
     ".hidden armor_vdso_x64_time_fixup",
     "armor_vdso_x64_time_fixup:",
-    "  mov sp, x23",
+    "  ldr x17, [sp, #16]",
+    "  mov sp, x17",
     "29:",
     "  adrp x16, armor_vdso_guest_base",
     "  ldr x16, [x16, :lo12:armor_vdso_guest_base]",
@@ -198,39 +208,44 @@ core::arch::global_asm!(
     "  add x17, x19, #12",
     "  lsr x17, x17, #32",
     "  cbnz x17, 39f",
-    "  mov x23, sp",
+    "  mov x16, sp",
     "  ldr x17, [x28, #{host_sp}]",
-    "  sub sp, x17, #16",
+    "  sub sp, x17, #32",
+    "  str x16, [sp, #16]",
     ".globl armor_vdso_i386_cg_flt_lo",
     ".hidden armor_vdso_i386_cg_flt_lo",
     "armor_vdso_i386_cg_flt_lo:",
     "  ldrsw x0, [x19, #4]",
-    "  ldr w24, [x19, #8]",
-    "  cbz w24, armor_vdso_i386_cg_fixup",
-    "  add x17, x24, #8",
+    "  ldr w16, [x19, #8]",
+    "  cbz w16, armor_vdso_i386_cg_fixup",
+    "  add x17, x16, #8",
     "  lsr x17, x17, #32",
     "  cbnz x17, armor_vdso_i386_cg_fixup",
+    "  str x16, [sp, #24]",
     "  mov x1, sp",
     "  adrp x17, armor_vdso_host_cg",
     "  ldr x17, [x17, :lo12:armor_vdso_host_cg]",
     "  blr x17",
     "  cbnz x0, 32f",
+    "  ldr x16, [sp, #24]",
     "  ldp x9, x10, [sp]",
-    "  stp w9, w10, [x24]",
+    "  stp w9, w10, [x16]",
     "32:",
     "  ldr w16, [x19]",
     ".globl armor_vdso_i386_cg_flt_hi",
     ".hidden armor_vdso_i386_cg_flt_hi",
     "armor_vdso_i386_cg_flt_hi:",
     "  add w19, w19, #4",
-    "  mov sp, x23",
+    "  ldr x17, [sp, #16]",
+    "  mov sp, x17",
     "  mov w8, w0",
     "  ldr x30, [x28, #{w_glue_ret}]",
     "  br x30",
     ".globl armor_vdso_i386_cg_fixup",
     ".hidden armor_vdso_i386_cg_fixup",
     "armor_vdso_i386_cg_fixup:",
-    "  mov sp, x23",
+    "  ldr x17, [sp, #16]",
+    "  mov sp, x17",
     "39:",
     "  adrp x16, armor_vdso_guest_base",
     "  ldr x16, [x16, :lo12:armor_vdso_guest_base]",
@@ -249,39 +264,44 @@ core::arch::global_asm!(
     "  add x17, x19, #12",
     "  lsr x17, x17, #32",
     "  cbnz x17, 49f",
-    "  mov x23, sp",
+    "  mov x16, sp",
     "  ldr x17, [x28, #{host_sp}]",
-    "  sub sp, x17, #16",
+    "  sub sp, x17, #32",
+    "  str x16, [sp, #16]",
     ".globl armor_vdso_i386_cg64_flt_lo",
     ".hidden armor_vdso_i386_cg64_flt_lo",
     "armor_vdso_i386_cg64_flt_lo:",
     "  ldrsw x0, [x19, #4]",
-    "  ldr w24, [x19, #8]",
-    "  cbz w24, armor_vdso_i386_cg64_fixup",
-    "  add x17, x24, #16",
+    "  ldr w16, [x19, #8]",
+    "  cbz w16, armor_vdso_i386_cg64_fixup",
+    "  add x17, x16, #16",
     "  lsr x17, x17, #32",
     "  cbnz x17, armor_vdso_i386_cg64_fixup",
+    "  str x16, [sp, #24]",
     "  mov x1, sp",
     "  adrp x17, armor_vdso_host_cg",
     "  ldr x17, [x17, :lo12:armor_vdso_host_cg]",
     "  blr x17",
     "  cbnz x0, 42f",
+    "  ldr x16, [sp, #24]",
     "  ldp x9, x10, [sp]",
-    "  stp x9, x10, [x24]",
+    "  stp x9, x10, [x16]",
     "42:",
     "  ldr w16, [x19]",
     ".globl armor_vdso_i386_cg64_flt_hi",
     ".hidden armor_vdso_i386_cg64_flt_hi",
     "armor_vdso_i386_cg64_flt_hi:",
     "  add w19, w19, #4",
-    "  mov sp, x23",
+    "  ldr x17, [sp, #16]",
+    "  mov sp, x17",
     "  mov w8, w0",
     "  ldr x30, [x28, #{w_glue_ret}]",
     "  br x30",
     ".globl armor_vdso_i386_cg64_fixup",
     ".hidden armor_vdso_i386_cg64_fixup",
     "armor_vdso_i386_cg64_fixup:",
-    "  mov sp, x23",
+    "  ldr x17, [sp, #16]",
+    "  mov sp, x17",
     "49:",
     "  adrp x16, armor_vdso_guest_base",
     "  ldr x16, [x16, :lo12:armor_vdso_guest_base]",
@@ -580,6 +600,8 @@ pub unsafe fn handle(
             }
             s.gpr[r64::RSP] = s.gpr[r64::RSP].wrapping_add(8);
             s.rip = u64::from_le_bytes(ret);
+            // SAFETY: `st` is this thread's registered state; pop the caller's RAS frame.
+            unsafe { armor_runtime::thread::pop_ras_if(st, s.rip) };
             Some(Ok(()))
         }
         Entry::X64Gettimeofday => {
@@ -628,6 +650,8 @@ pub unsafe fn handle(
             }
             s.gpr[r64::RSP] = s.gpr[r64::RSP].wrapping_add(8);
             s.rip = u64::from_le_bytes(ret);
+            // SAFETY: `st` is this thread's registered state; pop the caller's RAS frame.
+            unsafe { armor_runtime::thread::pop_ras_if(st, s.rip) };
             Some(Ok(()))
         }
         Entry::X64Time => {
@@ -638,6 +662,8 @@ pub unsafe fn handle(
             }
             s.gpr[r64::RSP] = s.gpr[r64::RSP].wrapping_add(8);
             s.rip = u64::from_le_bytes(ret);
+            // SAFETY: `st` is this thread's registered state; pop the caller's RAS frame.
+            unsafe { armor_runtime::thread::pop_ras_if(st, s.rip) };
             Some(Ok(()))
         }
         Entry::I386ClockGettime | Entry::I386ClockGettime64 => {
@@ -670,6 +696,8 @@ pub unsafe fn handle(
             s.gpr[r64::RAX] = to_ret(r) & 0xffff_ffff;
             s.set_esp(esp.wrapping_add(4));
             s.rip = u64::from(ret_eip);
+            // SAFETY: `st` is this thread's registered state; pop the caller's RAS frame.
+            unsafe { armor_runtime::thread::pop_ras_if(st, s.rip) };
             Some(Ok(()))
         }
     }
