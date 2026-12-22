@@ -2163,12 +2163,12 @@ fn no_afp_dead_upper_lane_bif_and_deferred_align_codegen() {
     assert_eq!(fp.len(), 65, "fp64_inner [BASE]:\n{}", fp.join("\n"));
     assert_eq!(fp.iter().filter(|l| l.contains(".d[0]")).count(), 1);
 
-    // 4. sse_fp [BASELINE]: 100 -> 92 -> 72 insns (0 align checks, 0 dpps InsLane0, 0 extra movs on
-    //    minps/maxps; `dpps` pair sums as UZP1/UZP2 + DUP and one shared masked input).
+    // 4. sse_fp [BASELINE]: 100 -> 92 -> 72 -> 64 insns (0 align checks, 0 dpps InsLane0, 0 extra
+    //    movs on minps/maxps; `dpps` uses 2x `faddp` and one shared masked input).
     let sf_p = body_dis(sse_fp, Features::MODERN);
     let sf_b = body_dis(sse_fp, Features::BASELINE);
-    assert_eq!(sf_p.len(), 66, "sse_fp [MODERN]:\n{}", sf_p.join("\n"));
-    assert_eq!(sf_b.len(), 72, "sse_fp [BASE]:\n{}", sf_b.join("\n"));
+    assert_eq!(sf_p.len(), 58, "sse_fp [MODERN]:\n{}", sf_p.join("\n"));
+    assert_eq!(sf_b.len(), 64, "sse_fp [BASE]:\n{}", sf_b.join("\n"));
     assert!(!sf_b.iter().any(|l| l.contains("#0xf")));
     assert_eq!(sf_b.iter().filter(|l| l.starts_with("bif ")).count(), 2);
 }
@@ -3179,4 +3179,70 @@ fn x87_homes_mem_preserves_ret_target_in_x16() {
         !l.contains("ldp\td8, d9, [x16]") && !l.contains("ldp d8, d9, [x16]"),
         "hot exit x87_homes_mem must not clobber x16:\n{l}"
     );
+}
+
+#[test]
+fn fp_sse_avx_x87_perf_patterns() {
+    let Some(_) = super::a64::tests::llvm_mc() else {
+        return;
+    };
+    // 1. HADDPS / DPPS lower via native `faddp` (no `uzp1`/`uzp2`).
+    let l = listing(&[0xf2, 0x0f, 0x7c, 0xc1]).unwrap(); // haddps xmm0, xmm1
+    assert!(l.contains("faddp"), "haddps:\n{l}");
+    assert!(!l.contains("uzp1"), "haddps:\n{l}");
+
+    let l = listing(&[0x66, 0x0f, 0x3a, 0x40, 0xc1, 0xf1]).unwrap(); // dpps xmm0, xmm1, 0xf1
+    assert_eq!(l.matches("faddp").count(), 2, "dpps 0xf1:\n{l}");
+
+    // 2. FCOMIP + JBE fuses directly into `fcmp; b.cc` without touching X87_FSW.
+    let c = translate(
+        &[0xdf, 0xf1, 0x76, 0x02, 0x90, 0x90, 0xc3], // fcomip st0, st1; jbe +2; nop; nop; ret
+        PC,
+        &Options {
+            x87_top: Some(0),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let hot: Vec<u32> = c.code[..c.hot_len as usize]
+        .chunks(4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .collect();
+    let l = disassemble(&hot).unwrap().join("\n");
+    assert!(l.contains("fcmp"), "fcomip:\n{l}");
+    assert!(
+        !l.contains("#354"),
+        "fcomip+jbe should not store X87_FSW:\n{l}"
+    );
+
+    // 3. Cortex-X3 (!flagm2): `comiss + je` uses `fcmpe; b.eq; b.vs` (0 mrs/msr before branch).
+    let l = listing_with(
+        &[0x0f, 0x2f, 0xc1, 0x74, 0x02, 0x31, 0xc0, 0xc3], // comiss xmm0, xmm1; je +2; xor eax, eax; ret
+        crate::Features::BASELINE,
+    )
+    .unwrap();
+    let before_beq = l.split("b.eq").next().unwrap();
+    assert!(
+        before_beq.contains("fcmpe") && !before_beq.contains("mrs") && l.contains("b.vs"),
+        "comiss+je !flagm2:\n{l}"
+    );
+
+    // 4. Mode::X86 `vzeroall` only zeroes v0..v7, preserving x87 homes v8..v15.
+    let c = translate(
+        &[0xc5, 0xfc, 0x77, 0xc3], // vzeroall; ret
+        0x0040_1000,
+        &Options {
+            mode: crate::Mode::X86,
+            avx: true,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let hot: Vec<u32> = c.code[..c.hot_len as usize]
+        .chunks(4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .collect();
+    let l = disassemble(&hot).unwrap().join("\n");
+    assert!(l.contains("v0.2d"), "x86 vzeroall:\n{l}");
+    assert!(!l.contains("v8.2d"), "x86 vzeroall must not clobber v8:\n{l}");
 }

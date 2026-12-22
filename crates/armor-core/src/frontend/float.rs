@@ -371,45 +371,56 @@ impl Tr {
                 let d = Self::xmm_reg(i, i.op0_register())?;
                 let a = self.xmm_val(d);
                 let b = self.read_x(i, 1, true)?;
-                let (even, odd) = if esz == 2 {
-                    ([0, 2, 4, 6, 0, 0, 0, 0], [1, 3, 5, 7, 0, 0, 0, 0])
+                let (v, de) = if matches!(m, M::Haddps | M::Haddpd) {
+                    let de = self.denorm_addp(esz, a, b);
+                    let v = self.push(
+                        Op::FBin {
+                            op: FOp::Addp,
+                            esz,
+                            scalar: false,
+                            a,
+                            b,
+                        },
+                        Ty::V128,
+                    );
+                    (v, de)
                 } else {
-                    ([0, 2, 0, 0, 0, 0, 0, 0], [1, 3, 0, 0, 0, 0, 0, 0])
+                    let (even, odd) = if esz == 2 {
+                        ([0, 2, 4, 6, 0, 0, 0, 0], [1, 3, 5, 7, 0, 0, 0, 0])
+                    } else {
+                        ([0, 2, 0, 0, 0, 0, 0, 0], [1, 3, 0, 0, 0, 0, 0, 0])
+                    };
+                    let x = self.push(
+                        Op::VShuffle {
+                            esz,
+                            a,
+                            b,
+                            sel: even,
+                        },
+                        Ty::V128,
+                    );
+                    let y = self.push(
+                        Op::VShuffle {
+                            esz,
+                            a,
+                            b,
+                            sel: odd,
+                        },
+                        Ty::V128,
+                    );
+                    let de = self.denorm(Denorm::Two, esz, false, x, y);
+                    let v = self.push(
+                        Op::FBin {
+                            op: FOp::Sub,
+                            esz,
+                            scalar: false,
+                            a: x,
+                            b: y,
+                        },
+                        Ty::V128,
+                    );
+                    (v, de)
                 };
-                let x = self.push(
-                    Op::VShuffle {
-                        esz,
-                        a,
-                        b,
-                        sel: even,
-                    },
-                    Ty::V128,
-                );
-                let y = self.push(
-                    Op::VShuffle {
-                        esz,
-                        a,
-                        b,
-                        sel: odd,
-                    },
-                    Ty::V128,
-                );
-                let de = self.denorm(Denorm::Two, esz, false, x, y);
-                let op = if matches!(m, M::Haddps | M::Haddpd) {
-                    FOp::Add
-                } else {
-                    FOp::Sub
-                };
-                let v = self.push(
-                    Op::FBin {
-                        op,
-                        esz,
-                        scalar: false,
-                        a: x,
-                        b: y,
-                    },
-                    Ty::V128,
-                );
                 self.check_xm(i, false, de);
                 self.xmm[d] = Some(v);
             }
@@ -433,57 +444,11 @@ impl Tr {
     /// multiply, so they raise nothing; DPPS adds (p0+p1)+(p2+p3), DPPD p0+p1;
     /// the sum goes to the lanes in imm[3:0], +0.0 elsewhere.
     fn dot_product(&mut self, i: &Instruction, m: M) -> Result<(), Error> {
-        let (esz, n) = if m == M::Dpps { (2u8, 4u8) } else { (3, 2) };
+        let esz = if m == M::Dpps { 2u8 } else { 3 };
         let d = Self::xmm_reg(i, i.op0_register())?;
         let a = self.xmm_val(d);
         let b = self.read_x(i, 1, true)?;
-        let imm = i.immediate8();
-        let z = self.konst(Ty::I64, 0);
-        let zero = self.push(Op::VFromInt(z), Ty::V128);
-        let pick = |bits: u8| -> [u8; 8] {
-            let mut sel = [0u8; 8];
-            for (k, s) in sel.iter_mut().enumerate().take(n as usize) {
-                *s = if bits >> k & 1 == 1 { k as u8 } else { n };
-            }
-            sel
-        };
-        let sel_in = pick(imm >> 4);
-        let shuf = |t: &mut Self, a: Value, b: Value, sel: [u8; 8]| {
-            t.push(Op::VShuffle { esz, a, b, sel }, Ty::V128)
-        };
-        let am = shuf(self, a, zero, sel_in);
-        let bm = shuf(self, b, zero, sel_in);
-        let fbin = |t: &mut Self, op: FOp, scalar: bool, a: Value, b: Value| {
-            let de = t.denorm(Denorm::Two, esz, scalar, a, b);
-            let r = t.push(
-                Op::FBin {
-                    op,
-                    esz,
-                    scalar,
-                    a,
-                    b,
-                },
-                Ty::V128,
-            );
-            t.check_xm(i, scalar, de);
-            r
-        };
-        let mut p = fbin(self, FOp::Mul, false, am, bm);
-        if m == M::Dpps {
-            // Lanes 2 and 3 get +0.0: a packed add of leftovers could raise flags.
-            // [p0, p2, 0, 0] and [p1, p3, 0, 0] are one UZP1 / UZP2 with the zero vector.
-            let x = shuf(self, p, zero, [0, 2, 4, 6, 0, 0, 0, 0]);
-            let y = shuf(self, p, zero, [1, 3, 5, 7, 0, 0, 0, 0]);
-            p = fbin(self, FOp::Add, false, x, y);
-        }
-        // The scalar add reads only lane 0 of `hi`: broadcast lane 1 (one DUP).
-        let hi = shuf(self, p, p, [1, 1, 1, 1, 0, 0, 0, 0]);
-        let s = fbin(self, FOp::Add, true, p, hi);
-        let mut sel_out = [0u8; 8];
-        for (k, o) in sel_out.iter_mut().enumerate().take(n as usize) {
-            *o = if imm >> k & 1 == 1 { 0 } else { n };
-        }
-        let v = shuf(self, s, zero, sel_out);
+        let v = self.avx_dot_128(i, esz, a, b, i.immediate8());
         self.xmm[d] = Some(v);
         Ok(())
     }

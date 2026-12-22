@@ -643,9 +643,7 @@ pub(super) fn lower(
         }
     }
     let is_loop = l.loop_info.is_some();
-    if !l.feat.afp {
-        l.analyse_upper_lanes();
-    }
+    l.analyse_upper_lanes();
     l.emit_x87_top_guard();
     if l.x87_mem {
         l.x87_homes_mem(true, SCRATCH0);
@@ -1255,7 +1253,7 @@ impl<'a> Lower<'a> {
                     }
                     Op::Store {
                         v: x,
-                        ord: Ordering::Plain,
+                        ord: Ordering::Plain | Ordering::TsoSplit,
                         ..
                     } if self.uses[x.0 as usize] == 1
                         && match f.op(x) {
@@ -1544,12 +1542,27 @@ impl<'a> Lower<'a> {
                             self.fold[b_arg.0 as usize] = true;
                         }
                     }
-                    // Indexed `[base + idx<<s]` -> `LdReg`/`StReg`/`LdRegQ`/`StRegQ`.
+                    // Fold `VExtend { to - from == 1, a: VByteShift { left: false, amt: 8 } }`
+                    // into a single `sshll2`/`ushll2` (AVX2 256-bit `vpmovsx`/`vpmovzx`).
+                    Op::VExtend { from, to, a, .. }
+                        if to == from + 1
+                            && self.uses[a.0 as usize] == 1
+                            && matches!(
+                                f.op(a),
+                                Op::VByteShift {
+                                    left: false,
+                                    amt: 8,
+                                    ..
+                                }
+                            ) =>
+                    {
+                        self.fold[a.0 as usize] = true;
+                    }
+                    // Indexed `[base + idx<<s]` -> `LdReg`/`StReg`/`LdRegQ`/`StRegQ`/`LdRegS`/`LdRegD`/`StRegS`/`StRegD`.
                     Op::Load { addr, ord, .. }
                         if !f.x86
                             && (f.ty(v) == Ty::V128
-                                || (matches!(ord, Ordering::Plain | Ordering::TsoSplit)
-                                    && !self.x87_fp_use[v.0 as usize])) =>
+                                || matches!(ord, Ordering::Plain | Ordering::TsoSplit)) =>
                     {
                         let bytes = if f.ty(v) == Ty::V128 {
                             16
@@ -1581,8 +1594,8 @@ impl<'a> Lower<'a> {
                                 || !self.feat.lrcpc2))
                             || (f.ty(x) != Ty::V128
                                 && matches!(ord, Ordering::Plain | Ordering::TsoSplit)
-                                && !self.fold[x.0 as usize]
-                                && !(f.ty(x) == Ty::I64 && self.x87_fp_use[x.0 as usize]))) =>
+                                && (!self.fold[x.0 as usize]
+                                    || matches!(f.ty(x), Ty::I32 | Ty::I64)))) =>
                     {
                         let bytes = if f.ty(x) == Ty::V128 {
                             16
@@ -1997,6 +2010,12 @@ impl<'a> Lower<'a> {
                 || self.deferred_upper[v.0 as usize].is_some())
     }
 
+    /// True when no consumer anywhere (including exits/snapshots) reads bits
+    /// above lane 0 of `v` (valid on both `afp` and `!afp` after Pass A).
+    fn dead_upper_lane(&self, v: Value, esz: u8) -> bool {
+        self.lane_demand[v.0 as usize] <= esz_lane(esz)
+    }
+
     /// Register holding the architectural upper lanes of `src` (reserving `PReg::v(x)` if invariant).
     pub(super) fn upper_src_reg(&mut self, src: UpperSrc) -> Reg {
         match src {
@@ -2337,6 +2356,9 @@ impl<'a> Lower<'a> {
                 let d = self.lane_demand[v.0 as usize];
                 propagate_op(v, d, &mut self.lane_demand, false);
             }
+        }
+        if self.feat.afp {
+            return;
         }
 
         // Forward pass: map each uniform-width scalar chain to its root `(esz, GetXmm(x))`.
@@ -4390,6 +4412,29 @@ impl<'a> Lower<'a> {
                 to,
                 a,
             } => {
+                if to == from + 1
+                    && self.fold[a.0 as usize]
+                    && self.vreg[a.0 as usize].is_none()
+                    && let Op::VByteShift {
+                        left: false,
+                        a: src,
+                        amt: 8,
+                    } = self.f.op(a)
+                {
+                    let r = self.val(src)?;
+                    let op = if signed { VSh::Sshll } else { VSh::Ushll };
+                    let d = self.new_q();
+                    self.emit(Inst::VShift {
+                        op,
+                        esz: from,
+                        q: true,
+                        rd: d,
+                        rn: r,
+                        amt: 0,
+                    });
+                    self.set(v, d, false);
+                    return Ok(());
+                }
                 let mut r = self.val(a)?;
                 for e in from..to {
                     let op = if signed { VSh::Sshll } else { VSh::Ushll };
@@ -4463,6 +4508,11 @@ impl<'a> Lower<'a> {
                     && matches!(self.f.op(a), Op::Load { .. })
                 {
                     self.set(v, q, false);
+                    return Ok(());
+                }
+                if self.konst(a) == Some(0) {
+                    let d = self.movi(0, true);
+                    self.set(v, d, false);
                     return Ok(());
                 }
                 let ra = self.val(a)?;
@@ -4733,6 +4783,7 @@ impl<'a> Lower<'a> {
                                 FOp::Div => FS2::Div,
                                 FOp::Min => FS2::Min,
                                 FOp::Max => FS2::Max,
+                                FOp::Addp => unreachable!(),
                             },
                             esz,
                             rd: d,
@@ -4748,6 +4799,7 @@ impl<'a> Lower<'a> {
                                 FOp::Div => V3Op::Fdiv,
                                 FOp::Min => V3Op::Fmin,
                                 FOp::Max => V3Op::Fmax,
+                                FOp::Addp => V3Op::Faddp,
                             },
                             esz,
                             rd: d,
@@ -4783,7 +4835,7 @@ impl<'a> Lower<'a> {
                                     FOp::Sub => FS2::Sub,
                                     FOp::Mul => FS2::Mul,
                                     FOp::Div => FS2::Div,
-                                    FOp::Min | FOp::Max => unreachable!(),
+                                    FOp::Min | FOp::Max | FOp::Addp => unreachable!(),
                                 },
                                 esz,
                                 rd: t,
@@ -4835,6 +4887,7 @@ impl<'a> Lower<'a> {
                                 FOp::Sub => V3Op::Fsub,
                                 FOp::Mul => V3Op::Fmul,
                                 FOp::Div => V3Op::Fdiv,
+                                FOp::Addp => V3Op::Faddp,
                                 FOp::Min | FOp::Max => unreachable!(),
                             },
                             esz,
@@ -4853,7 +4906,12 @@ impl<'a> Lower<'a> {
             } => {
                 let rs = self.val(src)?;
                 let d = if scalar && self.feat.afp {
-                    let d = self.copy_q(base)?;
+                    let break_dep = self.dead_upper_lane(v, esz) || self.upper_zero(base, esz);
+                    let d = if break_dep {
+                        self.movi(0, true)
+                    } else {
+                        self.copy_q(base)?
+                    };
                     self.emit(Inst::FScalar1 {
                         op: FS1::Sqrt,
                         esz,
@@ -4911,7 +4969,12 @@ impl<'a> Lower<'a> {
                 };
                 let d = if scalar {
                     let d = if self.feat.afp {
-                        let d = self.copy_q(base)?;
+                        let break_dep = self.dead_upper_lane(v, esz) || self.upper_zero(base, esz);
+                        let d = if break_dep {
+                            self.movi(0, true)
+                        } else {
+                            self.copy_q(base)?
+                        };
                         self.emit(Inst::FScalar1 {
                             op: op1,
                             esz,
@@ -4932,11 +4995,15 @@ impl<'a> Lower<'a> {
                         self.insert_lane0_or_skip(v, base, esz, t)?
                     };
                     if extra {
-                        let t = self.new_q();
+                        let t = if self.feat.afp {
+                            self.movi(0, true)
+                        } else {
+                            self.new_q()
+                        };
                         self.emit(Inst::FScalar1 {
                             op: FS1::Frintx,
                             esz,
-                            merge: false,
+                            merge: self.feat.afp,
                             rd: t,
                             rn: rs,
                         });
@@ -4961,35 +5028,58 @@ impl<'a> Lower<'a> {
                 // RPRES + `FPCR.AH` (armed for every FP region with AFP):
                 // one 12-bit estimate, no flags, denormals and tiny results
                 // flushed, rounding mode ignored, as x86 (`Features::rpres`).
-                let q = if self.feat.afp && self.feat.rpres {
-                    let op = if rsqrt { V2Op::Frsqrte } else { V2Op::Frecpe };
-                    self.v2(op, 2, true, rs)
-                } else {
-                    self.recip_exact(rsqrt, scalar, rs)
-                };
-                let d = if scalar {
-                    if self.skip_upper_lane(v, 2) {
-                        q
+                let d = if self.feat.afp && self.feat.rpres && scalar {
+                    let op = if rsqrt { FS1::Frsqrte } else { FS1::Frecpe };
+                    let break_dep = self.dead_upper_lane(v, 2) || self.upper_zero(base, 2);
+                    let d = if break_dep {
+                        self.movi(0, true)
                     } else {
-                        let d = self.copy_upper_base(base, 2)?;
-                        self.emit(Inst::InsElem {
-                            esz: 2,
-                            rd: d,
-                            di: 0,
-                            rn: q,
-                            si: 0,
-                        });
-                        d
-                    }
+                        self.copy_q(base)?
+                    };
+                    self.emit(Inst::FScalar1 {
+                        op,
+                        esz: 2,
+                        merge: true,
+                        rd: d,
+                        rn: rs,
+                    });
+                    d
                 } else {
-                    q
+                    let q = if self.feat.afp && self.feat.rpres {
+                        let op = if rsqrt { V2Op::Frsqrte } else { V2Op::Frecpe };
+                        self.v2(op, 2, true, rs)
+                    } else {
+                        self.recip_exact(rsqrt, scalar, rs)
+                    };
+                    if scalar {
+                        if self.skip_upper_lane(v, 2) {
+                            q
+                        } else {
+                            let d = self.copy_upper_base(base, 2)?;
+                            self.emit(Inst::InsElem {
+                                esz: 2,
+                                rd: d,
+                                di: 0,
+                                rn: q,
+                                si: 0,
+                            });
+                            d
+                        }
+                    } else {
+                        q
+                    }
                 };
                 self.set(v, d, false);
             }
             Op::FCvt { to, base, src } => {
                 let rs = self.val(src)?;
                 let d = if self.feat.afp {
-                    let d = self.copy_q(base)?;
+                    let break_dep = self.dead_upper_lane(v, to) || self.upper_zero(base, to);
+                    let d = if break_dep {
+                        self.movi(0, true)
+                    } else {
+                        self.copy_q(base)?
+                    };
                     self.emit(Inst::FScalar1 {
                         op: FS1::Cvt,
                         esz: 5 - to,
@@ -5014,7 +5104,12 @@ impl<'a> Lower<'a> {
             Op::FFromInt { esz, base, v: x } => {
                 let rx = self.val(x)?;
                 let d = if self.feat.afp {
-                    let d = self.copy_q(base)?;
+                    let break_dep = self.dead_upper_lane(v, esz) || self.upper_zero(base, esz);
+                    let d = if break_dep {
+                        self.movi(0, true)
+                    } else {
+                        self.copy_q(base)?
+                    };
                     self.emit(Inst::Scvtf {
                         esz,
                         sz: sz_of(self.f.ty(x)),
@@ -5038,9 +5133,14 @@ impl<'a> Lower<'a> {
             }
             Op::FToInt { esz, trunc, v: x } => {
                 // FRINT32/64 give -2^(n-1) and IE for NaN and overflow, so
-                // FCVTZS then yields the x86 integer indefinite.
+                // FCVTZS then yields the x86 integer indefinite. Under FPCR.NEP=1
+                // (`afp`), break the false read dependency on `t` with zero-cycle `movi`.
                 let rx = self.val(x)?;
-                let t = self.new_q();
+                let t = if self.feat.afp {
+                    self.movi(0, true)
+                } else {
+                    self.new_q()
+                };
                 let op = match (ty == Ty::I64, trunc) {
                     (false, true) => FS1::Frint32z,
                     (false, false) => FS1::Frint32x,
@@ -5050,7 +5150,7 @@ impl<'a> Lower<'a> {
                 self.emit(Inst::FScalar1 {
                     op,
                     esz,
-                    merge: false,
+                    merge: self.feat.afp,
                     rd: t,
                     rn: rx,
                 });
@@ -5434,7 +5534,7 @@ impl<'a> Lower<'a> {
             } if self.f.ty(x) == Ty::V128 => {
                 self.store_v128(addr, x, ord)?;
             }
-            Op::Load { addr, ord, .. } if ord != Ordering::Plain && !self.feat.lrcpc2 => {
+            Op::Load { addr, ord, .. } if ord == Ordering::Tso && !self.feat.lrcpc2 => {
                 let rn = self.val(addr)?;
                 let rn = self.not_zr(rn);
                 let d = self.new_v();
@@ -5448,7 +5548,7 @@ impl<'a> Lower<'a> {
             }
             Op::Store {
                 addr, v: x, ord, ..
-            } if ord != Ordering::Plain && !self.feat.lrcpc2 => {
+            } if ord == Ordering::Tso && !self.feat.lrcpc2 => {
                 let rt = self.val(x)?;
                 let rn = self.val(addr)?;
                 let rn = self.not_zr(rn);
@@ -5459,31 +5559,82 @@ impl<'a> Lower<'a> {
                 });
             }
             Op::Load { addr, ord, .. }
-                if ord == Ordering::Plain
+                if matches!(ord, Ordering::Plain | Ordering::TsoSplit)
                     && self.x87_fp_use[v.0 as usize]
                     && matches!(ty, Ty::I32 | Ty::I64) =>
             {
-                let (rn, off) = self.addr_mode(addr, ty.bits() / 8, true)?;
+                let bytes = ty.bits() / 8;
                 let q = self.new_q();
-                self.emit_access(if ty == Ty::I32 {
-                    Inst::LdS { rt: q, rn, off }
+                if let Some((rn, rm, ext, scaled)) = self.addr_reg_mode(addr, bytes)? {
+                    self.emit_access(if ty == Ty::I32 {
+                        Inst::LdRegS {
+                            rt: q,
+                            rn,
+                            rm,
+                            ext,
+                            scaled,
+                        }
+                    } else {
+                        Inst::LdRegD {
+                            rt: q,
+                            rn,
+                            rm,
+                            ext,
+                            scaled,
+                        }
+                    });
                 } else {
-                    Inst::LdD { rt: q, rn, off }
-                });
+                    let (rn, off) = self.addr_mode(addr, bytes, true)?;
+                    self.emit_access(if ty == Ty::I32 {
+                        Inst::LdS { rt: q, rn, off }
+                    } else {
+                        Inst::LdD { rt: q, rn, off }
+                    });
+                }
+                if ord == Ordering::TsoSplit {
+                    self.emit(Inst::Dmb(Barrier::IshLd));
+                }
                 self.x87_dreg[v.0 as usize] = Some(q);
             }
             Op::Store {
                 addr,
                 v: x,
-                ord: Ordering::Plain,
+                ord: ord @ (Ordering::Plain | Ordering::TsoSplit),
                 ..
             } if let Some((q, s32)) = self.fp_store_src(x)? => {
-                let (rn, off) = self.addr_mode(addr, if s32 { 4 } else { 8 }, true)?;
-                self.emit_access(if s32 {
-                    Inst::StS { rt: q, rn, off }
+                let bytes = if s32 { 4 } else { 8 };
+                if let Some((rn, rm, ext, scaled)) = self.addr_reg_mode(addr, bytes)? {
+                    if ord == Ordering::TsoSplit {
+                        self.emit(Inst::Dmb(Barrier::IshSt));
+                    }
+                    self.emit_access(if s32 {
+                        Inst::StRegS {
+                            rt: q,
+                            rn,
+                            rm,
+                            ext,
+                            scaled,
+                        }
+                    } else {
+                        Inst::StRegD {
+                            rt: q,
+                            rn,
+                            rm,
+                            ext,
+                            scaled,
+                        }
+                    });
                 } else {
-                    Inst::StD { rt: q, rn, off }
-                });
+                    let (rn, off) = self.addr_mode(addr, bytes, true)?;
+                    if ord == Ordering::TsoSplit {
+                        self.emit(Inst::Dmb(Barrier::IshSt));
+                    }
+                    self.emit_access(if s32 {
+                        Inst::StS { rt: q, rn, off }
+                    } else {
+                        Inst::StD { rt: q, rn, off }
+                    });
+                }
             }
             Op::Load {
                 addr,
@@ -7322,13 +7473,8 @@ impl<'a> Lower<'a> {
         self.emit(Inst::Movi32 { rd: km, imm: mask });
         let im = self.vlog(VLog::And, r_idx, km);
         let b4 = self.vshift(VSh::Shl, 2, im, 2);
-        let k_rep = self.mov_const(0x0101_0101, Sz::W);
         let v_rep = self.new_q();
-        self.emit(Inst::DupGpr {
-            esz: 2,
-            rd: v_rep,
-            rn: k_rep,
-        });
+        self.emit(Inst::Movi8 { rd: v_rep, imm: 1 });
         let b_rep = self.v3(V3Op::Mul, 2, b4, v_rep);
         let k_off = self.mov_const(0x0302_0100, Sz::W);
         let v_off = self.new_q();
@@ -7350,13 +7496,8 @@ impl<'a> Lower<'a> {
             rn: rlo,
             rm: byte_idx,
         });
-        let k16 = self.mov_const(16, Sz::W);
         let v16 = self.new_q();
-        self.emit(Inst::DupGpr {
-            esz: 0,
-            rd: v16,
-            rn: k16,
-        });
+        self.emit(Inst::Movi8 { rd: v16, imm: 16 });
         let hi_idx = self.v3(V3Op::Sub, 0, byte_idx, v16);
         let t_hi = self.new_q();
         self.emit(Inst::Tbl {
@@ -7467,9 +7608,17 @@ impl<'a> Lower<'a> {
             }
             VOp::Shufb => {
                 // TBL gives 0 for indices ≥ 16; `& 0x8f` keeps bit 7 for that.
-                let m = self.new_q();
-                self.emit(Inst::Movi8 { rd: m, imm: 0x8f });
-                let idx = self.vlog(VLog::And, rb, m);
+                // Reuse loop-preheader hoisted `rb & 0x8f` when `rb` is an invariant XMM.
+                let idx = if self.in_loop_active
+                    && let Op::GetXmm(x) = self.f.op(b)
+                    && let Some(r) = self.loop_shufb_mask(x)
+                {
+                    r
+                } else {
+                    let m = self.new_q();
+                    self.emit(Inst::Movi8 { rd: m, imm: 0x8f });
+                    self.vlog(VLog::And, rb, m)
+                };
                 let d = self.new_q();
                 self.emit(Inst::Tbl {
                     rd: d,
@@ -8720,7 +8869,9 @@ impl<'a> Lower<'a> {
             // With FPCR.NEP=1 (`afp`), ARM64 FMADD copies upper lanes from `ra` (`z`),
             // NOT `rn`; without `afp`, upper lanes are zeroed.
             let upper_ok = if self.feat.afp {
-                base == z || (self.upper_zero(base, esz) && self.upper_zero(z, esz))
+                base == z
+                    || (self.upper_zero(base, esz) && self.upper_zero(z, esz))
+                    || self.dead_upper_lane(v, esz)
             } else {
                 self.upper_zero(base, esz) || self.skip_upper_lane(v, esz)
             };
@@ -9320,12 +9471,12 @@ impl<'a> Lower<'a> {
         Ok(qd)
     }
 
-    /// A `Plain` `I32`/`I64` guest load (may load straight into a SIMD&FP register).
+    /// A `Plain` or `TsoSplit` `I32`/`I64` guest load (may load straight into a SIMD&FP register).
     fn plain_scalar_load(&self, a: Value) -> bool {
         matches!(
             self.f.op(a),
             Op::Load {
-                ord: Ordering::Plain,
+                ord: Ordering::Plain | Ordering::TsoSplit,
                 ..
             }
         ) && matches!(self.f.ty(a), Ty::I32 | Ty::I64)
@@ -10638,6 +10789,35 @@ impl<'a> Lower<'a> {
                 target,
             });
             return Ok(());
+        }
+        // Cortex-X3 (`!flagm2`): avoid 6-insn `mrs/msr nzcv` emulation of `axflag`
+        // for `comiss`/`ucomiss` + `je`/`jne` (`ZF = Z | V` on raw `fcmp(e)`).
+        if !self.feat.flagm2
+            && self.vreg[c.0 as usize].is_none()
+            && let Op::Cond(fl, cc @ (Cc::E | Cc::Ne)) = self.f.op(c)
+        {
+            let s = self.src(fl, crate::ir::Flag::Zf);
+            if matches!(
+                self.f.op(s),
+                Op::Flags {
+                    op: FlagOp::FCmp { .. },
+                    ..
+                }
+            ) && self.nzcv.map(|(x, f)| (x, f)) != Some((s, Form::Sub))
+            {
+                self.fcmp(s)?;
+                let want_zf = (cc == Cc::E) == on_true;
+                if want_zf {
+                    self.emit(Inst::Bcond(Cond::Eq, target));
+                    self.emit(Inst::Bcond(Cond::Vs, target));
+                } else {
+                    let skip = self.label();
+                    self.emit(Inst::Bcond(Cond::Eq, skip));
+                    self.emit(Inst::Bcond(Cond::Vc, target));
+                    self.out.push(MInst::Label(skip));
+                }
+                return Ok(());
+            }
         }
         let cc = self.cond_of(c)?;
         self.emit(Inst::Bcond(if on_true { cc } else { cc.invert() }, target));

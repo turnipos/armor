@@ -356,6 +356,8 @@ pub enum FOp {
     /// x86 MIN/MAX: `b` when either is NaN or both are zero.
     Min,
     Max,
+    /// Packed pairwise FP add (`faddp .4s/.2d`: `HADDPS`/`HADDPD`/`DPPS`/`DPPD`).
+    Addp,
 }
 
 /// Which inputs a software DE (denormal operand) check looks at, and what

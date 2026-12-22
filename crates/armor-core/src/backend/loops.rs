@@ -171,6 +171,8 @@ pub(super) struct LoopInfo {
     /// Non-AFP hosts (`!afp`): loop-carried scalar XMMs `(xmm_idx, esz, preheader_save_vreg)` whose entry
     /// upper lanes are saved once in the preheader and restored only on cold exits/faults/yields.
     pub saved_scalar_xmm: Vec<(u8, u8, Reg)>,
+    /// Preheader-hoisted `pshufb` masks `(xmm_idx, masked_vreg)` for loop-invariant `GetXmm(x)` indices.
+    pub shufb_masks: Vec<(u8, Reg)>,
 }
 
 impl Lower<'_> {
@@ -461,6 +463,7 @@ impl Lower<'_> {
             }
         );
         let hoist_vals = self.select_hoist_vals(&in_loop, hoist_x87_fp, needs_entry_nzcv);
+        let shufb_masks = self.select_shufb_masks(&in_loop, &is_backedge);
 
         let loop_top = self.label();
         let trip_sz = if self.fuel_poll { Sz::X } else { Sz::W };
@@ -487,6 +490,7 @@ impl Lower<'_> {
             hoist_ymm_hi,
             post_unwritten_ymm,
             saved_scalar_xmm: Vec::new(),
+            shufb_masks,
         })
     }
 
@@ -2525,6 +2529,22 @@ impl Lower<'_> {
             *save_r = d;
         }
 
+        // 5f. Hoist loop-invariant `pshufb` index masks (`xmm & 0x8f`) into locked scratch regs.
+        if !info.shufb_masks.is_empty() {
+            let m8f = self.new_q();
+            self.emit(Inst::Movi8 { rd: m8f, imm: 0x8f });
+            for &mut (x, ref mut mask_r) in &mut info.shufb_masks {
+                let d = self.new_q();
+                self.emit(Inst::VLogic {
+                    op: VLog::And,
+                    rd: d,
+                    rn: Reg::P(PReg::v(x)),
+                    rm: m8f,
+                });
+                *mask_r = d;
+            }
+        }
+
         // 6. Reserve live guest GPR homes, live guest XMM/x87 homes, and pinned YMM/x87 homes
         //    up to `LoopHeader` so preheader vregs live in disjoint scratch registers (while
         //    dead 32-bit GPRs `x2..x5, x20..x22` remain allocatable in `Mode::X86`).
@@ -3206,6 +3226,54 @@ impl Lower<'_> {
             .iter()
             .find(|&&(x, _, _)| x == n)
             .map(|&(_, esz, r)| (esz, r))
+    }
+
+    pub(super) fn loop_shufb_mask(&self, n: u8) -> Option<Reg> {
+        self.loop_info
+            .as_ref()?
+            .shufb_masks
+            .iter()
+            .find(|&&(x, _)| x == n)
+            .map(|&(_, r)| r)
+    }
+
+    /// Find up to 4 loop-invariant `GetXmm(x)` operands used as `VOp::Shufb` masks
+    /// inside `in_loop` blocks so `rb & 0x8f` can be hoisted into the preheader.
+    fn select_shufb_masks(&self, in_loop: &[bool], is_backedge: &[bool]) -> Vec<(u8, Reg)> {
+        let mut written_xmm = 0u16;
+        for (bi, b) in self.f.blocks.iter().enumerate() {
+            if !is_backedge[bi] {
+                continue;
+            }
+            if let Some(Term::Exit { state, .. }) = &b.term {
+                for (x, &opt_v) in state.xmm.iter().enumerate() {
+                    if let Some(v) = opt_v
+                        && self.f.op(v) != Op::GetXmm(x as u8)
+                    {
+                        written_xmm |= 1 << x;
+                    }
+                }
+            }
+        }
+        let mut out: Vec<(u8, Reg)> = Vec::new();
+        for (bi, b) in self.f.blocks.iter().enumerate() {
+            if !in_loop[bi] {
+                continue;
+            }
+            for &v in &b.insts {
+                if let Op::VBin(crate::ir::VOp::Shufb, _, rb) = self.f.op(v)
+                    && let Op::GetXmm(x) = self.f.op(rb)
+                    && (written_xmm >> x) & 1 == 0
+                    && !out.iter().any(|&(k, _)| k == x)
+                {
+                    out.push((x, Reg::P(PReg::ZR)));
+                    if out.len() >= 4 {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Re-seed `self.aligned16_keys` / `self.aligned32_keys` with preheader-verified keys.

@@ -24,6 +24,14 @@ use crate::x87::assist_op;
 use alloc::vec::Vec;
 use iced_x86::{Instruction, MemorySize, Mnemonic as M, OpKind, Register};
 
+/// Source of fused x87 compare flags (`self.x87_flags`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum X87FlagSrc {
+    Sahf,
+    Test(u8),
+    Fcomi,
+}
+
 /// Cached tag state for one `base_top`-relative stack slot `s` (`0..8`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum X87Tag {
@@ -1092,34 +1100,42 @@ impl Tr {
     pub(super) fn x87_note_flags(&mut self, test: Option<u8>) {
         self.x87_flags = match (self.x87_sw_ax, self.flags) {
             (Some((ax, a, b, sig)), Some(fl)) if self.regs[0] == Some(ax) => {
-                (test.is_none_or(|imm| imm & !0x45 == 0)).then_some((fl, a, b, test, sig))
+                (test.is_none_or(|imm| imm & !0x45 == 0)).then_some((
+                    fl,
+                    a,
+                    b,
+                    test.map_or(X87FlagSrc::Sahf, X87FlagSrc::Test),
+                    sig,
+                ))
             }
             _ => None,
         };
     }
 
-    /// `cc` on flags from [`Tr::x87_note_flags`], as one `X87CmpCond`: which of
-    /// the four compare outcomes (gt, lt, eq, unordered: `AH` = C3·C2·C0 =
-    /// `0x00`, `0x01`, `0x40`, `0x45`) make `cc` hold.
+    /// `cc` on flags from [`Tr::x87_note_flags`] or `fcomi`/`fucomi`, as one
+    /// `X87CmpCond`: which of the four compare outcomes (gt, lt, eq, unordered:
+    /// `AH` = C3·C2·C0 = `0x00`, `0x01`, `0x40`, `0x45`) make `cc` hold.
     pub(super) fn x87_fused_cond(&mut self, cc: Cc) -> Option<Value> {
-        let (fl, a, b, test, signal) = self.x87_flags?;
+        let (fl, a, b, src, signal) = self.x87_flags?;
         if self.flags != Some(fl) {
             return None;
         }
         let known = FlagSet(FlagSet::CF.0 | FlagSet::PF.0 | FlagSet::ZF.0);
-        if test.is_none() && cc.reads().minus(known).0 != 0 {
+        if src == X87FlagSrc::Sahf && cc.reads().minus(known).0 != 0 {
             // `sahf` also loads SF (B) and AF (TOP bit), and keeps OF.
             return None;
         }
         let mut set = 0u8;
         for (k, ah) in [0x00u8, 0x01, 0x40, 0x45].into_iter().enumerate() {
             // (CF, PF, ZF, SF, OF)
-            let (cf, pf, zf, sf, of) = match test {
-                Some(imm) => {
+            let (cf, pf, zf, sf, of) = match src {
+                X87FlagSrc::Test(imm) => {
                     let r = ah & imm;
                     (false, r.count_ones() % 2 == 0, r == 0, false, false)
                 }
-                None => (ah & 1 != 0, ah & 4 != 0, ah & 0x40 != 0, false, false),
+                X87FlagSrc::Sahf | X87FlagSrc::Fcomi => {
+                    (ah & 1 != 0, ah & 4 != 0, ah & 0x40 != 0, false, false)
+                }
             };
             let holds = match cc.positive() {
                 (Cc::O, n) => of != n,
@@ -2403,6 +2419,9 @@ impl Tr {
         self.x87.fsw_ie_pending = true;
         let raw = self.flags_op(FlagOp::Raw, cc, cc, cc);
         self.merge(FlagSet::ALL, raw);
+        if let Some(fl) = self.flags {
+            self.x87_flags = Some((fl, lhs, rhs, X87FlagSrc::Fcomi, signal));
+        }
         self.x87_clear_c1();
         if pop {
             self.x87_pop();
