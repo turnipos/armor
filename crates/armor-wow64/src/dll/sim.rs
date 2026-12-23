@@ -17,6 +17,7 @@ use armor_runtime::{Cache, Config, Stop, Thread};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering::*};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static AVX_ENABLED: AtomicBool = AtomicBool::new(false);
 static NTDLL_HINTED: AtomicBool = AtomicBool::new(false);
 static CACHE: AtomicPtr<Cache<Wow64Host>> = AtomicPtr::new(core::ptr::null_mut());
 static BRIDGE_BASE: AtomicU32 = AtomicU32::new(0);
@@ -25,6 +26,10 @@ static EXEC_FLAGS: AtomicU32 = AtomicU32::new(0);
 
 pub fn active() -> bool {
     ACTIVE.load(Acquire)
+}
+
+pub fn avx_enabled() -> bool {
+    AVX_ENABLED.load(Acquire)
 }
 
 pub fn bridge() -> Bridge {
@@ -106,6 +111,77 @@ pub fn force_multi_thread() {
     }
 }
 
+/// 4-step runtime probe verifying that Wine's WoW64 `KUSER_SHARED_DATA.XState`
+/// and the main thread's `WOW64_CONTEXT` carry a valid, writable `CONTEXT_EX`
+/// + `XSTATE` chunk for `YMM0..YMM7` before enabling AVX/AVX2/FMA3/BMI2.
+fn wow64_xstate_available() -> bool {
+    use armor_runtime::xstate;
+    const KUSD_XSTATE_ENABLED: u64 = 0x7ffe_03d8;
+    const KUSD_XSTATE_SIZE: u64 = 0x7ffe_03e8;
+    const IMAGE_FILE_MACHINE_I386: u16 = 0x014c;
+    // 1. Check KUSER_SHARED_DATA.XState before dereferencing past `0x2cc`
+    //    (Wine sets CONTEXT_I386_XSTATE unconditionally in syscall frames,
+    //    while `init_thread_stack` allocates CONTEXT_EX iff EnabledFeatures != 0).
+    let Some(kusd) = host::query_raw(KUSD_XSTATE_ENABLED) else {
+        return false;
+    };
+    if kusd.state != mem::MEM_COMMIT || kusd.protect & mem::PAGE_GUARD != 0 {
+        return false;
+    }
+    // SAFETY: `KUSER_SHARED_DATA` at `0x7ffe_0000` is committed and readable.
+    let (enabled, sz) = unsafe {
+        (
+            core::ptr::read_volatile(KUSD_XSTATE_ENABLED as *const u64),
+            core::ptr::read_volatile(KUSD_XSTATE_SIZE as *const u32),
+        )
+    };
+    let min_xsave = 512 + (xstate::XSTATE_HEADER_SIZE + xstate::WOW64_YMM_HI_SIZE) as u32;
+    if (enabled & xstate::XSTATE_AVX_BIT) == 0 || sz < min_xsave {
+        return false;
+    }
+    // 2. Locate the current thread's WoW64 CPU area.
+    let mut area: PVOID = core::ptr::null_mut();
+    let mut machine = 0u16;
+    // SAFETY: out-pointers to locals.
+    let st = unsafe { RtlWow64GetCurrentCpuArea(&mut machine, &mut area, core::ptr::null_mut()) };
+    if st < 0 || machine != IMAGE_FILE_MACHINE_I386 || area.is_null() {
+        return false;
+    }
+    // 3. Validate inline `CONTEXT_EX` at `area + 0x2cc` and its `XState` chunk.
+    // SAFETY: `KUSER_SHARED_DATA.XState` is enabled and `area` is the live WoW64 CPU area.
+    let Some((xs, xs_len)) = (unsafe { xstate::locate_wow64_xstate_header(area as *const u8) })
+    else {
+        return false;
+    };
+    // 4. Verify `[xs, xs + xs_len)` is committed, non-guard, writable memory.
+    let xs_addr = xs as u64;
+    let Some(xs_end) = xs_addr.checked_add(u64::from(xs_len)) else {
+        return false;
+    };
+    let mut at = xs_addr;
+    while at < xs_end {
+        let Some(mbi) = host::query_raw(at) else {
+            return false;
+        };
+        let p = mbi.protect & 0xff;
+        let rw = matches!(
+            p,
+            mem::PAGE_READWRITE | mem::PAGE_EXECUTE_READWRITE | mem::PAGE_WRITECOPY
+        );
+        if mbi.state != mem::MEM_COMMIT || mbi.protect & mem::PAGE_GUARD != 0 || !rw {
+            return false;
+        }
+        let Some(next) = mbi.base.checked_add(mbi.region_size) else {
+            return false;
+        };
+        if next <= at {
+            return false;
+        }
+        at = next;
+    }
+    true
+}
+
 #[inline(never)]
 fn new_cache_boxed(host: Wow64Host, cfg: Config) -> Result<*mut Cache<Wow64Host>, &'static str> {
     let Ok(c) = Cache::new(host, cfg) else {
@@ -155,6 +231,12 @@ pub fn process_init() -> Result<(), &'static str> {
         return log_fail("no 32-bit translator options");
     };
     opts.wrap_guard &= guard;
+    let xstate_ok = opts.avx && wow64_xstate_available();
+    if opts.avx && !xstate_ok {
+        line("armor: WoW64 AVX disabled (no WOW64_CONTEXT_XSTATE)").out();
+    }
+    opts.avx = xstate_ok;
+    AVX_ENABLED.store(xstate_ok, Release);
     opts.hw_tso = !knobs.strict_tso && knobs.hw_tso && features.hw_tso;
     opts.cpu_count = rt::host_cpu_count();
     let cache_dir = diskio::resolve_cache_dir();
@@ -461,10 +543,13 @@ pub fn thread_init() {
     if st < 0 || area.is_null() {
         rt::fatal("armor: no WoW64 CPU area", st);
     }
+    // SAFETY: `AVX_ENABLED` verified `KUSER_SHARED_DATA.XState` is live; `area` is this thread's CPU area.
+    let thread_avx =
+        avx_enabled() && unsafe { armor_runtime::xstate::has_wow64_xstate(area as *const u8) };
     let mut td = Box::new(ThreadData {
         thread,
         extra: X86Extra::WOW64,
-        sync: AreaSync::default(),
+        sync: AreaSync::new(thread_avx),
         area: area as *mut Wow64Context,
         cpu_area: CpuAreaInfo {
             in_simulation: AtomicU8::new(0),
@@ -556,11 +641,11 @@ pub fn get_context(h: HANDLE, ctx: *mut Wow64Context) -> NTSTATUS {
     let td = thread_data_for(h);
     if !td.is_null() {
         // SAFETY: the target is the caller or suspended (Wine's contract for
-        // reading another thread's context); its area is live.
+        // reading another thread's context); its area (plus XSTATE if enabled) is live.
         unsafe {
             (*td)
                 .sync
-                .complete(&(*td).thread.state, &(*td).extra, &mut *(*td).area)
+                .complete(&(*td).thread.state, &(*td).extra, (*td).area)
         };
     }
     // SAFETY: Wine's arguments.
@@ -576,7 +661,7 @@ pub fn set_context(h: HANDLE, ctx: *const Wow64Context) -> NTSTATUS {
         unsafe {
             (*td)
                 .sync
-                .complete(&(*td).thread.state, &(*td).extra, &mut *(*td).area)
+                .complete(&(*td).thread.state, &(*td).extra, (*td).area)
         };
     }
     // SAFETY: Wine's arguments.
@@ -634,9 +719,9 @@ pub extern "C" fn simulate() {
     }
     // SAFETY: this thread's own data, live until thread_term.
     let td = unsafe { &mut *p };
-    // SAFETY: this thread's CPU area context.
-    let area = unsafe { &mut *td.area };
-    td.sync.reload(&mut td.thread.state, &mut td.extra, area);
+    let area = td.area;
+    // SAFETY: `area` is this thread's live CPU area (plus XSTATE when `td.sync.avx()`).
+    unsafe { td.sync.reload(&mut td.thread.state, &mut td.extra, area) };
     bridge::settle_fpsr();
     if !NTDLL_HINTED.swap(true, AcqRel)
         && let Some(mbi) = query_raw(td.thread.state.rip)
@@ -721,10 +806,11 @@ fn leave_simulation(cpu_area: &CpuAreaInfo) {
 
 /// Full tier: the whole context goes to the CPU area, `Wow64SystemServiceEx`
 /// runs (it may read or replace the context), the whole context comes back.
-fn syscall(td: &mut ThreadData, area: &mut Wow64Context, native: bool) {
+fn syscall(td: &mut ThreadData, area: *mut Wow64Context, native: bool) {
     let st = &mut *td.thread.state;
     let f = bridge::syscall_entry(st, read_u32, native);
-    td.sync.flush_full(st, &td.extra, area);
+    // SAFETY: `area` is this thread's live CPU area (plus XSTATE when `td.sync.avx()`).
+    unsafe { td.sync.flush_full(st, &td.extra, area) };
     leave_simulation(&td.cpu_area);
     // Pop only when the work-list head is set (a plain load, as the
     // runtime's back-edge poll does): skips a call into wow64 per syscall.
@@ -737,7 +823,8 @@ fn syscall(td: &mut ThreadData, area: &mut Wow64Context, native: bool) {
     // SAFETY: wow64's syscall entry with the guest's argument array.
     let r = unsafe { Wow64SystemServiceEx(f.num, f.args as usize as *mut u32) };
     td.cpu_area.in_simulation.store(1, Release);
-    td.sync.reload(st, &mut td.extra, area);
+    // SAFETY: `area` is this thread's live CPU area (plus XSTATE when `td.sync.avx()`).
+    unsafe { td.sync.reload(st, &mut td.extra, area) };
     bridge::settle_fpsr();
     // Context-replacing services (NtContinue) return the new EAX themselves.
     st.gpr[gpr::EAX] = u64::from(r as u32);
@@ -748,10 +835,11 @@ fn syscall(td: &mut ThreadData, area: &mut Wow64Context, native: bool) {
 }
 
 /// Fast tier: EIP + the 8 GPRs only, reload only if someone changed them.
-fn unixcall(td: &mut ThreadData, area: &mut Wow64Context) {
+fn unixcall(td: &mut ThreadData, area: *mut Wow64Context) {
     let st = &mut *td.thread.state;
     let f = bridge::unixcall_entry(st, read_u32);
-    let tok = td.sync.enter_fast(st, area);
+    // SAFETY: `enter_fast` touches only the 9 integer fields inside `WOW64_CONTEXT`.
+    let tok = td.sync.enter_fast(st, unsafe { &mut *area });
     leave_simulation(&td.cpu_area);
     // SAFETY: ntdll's `__wine_unix_call_dispatcher` value, read in process_init.
     let d =
@@ -759,7 +847,8 @@ fn unixcall(td: &mut ThreadData, area: &mut Wow64Context) {
     // SAFETY: Wine's unix call with the guest's own arguments.
     let r = unsafe { d(f.handle, f.code, f.args as usize as PVOID) };
     td.cpu_area.in_simulation.store(1, Release);
-    td.sync.leave_fast(tok, st, &mut td.extra, area);
+    // SAFETY: `area` is this thread's live CPU area (plus XSTATE when `td.sync.avx()`).
+    unsafe { td.sync.leave_fast(tok, st, &mut td.extra, area) };
     bridge::settle_fpsr();
     st.gpr[gpr::EAX] = u64::from(r as u32);
     let ret_eip = st.rip;
@@ -769,19 +858,21 @@ fn unixcall(td: &mut ThreadData, area: &mut Wow64Context) {
 /// Deliver a guest exception through wow64 (it builds the 32-bit frame and
 /// sets the context to `KiUserExceptionDispatcher`), then continue from
 /// whatever context it left.
-fn raise(td: &mut ThreadData, area: &mut Wow64Context, r: Raise) {
+fn raise(td: &mut ThreadData, area: *mut Wow64Context, r: Raise) {
     let mut rec = match r {
         Raise::Resume => return,
         Raise::Vector(_) => bridge::ExceptionRecord::new(0, 0, &[]),
         Raise::Record(rec) => rec,
     };
     let code = if let Raise::Vector(n) = r { n } else { -1 };
-    td.sync.flush_full(&td.thread.state, &td.extra, area);
+    // SAFETY: `area` is this thread's live CPU area (plus XSTATE when `td.sync.avx()`).
+    unsafe { td.sync.flush_full(&td.thread.state, &td.extra, area) };
     leave_simulation(&td.cpu_area);
     // SAFETY: wow64's raise with a live record; it returns after redirecting the context.
     unsafe { Wow64RaiseException(code, &mut rec) };
     td.cpu_area.in_simulation.store(1, Release);
-    td.sync.reload(&mut td.thread.state, &mut td.extra, area);
+    // SAFETY: `area` is this thread's live CPU area (plus XSTATE when `td.sync.avx()`).
+    unsafe { td.sync.reload(&mut td.thread.state, &mut td.extra, area) };
     cache().reset_ras(&mut td.thread);
     bridge::settle_fpsr();
     if !NTDLL_HINTED.swap(true, AcqRel)
@@ -837,7 +928,7 @@ pub fn doorbell(state: &mut CpuState) {
     }
     // SAFETY: this thread's data; `state` is its CpuState (the runtime passes it).
     unsafe {
-        let area = &mut *(*p).area;
+        let area = (*p).area;
         (*p).sync.flush_full(state, &(*p).extra, area);
         (*p).cpu_area.in_simulation.store(0, SeqCst);
         let bell = &*((*p).cpu_area.suspend_doorbell as *const AtomicU32);

@@ -5,7 +5,7 @@
 //! function export: Wine's lookup returns NULL for PE forwarders.
 
 /// Every export of `libwow64armor.dll`, in `libwow64armor.def` order.
-pub const EXPORTS: [&str; 23] = [
+pub const EXPORTS: [&str; 24] = [
     "BTCpuFlushInstructionCache2",
     "BTCpuFlushInstructionCacheHeavy",
     "BTCpuGetBopCode",
@@ -16,6 +16,7 @@ pub const EXPORTS: [&str; 23] = [
     "BTCpuNotifyMemoryDirty",
     "BTCpuNotifyMemoryFree",
     "BTCpuNotifyMemoryProtect",
+    "BTCpuNotifyMemoryWrite",
     "BTCpuNotifyProcessExecuteFlagsChange",
     "BTCpuNotifyReadFile",
     "BTCpuNotifyUnmapViewOfSection",
@@ -92,7 +93,7 @@ mod tests {
         for r in REQUIRED {
             assert!(EXPORTS.contains(&r));
         }
-        assert_eq!(index("BTCpuSimulate"), 17);
-        assert_eq!(index("__wine_get_unix_opcode"), 22);
+        assert_eq!(index("BTCpuSimulate"), 18);
+        assert_eq!(index("__wine_get_unix_opcode"), 23);
     }
 }
