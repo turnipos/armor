@@ -12132,3 +12132,81 @@ fn ptest_pmulld_store_group_and_minss_match_rosetta() {
         }
     }
 }
+
+#[test]
+fn tight_self_loop_eb_fe_yields_to_doorbell_and_resumes_at_redirected_rip() {
+    use armor_runtime::rt::DOORBELL;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _g = lock();
+    // Tight 2-byte `jmp $` (`EB FE`) parking stub + redirected stub + original code:
+    //   +0x00: eb fe                 (park1: jmp $)
+    //   +0x02: 48 83 c0 2a eb fe     (injected: add rax, 42; park2: jmp $)
+    //   +0x08: 48 83 c0 07           (orig: add rax, 7)
+    //   +0x0c: end
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        0xeb, 0xfe,                         // +0x00: jmp $
+        0x48, 0x83, 0xc0, 0x2a, 0xeb, 0xfe, // +0x02: add rax, 42; jmp $
+        0x48, 0x83, 0xc0, 0x07,             // +0x08: add rax, 7
+    ];
+    let stage = Arc::new(AtomicUsize::new(0));
+    let stage_cb = Arc::clone(&stage);
+    let mut host = MacHost::new();
+    host.on_doorbell = Some(Box::new(move |st| {
+        let s = stage_cb.fetch_add(1, Ordering::AcqRel);
+        if s == 0 {
+            assert_eq!(
+                st.rip, CODE_BASE,
+                "first suspend must land at park1 (EB FE)"
+            );
+            st.rip = CODE_BASE + 2; // redirect to injected stub
+        } else if s == 1 {
+            assert_eq!(
+                st.rip,
+                CODE_BASE + 6,
+                "second suspend must land at park2 (EB FE) after add rax, 42"
+            );
+            assert_eq!(st.gpr[RAX], 142);
+            st.rip = CODE_BASE + 8; // restore original RIP
+        }
+    }));
+    let cfg = armor_runtime::Config {
+        opts: Options {
+            in_region_loops: true,
+            fuel_poll: false,
+            ..Options::default()
+        },
+        check_fuel: false,
+        ..armor_runtime::Config::default()
+    };
+    let cache = Arc::new(armor_runtime::Cache::new(host, cfg).expect("cache"));
+    let mut t = cache.attach().expect("attach");
+    t.state.rip = CODE_BASE;
+    t.state.gpr[RAX] = 100;
+    t.state.fuel = u64::MAX;
+    t.state.mxcsr = 0x1f80;
+    let cache_bg = Arc::clone(&cache);
+    let stage_bg = Arc::clone(&stage);
+    let ringer = std::thread::spawn(move || {
+        // Ring doorbell twice as the guest thread enters park1 and park2.
+        for want in [1usize, 2usize] {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while stage_bg.load(Ordering::Acquire) < want {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "EB FE tight self-loop failed to honor suspend doorbell at stage {want}"
+                );
+                cache_bg.signal_in_sim(DOORBELL);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    });
+    let fetch = slice_fetch(CODE_BASE, code);
+    let stop = cache.run(&mut t, &fetch, Some(CODE_BASE + code.len() as u64));
+    ringer.join().expect("ringer");
+    assert_eq!(stop, Stop::Done);
+    assert_eq!(t.state.rip, CODE_BASE + code.len() as u64);
+    assert_eq!(t.state.gpr[RAX], 149);
+    assert_eq!(stage.load(Ordering::Acquire), 2);
+}

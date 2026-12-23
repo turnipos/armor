@@ -57,6 +57,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsiz
 
 const STATUS_NO_MEMORY: NTSTATUS = 0xC000_0017_u32 as i32;
 const PAGE_READWRITE: u32 = 0x04;
+const PAGE_EXECUTE_READ: u32 = 0x20;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const MEM_COMMIT: u32 = 0x1000;
 const PAGE_GUARD: u32 = 0x100;
@@ -757,6 +758,10 @@ pub fn process_init(host: WineHost) -> Result<Entries, &'static str> {
     };
     let no_afp = !(cfg.opts.features.afp && host.features.afp);
     let cache = Box::leak(Box::new(Cache::new(host, cfg).map_err(|_| "code cache")?));
+    // Write-protect the immutable glue page (`[code_base, code_base + 4096)`) so
+    // stray guest writes cannot silently overwrite `glue::enter` / dispatch glue.
+    let (code_base, _) = cache.code_range();
+    let _ = crate::syscall::protect(code_base, 4096, PAGE_EXECUTE_READ);
     let fast_flags = u32::from(TRACE.load(Ordering::Relaxed) != 0)
         | (u32::from(fence_mode) << 1)
         | (u32::from(no_afp) << 2)
@@ -769,6 +774,7 @@ pub fn process_init(host: WineHost) -> Result<Entries, &'static str> {
     let ret = virt_alloc(4096, PAGE_EXECUTE_READWRITE, false).map_err(|_| "ret page")?;
     // SAFETY: a fresh RW page.
     unsafe { *ret = 0xc3 };
+    let _ = crate::syscall::protect(ret as u64, 4096, PAGE_EXECUTE_READ);
     ARMOR_X64_RET.store(ret as usize, Ordering::Release);
     Ok(Entries {
         begin_simulation: label!("armor_BeginSimulation"),
