@@ -551,8 +551,8 @@ fn unsupported_first_is_an_error_later_ends_the_region() {
             backedge: false
         }
     );
-    // A rejected instruction leaves no trace: lgdt [rax].
-    let f = ir(&[0xff, 0xc0, 0x0f, 0x01, 0x10]);
+    // A rejected instruction leaves no trace: enclu (`0f 01 d7`, SGX).
+    let f = ir(&[0xff, 0xc0, 0x0f, 0x01, 0xd7]);
     assert_eq!(f.guest_insts, 1);
 }
 
@@ -1884,4 +1884,62 @@ fn i386_inner_loop_compiles_without_spills_under_cfg_limit_8() {
         "i386 inner loop hot code should stay compact (got {} B)",
         c.hot()
     );
+}
+
+#[test]
+fn privileged_ops_distinguished_from_user_gp_and_str_clwb_ud() {
+    let cfg64 = super::Cfg {
+        mxcsr_masks: crate::MXCSR_ALL_MASKED,
+        ..Default::default()
+    };
+    let build64 = |bytes: &[u8]| super::build_cfg(bytes, PC, 64, cfg64).unwrap();
+
+    // Ring-0 privileged instructions -> TrapKind::Privileged (Windows STATUS_PRIVILEGED_INSTRUCTION).
+    for (name, bytes) in [
+        ("hlt", &[0xf4][..]),
+        ("cli", &[0xfa][..]),
+        ("sti", &[0xfb][..]),
+        ("in al, dx", &[0xec][..]),
+        ("out dx, al", &[0xee][..]),
+        ("rdmsr", &[0x0f, 0x32][..]),
+        ("rdpmc", &[0x0f, 0x33][..]),
+        ("mov rax, cr0", &[0x0f, 0x20, 0xc0][..]),
+        ("mov rax, dr0", &[0x0f, 0x21, 0xc0][..]),
+        ("invlpg [rax]", &[0x0f, 0x01, 0x38][..]),
+    ] {
+        let f = build64(bytes);
+        match last_exit(&f) {
+            ExitKind::Trap { kind, pc } => {
+                assert_eq!((kind, pc), (TrapKind::Privileged, PC), "{name}")
+            }
+            k => panic!("{name}: {k:?}"),
+        }
+    }
+
+    // Undefined opcodes -> TrapKind::InvalidOpcode.
+    for (name, bytes) in [
+        ("ud2", &[0x0f, 0x0b][..]),
+        ("ud1 eax, eax", &[0x0f, 0xb9, 0xc0][..]),
+        ("ud0 eax, eax", &[0x0f, 0xff, 0xc0][..]),
+    ] {
+        let f = build64(bytes);
+        match last_exit(&f) {
+            ExitKind::Trap { kind, pc } => {
+                assert_eq!((kind, pc), (TrapKind::InvalidOpcode, PC), "{name}")
+            }
+            k => panic!("{name}: {k:?}"),
+        }
+    }
+
+    // User-mode `int 0x2d` -> TrapKind::Protection (not Privileged).
+    match last_exit(&build64(&[0xcd, 0x2d])) {
+        ExitKind::Trap { kind, pc } => assert_eq!((kind, pc), (TrapKind::Protection, PC)),
+        k => panic!("int 0x2d: {k:?}"),
+    }
+
+    // User-mode `str eax` (`0f 00 c8`) and `clwb [rax]` (`66 0f ae 30`) translate cleanly.
+    let f_str = build64(&[0x0f, 0x00, 0xc8, 0xc3]);
+    assert_eq!(f_str.guest_insts, 2);
+    let f_clwb = build64(&[0x66, 0x0f, 0xae, 0x30, 0xc3]);
+    assert_eq!(f_clwb.guest_insts, 2);
 }

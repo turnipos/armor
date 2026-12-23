@@ -2963,6 +2963,40 @@ impl<H: Host> Cache<H> {
         false
     }
 
+    /// If `pc` lies inside a persistent direct-EC stub, return the stub's
+    /// embedded `guest_rip` literal (`stub_base + 144`, lock-free).
+    pub fn persistent_ec_stub_guest_rip(&self, pc: u64) -> Option<u64> {
+        if !self.has_direct_ec.load(Ordering::Acquire) || pc < self.index.lo {
+            return None;
+        }
+        let rel = pc - self.index.lo;
+        let k = (rel / self.index.arena_size) as usize;
+        if k >= self.cfg.arenas {
+            return None;
+        }
+        let ec_mask = self.island_ec_inited[k].load(Ordering::Acquire);
+        if ec_mask == 0 {
+            return None;
+        }
+        let off = (rel % self.index.arena_size) as usize;
+        for idx in 0..island_count(self.cfg.arena_size).min(32) {
+            if ec_mask & (1u32 << idx) == 0 {
+                continue;
+            }
+            let (start, _) = island_range(idx, self.cfg.arena_size);
+            if off >= start && off < start + PERSIST_EC_BYTES {
+                let in_band = off - start;
+                let stub_off = (in_band / glue::DIRECT_EC_STUB) * glue::DIRECT_EC_STUB;
+                let stub_base = self.arena_base(k) + (start + stub_off) as u64;
+                // SAFETY: `stub_base` is a committed 160-byte persistent EC stub;
+                // `.Llit_guest_rip` sits at `+144`.
+                let rip = unsafe { ((stub_base + 144) as *const u64).read_unaligned() };
+                return (rip != 0).then_some(rip);
+            }
+        }
+        None
+    }
+
     /// Return `self.glue.arm_fp` if within ±128 MiB of `block`'s `ARM_FP_STUB`,
     /// else the arena island's `arm_fp` trampoline (always within ±127 MiB).
     fn arm_fp_for(&self, k: usize, block: u64) -> u64 {
@@ -5490,6 +5524,38 @@ impl<H: Host> Cache<H> {
                         } else {
                             dst.len()
                         };
+                        if cap == 0 {
+                            return 0;
+                        }
+                        // Never chain superblock spans across unwindless code or
+                        // `/volatileMetadata` ranges outside Span 0's sliced hints:
+                        // unwindless code requires `TsoChecked` + `UNWINDLESS_SP_GAP`,
+                        // and listed volatile PCs require explicit fences.
+                        let span_end = target.saturating_add(cap as u64);
+                        let mut safe_end = span_end;
+                        if let Some(ref hs) = hint_snap {
+                            let vr = crate::hints::slice_overlapping(
+                                &hs.volatile_ranges,
+                                target,
+                                safe_end,
+                            );
+                            for r in vr {
+                                if r.start <= target {
+                                    return 0;
+                                }
+                                safe_end = safe_end.min(r.start);
+                            }
+                            let nu = hs.no_unwind_ranges(target, safe_end);
+                            for r in &nu {
+                                if r.start <= target {
+                                    return 0;
+                                }
+                                safe_end = safe_end.min(r.start);
+                            }
+                        } else if !no_unwind.is_empty() {
+                            return 0;
+                        }
+                        let cap = safe_end.saturating_sub(target) as usize;
                         if cap == 0 {
                             return 0;
                         }

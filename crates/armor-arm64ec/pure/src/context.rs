@@ -223,36 +223,93 @@ pub fn is_ec_code_in_bitmap(bitmap: &[u8], rip: u64) -> bool {
     (byte >> ((rip >> 12) & 7)) & 1 != 0
 }
 
+/// Raw-pointer form of [`is_ec_code_in_bitmap`] for `PEB+0x368`, bounded to
+/// `va_limit` (derived from the mapped size of `EcCodeBitMap` so 39-bit VA
+/// hosts cannot read past a 16 MiB bitmap).
+///
+/// # Safety
+/// If `map` is non-null, it must be readable for `[0, va_limit >> 15)`.
+pub unsafe fn is_ec_code_raw_bounded(map: *const u8, va_limit: u64, rip: u64) -> bool {
+    if map.is_null() || rip >= va_limit {
+        return false;
+    }
+    // SAFETY: `rip < va_limit`, so `(rip >> 15) < (va_limit >> 15)` is readable.
+    let byte = unsafe { *map.add((rip >> 15) as usize) };
+    (byte >> ((rip >> 12) & 7)) & 1 != 0
+}
+
 /// Raw-pointer form of [`is_ec_code_in_bitmap`] for `PEB+0x368`.
 ///
 /// # Safety
 /// If `map` is non-null, it must cover the user address space `[0, 2^47)`.
 pub unsafe fn is_ec_code_raw(map: *const u8, rip: u64) -> bool {
-    if map.is_null() || rip >> 47 != 0 {
-        return false;
+    // SAFETY: caller guarantees `map` covers `[0, 2^47)`.
+    unsafe { is_ec_code_raw_bounded(map, 1u64 << 47, rip) }
+}
+
+/// Compute the conservative shift `S` (`<= 47`) such that `rip >> S == 0`
+/// guarantees `(rip >> 15) < mapped_bytes` (flag-free bitmap guard in asm).
+pub const fn ec_bitmap_va_shift(mapped_bytes: u64) -> u32 {
+    if mapped_bytes == 0 {
+        return 0;
     }
-    // SAFETY: `rip < 2^47`, so `rip >> 15 < 2^32`, within Wine's EC bitmap.
-    let byte = unsafe { *map.add((rip >> 15) as usize) };
-    (byte >> ((rip >> 12) & 7)) & 1 != 0
+    let byte_shift = 63 - mapped_bytes.leading_zeros();
+    let va_shift = byte_shift + 15;
+    if va_shift > 47 { 47 } else { va_shift }
+}
+
+/// Reference model of `armor_reset_entry`'s stack selection: always keeps
+/// `[stack_base - fast_frame_off .. stack_base)` untouched so the permanent
+/// `glue::save` return frame can never be clobbered by exception handling.
+/// Returns `None` when the current `sp` is already safely inside
+/// `[stack_limit, stack_base - fast_frame_off]` (no switch needed).
+pub const fn choose_reset_sp(
+    sp: u64,
+    stack_base: u64,
+    stack_limit: u64,
+    fast_frame_off: u64,
+    in_sim: bool,
+    host_sp: u64,
+) -> Option<u64> {
+    if stack_base <= fast_frame_off {
+        return None;
+    }
+    let top = stack_base - fast_frame_off;
+    if top <= stack_limit {
+        return None;
+    }
+    if sp >= stack_limit && sp <= top {
+        return None;
+    }
+    if in_sim {
+        let min_safe = stack_limit.saturating_add(0x1000);
+        if host_sp >= min_safe && host_sp <= top {
+            return Some(host_sp & !15);
+        }
+    }
+    Some(top)
+}
+
+/// True when `sp` lies on this thread's emulator stack `[stack_limit, stack_base]`
+/// (Case 7 / I8 fault detector in `armor_reset_inner`).
+pub const fn is_emulator_stack_fault(sp: u64, stack_limit: u64, stack_base: u64) -> bool {
+    stack_limit != 0 && stack_base > stack_limit && sp >= stack_limit && sp <= stack_base
 }
 
 /// Validate a Wine `setup_raise_exception` frame at `cand` built for an SMC
-/// write fault in translated code `[lo, hi)`.
-///
-/// Returns `Some((pc1, fault_addr))` when `cand` is a valid 16-byte-aligned
-/// frame inside `[guard_page + 4096, stack_base)` whose `ARM64_NT_CONTEXT`
-/// PC lies in `[lo, hi)`, whose saved `Sp` matches `cand`, and whose
-/// `EXCEPTION_RECORD` at `cand + 0x3b0` is a write AV (`0xC000_0005`,
-/// `ExceptionAddress == pc1`, `ExceptionInformation[0] == 1`).
-pub fn validate_outer_smc_frame(
+/// write fault (or RAS guard-page fault when `allow_read_av` is true) in
+/// translated code `[lo, hi)`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_outer_jit_av_frame(
     cand: u64,
     guard_page: u64,
     stack_base: u64,
     lo: u64,
     hi: u64,
+    allow_read_av: bool,
     read_u32: impl Fn(u64) -> Option<u32>,
     read_u64: impl Fn(u64) -> Option<u64>,
-) -> Option<(u64, u64)> {
+) -> Option<(u64, u64, u64)> {
     let min_committed = guard_page.checked_add(4096)?;
     if (cand & 15) != 0
         || cand < min_committed
@@ -273,11 +330,29 @@ pub fn validate_outer_smc_frame(
     let exc_addr1 = read_u64(rec1 + 0x10)?;
     let info0 = read_u64(rec1 + 0x20)?;
     let info1 = read_u64(rec1 + 0x28)?;
-    if code1 == 0xC000_0005 && exc_addr1 == pc1 && info0 == 1 {
-        Some((pc1, info1))
+    let kind_ok = info0 == 1 || (allow_read_av && info0 == 0);
+    if code1 == 0xC000_0005 && exc_addr1 == pc1 && kind_ok {
+        Some((pc1, info0, info1))
     } else {
         None
     }
+}
+
+/// Validate a Wine `setup_raise_exception` frame at `cand` built for an SMC
+/// write fault in translated code `[lo, hi)`.
+pub fn validate_outer_smc_frame(
+    cand: u64,
+    guard_page: u64,
+    stack_base: u64,
+    lo: u64,
+    hi: u64,
+    read_u32: impl Fn(u64) -> Option<u32>,
+    read_u64: impl Fn(u64) -> Option<u64>,
+) -> Option<(u64, u64)> {
+    let (pc1, _, info1) = validate_outer_jit_av_frame(
+        cand, guard_page, stack_base, lo, hi, false, read_u32, read_u64,
+    )?;
+    Some((pc1, info1))
 }
 
 #[cfg(test)]
@@ -613,5 +688,77 @@ mod tests {
             validate_outer_smc_frame(cand, guard_page, stack_base, jit_lo, jit_hi, r32b, r64b),
             None
         );
+        // Read AV accepted when `allow_read_av` is true (nested RAS guard-page underflow).
+        assert_eq!(
+            validate_outer_jit_av_frame(
+                cand, guard_page, stack_base, jit_lo, jit_hi, true, r32b, r64b
+            ),
+            Some((pc1, 0, smc_addr))
+        );
+    }
+
+    #[test]
+    fn reset_sp_always_preserves_fast_frame_off() {
+        let base = 0x1_0020_0000u64;
+        let limit = 0x1_001c_0000u64;
+        let off = 256u64;
+        let top = base - off;
+        let guest_sp = 0x0165_f000u64;
+        // InSimulation == 0 (caught exception / SetThreadName / C++ throw): must NOT use `base`.
+        assert_eq!(
+            choose_reset_sp(guest_sp, base, limit, off, false, 0),
+            Some(top)
+        );
+        // InSimulation == 1 with host_sp == 0 or OOB: falls back to `top`, not `base`.
+        assert_eq!(
+            choose_reset_sp(guest_sp, base, limit, off, true, 0),
+            Some(top)
+        );
+        assert_eq!(
+            choose_reset_sp(guest_sp, base, limit, off, true, base - 16),
+            Some(top)
+        );
+        // InSimulation == 1 with valid host_sp below `top`: uses aligned `host_sp`.
+        assert_eq!(
+            choose_reset_sp(guest_sp, base, limit, off, true, base - 520),
+            Some((base - 520) & !15)
+        );
+        // Already safely on emulator stack below `top`: no switch needed.
+        assert_eq!(
+            choose_reset_sp(base - 1024, base, limit, off, false, 0),
+            None
+        );
+        // Inside the reserved FAST_FRAME_OFF header itself: switches down to `top`.
+        assert_eq!(
+            choose_reset_sp(base - 64, base, limit, off, false, 0),
+            Some(top)
+        );
+    }
+
+    #[test]
+    fn ec_bitmap_va_bound_guards_39bit_hosts() {
+        // 16 MiB bitmap covers 39-bit VA (`0..0x80_0000_0000`).
+        assert_eq!(ec_bitmap_va_shift(16 << 20), 39);
+        assert_eq!(ec_bitmap_va_shift(4u64 << 30), 47);
+        assert_eq!(ec_bitmap_va_shift(0), 0);
+        let buf = [0xffu8; 64];
+        let lim = 64u64 << 15;
+        // SAFETY: `buf` covers `[0, lim >> 15)` (64 bytes).
+        assert!(unsafe { is_ec_code_raw_bounded(buf.as_ptr(), lim, 0x1000) });
+        // SAFETY: `rip >= lim` returns false without dereferencing.
+        assert!(!unsafe { is_ec_code_raw_bounded(buf.as_ptr(), lim, lim) });
+        // SAFETY: `rip >= lim` returns false without dereferencing.
+        assert!(!unsafe { is_ec_code_raw_bounded(buf.as_ptr(), lim, 0x80_0000_0000) });
+        // SAFETY: null pointer returns false without dereferencing.
+        assert!(!unsafe { is_ec_code_raw_bounded(core::ptr::null(), lim, 0x1000) });
+    }
+
+    #[test]
+    fn emulator_stack_fault_detector() {
+        let limit = 0x1_001c_0000u64;
+        let base = 0x1_0020_0000u64;
+        assert!(is_emulator_stack_fault(0x1_001f_daf0, limit, base));
+        assert!(!is_emulator_stack_fault(0x0165_f000, limit, base));
+        assert!(!is_emulator_stack_fault(0x1_001f_daf0, 0, base));
     }
 }

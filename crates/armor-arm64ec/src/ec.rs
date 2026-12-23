@@ -24,11 +24,12 @@ use armor_arm64ec_pure::access::{
     try_emulate_native_unaligned,
 };
 use armor_arm64ec_pure::context::{
-    ARM_CTX_SIZE, ARM_PC, ARM_SP, ARM_X0, ASM_HOMES, ArmContext, CTX_EFLAGS, CTX_FLAGS, CTX_GPR,
-    CTX_RIP, EXCEPTION_EXECUTE_FAULT, KiFrame, STATUS_DATATYPE_MISALIGNMENT,
+    ARM_CTX_SIZE, ARM_PC, ARM_SP, ARM_V0, ARM_X0, ASM_HOMES, ArmContext, CTX_EFLAGS, CTX_FLAGS,
+    CTX_GPR, CTX_RIP, EXCEPTION_EXECUTE_FAULT, KiFrame, STATUS_DATATYPE_MISALIGNMENT,
     STATUS_EMULATION_SYSCALL, STATUS_GUARD_PAGE_VIOLATION, STATUS_STACK_OVERFLOW,
     WINE_EXC_FRAME_SIZE, WINE_EXC_REC_OFF, context_defaults, decode_simd_fp_exception,
-    is_ec_code_raw, load_context as load_context_pure, pack_arm_context, validate_outer_smc_frame,
+    ec_bitmap_va_shift, is_ec_code_raw_bounded, is_emulator_stack_fault,
+    load_context as load_context_pure, pack_arm_context, validate_outer_jit_av_frame,
 };
 use armor_arm64ec_pure::cpu::{feature_present_for, processor_feature_bits};
 use armor_arm64ec_pure::pdata::{
@@ -120,6 +121,11 @@ static ARMOR_FAST_FLAGS: AtomicU32 = AtomicU32::new(0);
 static ARMOR_HAS_REUSED_PTR: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 static ARMOR_PUB_SEQ_PTR: AtomicUsize = AtomicUsize::new(0);
+/// Conservative VA limit and shift for `PEB->EcCodeBitMap` (derived from its
+/// mapped size at `process_init`, preventing OOB reads on 39-bit VA hosts).
+static EC_BITMAP_VA_LIMIT: AtomicU64 = AtomicU64::new(1u64 << 47);
+#[unsafe(no_mangle)]
+static ARMOR_EC_VA_SHIFT: AtomicU32 = AtomicU32::new(47);
 
 /// 1024-entry write-once-until-ntdll-protect table mapping unpatched x64
 /// `ntdll.dll` syscall stub RIPs to their native ARM64EC `#Nt*$hp_target`
@@ -241,11 +247,41 @@ pub fn with_syscall_callback<R>(f: impl FnOnce() -> R) -> R {
 
 /// The EC bitmap bit for `rip`: native ARM64EC code.
 pub fn is_ec_code(rip: u64) -> bool {
-    // SAFETY: TEB.Peb is always valid; the bitmap covers the user address space.
+    let lim = EC_BITMAP_VA_LIMIT.load(Ordering::Acquire);
+    // SAFETY: TEB.Peb is always valid; `lim` bounds `[0, lim >> 15)` to mapped bitmap bytes.
     unsafe {
         let peb = *((teb() + TEB_PEB) as *const usize);
+        if peb == 0 {
+            return false;
+        }
         let map = *((peb + PEB_EC_BITMAP) as *const *const u8);
-        is_ec_code_raw(map, rip)
+        is_ec_code_raw_bounded(map, lim, rip)
+    }
+}
+
+/// Probe `PEB->EcCodeBitMap` mapped size once at `process_init` so 39-bit VA
+/// hosts (16 MiB bitmap) never read past the mapped bitmap region.
+fn init_ec_bitmap_bounds() {
+    // SAFETY: TEB.Peb is live during ProcessInit.
+    let map = unsafe {
+        let peb = *((teb() + TEB_PEB) as *const usize);
+        if peb == 0 {
+            0u64
+        } else {
+            *((peb + PEB_EC_BITMAP) as *const u64)
+        }
+    };
+    if map != 0
+        && let Some((base, size, state, _)) = crate::syscall::query_uncached(map)
+        && state == MEM_COMMIT
+    {
+        let avail = base.saturating_add(size).saturating_sub(map);
+        let shift = ec_bitmap_va_shift(avail);
+        if shift > 0 {
+            let va_lim = avail.checked_shl(15).unwrap_or(1u64 << 47).min(1u64 << 47);
+            EC_BITMAP_VA_LIMIT.store(va_lim, Ordering::Release);
+            ARMOR_EC_VA_SHIFT.store(shift, Ordering::Release);
+        }
     }
 }
 
@@ -641,6 +677,7 @@ pub fn process_init(host: WineHost) -> Result<Entries, &'static str> {
         return Err("register homes changed: update ec.rs");
     }
     crate::syscall::init()?;
+    init_ec_bitmap_bounds();
     let fence_mode = host.barrier == BarrierMode::Fence;
     let tracing = TRACE.load(Ordering::Relaxed) != 0;
     // ARMOR_* switches, then FEX-compatible `FEX_*` settings (a launcher's
@@ -1010,10 +1047,13 @@ fn raise_guest(st: &mut CpuState, reason: Reason, rip: u64) -> ! {
         Reason::Divide => raise_record(st, 0xC000_0094, rip, &[]),
         Reason::Overflow => raise_record(st, 0xC000_0095, rip, &[]),
         Reason::InvalidOpcode => raise_record(st, 0xC000_001D, rip, &[]),
+        Reason::Privileged => raise_record(st, 0xC000_0096, rip, &[]),
         Reason::Protection => {
             // Windows `__fastfail(code)` is `int 0x29` (`cd 29`) with code in RCX.
+            // `int 0x2d` (`cd 2d`) is `DebugService` (`STATUS_BREAKPOINT`).
+            // `int 0x2c` (`cd 2c`) is `STATUS_ASSERTION_FAILURE`.
+            // `int 0x2e` (`cd 2e`) is the legacy x64 syscall gate.
             let mut b = [0u8; 2];
-            // `int 0x2e` (`cd 2e`) is the legacy x64 syscall gate ntdll stubs fall back to.
             if fetch(rip, &mut b) == 2 {
                 match b {
                     [0xcd, 0x29] => {
@@ -1028,11 +1068,15 @@ fn raise_guest(st: &mut CpuState, reason: Reason, rip: u64) -> ! {
                             .out();
                         raise_record(st, 0xC000_0409, rip, &[st.gpr[1]])
                     }
+                    [0xcd, 0x2d] => raise_record(st, 0x8000_0003, rip, &[0]),
+                    [0xcd, 0x2c] => raise_record(st, 0xC000_0420, rip, &[]),
                     [0xcd, 0x2e] => emulation_syscall(st, rip + 2),
                     _ => {}
                 }
             }
-            raise_record(st, 0xC000_0096, rip, &[])
+            // User-mode #GP(0) (misaligned SSE/AVX/XSAVE, reserved MXCSR, invalid XRSTOR,
+            // XGETBV ECX != 0, arbitrary `int N`) maps to STATUS_ACCESS_VIOLATION on Windows.
+            raise_record(st, 0xC000_0005, rip, &[0, u64::MAX])
         }
         // `SYSCALL` (`0f 05`): `rip` is already the next instruction.
         Reason::Syscall => emulation_syscall(st, rip),
@@ -1545,7 +1589,13 @@ global_asm!(
     "  mov x10, #1",
     "armor_route:",
     "  ldr x16, [x18, #{teb_peb}]",
+    "  cbz x16, armor_ec_fast_enter",
     "  ldr x16, [x16, #{peb_ec_bitmap}]",
+    "  cbz x16, armor_ec_fast_enter",
+    "  adrp x17, ARMOR_EC_VA_SHIFT",
+    "  ldr w17, [x17, :lo12:ARMOR_EC_VA_SHIFT]",
+    "  lsr x17, x9, x17",
+    "  cbnz x17, armor_ec_fast_enter",
     "  lsr x17, x9, #15",
     "  ldrb w16, [x16, x17]",
     "  ubfx x17, x9, #12, #3",
@@ -1718,9 +1768,12 @@ global_asm!(
     ".balign 16",
     "armor_ec_fast_exit:",
     "  ldr x17, [x18, #{teb_peb}]",
+    "  cbz x17, 39f",
     "  ldr x17, [x17, #{peb_ec_bitmap}]",
     "  cbz x17, 39f",
-    "  lsr x15, x16, #47",
+    "  adrp x15, ARMOR_EC_VA_SHIFT",
+    "  ldr w15, [x15, :lo12:ARMOR_EC_VA_SHIFT]",
+    "  lsr x15, x16, x15",
     "  cbnz x15, 39f",
     "  lsr x15, x16, #15",
     "  ldrb w17, [x17, x15]",
@@ -1885,6 +1938,12 @@ global_asm!(
     "  cbz x16, 1f",
     "  ldp x9, x10, [x16, #{area_stack}]",
     "  cbz x9, 1f",
+    // Always reserve `FAST_FRAME_OFF` at the top of `EMU_STACK` so exception
+    // handling (especially when `InSimulation == 0`) can never clobber the
+    // permanent `glue::save` return frame initialized by `thread_init`.
+    "  sub x9, x9, #{fast_frame_off}",
+    "  cmp x9, x10",
+    "  b.ls 1f",
     "  mov x11, sp",
     "  cmp x11, x10",
     "  b.lo 2f",
@@ -2456,7 +2515,7 @@ pub fn pdata_hints(
     let read = |va: u64, dst: &mut [u8]| read_from_spans(&b.readable, va, dst);
     // Cap startup decode cost (larger functions bail as `TooBig`).
     let cfg = armor_pdata::Config {
-        max_insts: 4_096,
+        max_insts: 2_048,
         ..if PDATA_WHOLE.load(Ordering::Acquire) {
             armor_pdata::Config::WHOLE_FRAME
         } else {
@@ -2822,19 +2881,20 @@ unsafe fn check_outer_smc_frame(
     stack_base: u64,
     lo: u64,
     hi: u64,
-) -> Option<(*const u8, u64, u64)> {
-    // SAFETY: `validate_outer_smc_frame` bounds-checks `[cand, cand + WINE_EXC_FRAME_SIZE)`
+) -> Option<(*const u8, u64, u64, u64)> {
+    // SAFETY: `validate_outer_jit_av_frame` bounds-checks `[cand, cand + WINE_EXC_FRAME_SIZE)`
     // inside `[guard_page + 0x1000, stack_base)` before invoking the readers.
-    let (pc1, info1) = validate_outer_smc_frame(
+    let (pc1, info0, info1) = validate_outer_jit_av_frame(
         cand,
         guard_page,
         stack_base,
         lo,
         hi,
+        true,
         |addr| Some(unsafe { (addr as *const u32).read_unaligned() }),
         |addr| Some(unsafe { (addr as *const u64).read_unaligned() }),
     )?;
-    Some((cand as *const u8, pc1, info1))
+    Some((cand as *const u8, pc1, info0, info1))
 }
 
 /// Recover an SMC write fault that Wine converted into `STATUS_STACK_OVERFLOW`
@@ -2949,15 +3009,30 @@ unsafe fn try_recover_smc_stack_overflow(
                 None
             })
     };
-    if let Some((arm1, pc1, smc_addr)) = found {
-        // SAFETY: this thread's CPU area.
-        let prev = unsafe { core::ptr::replace(&mut (*a).in_syscall_callback, 1) };
-        if smc_write_fault(smc_addr) {
+    if let Some((arm1, pc1, info0, fault_addr)) = found {
+        // Check RAS guard-page overflow/underflow first (supports both read and write AVs).
+        // SAFETY: `arm1` is validated on committed stack above `guard_page`.
+        let st_ptr = unsafe { (arm1.add(ARM_X0 + 8 * 28) as *const u64).read_unaligned() }
+            as *mut CpuState;
+        // SAFETY: `pc1` is in `[lo, hi)` and `st_ptr` is this thread's live `CpuState`.
+        if let Some(new_x23) =
+            unsafe { armor_runtime::thread::handle_ras_guard_fault(pc1, fault_addr, st_ptr, 4096) }
+        {
+            // SAFETY: this thread's CPU area.
+            let prev = unsafe { core::ptr::replace(&mut (*a).in_syscall_callback, 1) };
             // SAFETY: `arm1` is validated on committed stack above `guard_page`.
-            unsafe { resume_smc_restore_guard(a, arm1, pc1, smc_addr, guard_page, prev) };
+            unsafe { resume_ras_restore_guard(a, arm1, pc1, new_x23, guard_page, prev) };
         }
-        // SAFETY: restore previous callback flag.
-        unsafe { (*a).in_syscall_callback = prev };
+        if info0 == 1 {
+            // SAFETY: this thread's CPU area.
+            let prev = unsafe { core::ptr::replace(&mut (*a).in_syscall_callback, 1) };
+            if smc_write_fault(fault_addr) {
+                // SAFETY: `arm1` is validated on committed stack above `guard_page`.
+                unsafe { resume_smc_restore_guard(a, arm1, pc1, fault_addr, guard_page, prev) };
+            }
+            // SAFETY: restore previous callback flag.
+            unsafe { (*a).in_syscall_callback = prev };
+        }
     }
 }
 
@@ -3352,6 +3427,73 @@ unsafe extern "C" fn armor_reset_inner(rec: PVOID, x64: PVOID, arm: PVOID) -> NT
         unsafe { try_recover_smc_stack_overflow(a, rec as *const u8, arm, addr, pc, lo, hi) };
     }
     if !(lo..hi).contains(&pc) || cache().is_persistent_ec_stub(pc) {
+        // Persistent direct-EC stub faulting at `+60` (`ldr lr, [x4], #8`) on an
+        // invalid/guard guest RSP while `InSimulation == 1`: reconstruct guest
+        // `CpuState` from the live ARM64EC homes and raise the exact guest fault
+        // at `guest_rip` instead of returning to Wine with a `.pdata`-less PC.
+        if (code == 0xC000_0005 || code == STATUS_GUARD_PAGE_VIOLATION)
+            && !a.is_null()
+            && unsafe { (*a).in_simulation } != 0
+            && let Some(guest_rip) = cache().persistent_ec_stub_guest_rip(pc)
+        {
+            // SAFETY: this thread's CPU area, live `CpuState`, and Wine's native context.
+            unsafe {
+                let st_ptr = (*a).emulator_data[0] as *mut CpuState;
+                if !st_ptr.is_null() {
+                    let st = &mut *st_ptr;
+                    for (i, r) in ASM_HOMES.iter().enumerate() {
+                        let slot = if *r == armor_core::backend::a64::PReg::SP {
+                            31
+                        } else {
+                            r.0 as usize
+                        };
+                        st.gpr[i] = (arm.add(ARM_X0 + 8 * slot) as *const u64).read_unaligned();
+                    }
+                    for i in 0..16 {
+                        st.xmm[i] = (arm.add(ARM_V0 + 16 * i) as *const u128).read_unaligned();
+                    }
+                    let cpsr = (arm.add(4) as *const u32).read_unaligned() as u64;
+                    st.nzcv = cpsr & 0xf000_0000;
+                    st.rip = guest_rip;
+                    let info0 = ((rec as *const u8).add(0x20) as *const u64).read_unaligned();
+                    raise_record(st, code as u32, guest_rip, &[info0, addr]);
+                }
+            }
+        }
+        // Case 7 (spec §1 I8, §5.1): a fault on this thread's own emulator stack
+        // can never be unwound by Wine's guest SEH (frame lies outside TEB stack
+        // limits). Log complete diagnostics and abort instead of silently returning.
+        if !a.is_null() && code != STATUS_EMULATION_SYSCALL as u64 {
+            // SAFETY: this thread's CPU area and Wine's native context.
+            let (sbase, slim, in_sim, lr) = unsafe {
+                (
+                    (*a).stack_base,
+                    (*a).stack_limit,
+                    (*a).in_simulation,
+                    (arm.add(ARM_X0 + 8 * 30) as *const u64).read_unaligned(),
+                )
+            };
+            if is_emulator_stack_fault(sp, slim, sbase) {
+                line("armor: FATAL emulator-stack fault code=")
+                    .x(code)
+                    .s(" pc=")
+                    .x(pc)
+                    .s(" lr=")
+                    .x(lr)
+                    .s(" sp=")
+                    .x(sp)
+                    .s(" emu=")
+                    .x(slim)
+                    .s("..")
+                    .x(sbase)
+                    .s(" addr=")
+                    .x(addr)
+                    .s(" in_sim=")
+                    .d(in_sim as u64)
+                    .out();
+                fatal("emulator-stack fault", pc, "case 7");
+            }
+        }
         if code == STATUS_DATATYPE_MISALIGNMENT && !(lo..hi).contains(&pc) {
             // SAFETY: `arm` is the faulting native context at `pc`.
             unsafe { native_unaligned(a, arm, pc) };
