@@ -153,6 +153,9 @@ pub struct MacHost {
     /// Opt-in Apple Silicon hardware TSO probe (`false` by default so
     /// `verify/litmus` negative controls stay weakly ordered).
     pub enable_hw_tso: bool,
+    /// Optional `[lo, hi)` guest range reported as host-native (`Host::is_native`),
+    /// modeling ARM64EC native pages inside hybrid PE `.text` sections.
+    pub native_range: Option<(u64, u64)>,
 }
 
 impl std::fmt::Debug for MacHost {
@@ -511,6 +514,11 @@ impl Host for MacHost {
             return false;
         }
         true
+    }
+
+    fn is_native(&self, rip: u64) -> bool {
+        self.native_range
+            .is_some_and(|(lo, hi)| rip >= lo && rip < hi)
     }
 
     fn cache_append(&self, name: &str, expected_len: usize, data: &[u8]) -> bool {

@@ -1115,22 +1115,35 @@ pub fn suspend(st: &CpuState) -> ! {
     unsafe { crate::syscall::nt_continue_guest(ctx.0.as_mut_ptr(), st.gpr[4], a.cast()) }
 }
 
-/// Guest code bytes at `pc`, across adjacent committed executable non-guard
-/// regions (spec §5.8 DEP and `PAGE_GUARD`).
+/// Guest code bytes at `pc`, across adjacent committed executable non-guard,
+/// non-EC regions (spec §5.8 DEP and `PAGE_GUARD`). Stops before any 4 KiB
+/// ARM64EC page so Span 0 forward branches inside hybrid DLL `.text` sections
+/// can never read native ARM64 instructions as x86-64 code.
 fn fetch(pc: u64, buf: &mut [u8]) -> usize {
     let mut n = 0;
     while n < buf.len() {
         let at = pc + n as u64;
+        if is_ec_code(at) {
+            break;
+        }
         let Some((base, size, state, protect)) = crate::syscall::query(at) else {
             break;
         };
         if state != MEM_COMMIT || !is_exec_prot(protect) {
             break;
         }
-        let k = ((base + size - at) as usize).min(buf.len() - n);
-        // SAFETY: [at, at + k) is committed, executable and non-guard.
+        let end = (base + size).min(at.saturating_add((buf.len() - n) as u64));
+        let mut stop = (at & !0xfff).saturating_add(0x1000).min(end);
+        while stop < end && !is_ec_code(stop) {
+            stop = stop.saturating_add(0x1000).min(end);
+        }
+        let k = (stop - at) as usize;
+        // SAFETY: [at, at + k) is committed, executable, non-guard, and non-EC.
         unsafe { core::ptr::copy_nonoverlapping(at as *const u8, buf[n..].as_mut_ptr(), k) };
         n += k;
+        if stop < end {
+            break;
+        }
     }
     trace("fetch", pc, n as u64);
     n

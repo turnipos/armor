@@ -2554,12 +2554,13 @@ impl<H: Host> Cache<H> {
             return 0;
         }
         let _io = self.disk_io.lock_with(|| {});
-        let snapshots = {
+        let (snapshots, retired) = {
             let mut d = self.disk.lock_with(|| {});
-            // Unmap any `Lazy` read-only views before atomic renames (`ProcessTerm`).
+            // Unmap any `Lazy` read-only views outside `self.disk` before atomic renames (`ProcessTerm`).
             d.release_all_lazy();
-            d.take_dirty_snapshots()
+            (d.take_dirty_snapshots(), d.take_retired_lazy())
         };
+        drop(retired);
         self.write_disk_snapshots(None, snapshots)
     }
 
@@ -2773,11 +2774,15 @@ impl<H: Host> Cache<H> {
             return;
         }
         if self.has_verified.load(Ordering::Acquire) {
-            let mut d = self.disk.lock_with(|| {});
-            d.release_idle_lazy(now, LAZY_IDLE_NS);
-            if !d.has_lazy() {
-                self.has_verified.store(false, Ordering::Release);
-            }
+            let retired = {
+                let mut d = self.disk.lock_with(|| {});
+                d.release_idle_lazy(now, LAZY_IDLE_NS);
+                if !d.has_lazy() {
+                    self.has_verified.store(false, Ordering::Release);
+                }
+                d.take_retired_lazy()
+            };
+            drop(retired);
         }
         // Another thread is writing: skip this tick instead of waiting.
         let Some(_io) = self.disk_io.try_lock() else {
@@ -4685,6 +4690,20 @@ impl<H: Host> Cache<H> {
             });
         }
 
+        // Never publish a cached record whose entry or any superblock extra span
+        // lies in host-native code (e.g. ARM64EC pages sharing a hybrid PE `.text`).
+        exec_spans.retain(|sp| {
+            let ok = !self.host.is_native(base + u64::from(sp.rip_rva))
+                && sp
+                    .extra_spans_slice()
+                    .iter()
+                    .all(|&(erva, _)| !self.host.is_native(base + u64::from(erva)));
+            if !ok {
+                reject(sp);
+            }
+            ok
+        });
+
         // Verify cross-region `FLAG2_USED_EXT_FLAGS` exit targets lie in `exec_ranges`.
         let in_exec = |t: u64| {
             let idx = exec_ranges.partition_point(|r| r.start <= t);
@@ -4825,16 +4844,21 @@ impl<H: Host> Cache<H> {
             drop(buf);
             None
         };
-        self.disk.lock_with(|| {}).finish_load_indexed(
-            base,
-            loaded_rvas,
-            loaded_extra,
-            loaded_bytes,
-            lazy,
-            rejected,
-            Some(layout),
-            unaligned,
-        );
+        let retired = {
+            let mut d = self.disk.lock_with(|| {});
+            d.finish_load_indexed(
+                base,
+                loaded_rvas,
+                loaded_extra,
+                loaded_bytes,
+                lazy,
+                rejected,
+                Some(layout),
+                unaligned,
+            );
+            d.take_retired_lazy()
+        };
+        drop(retired);
         if any_verified {
             self.has_verified.store(true, Ordering::Release);
         }
@@ -5350,21 +5374,26 @@ impl<H: Host> Cache<H> {
             // Zero-alloc verified record lookup directly on mapped `Lazy::backing`:
             // checks live bytes and hints before decoding (0 allocs on mismatch).
             let from_disk = if stageable && self.has_verified.load(Ordering::Acquire) {
-                let mut d = self.disk.lock_with(|| {});
-                match d.verified_candidate_match(
-                    rip,
-                    &slot.buf[..n],
-                    |len| fingerprint(&policy_hints, len),
-                    self.host.now_ns(),
-                ) {
+                let (matched, retired) = {
+                    let mut d = self.disk.lock_with(|| {});
+                    let m = d.verified_candidate_match(
+                        rip,
+                        &slot.buf[..n],
+                        |len| fingerprint(&policy_hints, len),
+                        self.host.now_ns(),
+                    );
+                    if matches!(m, crate::diskcache::VerifiedMatch::Mismatch) && !d.has_lazy() {
+                        self.has_verified.store(false, Ordering::Release);
+                    }
+                    (m, d.take_retired_lazy())
+                };
+                drop(retired);
+                match matched {
                     crate::diskcache::VerifiedMatch::Hit(c) => Some(c),
                     crate::diskcache::VerifiedMatch::Mismatch => {
                         self.stats
                             .disk_verify_misses
                             .fetch_add(1, Ordering::Relaxed);
-                        if !d.has_lazy() {
-                            self.has_verified.store(false, Ordering::Release);
-                        }
                         None
                     }
                     crate::diskcache::VerifiedMatch::Absent => None,
@@ -5416,12 +5445,15 @@ impl<H: Host> Cache<H> {
                         &mut extra_captured_len,
                     ));
                     let fetch_span_cb = |target: u64, dst: &mut [u8]| -> usize {
-                        if dst.is_empty() {
+                        // Never chain superblocks into host-native code (e.g. ARM64EC
+                        // function bodies sharing a hybrid PE `.text` section with x64
+                        // fast-forward thunks, or redirected ntdll syscall stubs).
+                        if dst.is_empty() || self.host.is_native(target) {
                             return 0;
                         }
+                        let (p, ps) = self.page_of(target);
+                        let page_rem = (p.saturating_add(ps).saturating_sub(target)) as usize;
                         let cap = if self.cfg.smc {
-                            let (p, ps) = self.page_of(target);
-                            let page_rem = (p.saturating_add(ps).saturating_sub(target)) as usize;
                             let pg = self.pages.lock_with(|| {});
                             if self.is_protect_pending(p) {
                                 0
@@ -5452,6 +5484,9 @@ impl<H: Host> Cache<H> {
                                     0
                                 }
                             }
+                        } else if dst.len() > page_rem && self.host.is_native(p.saturating_add(ps))
+                        {
+                            page_rem
                         } else {
                             dst.len()
                         };

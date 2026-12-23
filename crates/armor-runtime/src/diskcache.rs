@@ -171,7 +171,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// Monotonic codegen / policy revision mixed into [`DEFAULT_BUILD_TAG`].
 /// Bump whenever codegen or `.pdata` analysis changes invalidate old cached
 /// machine code without changing ABI offsets or [`FORMAT_VERSION`].
-pub const CODEGEN_REV: u64 = 13;
+pub const CODEGEN_REV: u64 = 14;
 
 /// Default build tag mixing crate version, format version, [`CODEGEN_REV`],
 /// optional `ARMOR_BUILD_TAG`, and runtime/core ABI layout constants.
@@ -2351,6 +2351,9 @@ pub(crate) struct DiskCacheTable {
     /// Bounding range and newest sequence number of every entry evicted from
     /// `inval_log`: a conservative stand-in for them.
     inval_floor: Option<(u64, u64, u64)>,
+    /// Retired `Lazy` file views queued for lock-free unmapping outside
+    /// `Cache::disk` and outside OS memory-notification callbacks.
+    retired_lazy: Vec<Lazy>,
 }
 
 /// Invalidations [`DiskCacheTable::invalidated_since`] tracks exactly.
@@ -2424,9 +2427,12 @@ impl DiskCacheTable {
             .next_back()
             .and_then(|(&base, m)| (addr < m.end).then_some(base));
         if let Some(base) = found
-            && let Some(m) = self.modules.remove(&base)
+            && let Some(mut m) = self.modules.remove(&base)
         {
             self.total_staged_bytes = self.total_staged_bytes.saturating_sub(m.bytes());
+            if let Some(lazy) = m.lazy.take() {
+                self.retired_lazy.push(lazy);
+            }
         }
     }
 
@@ -2441,8 +2447,11 @@ impl DiskCacheTable {
             .map(|(&b, _)| b)
             .collect();
         for b in victims {
-            if let Some(m) = self.modules.remove(&b) {
+            if let Some(mut m) = self.modules.remove(&b) {
                 self.total_staged_bytes = self.total_staged_bytes.saturating_sub(m.bytes());
+                if let Some(lazy) = m.lazy.take() {
+                    self.retired_lazy.push(lazy);
+                }
             }
         }
     }
@@ -2742,8 +2751,10 @@ impl DiskCacheTable {
         // A torn tail or a full segment budget blocks every mid-run append.
         m.compact = layout
             .is_some_and(|l| l.appendable_len.is_none() || l.segments as usize >= MAX_SEGMENTS);
-        if lazy.is_some() {
-            m.lazy = lazy;
+        if let Some(new_lazy) = lazy
+            && let Some(old_lazy) = m.lazy.replace(new_lazy)
+        {
+            self.retired_lazy.push(old_lazy);
         }
         rvas.sort_unstable();
         rvas.dedup();
@@ -3176,12 +3187,21 @@ impl DiskCacheTable {
         }
     }
 
-    /// Release all `Lazy` file views before a `ProcessTerm` rewrite so Windows
-    /// never sees an open section mapping when atomically renaming `.armorcache`.
+    /// Queue all `Lazy` file views for unmapping outside `Cache::disk` before a
+    /// `ProcessTerm` rewrite so Windows never sees an open section mapping when
+    /// atomically renaming `.armorcache`.
     pub fn release_all_lazy(&mut self) {
         for m in self.modules.values_mut() {
-            m.lazy = None;
+            if let Some(lazy) = m.lazy.take() {
+                self.retired_lazy.push(lazy);
+            }
         }
+    }
+
+    /// Take retired `Lazy` views so the caller can drop (unmap) them after
+    /// releasing `Cache::disk` and outside OS notification callbacks.
+    pub fn take_retired_lazy(&mut self) -> Vec<Lazy> {
+        core::mem::take(&mut self.retired_lazy)
     }
 
     /// Zero-alloc verified pre-check on `Lazy::backing`: compares `hints` and
@@ -3259,8 +3279,10 @@ impl DiskCacheTable {
             } else {
                 lazy.miss_streak = 0;
             }
-            if lazy.live == 0 || (lazy.hits == 0 && lazy.miss_streak >= LAZY_FAIL_FAST_STREAK) {
-                m.lazy = None;
+            if (lazy.live == 0 || (lazy.hits == 0 && lazy.miss_streak >= LAZY_FAIL_FAST_STREAK))
+                && let Some(old) = m.lazy.take()
+            {
+                self.retired_lazy.push(old);
             }
             if let Ok(pi) = m.persisted_rvas.binary_search(&rva) {
                 m.persisted_rvas.remove(pi);
@@ -3272,8 +3294,10 @@ impl DiskCacheTable {
         else {
             lazy.index[i].1 = LAZY_TOMBSTONE;
             lazy.live = lazy.live.saturating_sub(1);
-            if lazy.live == 0 {
-                m.lazy = None;
+            if lazy.live == 0
+                && let Some(old) = m.lazy.take()
+            {
+                self.retired_lazy.push(old);
             }
             return VerifiedMatch::Mismatch;
         };
@@ -3342,7 +3366,8 @@ impl DiskCacheTable {
     }
 
     /// Free the lazy stores no miss has used for `idle_ns` (a game past its
-    /// boot keeps no file-sized blob). Returns the bytes freed.
+    /// boot keeps no file-sized blob). Queues views in `retired_lazy` for
+    /// lock-free unmapping. Returns the bytes freed.
     pub fn release_idle_lazy(&mut self, now_ns: u64, idle_ns: u64) -> usize {
         let mut freed = 0;
         for m in self.modules.values_mut() {
@@ -3352,8 +3377,11 @@ impl DiskCacheTable {
             if l.last_use_ns == 0 {
                 // Loaded since the last call: its clock starts now.
                 l.last_use_ns = now_ns.max(1);
-            } else if now_ns.saturating_sub(l.last_use_ns) >= idle_ns {
-                freed += m.lazy.take().map_or(0, |l| l.backing.len());
+            } else if now_ns.saturating_sub(l.last_use_ns) >= idle_ns
+                && let Some(old) = m.lazy.take()
+            {
+                freed += old.backing.len();
+                self.retired_lazy.push(old);
             }
         }
         freed
@@ -5173,5 +5201,48 @@ mod tests {
             key(Policy::Strict, false).host_features,
             key(Policy::Strict, true).host_features
         );
+    }
+
+    #[test]
+    fn retired_lazy_defers_unmap_until_drained() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static UNMAPS: AtomicUsize = AtomicUsize::new(0);
+        unsafe fn count_unmap(_ptr: *const u8, _len: usize) {
+            UNMAPS.fetch_add(1, Ordering::Relaxed);
+        }
+        static DUMMY: [u8; 4] = [1, 2, 3, 4];
+
+        UNMAPS.store(0, Ordering::Relaxed);
+        let mk_lazy = || {
+            // SAFETY: static slice; `count_unmap` only increments a counter.
+            let buf = unsafe { CacheBuf::from_mapped(DUMMY.as_ptr(), DUMMY.len(), count_unmap) };
+            Lazy::from_backing(buf, vec![(0x1000, 0)]).unwrap()
+        };
+
+        let mut tbl = DiskCacheTable::default();
+        tbl.register_module_code(
+            sample_id(MOD_BASE),
+            MOD_BASE + 0x10_000,
+            Vec::new(),
+            vec![AddrRange::new(MOD_BASE + 0x1000, MOD_BASE + 0x4000)],
+        );
+        tbl.finish_load_indexed(
+            MOD_BASE,
+            vec![0x1000],
+            Vec::new(),
+            4,
+            Some(mk_lazy()),
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
+        // Removing a module (e.g. from `NotifyUnmapViewOfSection`) must NOT unmap inside `self.disk`.
+        tbl.remove_containing(MOD_BASE + 0x1000);
+        assert_eq!(UNMAPS.load(Ordering::Relaxed), 0);
+        let retired = tbl.take_retired_lazy();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(UNMAPS.load(Ordering::Relaxed), 0);
+        drop(retired);
+        assert_eq!(UNMAPS.load(Ordering::Relaxed), 1);
     }
 }
