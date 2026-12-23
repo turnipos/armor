@@ -1046,8 +1046,17 @@ pub fn fault_free_unwindless(f: &mut Func, ranges: &[AddrRange]) {
     if ranges.is_empty() {
         return;
     }
-    for bi in 0..f.blocks.len() {
-        let mut on = false;
+    let nb = f.blocks.len();
+    let mut stack = [false; 64];
+    let mut heap = Vec::new();
+    let entry_on: &mut [bool] = if nb <= stack.len() {
+        &mut stack[..nb]
+    } else {
+        heap.resize(nb, false);
+        &mut heap
+    };
+    for bi in 0..nb {
+        let mut on = entry_on[bi];
         for k in 0..f.blocks[bi].insts.len() {
             let v = f.blocks[bi].insts[k];
             let (addr, bytes) = match f.insts[v.0 as usize].op {
@@ -1133,6 +1142,26 @@ pub fn fault_free_unwindless(f: &mut Func, ranges: &[AddrRange]) {
             }
             *gapped = true;
         }
+        // Propagate `on` to forward continuation blocks created mid-instruction
+        // (e.g. `side_exit` alignment checks in `movaps`/`movntdq`/`vmovntdq`).
+        // Guest branch targets begin with `Op::GuestPc`, which overwrites `on`.
+        match f.blocks[bi].term {
+            Some(Term::Br(t, _)) => {
+                let ti = t.0 as usize;
+                if ti > bi && ti < nb {
+                    entry_on[ti] |= on;
+                }
+            }
+            Some(Term::BrIf { then, els, .. }) => {
+                for s in [then, els] {
+                    let si = s.0 as usize;
+                    if si > bi && si < nb {
+                        entry_on[si] |= on;
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     f.unwindless_gapped.sort_unstable();
     f.unwindless_gapped.dedup();
@@ -1179,8 +1208,17 @@ fn low_bits(f: &Func, v: Value, depth: u8, guess: &mut u8, trust_rsp: bool) -> O
 /// a 16-byte granule, the split form only when they cross again. A site
 /// marked once otherwise paid a `dmb` on every run, aligned or not.
 pub fn split(f: &mut Func, split: &dyn Fn(u64) -> bool, checked: bool) {
-    for bi in 0..f.blocks.len() {
-        let mut on = false;
+    let nb = f.blocks.len();
+    let mut stack = [false; 64];
+    let mut heap = Vec::new();
+    let entry_on: &mut [bool] = if nb <= stack.len() {
+        &mut stack[..nb]
+    } else {
+        heap.resize(nb, false);
+        &mut heap
+    };
+    for bi in 0..nb {
+        let mut on = entry_on[bi];
         for k in 0..f.blocks[bi].insts.len() {
             let v = f.blocks[bi].insts[k];
             let scalar = match f.insts[v.0 as usize].op {
@@ -1216,6 +1254,23 @@ pub fn split(f: &mut Func, split: &dyn Fn(u64) -> bool, checked: bool) {
             && *ord == Ordering::Tso
         {
             *ord = Ordering::TsoSplit;
+        }
+        match f.blocks[bi].term {
+            Some(Term::Br(t, _)) => {
+                let ti = t.0 as usize;
+                if ti > bi && ti < nb {
+                    entry_on[ti] |= on;
+                }
+            }
+            Some(Term::BrIf { then, els, .. }) => {
+                for s in [then, els] {
+                    let si = s.0 as usize;
+                    if si > bi && si < nb {
+                        entry_on[si] |= on;
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -3295,5 +3350,104 @@ mod tests {
                 .iter()
                 .all(|r| r.why == Provenance::Proof(PROOF_HW_TSO))
         );
+    }
+
+    #[test]
+    fn unwindless_gap_covers_nontemporal_and_vmeta_relaxed_stores() {
+        // movnti [rcx], eax; movntdq [rdx], xmm0; vmovntdq [r8], ymm1; mov [r9], rax
+        #[rustfmt::skip]
+        let code = [
+            0x0f, 0xc3, 0x01,                   // 0xa000: movnti [rcx], eax
+            0x66, 0x0f, 0xe7, 0x02,             // 0xa003: movntdq [rdx], xmm0
+            0xc4, 0xc1, 0x7d, 0xe7, 0x08,       // 0xa007: vmovntdq [r8], ymm1
+            0x49, 0x89, 0x01,                   // 0xa00c: mov [r9], rax (vmeta-relaxed Plain)
+        ];
+        let meta = [AddrRange::new(0xa000, 0xa020)];
+        let no_unwind = [AddrRange::new(0xa000, 0xa020)];
+        let hints = PolicyHints {
+            metadata_ranges: &meta,
+            no_unwind_ranges: &no_unwind,
+            ..PolicyHints::EMPTY
+        };
+        let mut f =
+            crate::frontend::build_full(&code, 0xa000, 64, false, crate::MXCSR_ALL_MASKED, true)
+                .unwrap();
+        apply_with_hints(&mut f, Policy::Proven, &hints);
+        fault_free_unwindless(&mut f, hints.no_unwind_ranges);
+
+        // Every store relaxed to Plain (PROOF_NONTEMPORAL or MetadataRange)
+        // must STILL be present in `unwindless_gapped` so Wine's exception frame
+        // lands below `UNWINDLESS_SP_GAP` on SMC/AV faults.
+        let mut store_vals = Vec::new();
+        for b in &f.blocks {
+            for &v in &b.insts {
+                if matches!(
+                    f.op(v),
+                    Op::Store {
+                        ord: Ordering::Plain,
+                        ..
+                    } | Op::Store256 {
+                        ord: Ordering::Plain,
+                        ..
+                    }
+                ) {
+                    store_vals.push(v);
+                }
+            }
+        }
+        assert_eq!(store_vals.len(), 4);
+        for v in store_vals {
+            assert!(
+                f.unwindless_gapped.binary_search(&v).is_ok(),
+                "relaxed store {v:?} missing from unwindless_gapped"
+            );
+        }
+    }
+
+    #[test]
+    fn rdata_lut_interval_rejects_32_and_64_bit_wrap() {
+        // 64-bit wrap: `and eax, 0xff; mov ecx, [rax + 0xffff_ffff_ffff_ff80]`
+        // `base + 0xff` overflows u64 -> must NOT be proven inside readonly_ranges.
+        let ro64 = [
+            AddrRange::new(0x0, 0x1000),
+            AddrRange::new(0xffff_ffff_ffff_f000, u64::MAX),
+        ];
+        let hints64 = PolicyHints {
+            readonly_ranges: &ro64,
+            ..PolicyHints::EMPTY
+        };
+        // mov rax, 0xffff_ffff_ffff_ff80; and edx, 0xff; mov eax, [rax + rdx]
+        #[rustfmt::skip]
+        let code64 = [
+            0x48, 0xb8, 0x80, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0x81, 0xe2, 0xff, 0x00, 0x00, 0x00,
+            0x8b, 0x04, 0x10,
+        ];
+        let mut f64 = build(&code64, 0xb000, 64).unwrap();
+        apply_with_hints(&mut f64, Policy::Proven, &hints64);
+        assert_eq!(access_ords(&f64), [(0xb010, Ordering::Tso)]);
+
+        // 32-bit wrap: `and edx, 0xff; mov eax, [edx*4 + 0xffff_ff00]` wraps mod 2^32.
+        let ro32 = [
+            AddrRange::new(0x0, 0x1000),
+            AddrRange::new(0xffff_f000, 0x1_0000_0000),
+        ];
+        let hints32 = PolicyHints {
+            readonly_ranges: &ro32,
+            ..PolicyHints::EMPTY
+        };
+        #[rustfmt::skip]
+        let code32 = [
+            0x81, 0xe2, 0xff, 0x00, 0x00, 0x00,             // and edx, 0xff
+            0x8b, 0x04, 0x95, 0x00, 0xff, 0xff, 0xff,       // mov eax, [edx*4 + 0xffffff00]
+        ];
+        let cfg32 = crate::frontend::Cfg {
+            x86: true,
+            cpu_count: 1,
+            ..crate::frontend::Cfg::default()
+        };
+        let mut f32 = crate::frontend::build_cfg(&code32, 0x401000, 64, cfg32).unwrap();
+        apply_with_hints(&mut f32, Policy::Proven, &hints32);
+        assert_eq!(access_ords(&f32), [(0x401006, Ordering::Tso)]);
     }
 }

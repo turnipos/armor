@@ -7402,13 +7402,28 @@ impl<H: Host> Cache<H> {
             .collect();
         if !g.flag_deps_by_page.is_empty() && lo < hi {
             let ps = self.host.page_size() as u64;
-            let page_lo = lo & !(ps - 1);
-            let page_hi = hi.saturating_add(ps - 1) & !(ps - 1);
-            let dep_pages: Vec<u64> = g
+            let page_mask = !(ps - 1);
+            let page_lo = lo & page_mask;
+            let page_hi = hi.saturating_add(ps - 1) & page_mask;
+            let mut dep_pages: Vec<u64> = g
                 .flag_deps_by_page
                 .range(page_lo..page_hi)
                 .map(|(&p, _)| p)
                 .collect();
+            // Also invalidate callers whose target region's *entry* page lies
+            // outside `[lo, hi)` (e.g. a multi-page or superblock target whose
+            // trailing bytes were modified by SMC, potentially widening its
+            // `entry_flags_live` on recompile).
+            for &slot in &slots {
+                if let Some(m) = g.arenas[k].metas.get(slot as usize) {
+                    let entry_page = m.info().guest & page_mask;
+                    if g.flag_deps_by_page.contains_key(&entry_page) {
+                        dep_pages.push(entry_page);
+                    }
+                }
+            }
+            dep_pages.sort_unstable();
+            dep_pages.dedup();
             for p in dep_pages {
                 if let Some(deps) = g.flag_deps_by_page.remove(&p) {
                     slots.extend(deps);

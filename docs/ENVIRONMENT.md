@@ -13,17 +13,17 @@ The Wine DLLs read variables at `ProcessInit` through `RtlQueryEnvironmentVariab
 | `REP MOVS`/`STOS` relaxation | `ARMOR_MEMCPY_TSO=0` relaxes, `=1` keeps TSO; `ARMOR_TSO=game` / `ARMOR_PROFILE=game` relaxes by default | `FEX_MEMCPYSETTSOENABLED=0/1`; `FEX_TSOENABLED=0` relaxes | off (`on` in `game` preset) |
 | Stack relaxation: accesses whose base or index is RSP/ESP, and `push`/`pop`/`call`/`ret`/`enter`/`leave`/`pushad`/`popad`/`pushf`/`popf`, as plain `ldr`/`str`. Heap accesses, a copy of RSP in another register and `bt*` memory forms keep TSO; `lock`/`xchg` stay atomic | `ARMOR_STACK_TSO=1` keeps TSO, `=0` relaxes | none | on |
 | Load reuse: a later `Tso` load takes the value an earlier `Tso` load or store of the same address holds when no ordered load, fence, atomic or possibly aliasing access runs between (litmus: [TESTING.md](TESTING.md#litmus-on-armor-litmus-n-armor-native-arm64-weakly-ordered)) | `ARMOR_TSO_FORWARD=0` off | none | on (`Proven` only) |
-| PE `/volatileMetadata`: unlisted accesses in its ranges relax, listed ones keep TSO with fences | `ARMOR_VMETA=1` on, `=0` off | `FEX_VOLATILEMETADATA=0` / `FEX_VOLATILEMETADATAFULL=0` off | on (`Proven` only) |
-| Dynamic single-thread TSO bypass (`ST-TSO`): skip TSO barriers while OS thread count == 1, flush synchronously before a 2nd thread enters translated code (never persisted to `.armorcache`) | `ARMOR_ST_TSO=0` off, `=1` on | none | on (`Proven` only) |
+| PE `/volatileMetadata`: unlisted accesses in its ranges relax, listed ones keep TSO with fences | `ARMOR_VMETA=1` on, `=0` off (alias `FLINT_VMETA=1/0`) | `FEX_VOLATILEMETADATA=0` / `FEX_VOLATILEMETADATAFULL=0` off | on (`Proven` only) |
+| Dynamic single-thread TSO bypass (`ST-TSO`): skip TSO barriers while OS thread count == 1, flush synchronously before a 2nd thread enters translated code (never persisted to `.armorcache`; restricted to `armor-linux`, always off on Wine DLLs) | `ARMOR_ST_TSO=0` off, `=1` on | none | on in `armor-linux` (`Proven` only), off on Wine DLLs |
 | Host hardware TSO (`PR_SET_MEM_MODEL_TSO` / Apple Silicon TSO when kernel exposes it) | `ARMOR_HW_TSO=0` off, `=1` on | none | on when supported (`Proven` only) |
 | `.pdata` frame proofs ([ARCHITECTURE.md](ARCHITECTURE.md#pdata-stack-escape)) | `ARMOR_PDATA=0` off; `=whole` uses the whole-frame escape model instead of per-slot escape | none | on (`Proven` only) |
 | Full x87 precision (logged only; see below) | `ARMOR_X87=full`, `=reduced` | `FEX_X87REDUCEDPRECISION=0` | reduced |
-| AVX, AVX2, FMA3, F16C, BMI1/2 | `ARMOR_AVX=0` off, `=1` on | `FEX_HOSTFEATURES` token `disableavx` | on in ARM64EC and Linux; [WoW64 disables AVX](../crates/armor-wow64/src/engine.rs#L35-L65) |
+| AVX, AVX2, FMA3, F16C, BMI1/2 | `ARMOR_AVX=0` off, `=1` on; `ARMOR_WOW64_AVX=1` opts in on WoW64 | `FEX_HOSTFEATURES` token `disableavx` | on in ARM64EC and Linux; off by default on WoW64 ([`engine.rs`](../crates/armor-wow64/src/engine.rs#L35-L70)) |
 | Mask host AFP (exercise the non-AFP lowering) | `ARMOR_NO_AFP=1` | `FEX_HOSTFEATURES` token `disableafp` | off |
 | Mask host crypto (AES, PMULL, SHA) | `ARMOR_NO_CRYPTO=1` | none | off |
 | In-region loops | `ARMOR_LOOPS=0` off, `=1` on | `FEX_MULTIBLOCK=0` | on |
 | Indirect-branch inline caches / inline L1 probes | `ARMOR_IC=0`, `ARMOR_L1_INDIRECT=0` | none | on |
-| Inline return-address stack at direct `CALL`/`RET` | `ARMOR_INLINE_RAS=1` on, `=0` off | none | 64-bit on, 32-bit off |
+| Inline return-address stack at direct `CALL`/`RET` | `ARMOR_INLINE_RAS=1` on, `=0` off; `ARMOR_WOW64_RAS=1/0` for 32-bit | none | 64-bit on, 32-bit off |
 | Small stores into protected code finished in the fault handler (the page stays protected) | `ARMOR_PATCH_SMC=0` off | none | on |
 | Checked pages verify their bytes in an inline check that links, L1, inline caches and in-region loops enter | `ARMOR_CHECKED_INLINE=0` off | none | on |
 | i386 `[x + d]` without the 32-bit wrap, behind a reserved 64 KiB guard at 4 GiB (WoW64 only) | `ARMOR_WRAP_GUARD=0` off | none | on when the guard is reserved |

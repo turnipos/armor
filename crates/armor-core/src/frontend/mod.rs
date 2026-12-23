@@ -36,9 +36,9 @@ use iced_x86::{
 };
 
 /// Maximum number of guest-PC CFG basic blocks in one acyclic region.
-const MAX_CFG_BLOCKS: usize = 20;
+const MAX_CFG_BLOCKS: usize = 8;
 /// Maximum forward byte span from region entry `pc` for internal branches.
-const MAX_FORWARD_SPAN: u64 = 1024;
+const MAX_FORWARD_SPAN: u64 = 512;
 /// Maximum instructions inspected by SMC-safe direct-exit flag lookahead.
 const FLAG_LOOKAHEAD_INSTS: usize = 8;
 

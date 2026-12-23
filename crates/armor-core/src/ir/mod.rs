@@ -1471,6 +1471,9 @@ pub const MAX_EXTRA_SPAN_BYTES: usize = 256;
 pub const MAX_SUPERBLOCK_DIST: u64 = 1 << 20;
 /// Maximum unique 4 KiB guest pages covered by a superblock (Span 0 + extra spans).
 pub const MAX_SUPERBLOCK_PAGES: usize = 4;
+/// Hard cap on compiled hot bytes for a multi-span superblock so chained spans
+/// cannot thrash 64 KiB L1i caches (exceeding it retries Span 0 only).
+pub const MAX_SUPERBLOCK_HOT_BYTES: usize = 2048;
 
 /// Non-contiguous extra guest spans (`(guest_pc, guest_len)`) chained into one
 /// superblock via unconditional direct `JMP`s. Inline (`Copy`, 0 heap allocs).

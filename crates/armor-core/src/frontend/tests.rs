@@ -1786,3 +1786,102 @@ fn superblock_chains_forward_and_backward_jmps_with_guardrails() {
         (pc_fwd, span1.len() as u16)
     );
 }
+
+#[test]
+fn superblock_hot_bytes_cap_falls_back_to_span0() {
+    use crate::ir::FlagSet;
+    let base = 0x1_0000_0000u64;
+    let pc0 = base + 0x4000;
+    let pc_fwd = base + 0x6000;
+
+    // Span 0: `mov eax, 1; jmp pc_fwd`
+    let rel = (pc_fwd as i64 - (pc0 as i64 + 10)) as i32;
+    let mut span0 = alloc::vec![0xb8, 1, 0, 0, 0, 0xe9];
+    span0.extend_from_slice(&rel.to_le_bytes());
+
+    // Span 1: 45 heavy `div rbx` / `vpermd` / `cmpxchg16b` ops that compile > 2048 hot bytes.
+    // `idiv rbx` (`48 f7 fb`, 3 bytes) emits ~14 ARM64 insns (56 B) each: 45 × 56 B > 2048 B.
+    let mut span1 = alloc::vec::Vec::new();
+    for _ in 0..45 {
+        span1.extend_from_slice(&[0x48, 0xf7, 0xfb]);
+    }
+    span1.push(0xc3);
+
+    let fetch = |target: u64, dst: &mut [u8]| -> usize {
+        if target != pc_fwd {
+            return 0;
+        }
+        let n = span1.len().min(dst.len());
+        dst[..n].copy_from_slice(&span1[..n]);
+        n
+    };
+    let mut scratch = crate::Scratch::new();
+    let ctx = crate::CompileCtx {
+        target_flags: &|_| FlagSet::ALL,
+        fetch_span: Some(&fetch),
+    };
+    let opts = crate::Options {
+        fuel_poll: false,
+        ..crate::Options::default()
+    };
+    let c = crate::translate_probed_with(
+        &mut scratch,
+        &span0,
+        pc0,
+        &opts,
+        &|_| false,
+        &crate::policy::PolicyHints::EMPTY,
+        &ctx,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(
+        c.extra_spans.is_empty(),
+        "superblock exceeding MAX_SUPERBLOCK_HOT_BYTES ({}) must fall back to Span 0 (got hot={})",
+        crate::ir::MAX_SUPERBLOCK_HOT_BYTES,
+        c.hot()
+    );
+    assert_eq!(c.guest_insts, 2);
+}
+
+#[test]
+fn i386_inner_loop_compiles_without_spills_under_cfg_limit_8() {
+    // 32-bit inner loop with an internal diamond + scalar RMW (Mode::X86):
+    // top: mov ecx, [0x40d060 + edx*4]; test cl, 1; je skip; add ebx, ecx; skip: add edx, 1; cmp edx, 4096; jne top
+    #[rustfmt::skip]
+    let code = [
+        0x8b, 0x0c, 0x95, 0x60, 0xd0, 0x40, 0x00, // mov ecx, [0x40d060 + edx*4]
+        0xf6, 0xc1, 0x01,                         // test cl, 1
+        0x74, 0x02,                               // je +2
+        0x01, 0xcb,                               // add ebx, ecx
+        0x83, 0xc2, 0x01,                         // add edx, 1
+        0x81, 0xfa, 0x00, 0x10, 0x00, 0x00,       // cmp edx, 4096
+        0x75, 0xe7,                               // jne top
+        0xc3,                                     // ret
+    ];
+    let opts = crate::Options {
+        mode: crate::Mode::X86,
+        policy: crate::policy::Policy::Proven,
+        fuel_poll: false,
+        in_region_loops: true,
+        wrap_guard: true,
+        ..crate::Options::default()
+    };
+    let mut scratch = crate::Scratch::new();
+    let c = crate::translate_probed(
+        &mut scratch,
+        &code,
+        0x408200,
+        &opts,
+        &|_| false,
+        &crate::policy::PolicyHints::EMPTY,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(c.spills, 0, "i386 inner loop must have 0 spills");
+    assert!(
+        c.hot() <= 256,
+        "i386 inner loop hot code should stay compact (got {} B)",
+        c.hot()
+    );
+}

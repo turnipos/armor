@@ -11,14 +11,15 @@
 //! | `relax_vector_tso` | `ARMOR_VECTOR_TSO=0/1`, or `ARMOR_TSO=game` / `ARMOR_PROFILE=game` | `FEX_VECTORTSOENABLED=0/1`, then `FEX_TSOENABLED=0` | off (`on` in `game` preset) |
 //! | `relax_memcpy_tso` | `ARMOR_MEMCPY_TSO=0/1`, or `ARMOR_TSO=game` / `ARMOR_PROFILE=game` | `FEX_MEMCPYSETTSOENABLED=0/1`, then `FEX_TSOENABLED=0` | off (`on` in `game` preset) |
 //! | `relax_stack_tso` | `ARMOR_STACK_TSO=0/1` | none (FEX always relaxes RSP accesses, `IsNonTSOReg`) | on |
-//! | `volatile_metadata` | `ARMOR_VMETA=1/0` | `FEX_VOLATILEMETADATA=0` / `FEX_VOLATILEMETADATAFULL=0` off | on (`Proven` only) |
+//! | `volatile_metadata` | `ARMOR_VMETA=1/0` (alias `FLINT_VMETA=1/0`) | `FEX_VOLATILEMETADATA=0` / `FEX_VOLATILEMETADATAFULL=0` off | on (`Proven` only) |
 //! | `x87_full` | `ARMOR_X87=full/reduced` | `FEX_X87REDUCEDPRECISION=0` | off |
-//! | `avx` | `ARMOR_AVX=0/1` | `FEX_HOSTFEATURES` has `disableavx` | on |
+//! | `avx` | `ARMOR_AVX=0/1` | `FEX_HOSTFEATURES` has `disableavx` | on (64-bit / Linux) |
+//! | `wow64_avx` | `ARMOR_WOW64_AVX=1/0` | none | off (opt-in on 32-bit WoW64) |
 //! | `no_afp` | `ARMOR_NO_AFP=1/0` | `FEX_HOSTFEATURES` has `disableafp` | off |
 //! | `in_region_loops` | `ARMOR_LOOPS=0/1` | `FEX_MULTIBLOCK=0` | on |
 //! | `indirect_ic` | `ARMOR_IC=0` | none | on |
 //! | `inline_l1_indirect` | `ARMOR_L1_INDIRECT=0` | none | on |
-//! | `inline_ras` | `ARMOR_INLINE_RAS=0/1` | none | 64-bit on, 32-bit off ([`Knobs::inline_ras_for`]) |
+//! | `inline_ras` | `ARMOR_INLINE_RAS=0/1`, `ARMOR_WOW64_RAS=0/1` (32-bit) | none | 64-bit on, 32-bit off ([`Knobs::inline_ras_for`]) |
 //! | `patch_smc` | `ARMOR_PATCH_SMC=0` | none | on |
 //! | `checked_inline` | `ARMOR_CHECKED_INLINE=0` | none | on |
 //! | `wrap_guard` | `ARMOR_WRAP_GUARD=0` | none | on (WoW64: only if the 4 GiB guard is reserved) |
@@ -69,6 +70,10 @@ pub struct Knobs {
     pub x87_full: bool,
     /// `Options::avx`.
     pub avx: bool,
+    /// `ARMOR_WOW64_AVX=1`: opt-in AVX/AVX2/FMA3/BMI2 on 32-bit WoW64 (default
+    /// off; 256-bit AVX2 on 128-bit NEON has higher register pressure alongside
+    /// pinned x87 homes `v8..v15`).
+    pub wow64_avx: bool,
     /// Mask out host FEAT_AFP.
     pub no_afp: bool,
     /// `Options::in_region_loops`.
@@ -80,6 +85,9 @@ pub struct Knobs {
     /// `ARMOR_INLINE_RAS=1/0`, if set: inline return-stack push/pop at direct
     /// CALLs and RETs. [`Knobs::inline_ras_for`] applies the per-mode default.
     pub inline_ras: Option<bool>,
+    /// `ARMOR_WOW64_RAS=1/0`, if set: 32-bit (`Mode::X86`) override for inline
+    /// return-stack push/pop (default off in `Mode::X86` to protect 64 KiB L1i).
+    pub wow64_ras: Option<bool>,
     /// `Config::patch_smc`: finish small stores into protected code pages in
     /// the fault handler and drop only the regions they overwrite.
     pub patch_smc: bool,
@@ -132,11 +140,13 @@ impl Default for Knobs {
             volatile_metadata: true,
             x87_full: false,
             avx: true,
+            wow64_avx: false,
             no_afp: false,
             in_region_loops: true,
             indirect_ic: true,
             inline_l1_indirect: true,
             inline_ras: None,
+            wow64_ras: None,
             patch_smc: true,
             checked_inline: true,
             wrap_guard: true,
@@ -204,13 +214,16 @@ impl Knobs {
         };
         // PE `/volatileMetadata` is sound under `Policy::Proven` (MSVC compiler
         // contract; listed volatile accesses stay TSO with load/store fences)
-        // and enabled by default. `ARMOR_VMETA=0`, `FEX_VOLATILEMETADATA=0`,
-        // `FEX_VOLATILEMETADATAFULL=0`, or `ARMOR_TSO=strict` disable it.
+        // and enabled by default. `ARMOR_VMETA=0`, legacy `FLINT_VMETA=0`,
+        // `FEX_VOLATILEMETADATA=0`, `FEX_VOLATILEMETADATAFULL=0`, or
+        // `ARMOR_TSO=strict` disable it.
         let volatile_metadata = !strict_tso
-            && flag(get, "ARMOR_VMETA", "1", "0").unwrap_or_else(|| {
-                flag(get, "FEX_VOLATILEMETADATA", "1", "0") != Some(false)
-                    && flag(get, "FEX_VOLATILEMETADATAFULL", "1", "0") != Some(false)
-            });
+            && flag(get, "ARMOR_VMETA", "1", "0")
+                .or_else(|| flag(get, "FLINT_VMETA", "1", "0"))
+                .unwrap_or_else(|| {
+                    flag(get, "FEX_VOLATILEMETADATA", "1", "0") != Some(false)
+                        && flag(get, "FEX_VOLATILEMETADATAFULL", "1", "0") != Some(false)
+                });
         Knobs {
             strict_tso,
             relax_vector_tso: relax("ARMOR_VECTOR_TSO", "FEX_VECTORTSOENABLED"),
@@ -224,6 +237,7 @@ impl Knobs {
                 .unwrap_or(false),
             avx: flag(get, "ARMOR_AVX", "1", "0")
                 .unwrap_or_else(|| !host_feature(get, "disableavx")),
+            wow64_avx: flag(get, "ARMOR_WOW64_AVX", "1", "0").unwrap_or(false),
             no_afp: flag(get, "ARMOR_NO_AFP", "1", "0")
                 .unwrap_or_else(|| host_feature(get, "disableafp")),
             in_region_loops: flag(get, "ARMOR_LOOPS", "1", "0")
@@ -232,6 +246,7 @@ impl Knobs {
             indirect_ic: get("ARMOR_IC").as_deref() != Some("0"),
             inline_l1_indirect: get("ARMOR_L1_INDIRECT").as_deref() != Some("0"),
             inline_ras: flag(get, "ARMOR_INLINE_RAS", "1", "0"),
+            wow64_ras: flag(get, "ARMOR_WOW64_RAS", "1", "0"),
             patch_smc: get("ARMOR_PATCH_SMC").as_deref() != Some("0"),
             checked_inline: get("ARMOR_CHECKED_INLINE").as_deref() != Some("0"),
             wrap_guard: get("ARMOR_WRAP_GUARD").as_deref() != Some("0"),
@@ -255,11 +270,16 @@ impl Knobs {
         }
     }
 
-    /// `Options::inline_ras` for `mode`: `ARMOR_INLINE_RAS` if set, else on
-    /// for both 64-bit and 32-bit (with pinned `x23 = RAS_SP`, `Mode::X86`
-    /// uses 4 + 9 = 13 words = 52 B per call/ret pair, −38% L1i vs 84 B).
-    pub fn inline_ras_for(&self, _mode: Mode) -> bool {
-        self.inline_ras.unwrap_or(true)
+    /// `Options::inline_ras` for `mode`:
+    /// - 64-bit (`Mode::X64`): `ARMOR_INLINE_RAS` if set, else on (pinned `x23 = RAS_SP`).
+    /// - 32-bit (`Mode::X86`): `ARMOR_WOW64_RAS` if set, else `ARMOR_INLINE_RAS`,
+    ///   else off by default (protects 64 KiB L1i on 32-bit games; glue still uses
+    ///   pinned `x23 = RAS_SP`).
+    pub fn inline_ras_for(&self, mode: Mode) -> bool {
+        match mode {
+            Mode::X64 => self.inline_ras.unwrap_or(true),
+            Mode::X86 => self.wow64_ras.or(self.inline_ras).unwrap_or(false),
+        }
     }
 
     /// `.pdata` frame proofs: on unless `ARMOR_PDATA=0`, and only under
@@ -467,6 +487,15 @@ mod tests {
         assert!(knobs(&[]).volatile_metadata);
         assert!(knobs(&[("ARMOR_VMETA", "1")]).volatile_metadata);
         assert!(!knobs(&[("ARMOR_VMETA", "0")]).volatile_metadata);
+        // Legacy FLINT_VMETA kill-switch disables /volatileMetadata when ARMOR_VMETA is unset.
+        assert!(!knobs(&[("FLINT_VMETA", "0")]).volatile_metadata);
+        assert!(knobs(&[("FLINT_VMETA", "1")]).volatile_metadata);
+        assert!(
+            !knobs(&[("FLINT_VMETA", "0"), ("FEX_VOLATILEMETADATAFULL", "1")]).volatile_metadata
+        );
+        assert!(knobs(&[("ARMOR_VMETA", "1"), ("FLINT_VMETA", "0")]).volatile_metadata);
+        assert!(!knobs(&[("ARMOR_VMETA", "0"), ("FLINT_VMETA", "1")]).volatile_metadata);
+        assert!(!knobs(&[("ARMOR_TSO", "strict"), ("FLINT_VMETA", "1")]).volatile_metadata);
         assert!(knobs(&[("FEX_VOLATILEMETADATAFULL", "1")]).volatile_metadata);
         assert!(!knobs(&[("FEX_VOLATILEMETADATAFULL", "0")]).volatile_metadata);
         // FEX's VolatileMetadata=0 turns its metadata off altogether.
@@ -537,19 +566,34 @@ mod tests {
         assert!(w.pdata() && w.pdata_whole);
     }
 
-    /// Inline RAS: on by default for both 64-bit and 32-bit;
-    /// `ARMOR_INLINE_RAS=1/0` overrides both; other values fall through.
+    /// Inline RAS: on by default for 64-bit, off by default for 32-bit
+    /// (`Mode::X86`); `ARMOR_WOW64_RAS=1/0` overrides 32-bit, `ARMOR_INLINE_RAS=1/0`
+    /// overrides both (when `ARMOR_WOW64_RAS` is unset); other values fall through.
     #[test]
     fn inline_ras_defaults_per_mode() {
         let d = knobs(&[]);
         assert_eq!(d.inline_ras, None);
-        assert!(d.inline_ras_for(Mode::X64) && d.inline_ras_for(Mode::X86));
+        assert_eq!(d.wow64_ras, None);
+        assert!(d.inline_ras_for(Mode::X64) && !d.inline_ras_for(Mode::X86));
+        let w_on = knobs(&[("ARMOR_WOW64_RAS", "1")]);
+        assert!(w_on.inline_ras_for(Mode::X64) && w_on.inline_ras_for(Mode::X86));
+        let w_off = knobs(&[("ARMOR_WOW64_RAS", "0"), ("ARMOR_INLINE_RAS", "1")]);
+        assert!(w_off.inline_ras_for(Mode::X64) && !w_off.inline_ras_for(Mode::X86));
         let on = knobs(&[("ARMOR_INLINE_RAS", "1")]);
         assert!(on.inline_ras_for(Mode::X64) && on.inline_ras_for(Mode::X86));
         let off = knobs(&[("ARMOR_INLINE_RAS", "0")]);
         assert!(!off.inline_ras_for(Mode::X64) && !off.inline_ras_for(Mode::X86));
-        let other = knobs(&[("ARMOR_INLINE_RAS", "yes")]);
-        assert!(other.inline_ras_for(Mode::X64) && other.inline_ras_for(Mode::X86));
+        let other = knobs(&[("ARMOR_INLINE_RAS", "yes"), ("ARMOR_WOW64_RAS", "yes")]);
+        assert!(other.inline_ras_for(Mode::X64) && !other.inline_ras_for(Mode::X86));
+    }
+
+    /// 32-bit WoW64 AVX/AVX2/FMA3/BMI2 is strictly opt-in via `ARMOR_WOW64_AVX=1`.
+    #[test]
+    fn wow64_avx_is_opt_in() {
+        assert!(!knobs(&[]).wow64_avx);
+        assert!(knobs(&[("ARMOR_WOW64_AVX", "1")]).wow64_avx);
+        assert!(!knobs(&[("ARMOR_WOW64_AVX", "0")]).wow64_avx);
+        assert!(!knobs(&[("ARMOR_WOW64_AVX", "yes")]).wow64_avx);
     }
 
     /// Typical launcher FEX presets and fallback steps as Armor sees them.
