@@ -45,8 +45,10 @@ const LOAD_CONFIG_DIR_INDEX: usize = 10;
 const IAT_DIR_INDEX: usize = 12;
 const DELAY_IMPORT_DIR_INDEX: usize = 13;
 const CLR_RUNTIME_DIR_INDEX: usize = 14;
-const VOLATILE_METADATA_PTR_OFF: u64 = 0x100;
-const LOAD_CONFIG_MIN_SIZE: u32 = 0x108;
+const VOLATILE_METADATA_PTR_OFF_64: u64 = 0x100;
+const LOAD_CONFIG_MIN_SIZE_64: u32 = 0x108;
+const VOLATILE_METADATA_PTR_OFF_32: u64 = 0xA0;
+const LOAD_CONFIG_MIN_SIZE_32: u32 = 0xA4;
 const VOLATILE_METADATA_MIN_SIZE: u32 = 24;
 const VOLATILE_METADATA_MAX_SIZE: u32 = 64;
 const MAX_VOLATILE_RANGE_BYTES: u32 = 1 << 20; // 128K range entries
@@ -697,21 +699,19 @@ pub fn parse_pe_hints(
         None
     };
 
-    // 6. Optional `/volatileMetadata` from DataDirectory[10] (`IMAGE_LOAD_CONFIG_DIRECTORY64`, PE32+ only).
-    let (metadata_ranges, volatile_ranges) = if is_pe64 {
-        parse_volatile_metadata(
-            image_base,
-            image_end,
-            size_of_image,
-            opt_addr,
-            opt_size,
-            num_data_dirs,
-            &read,
-        )
-        .unwrap_or_default()
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    // 6. Optional `/volatileMetadata` from DataDirectory[10]
+    // (`IMAGE_LOAD_CONFIG_DIRECTORY64` for PE32+, `IMAGE_LOAD_CONFIG_DIRECTORY32` for PE32).
+    let (metadata_ranges, volatile_ranges) = parse_volatile_metadata(
+        is_pe64,
+        image_base,
+        image_end,
+        size_of_image,
+        opt_addr,
+        opt_size,
+        num_data_dirs,
+        &read,
+    )
+    .unwrap_or_default();
 
     for r in &metadata_ranges {
         header_hash = fnv1a_update(header_hash, &(r.start - image_base).to_le_bytes());
@@ -817,7 +817,9 @@ pub fn fold_frame_hints(module: &mut ModuleHints) {
     module.identity.header_hash = h;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_volatile_metadata(
+    is_pe64: bool,
     image_base: u64,
     image_end: u64,
     size_of_image: u64,
@@ -826,7 +828,18 @@ fn parse_volatile_metadata(
     num_data_dirs: usize,
     read: &impl Fn(u64, &mut [u8]) -> bool,
 ) -> Option<(Vec<AddrRange>, Vec<AddrRange>)> {
-    let dir_off = 112 + LOAD_CONFIG_DIR_INDEX * 8;
+    let opt_fixed = if is_pe64 { 112 } else { 96 };
+    let lc_min_size = if is_pe64 {
+        LOAD_CONFIG_MIN_SIZE_64
+    } else {
+        LOAD_CONFIG_MIN_SIZE_32
+    };
+    let vmp_off = if is_pe64 {
+        VOLATILE_METADATA_PTR_OFF_64
+    } else {
+        VOLATILE_METADATA_PTR_OFF_32
+    };
+    let dir_off = opt_fixed + LOAD_CONFIG_DIR_INDEX * 8;
     if num_data_dirs <= LOAD_CONFIG_DIR_INDEX || opt_size < dir_off + 8 {
         return None;
     }
@@ -835,7 +848,7 @@ fn parse_volatile_metadata(
         return None;
     }
     let lc_rva = rd_u32(&dd, 0) as u64;
-    if lc_rva == 0 || lc_rva.checked_add(LOAD_CONFIG_MIN_SIZE as u64)? > size_of_image {
+    if lc_rva == 0 || lc_rva.checked_add(lc_min_size as u64)? > size_of_image {
         return None;
     }
     let lc_addr = image_base.checked_add(lc_rva)?;
@@ -844,14 +857,22 @@ fn parse_volatile_metadata(
         return None;
     }
     let lc_struct_size = rd_u32(&lc_sz_b, 0);
-    if lc_struct_size < LOAD_CONFIG_MIN_SIZE {
+    if lc_struct_size < lc_min_size {
         return None;
     }
-    let mut vmp_b = [0u8; 8];
-    if !read(lc_addr.checked_add(VOLATILE_METADATA_PTR_OFF)?, &mut vmp_b) {
-        return None;
-    }
-    let vmp = rd_u64(&vmp_b, 0);
+    let vmp = if is_pe64 {
+        let mut vmp_b = [0u8; 8];
+        if !read(lc_addr.checked_add(vmp_off)?, &mut vmp_b) {
+            return None;
+        }
+        rd_u64(&vmp_b, 0)
+    } else {
+        let mut vmp_b = [0u8; 4];
+        if !read(lc_addr.checked_add(vmp_off)?, &mut vmp_b) {
+            return None;
+        }
+        rd_u32(&vmp_b, 0) as u64
+    };
     if vmp < image_base || vmp.checked_add(VOLATILE_METADATA_MIN_SIZE as u64)? > image_end {
         return None;
     }
@@ -1428,5 +1449,41 @@ mod tests {
             [AddrRange::new(base + 0x3000, base + 0x3800)]
         );
         assert!(m.metadata_ranges.is_empty());
+
+        // Add PE32 `IMAGE_LOAD_CONFIG_DIRECTORY32` (+0xA0 VolatileMetadataPointer, 32-bit VA)
+        // at DataDirectory[10] -> RVA 0x2200, pointing to metadata at RVA 0x2300.
+        put_u32(&mut img, opt + 96 + LOAD_CONFIG_DIR_INDEX * 8, 0x2200);
+        put_u32(
+            &mut img,
+            opt + 96 + LOAD_CONFIG_DIR_INDEX * 8 + 4,
+            LOAD_CONFIG_MIN_SIZE_32,
+        );
+        put_u32(&mut img, 0x2200, LOAD_CONFIG_MIN_SIZE_32);
+        put_u32(
+            &mut img,
+            0x2200 + VOLATILE_METADATA_PTR_OFF_32 as usize,
+            (base + 0x2300) as u32,
+        );
+        put_u32(&mut img, 0x2300, 24);
+        put_u32(&mut img, 0x2300 + 8, 0x2400); // VolatileAccessTable RVA
+        put_u32(&mut img, 0x2300 + 12, 4); // 1 volatile RVA
+        put_u32(&mut img, 0x2300 + 16, 0x2410); // VolatileInfoRangeTable RVA
+        put_u32(&mut img, 0x2300 + 20, 8); // 1 range
+        put_u32(&mut img, 0x2400, 0x1100);
+        put_u32(&mut img, 0x2410, 0x1000);
+        put_u32(&mut img, 0x2414, 0x0200);
+
+        let m2 = parse_pe_hints(base, reader_for(base, &img)).expect("PE32 with volatileMetadata");
+        assert_eq!(
+            m2.metadata_ranges,
+            [
+                AddrRange::new(base + 0x1000, base + 0x1100),
+                AddrRange::new(base + 0x1101, base + 0x1200),
+            ]
+        );
+        assert_eq!(
+            m2.volatile_ranges,
+            [AddrRange::new(base + 0x1100, base + 0x1101)]
+        );
     }
 }

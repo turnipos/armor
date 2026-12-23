@@ -79,12 +79,12 @@ pub const MAGIC: [u8; 8] = *b"ARMORCC\0";
 pub const FORMAT_VERSION: u32 = 9;
 /// Fixed header size in bytes.
 pub const HEADER_BYTES: usize = 80;
-/// Maximum serialized `.armorcache` size per PE module (128 MiB).
-pub const MAX_MODULE_CACHE_BYTES: usize = 128 << 20;
-/// Maximum total staged disk-cache payload across all modules in one process (256 MiB).
-pub const MAX_TOTAL_CACHE_BYTES: usize = 256 << 20;
+/// Maximum serialized `.armorcache` size per PE module (256 MiB).
+pub const MAX_MODULE_CACHE_BYTES: usize = 256 << 20;
+/// Maximum total staged disk-cache payload across all modules in one process (512 MiB).
+pub const MAX_TOTAL_CACHE_BYTES: usize = 512 << 20;
 
-const MAX_REGIONS_PER_MODULE: usize = 524_288;
+const MAX_REGIONS_PER_MODULE: usize = 1_048_576;
 const MAX_REGION_CODE_BYTES: usize = 256 << 10;
 const MAX_EXITS_PER_REGION: usize = 512;
 const MAX_IC_SITES_PER_REGION: usize = 256;
@@ -175,7 +175,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// Monotonic codegen / policy revision mixed into [`DEFAULT_BUILD_TAG`].
 /// Bump whenever codegen or `.pdata` analysis changes invalidate old cached
 /// machine code without changing ABI offsets or [`FORMAT_VERSION`].
-pub const CODEGEN_REV: u64 = 15;
+pub const CODEGEN_REV: u64 = 16;
 
 /// Default build tag mixing crate version, format version, [`CODEGEN_REV`],
 /// optional `ARMOR_BUILD_TAG`, and runtime/core ABI layout constants.
@@ -255,6 +255,8 @@ impl CacheKey {
             | (u32::from(cfg.opts.relax_stack_tso) << 17)
             // Bit 18: hardware TSO active (`Policy::Proven` only).
             | (u32::from(hw_tso) << 18)
+            // Bit 19: immutable Windows TEB header proof (`Policy::Proven` only).
+            | (u32::from(cfg.opts.immutable_teb && cfg.opts.policy == Policy::Proven) << 19)
             // Bit 20: `Options::tso_forward` (it acts under `Proven` only).
             | (u32::from(cfg.opts.tso_forward && cfg.opts.policy == Policy::Proven) << 20)
             | (u32::from(rpres) << 21)
@@ -3039,20 +3041,34 @@ impl DiskCacheTable {
             if !m.persisted_rvas.is_empty() && m.pending.len() < min_delta {
                 continue;
             }
-            let budget = if stale && now_ns.saturating_sub(m.last_dirty_ns) < quiet_ns {
+            let mut budget = if stale && now_ns.saturating_sub(m.last_dirty_ns) < quiet_ns {
                 STALE_CHECKPOINT_BYTES
             } else {
                 usize::MAX
             };
-            let seg = HEADER_BYTES
-                + m.pending_bytes.min(budget)
-                + trailer_size(m.invalidated.len(), m.unaligned_new.len());
-            let append_at = m.file_len.filter(|&len| {
-                m.state == LoadState::Loaded
-                    && (m.segments as usize) < MAX_SEGMENTS
-                    && m.invalidated.len() <= MAX_TOMBSTONES_PER_SEGMENT
-                    && len + seg <= MAX_MODULE_CACHE_BYTES
-            });
+            let overhead =
+                HEADER_BYTES + trailer_size(m.invalidated.len(), m.unaligned_new.len());
+            let first_sz = m
+                .pending
+                .values()
+                .next()
+                .map_or(usize::MAX, DiskRegion::serialized_size);
+            let append_at = match m.file_len {
+                Some(len)
+                    if m.state == LoadState::Loaded
+                        && (m.segments as usize) < MAX_SEGMENTS
+                        && m.invalidated.len() <= MAX_TOMBSTONES_PER_SEGMENT =>
+                {
+                    let avail = MAX_MODULE_CACHE_BYTES.saturating_sub(len.saturating_add(overhead));
+                    if first_sz <= avail {
+                        budget = budget.min(avail);
+                        Some(len)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
             if append_at.is_none() && m.has_disk_data() {
                 self.deferred += 1;
                 continue;
@@ -5288,5 +5304,46 @@ mod tests {
         assert_eq!(UNMAPS.load(Ordering::Relaxed), 0);
         drop(retired);
         assert_eq!(UNMAPS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn checkpoint_clamps_budget_to_file_cap_instead_of_deferring_all_pending() {
+        let mut tbl = DiskCacheTable::default();
+        tbl.register_module(
+            sample_id(MOD_BASE),
+            MOD_BASE + 0x10_000,
+            vec![AddrRange::new(MOD_BASE + 0x1000, MOD_BASE + 0x8000)],
+        );
+        let c = nop_compiled(MOD_BASE + 0x1000);
+        let rec_sz = DiskRegion::from_compiled(MOD_BASE, 0x10_000, MOD_BASE + 0x1000, &c, false, false)
+            .unwrap()
+            .serialized_size();
+        // Simulate a large loaded module whose on-disk `file_len` leaves room for
+        // exactly 2 pending records (less than all 4 staged records).
+        let overhead = HEADER_BYTES + trailer_size(0, 0);
+        let file_len = MAX_MODULE_CACHE_BYTES - overhead - 2 * rec_sz - 4;
+        tbl.finish_load_indexed(
+            MOD_BASE,
+            vec![0x0800],
+            Vec::new(),
+            rec_sz,
+            None,
+            Vec::new(),
+            Some(Layout {
+                segments: 2,
+                appendable_len: Some(file_len),
+            }),
+            Vec::new(),
+        );
+        for i in 0..4u64 {
+            let rip = MOD_BASE + 0x1000 + i * 16;
+            let ci = nop_compiled(rip);
+            tbl.record_compiled(rip, &ci, false, false, false, 100);
+        }
+        let snaps = tbl.take_checkpoint_snapshots(10_000_000_000, 1_000_000_000, 4, 1);
+        assert_eq!(tbl.take_deferred(), 0, "must append fitting subset instead of deferring");
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].append_at, Some(file_len));
+        assert_eq!(snaps[0].pending.len(), 2);
     }
 }

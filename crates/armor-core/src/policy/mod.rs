@@ -7,7 +7,7 @@
 //! or explicit metadata/user ranges, recording the [`Provenance`] of every
 //! relaxed access in `f.provenance` (docs/ARCHITECTURE.md, "Memory ordering").
 
-use crate::ir::{BinOp, Cast, ExitKind, Fence, Func, Gpr, Op, Ordering, Term, Ty, Value};
+use crate::ir::{BinOp, Cast, ExitKind, Fence, Func, Gpr, HostReg, Op, Ordering, Term, Ty, Value};
 use alloc::vec::Vec;
 
 /// Proof id: non-atomic access lies strictly inside stack space freshly
@@ -44,6 +44,11 @@ pub const PROOF_SINGLE_THREAD: u32 = 6;
 /// e.g. `PR_SET_MEM_MODEL_TSO` / Apple Silicon TSO) orders plain `ldr`/`str`
 /// in hardware while atomics and `MFENCE` stay ordered.
 pub const PROOF_HW_TSO: u32 = 7;
+
+/// Proof id: load from an immutable Windows TEB header field
+/// (`fs:[0x18/0x20/0x24/0x30]` in `Mode::X86`, `gs:[0x30/0x40/0x48/0x60]` in
+/// `Mode::X64`), enabled only on Windows runtimes (`Options::immutable_teb`).
+pub const PROOF_IMMUTABLE_TEB: u32 = 8;
 
 /// Maximum magnitude of tracked 64-bit `entry_rsp` offsets (1 GiB) to stay well
 /// away from 64-bit address wraparound.
@@ -216,6 +221,8 @@ pub struct Relax {
     pub single_thread: bool,
     /// `Options::hw_tso`: host hardware TSO active on every thread.
     pub hw_tso: bool,
+    /// `Options::immutable_teb`: Windows TEB immutable header fields.
+    pub immutable_teb: bool,
 }
 
 impl Relax {
@@ -225,6 +232,7 @@ impl Relax {
         stack_tso: false,
         single_thread: false,
         hw_tso: false,
+        immutable_teb: false,
     };
 }
 
@@ -248,6 +256,7 @@ pub struct Scratch {
     const_val: Vec<Option<u64>>,
     addr_range: Vec<Option<(u64, u64)>>,
     sp_track: Vec<Option<SpTrack>>,
+    teb_off: Vec<Option<i64>>,
     rsp_taint: Vec<bool>,
     preds: Vec<u32>,
     entry: Vec<Option<(Option<i64>, bool, u64)>>,
@@ -388,6 +397,11 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
         core::mem::take(&mut s.addr_range)
     };
     let mut sp_track: Vec<Option<SpTrack>> = filled(&mut s.sp_track, n, None);
+    let mut teb_off: Vec<Option<i64>> = if relax.immutable_teb {
+        filled(&mut s.teb_off, n, None)
+    } else {
+        core::mem::take(&mut s.teb_off)
+    };
     let mut rsp_taint: Vec<bool> = filled(&mut s.rsp_taint, n, false);
 
     // Count predecessors so only single-predecessor trace continuations inherit
@@ -433,6 +447,12 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                 Op::GetReg(g) if g == sp_gpr => {
                     sp_track[vi] = Some(SpTrack::Guest(0));
                     rsp_taint[vi] = true;
+                }
+                Op::ReadHost(r)
+                    if relax.immutable_teb
+                        && ((x86 && r == HostReg::FsBase) || (!x86 && r == HostReg::GsBase)) =>
+                {
+                    teb_off[vi] = Some(0);
                 }
                 Op::Bin(BinOp::Add, a, b) => {
                     let (ai, bi_) = (a.0 as usize, b.0 as usize);
@@ -495,6 +515,23 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                                     .map(SpTrack::Mod32),
                                 SpTrack::Host(_) => None,
                             };
+                        }
+                    }
+                    if relax.immutable_teb {
+                        let pair = match (teb_off[ai], const_val[bi_], const_val[ai], teb_off[bi_])
+                        {
+                            (Some(o), Some(c), _, _) => Some((o, c)),
+                            (_, _, Some(c), Some(o)) => Some((o, c)),
+                            _ => None,
+                        };
+                        if let Some((o, c)) = pair {
+                            if x86 && guest_base != 0 && c == guest_base {
+                                teb_off[vi] = Some(o);
+                            } else if c <= 0x100 {
+                                teb_off[vi] = o
+                                    .checked_add(c as i64)
+                                    .filter(|&d| (0..=0x100).contains(&d));
+                            }
                         }
                     }
                     rsp_taint[vi] = rsp_taint[ai] || rsp_taint[bi_];
@@ -613,6 +650,14 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                             }
                             _ => None,
                         };
+                    }
+                    if relax.immutable_teb
+                        && x86
+                        && matches!(c, Cast::Trunc | Cast::Zext)
+                        && let Some(o) = teb_off[ai]
+                        && (0..=0x100).contains(&o)
+                    {
+                        teb_off[vi] = Some(o);
                     }
                     rsp_taint[vi] = rsp_taint[ai];
                 }
@@ -770,11 +815,38 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                 let is_kuser_shared = const_val[addr.0 as usize]
                     .and_then(|c| c.checked_sub(guest_base))
                     .is_some_and(|ga| (0x7ffe_0000..0x7ffe_1000).contains(&ga));
+                let immutable_teb = relax.immutable_teb
+                    && is_load
+                    && size > 0
+                    && teb_off[addr.0 as usize].is_some_and(|off| {
+                        let Some(end) = off.checked_add(size) else {
+                            return false;
+                        };
+                        if x86 {
+                            matches!(
+                                (off, end),
+                                (0x18..=0x1b, 0x19..=0x1c)
+                                    | (0x20..=0x23, 0x21..=0x24)
+                                    | (0x24..=0x27, 0x25..=0x28)
+                                    | (0x30..=0x33, 0x31..=0x34)
+                            )
+                        } else {
+                            matches!(
+                                (off, end),
+                                (0x30..=0x37, 0x31..=0x38)
+                                    | (0x40..=0x47, 0x41..=0x48)
+                                    | (0x48..=0x4f, 0x49..=0x50)
+                                    | (0x60..=0x67, 0x61..=0x68)
+                            )
+                        }
+                    });
                 let why = if let Some(ro_span) = readonly_span {
                     if !f.ro_ranges.contains(&ro_span) {
                         f.ro_ranges.push(ro_span);
                     }
                     Some(Provenance::Proof(PROOF_READONLY_PAGE))
+                } else if immutable_teb {
+                    Some(Provenance::Proof(PROOF_IMMUTABLE_TEB))
                 } else if relax.single_thread && !is_kuser_shared {
                     Some(Provenance::Proof(PROOF_SINGLE_THREAD))
                 } else if local_stack {
@@ -893,6 +965,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
         const_val,
         addr_range,
         sp_track,
+        teb_off,
         rsp_taint,
         preds,
         entry,
@@ -3449,5 +3522,53 @@ mod tests {
         let mut f32 = crate::frontend::build_cfg(&code32, 0x401000, 64, cfg32).unwrap();
         apply_with_hints(&mut f32, Policy::Proven, &hints32);
         assert_eq!(access_ords(&f32), [(0x401006, Ordering::Tso)]);
+    }
+
+    #[test]
+    fn immutable_teb_relaxes_only_fixed_windows_teb_header_loads() {
+        // 32-bit: fs:[0x18] (self), fs:[0x30] (PEB) relax; fs:[0x00] (SEH), fs:[0x34] (LastError)
+        // and store to fs:[0x18] MUST stay Tso.
+        #[rustfmt::skip]
+        let code32 = [
+            0x64, 0xa1, 0x18, 0x00, 0x00, 0x00, // 0x401000: mov eax, fs:[0x18]
+            0x64, 0x8b, 0x0d, 0x30, 0x00, 0x00, 0x00, // 0x401006: mov ecx, fs:[0x30]
+            0x64, 0x8b, 0x15, 0x00, 0x00, 0x00, 0x00, // 0x40100d: mov edx, fs:[0x00]
+            0x64, 0x8b, 0x1d, 0x34, 0x00, 0x00, 0x00, // 0x401014: mov ebx, fs:[0x34]
+            0x64, 0xa3, 0x18, 0x00, 0x00, 0x00, // 0x40101b: mov fs:[0x18], eax
+        ];
+        let cfg32 = crate::frontend::Cfg {
+            x86: true,
+            cpu_count: 1,
+            ..crate::frontend::Cfg::default()
+        };
+        let mut f32 = crate::frontend::build_cfg(&code32, 0x401000, 64, cfg32).unwrap();
+        apply_with_relax(
+            &mut f32,
+            Policy::Proven,
+            &PolicyHints::EMPTY,
+            Relax {
+                immutable_teb: true,
+                ..Relax::NONE
+            },
+        );
+        assert_eq!(
+            access_ords(&f32),
+            [
+                (0x401000, Ordering::Plain),
+                (0x401006, Ordering::Plain),
+                (0x40100d, Ordering::Tso),
+                (0x401014, Ordering::Tso),
+                (0x40101b, Ordering::Tso),
+            ]
+        );
+        assert!(
+            f32.provenance
+                .iter()
+                .all(|r| r.why == Provenance::Proof(PROOF_IMMUTABLE_TEB))
+        );
+        // With `immutable_teb: false` (default / Linux), all stay Tso.
+        let mut f32_off = crate::frontend::build_cfg(&code32, 0x401000, 64, cfg32).unwrap();
+        apply_with_hints(&mut f32_off, Policy::Proven, &PolicyHints::EMPTY);
+        assert!(access_ords(&f32_off).iter().all(|&(_, o)| o == Ordering::Tso));
     }
 }

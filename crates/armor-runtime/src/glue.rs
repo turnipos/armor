@@ -2454,6 +2454,7 @@ pub fn direct_ec_stub(
     ec_target: u64,
     entry_thunk_pc: u64,
     armor_x64_ret: u64,
+    afp: bool,
 ) -> Option<[u8; DIRECT_EC_STUB]> {
     let bl_disarm = branch_like(0x9400_0000, stub_addr + 100, ec_disarm_addr)?;
     let b_late = branch(stub_addr + 108, ec_late_addr)?;
@@ -2482,44 +2483,74 @@ pub fn direct_ec_stub(
 
     // +0: CMODX invalidation gate (`nop` -> `b .Lfallback`)
     a.push(Inst::Nop);
-    // +4..+28: verify default MXCSR (0x1f80) and no x87 lazy mode (bit 8)
+    // +4..+28: verify default MXCSR (0x1f80) and no x87 lazy mode (bit 8).
+    // On `!afp` hosts, hardware FPCR is already 0 and hardware FPSR holds all
+    // cumulative sticky status bits when `CpuState.mxcsr == 0x1f80`, so we clear
+    // `OFF_FP_ARMED` inline with zero `mrs`/`msr`/`bl ec_disarm_sse`.
     a.push(ldr32(x(14), STATE, OFF_FP_ARMED));
     a.push(ldr32(x(11), STATE, state::MXCSR));
-    a.push(Inst::LogImm {
-        op: LogOp::And,
-        sz: Sz::W,
-        rd: x(12),
-        rn: x(11),
-        imm: 0xffc0,
-    });
-    a.push(Inst::LogImm {
-        op: LogOp::Eor,
-        sz: Sz::W,
-        rd: x(12),
-        rn: x(12),
-        imm: 0x1f80,
-    });
-    a.push(Inst::Alu {
-        op: AluOp::Orr,
-        sz: Sz::W,
-        rd: x(12),
-        rn: x(12),
-        rm: x(14),
-        shift: Shift::Lsr,
-        amt: 8,
-    });
-    a.push(Inst::Cbz {
-        nz: true,
-        sz: Sz::W,
-        rt: x(12),
-        target: fallback,
-    });
-    a.push(Inst::Cbz {
-        nz: true,
-        sz: Sz::W,
-        rt: x(14),
-        target: disarm_sse,
-    });
+    if afp {
+        a.push(Inst::LogImm {
+            op: LogOp::And,
+            sz: Sz::W,
+            rd: x(12),
+            rn: x(11),
+            imm: 0xffc0,
+        });
+        a.push(Inst::LogImm {
+            op: LogOp::Eor,
+            sz: Sz::W,
+            rd: x(12),
+            rn: x(12),
+            imm: 0x1f80,
+        });
+        a.push(Inst::Alu {
+            op: AluOp::Orr,
+            sz: Sz::W,
+            rd: x(12),
+            rn: x(12),
+            rm: x(14),
+            shift: Shift::Lsr,
+            amt: 8,
+        });
+        a.push(Inst::Cbz {
+            nz: true,
+            sz: Sz::W,
+            rt: x(12),
+            target: fallback,
+        });
+        a.push(Inst::Cbz {
+            nz: true,
+            sz: Sz::W,
+            rt: x(14),
+            target: disarm_sse,
+        });
+    } else {
+        a.push(Inst::LogImm {
+            op: LogOp::Eor,
+            sz: Sz::W,
+            rd: x(12),
+            rn: x(11),
+            imm: 0x1f80,
+        });
+        a.push(Inst::Alu {
+            op: AluOp::Orr,
+            sz: Sz::W,
+            rd: x(12),
+            rn: x(12),
+            rm: x(14),
+            shift: Shift::Lsr,
+            amt: 8,
+        });
+        a.push(Inst::Cbz {
+            nz: true,
+            sz: Sz::W,
+            rt: x(12),
+            target: fallback,
+        });
+        a.push(str32(PReg::ZR, STATE, OFF_FP_ARMED));
+        a.push(Inst::Nop);
+    }
     // +32: .Lfp_ready — save pinned `x23 = RAS_SP` before leaving simulation!
     a.bind(fp_ready);
     a.push(str(RAS_SP_REG, STATE, off(W_RAS_SP)));
@@ -2966,8 +2997,29 @@ mod tests {
             0x7ff7_0002_2220,
             0x7ff7_0002_3330,
             0x7ff7_0003_4440,
+            true,
         )
         .expect("direct EC stub encodes");
+        let stub_no_afp = super::direct_ec_stub(
+            stub_addr,
+            island + 32,
+            island + 48,
+            island + 64,
+            0x7ff7_0001_1110,
+            0x7ff7_0002_2220,
+            0x7ff7_0002_3330,
+            0x7ff7_0003_4440,
+            false,
+        )
+        .expect("non-AFP direct EC stub encodes");
+        assert_eq!(stub_no_afp.len(), super::DIRECT_EC_STUB);
+        // Non-AFP clears OFF_FP_ARMED inline at +24 without branching to ec_disarm_sse.
+        assert_eq!(
+            w(&stub_no_afp, 24),
+            0xb900_0000 | ((super::OFF_FP_ARMED / 4) << 10) | (28 << 5) | 31
+        );
+        assert_eq!(w(&stub_no_afp, 28), 0xd503_201f);
+        assert_eq!(w(&stub_no_afp, 32), w(&stub, 32));
         assert_eq!(stub.len(), super::DIRECT_EC_STUB);
         assert_eq!(w(&stub, 0), 0xd503_201f, "+0: nop CMODX gate");
         assert_eq!(

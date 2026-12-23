@@ -300,6 +300,11 @@ pub struct Options {
     /// skip software barriers while atomics, `MFENCE`, and TSO-safe load reuse
     /// semantics stay enforced.
     pub hw_tso: bool,
+    /// Windows TEB header proof (`Policy::Proven` only): loads from immutable
+    /// TEB header slots (`fs:[0x18/0x20/0x24/0x30]` in `Mode::X86`,
+    /// `gs:[0x30/0x40/0x48/0x60]` in `Mode::X64`) relax to `Ordering::Plain`.
+    /// Default `false` (off on Linux where FS/GS are user-defined).
+    pub immutable_teb: bool,
     /// Guest-visible logical CPU count advertised by CPUID Leaf 1 (`EBX[23:16]`
     /// and `EDX[28]` HTT), Leaf 4, Leaf `0x0B`, and Leaf `0x8000_0008`
     /// (clamped to `1..=255`; default `1`).
@@ -338,6 +343,7 @@ impl Default for Options {
             x87_fp_armed: false,
             single_thread: false,
             hw_tso: false,
+            immutable_teb: false,
             cpu_count: 1,
         }
     }
@@ -582,6 +588,7 @@ pub fn translate_probed_with(
                 stack_tso: opts.relax_stack_tso,
                 single_thread: opts.single_thread,
                 hw_tso: opts.hw_tso,
+                immutable_teb: opts.immutable_teb,
             },
             &mut s.0.policy,
         );

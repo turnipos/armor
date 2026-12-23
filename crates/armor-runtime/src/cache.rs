@@ -3391,6 +3391,7 @@ impl<H: Host> Cache<H> {
         let (island_start, _) = island_range(idx, self.cfg.arena_size);
         let island_base = base + island_start as u64;
         let stub_addr = island_base + used as u64;
+        let afp = self.cfg.opts.features.afp && self.host.features().afp;
         let buf = glue::direct_ec_stub(
             stub_addr,
             island_base + ISLAND_EC_SLOW_OFF,
@@ -3400,6 +3401,7 @@ impl<H: Host> Cache<H> {
             ec_target,
             entry_thunk_pc,
             armor_x64_ret,
+            afp,
         )?;
         self.ensure_island_ec(k, idx, fast_exit, ec_late);
         g.arenas[k].persist_ec[idx] = next;

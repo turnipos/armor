@@ -66,6 +66,7 @@ pub fn x86_options(base: Options, k: Knobs) -> Option<Options> {
         // `sim::process_init` keeps it only once `WOW64_CONTEXT_XSTATE` is verified.
         avx: k.avx && k.wow64_avx,
         tso_forward: k.tso_forward,
+        immutable_teb: true,
         ..base
     })
 }
