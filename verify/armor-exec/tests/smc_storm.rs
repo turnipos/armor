@@ -325,7 +325,13 @@ fn lazy_rx_rwx_scan_zero_recompiles_and_exact_target_flag_deps() {
     }
     for i in 0..64u64 {
         t.state.gpr[1] = 0;
-        call(&cache, &mut t, &fetch, &mut stack, caller_page.base + i * 16);
+        call(
+            &cache,
+            &mut t,
+            &fetch,
+            &mut stack,
+            caller_page.base + i * 16,
+        );
         assert_eq!(t.state.gpr[0] as u32, (i + 1) as u32);
     }
 
@@ -335,16 +341,23 @@ fn lazy_rx_rwx_scan_zero_recompiles_and_exact_target_flag_deps() {
     // 32 cycles of RX -> RWX -> RX without writing: 0 host mprotects on live page, 0 unlinks!
     for _ in 0..32 {
         let mut host_ops = 0usize;
-        assert!(cache.upgrade_ro_to_rwx(code_page.base, code_page.base + PS as u64, |runs| {
-            host_ops += runs.len();
-            true
-        }));
+        assert!(
+            cache.upgrade_ro_to_rwx(code_page.base, code_page.base + PS as u64, |runs| {
+                host_ops += runs.len();
+                true
+            })
+        );
         assert_eq!(host_ops, 0, "live RX page stays RO on host during lazy RWX");
-        assert!(cache.downgrade_rwx_to_rx(code_page.base, code_page.base + PS as u64, |runs| {
-            host_ops += runs.len();
-            true
-        }));
-        assert_eq!(host_ops, 0, "untouched SMC-held page needs 0 host mprotects on RWX->RX");
+        assert!(
+            cache.downgrade_rwx_to_rx(code_page.base, code_page.base + PS as u64, |runs| {
+                host_ops += runs.len();
+                true
+            })
+        );
+        assert_eq!(
+            host_ops, 0,
+            "untouched SMC-held page needs 0 host mprotects on RWX->RX"
+        );
         call(&cache, &mut t, &fetch, &mut stack, caller_page.base);
     }
     assert_eq!(cache.stats.unlinks.load(Relaxed), unlinks0);
@@ -359,7 +372,10 @@ fn lazy_rx_rwx_scan_zero_recompiles_and_exact_target_flag_deps() {
     assert!(cache.downgrade_rwx_to_rx(code_page.base, code_page.base + PS as u64, |_| true));
 
     assert!(cache.lookup(code_page.base).is_none(), "fn #0 unlinked");
-    assert!(cache.lookup(caller_page.base).is_none(), "caller #0 unlinked via exact flag_dep");
+    assert!(
+        cache.lookup(caller_page.base).is_none(),
+        "caller #0 unlinked via exact flag_dep"
+    );
     for i in 1..64u64 {
         assert!(
             cache.lookup(code_page.base + i * 16).is_some(),

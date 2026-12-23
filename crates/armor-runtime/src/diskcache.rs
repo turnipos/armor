@@ -175,7 +175,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// Monotonic codegen / policy revision mixed into [`DEFAULT_BUILD_TAG`].
 /// Bump whenever codegen or `.pdata` analysis changes invalidate old cached
 /// machine code without changing ABI offsets or [`FORMAT_VERSION`].
-pub const CODEGEN_REV: u64 = 16;
+pub const CODEGEN_REV: u64 = 17;
 
 /// Default build tag mixing crate version, format version, [`CODEGEN_REV`],
 /// optional `ARMOR_BUILD_TAG`, and runtime/core ABI layout constants.
@@ -3046,8 +3046,7 @@ impl DiskCacheTable {
             } else {
                 usize::MAX
             };
-            let overhead =
-                HEADER_BYTES + trailer_size(m.invalidated.len(), m.unaligned_new.len());
+            let overhead = HEADER_BYTES + trailer_size(m.invalidated.len(), m.unaligned_new.len());
             let first_sz = m
                 .pending
                 .values()
@@ -5315,9 +5314,10 @@ mod tests {
             vec![AddrRange::new(MOD_BASE + 0x1000, MOD_BASE + 0x8000)],
         );
         let c = nop_compiled(MOD_BASE + 0x1000);
-        let rec_sz = DiskRegion::from_compiled(MOD_BASE, 0x10_000, MOD_BASE + 0x1000, &c, false, false)
-            .unwrap()
-            .serialized_size();
+        let rec_sz =
+            DiskRegion::from_compiled(MOD_BASE, 0x10_000, MOD_BASE + 0x1000, &c, false, false)
+                .unwrap()
+                .serialized_size();
         // Simulate a large loaded module whose on-disk `file_len` leaves room for
         // exactly 2 pending records (less than all 4 staged records).
         let overhead = HEADER_BYTES + trailer_size(0, 0);
@@ -5341,7 +5341,11 @@ mod tests {
             tbl.record_compiled(rip, &ci, false, false, false, 100);
         }
         let snaps = tbl.take_checkpoint_snapshots(10_000_000_000, 1_000_000_000, 4, 1);
-        assert_eq!(tbl.take_deferred(), 0, "must append fitting subset instead of deferring");
+        assert_eq!(
+            tbl.take_deferred(),
+            0,
+            "must append fitting subset instead of deferring"
+        );
         assert_eq!(snaps.len(), 1);
         assert_eq!(snaps[0].append_at, Some(file_len));
         assert_eq!(snaps[0].pending.len(), 2);

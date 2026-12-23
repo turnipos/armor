@@ -240,7 +240,12 @@ impl Table {
     /// Returns `None` if current capacity already fits `used + extra` below 50%.
     pub fn grown_for(&self, extra: usize) -> Option<Table> {
         let used = self.used.load(Ordering::Relaxed);
-        if used.saturating_add(extra).saturating_add(1).saturating_mul(2) <= self.capacity() {
+        if used
+            .saturating_add(extra)
+            .saturating_add(1)
+            .saturating_mul(2)
+            <= self.capacity()
+        {
             return None;
         }
         let live = self.live().count();

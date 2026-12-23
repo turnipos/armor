@@ -1031,7 +1031,8 @@ fn indirect_ic_emits_zero_nzcv_4inst_sites_and_aligned_literals() {
                 .try_into()
                 .unwrap(),
         );
-        let expected_disp = ((site.slow_offset as i64 - site.branch_offset as i64) / 4) as u32 & 0x03ff_ffff;
+        let expected_disp =
+            ((site.slow_offset as i64 - site.branch_offset as i64) / 4) as u32 & 0x03ff_ffff;
         assert_eq!(
             br_word,
             0x1400_0000 | expected_disp,
@@ -2128,11 +2129,15 @@ fn no_afp_dead_upper_lane_bif_and_deferred_align_codegen() {
             .iter()
             .enumerate()
             .find_map(|(i, &w)| {
-                if (w & 0x7f80_0000) == 0x3580_0000 {
-                    let imm = (((w >> 5) & 0x7_ffff) as i32) << 13 >> 13;
-                    if imm < 0 {
-                        return Some(((i as isize + imm as isize) as usize, i));
-                    }
+                let imm = if (w & 0x7f80_0000) == 0x3580_0000 || (w & 0xff00_0010) == 0x5400_0000 {
+                    (((w >> 5) & 0x7_ffff) as i32) << 13 >> 13
+                } else if (w & 0xfc00_0000) == 0x1400_0000 {
+                    ((w & 0x3ff_ffff) as i32) << 6 >> 6
+                } else {
+                    0
+                };
+                if imm < 0 {
+                    return Some(((i as isize + imm as isize) as usize, i));
                 }
                 None
             })
@@ -2145,7 +2150,7 @@ fn no_afp_dead_upper_lane_bif_and_deferred_align_codegen() {
         let xf = body_dis(vec_xform, feat);
         assert_eq!(
             xf.len(),
-            68,
+            63,
             "vec_xform ({feat:?}) body:\n{}",
             xf.join("\n")
         );
@@ -2154,7 +2159,7 @@ fn no_afp_dead_upper_lane_bif_and_deferred_align_codegen() {
         let cl = body_dis(vec_clamp, feat);
         assert_eq!(
             cl.len(),
-            53,
+            49,
             "vec_clamp ({feat:?}) body:\n{}",
             cl.join("\n")
         );
@@ -2163,7 +2168,7 @@ fn no_afp_dead_upper_lane_bif_and_deferred_align_codegen() {
 
     // 2. vec_minmax [BASELINE]: 0 `InsLane0` (`.s[0]`) in hot body via SavedLoopXmm preheader save.
     let mm = body_dis(vec_minmax, Features::BASELINE);
-    assert_eq!(mm.len(), 20, "vec_minmax [BASE]:\n{}", mm.join("\n"));
+    assert_eq!(mm.len(), 18, "vec_minmax [BASE]:\n{}", mm.join("\n"));
     assert!(!mm.iter().any(|l| l.contains(".s[0]")));
 
     // 3. fp64_inner [BASELINE]: 83 -> 65 -> 64 insns (11 -> 1 `.d[0]` insert, matching 64 MODERN).
@@ -2171,14 +2176,41 @@ fn no_afp_dead_upper_lane_bif_and_deferred_align_codegen() {
     assert_eq!(fp.len(), 64, "fp64_inner [BASE]:\n{}", fp.join("\n"));
     assert_eq!(fp.iter().filter(|l| l.contains(".d[0]")).count(), 1);
 
-    // 4. sse_fp [BASELINE]: 100 -> 92 -> 72 -> 64 insns (0 align checks, 0 dpps InsLane0, 0 extra
+    // 4. sse_fp [BASELINE]: 100 -> 92 -> 72 -> 64 -> 60 insns (0 align checks, 0 dpps InsLane0, 0 extra
     //    movs on minps/maxps; `dpps` uses 2x `faddp` and one shared masked input).
     let sf_p = body_dis(sse_fp, Features::MODERN);
     let sf_b = body_dis(sse_fp, Features::BASELINE);
-    assert_eq!(sf_p.len(), 58, "sse_fp [MODERN]:\n{}", sf_p.join("\n"));
-    assert_eq!(sf_b.len(), 64, "sse_fp [BASE]:\n{}", sf_b.join("\n"));
+    assert_eq!(sf_p.len(), 54, "sse_fp [MODERN]:\n{}", sf_p.join("\n"));
+    assert_eq!(sf_b.len(), 60, "sse_fp [BASE]:\n{}", sf_b.join("\n"));
     assert!(!sf_b.iter().any(|l| l.contains("#0xf")));
     assert_eq!(sf_b.iter().filter(|l| l.starts_with("bif ")).count(), 2);
+
+    // 5. Post-loop `cvtss2sd xmm1, xmm1` (`!in_loop`) must NOT poison `!afp` `saved_scalar_xmm`
+    //    or block `PreheaderAlignCheck` `[base+idx]` folding or `CountedChunk` trip elision:
+    //    0 `.s[0]` inserts, 0 `add` address ops, 0 `cbnz` loop-counter ops in hot body!
+    #[rustfmt::skip]
+    let dot_with_post_cvt: &[u8] = &[
+        0x41, 0x0f, 0x28, 0x04, 0x04,       // movaps xmm0, [r12 + rax]
+        0x41, 0x0f, 0x59, 0x44, 0x05, 0x00, // mulps xmm0, [r13 + rax]
+        0x48, 0x83, 0xc0, 0x10,             // add rax, 16
+        0xf3, 0x0f, 0x58, 0xc8,             // addss xmm1, xmm0
+        0x0f, 0x28, 0xd0,                   // movaps xmm2, xmm0
+        0x0f, 0xc6, 0xd0, 0x55,             // shufps xmm2, xmm0, 0x55
+        0xf3, 0x0f, 0x58, 0xca,             // addss xmm1, xmm2
+        0x0f, 0x28, 0xd0,                   // movaps xmm2, xmm0
+        0x0f, 0x15, 0xd0,                   // unpckhps xmm2, xmm0
+        0x0f, 0xc6, 0xc0, 0xff,             // shufps xmm0, xmm0, 0xff
+        0xf3, 0x0f, 0x58, 0xca,             // addss xmm1, xmm2
+        0xf3, 0x0f, 0x58, 0xc8,             // addss xmm1, xmm0
+        0x48, 0x3d, 0x00, 0x40, 0x00, 0x00, // cmp rax, 0x4000
+        0x75, 0xc8,                         // jne loop_top
+        0xf3, 0x0f, 0x5a, 0xc9,             // cvtss2sd xmm1, xmm1 (post-loop!)
+        0xc3,                               // ret
+    ];
+    let dp = body_dis(dot_with_post_cvt, Features::BASELINE);
+    assert_eq!(dp.len(), 15, "dot_with_post_cvt [BASE]:\n{}", dp.join("\n"));
+    assert!(!dp.iter().any(|l| l.contains(".s[0]")));
+    assert!(!dp.iter().any(|l| l.starts_with("cbnz ")));
 }
 
 #[test]
@@ -3156,7 +3188,11 @@ fn vzeroupper_exit_skips_zeroing_when_clean() {
     assert_eq!(l.matches("xzr, xzr, [x17").count(), 16, "{l}");
     assert!(!l.contains("str\tq") && !l.contains("str q"), "{l}");
     // Hot part holds only `ldrb; cbz; b exit` (12 B); the 16 `stp` zeroing body lives in cold.
-    assert!(c.hot() <= 12, "vzeroupper hot part too large: {} B", c.hot());
+    assert!(
+        c.hot() <= 12,
+        "vzeroupper hot part too large: {} B",
+        c.hot()
+    );
 }
 
 /// Regression (Wave 3 `x87_homes_mem` `LdpD` on 32-bit `Mode::X86` dynamic-TOP

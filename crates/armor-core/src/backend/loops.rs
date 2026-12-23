@@ -18,9 +18,10 @@ use super::lower::{Form, Lower, SpState, X87FpEnv, imm12, push_trap, sz_of};
 use super::{HOMES, MInst, Reg, SCRATCH0, SCRATCH1, STATE, ZR};
 use crate::Error;
 use crate::ir::{
-    BinOp, Block, Cast, ExitKind, ExitState, Flag, FlagOp, FlagSet, Gpr, HostReg, IntCc, Op, Term,
-    TrapKind, Ty, UnOp, Value, X87Ctrl, X87Snapshot, X87UnOp,
+    BinOp, Block, Cast, Cc, ExitKind, ExitState, Flag, FlagOp, FlagSet, Gpr, HostReg, IntCc, Op,
+    Ordering, Term, TrapKind, Ty, UnOp, Value, X87Ctrl, X87Snapshot, X87UnOp,
 };
+use crate::policy::{PROOF_READONLY_PAGE, Provenance};
 use crate::state::{self, Reason};
 use alloc::boxed::Box;
 use alloc::format;
@@ -137,6 +138,48 @@ pub(super) struct LoopX87 {
     pub get_st_home: Vec<(Value, u8, PReg)>,
 }
 
+/// Limit operand of a preheader-clamped counted loop (`CountedChunk`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CountedLimit {
+    Gpr(u8),
+    Const(u64),
+}
+
+/// Canonical continuation condition of a preheader-clamped counted loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CountedKind {
+    /// `iv_next != limit` (power-of-two `|step|`).
+    Ne,
+    /// `iv_next < limit` unsigned (`step > 0`).
+    Ult,
+    /// `iv_next > limit` unsigned (`step < 0`).
+    Ugt,
+    /// `iv_next < limit` signed (`step > 0`).
+    Slt,
+    /// `iv_next > limit` signed (`step < 0`).
+    Sgt,
+}
+
+/// Preheader-clamped counted loop eliminating per-iteration `trip` decrement
+/// (`sub w9, #1; cbnz w9`) by clamping `limit` to `<= chunk` iterations in the preheader.
+pub(super) struct CountedChunk {
+    pub be_bi: usize,
+    pub exit_bi: usize,
+    pub fl_src: Value,
+    pub cond: Value,
+    pub iv_gpr: u8,
+    pub iv_next: Value,
+    pub lim_val: Value,
+    pub lim: CountedLimit,
+    pub iv_on_left: bool,
+    pub kind: CountedKind,
+    pub sz: Sz,
+    pub step: i64,
+    pub needs_iv_init: bool,
+    pub chunk_limit: Reg,
+    pub iv_init: Option<Reg>,
+}
+
 /// Metadata for an active in-region loop lowering.
 pub(super) struct LoopInfo {
     pub in_loop: Vec<bool>,
@@ -145,6 +188,7 @@ pub(super) struct LoopInfo {
     pub trip: u32,
     pub trip_sz: Sz,
     pub fuel_base: Option<Reg>,
+    pub counted: Option<CountedChunk>,
     pub flags: LoopFlags,
     pub entry_flags: Option<Value>,
     /// Preheader-saved `NZCV` (used when `ColdCfRecon::EntryCf` is active).
@@ -158,6 +202,9 @@ pub(super) struct LoopInfo {
     pub deferred_align: Vec<PreheaderAlignCheck>,
     pub backedge_unwritten: Vec<PReg>,
     pub hoist_vals: Vec<Value>,
+    /// Preheader-hoisted `PROOF_READONLY_PAGE` constant-address `Plain` loads:
+    /// `(rep_val, addr, ty, is_x87_fp_use, dup_vals)`.
+    pub hoist_ro_loads: Vec<(Value, u64, Ty, bool, Vec<Value>)>,
     /// Loop-carried `ymm_hi[n]` halves kept in physical NEON homes `v16..v25` across back-edges.
     pub ymm_homes: Vec<(u8, PReg)>,
     /// Bitmask of `ymm_hi[n]` halves written exclusively with `vzero` on every back-edge
@@ -172,6 +219,9 @@ pub(super) struct LoopInfo {
     /// Non-AFP hosts (`!afp`): loop-carried scalar XMMs `(xmm_idx, esz, preheader_save_vreg)` whose entry
     /// upper lanes are saved once in the preheader and restored only on cold exits/faults/yields.
     pub saved_scalar_xmm: Vec<(u8, u8, Reg)>,
+    /// Non-AFP hosts (`!afp`): `in_loop`-defined scalar values whose upper lanes are demanded
+    /// by `!in_loop` consumers and restored once inside `leave_loop_to_post()`.
+    pub post_restore_upper: Vec<(Value, u8, super::lower::UpperSrc)>,
     /// Preheader-hoisted `pshufb` masks `(xmm_idx, masked_vreg)` for loop-invariant `GetXmm(x)` indices.
     pub shufb_masks: Vec<(u8, Reg)>,
 }
@@ -471,7 +521,19 @@ impl Lower<'_> {
             self.recompute_loop_x87_hot_live(lx, &in_loop);
         }
 
-        // 8. Select loop-invariant `ReadHost` / `Const` values to hoist into the preheader.
+        // 8. Detect preheader-clamped counted loop (`CountedChunk`) eliminating per-iter `trip`.
+        let counted = self.detect_counted_loop(
+            preds_list,
+            &in_loop,
+            &backedges,
+            flags,
+            entry_flags,
+            post_unwritten_ymm_zero,
+            x87.as_ref(),
+        );
+
+        // 9. Select loop-invariant `PROOF_READONLY_PAGE` constant-address loads, `ReadHost`,
+        //    `Const`, and `pshufb` masks to hoist into the preheader.
         let needs_entry_nzcv = matches!(
             flags,
             LoopFlags::DeferredCold {
@@ -479,8 +541,20 @@ impl Lower<'_> {
                 ..
             }
         );
-        let hoist_vals = self.select_hoist_vals(&in_loop, hoist_x87_fp, needs_entry_nzcv);
         let shufb_masks = self.select_shufb_masks(&in_loop, &is_backedge);
+        let needs_iv_init = counted.as_ref().is_some_and(|c| c.needs_iv_init);
+        let hoist_ro_loads = self.select_hoist_ro_loads(
+            &in_loop,
+            ymm_homes.len() + hoist_ymm_hi.len() + shufb_masks.len(),
+            x87.is_some(),
+        );
+        let hoist_vals = self.select_hoist_vals(
+            &in_loop,
+            hoist_x87_fp,
+            needs_entry_nzcv,
+            needs_iv_init,
+            &hoist_ro_loads,
+        );
 
         let loop_top = self.label();
         let trip_sz = if self.fuel_poll { Sz::X } else { Sz::W };
@@ -491,6 +565,7 @@ impl Lower<'_> {
             trip: 0,
             trip_sz,
             fuel_base: None,
+            counted,
             flags,
             entry_flags,
             entry_nzcv: None,
@@ -501,12 +576,14 @@ impl Lower<'_> {
             deferred_align,
             backedge_unwritten,
             hoist_vals,
+            hoist_ro_loads,
             ymm_homes,
             ymm_zero_mask,
             post_unwritten_ymm_zero,
             hoist_ymm_hi,
             post_unwritten_ymm,
             saved_scalar_xmm: Vec::new(),
+            post_restore_upper: Vec::new(),
             shufb_masks,
         }))
     }
@@ -1912,7 +1989,7 @@ impl Lower<'_> {
                             let Some(nk) = self.align_key(next_v, mask) else {
                                 return Vec::new();
                             };
-                            if nk.c != 0 || nk.terms() != [(val_id, 1)] {
+                            if coeff.wrapping_mul(nk.c) & mask != 0 || nk.terms() != [(val_id, 1)] {
                                 return Vec::new();
                             }
                         }
@@ -1989,7 +2066,8 @@ impl Lower<'_> {
                                         if let Some(next_v) = st.gpr[g as usize] {
                                             let ok =
                                                 self.align_key(next_v, mask).is_some_and(|nk| {
-                                                    nk.c == 0 && nk.terms() == [(val_id, 1)]
+                                                    coeff.wrapping_mul(nk.c) & mask == 0
+                                                        && nk.terms() == [(val_id, 1)]
                                                 });
                                             if !ok {
                                                 inv = false;
@@ -2091,6 +2169,530 @@ impl Lower<'_> {
         });
     }
 
+    /// Decrement `self.uses[addr]` for every hoisted `PreheaderAlignCheck` trap inside
+    /// `in_loop` (whose `BrIf` is skipped as proven-false), then re-check indexed
+    /// `[base + idx<<s]` folding for `Load`/`Store` in `in_loop` (including across the
+    /// single-predecessor chain of hoisted alignment `BrIf` blocks!).
+    pub(super) fn refold_preheader_aligned_addrs(&mut self, preds_list: &[Vec<usize>]) {
+        let Some(li) = &self.loop_info else {
+            return;
+        };
+        if self.f.x86 || (li.preheader_align.is_empty() && li.deferred_align.is_empty()) {
+            return;
+        }
+        let f = self.f;
+        let nb = f.blocks.len();
+        let n = f.insts.len();
+        let mut def_block = vec![0usize; n];
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for &p in &b.params {
+                def_block[p.0 as usize] = bi;
+            }
+            for &v in &b.insts {
+                def_block[v.0 as usize] = bi;
+            }
+        }
+        let matches_hoisted = |a: Value, mask: u8| -> bool {
+            let k16 = self.align_key(a, 15);
+            let k32 = (mask == 31).then(|| self.align_key(a, 31)).flatten();
+            li.preheader_align
+                .iter()
+                .chain(li.deferred_align.iter())
+                .any(|c| {
+                    if mask == 31 {
+                        c.mask == 31 && k32.is_some_and(|k| k == c.key)
+                    } else {
+                        k16.is_some_and(|k| !k.is_empty() && k == c.key16)
+                    }
+                })
+        };
+        let mut skipped_brif = vec![false; nb];
+        let mut to_dec: Vec<(Value, Value)> = Vec::new();
+        for (bi, b) in f.blocks.iter().enumerate() {
+            if !li.in_loop[bi] {
+                continue;
+            }
+            if let Some(Term::BrIf { cond, then, .. }) = &b.term
+                && self.is_trap_exit(*then)
+                && self.uses[cond.0 as usize] == 1
+                && let Op::Icmp(IntCc::Ne, x, y) = f.op(*cond)
+                && let Some((addr, mask)) = self.aligned_check_addr(*cond)
+                && matches_hoisted(addr, mask)
+            {
+                let and_v = if self.konst(y) == Some(0) { x } else { y };
+                if self.uses[and_v.0 as usize] == 1 && self.flags_of[and_v.0 as usize].is_none() {
+                    skipped_brif[bi] = true;
+                    to_dec.push((addr, and_v));
+                }
+            }
+        }
+        if to_dec.is_empty() {
+            return;
+        }
+        for (addr, and_v) in to_dec {
+            self.fold[and_v.0 as usize] = true;
+            self.uses[addr.0 as usize] = self.uses[addr.0 as usize].saturating_sub(1);
+        }
+        let Some(li) = &self.loop_info else {
+            return;
+        };
+        let same_hoisted_spine = |mut cur: usize, target_def: usize| -> bool {
+            let mut steps = 0usize;
+            while cur != target_def && steps < nb {
+                steps += 1;
+                if preds_list[cur].len() != 1 {
+                    return false;
+                }
+                let p = preds_list[cur][0];
+                if !li.in_loop[p] {
+                    return false;
+                }
+                let ok = match &f.blocks[p].term {
+                    Some(Term::Br(t, args)) => t.0 as usize == cur && args.is_empty(),
+                    Some(Term::BrIf { els, .. }) => skipped_brif[p] && els.0 as usize == cur,
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+                cur = p;
+            }
+            cur == target_def
+        };
+        let fits_reg_idx = |side: Value, bytes: u32, fold: &[bool]| -> bool {
+            if let Op::Bin(BinOp::Shl, _, k) = f.op(side)
+                && fold[side.0 as usize]
+            {
+                return bytes > 1
+                    && matches!(f.op(k), Op::Const(c) if c == bytes.trailing_zeros() as u64);
+            }
+            true
+        };
+        let large_const = |c: u64, bytes: u32| {
+            let s = c as i64;
+            c != 0
+                && imm12(c).is_none()
+                && !(-256..=255).contains(&s)
+                && !(c.is_multiple_of(bytes as u64) && c / bytes as u64 <= 4095)
+        };
+        for (bi, b) in f.blocks.iter().enumerate() {
+            if !li.in_loop[bi] {
+                continue;
+            }
+            for &v in &b.insts {
+                let cand = match f.op(v) {
+                    Op::Load { addr, ord, .. }
+                        if f.ty(v) == Ty::V128
+                            || matches!(ord, Ordering::Plain | Ordering::TsoSplit) =>
+                    {
+                        let bytes = if f.ty(v) == Ty::V128 {
+                            16
+                        } else {
+                            f.ty(v).bits() / 8
+                        };
+                        Some((addr, bytes))
+                    }
+                    Op::Store {
+                        addr, v: x, ord, ..
+                    } if (f.ty(x) == Ty::V128
+                        && (ord == Ordering::Plain
+                            || ord == Ordering::TsoSplit
+                            || !self.feat().lrcpc2))
+                        || (f.ty(x) != Ty::V128
+                            && matches!(ord, Ordering::Plain | Ordering::TsoSplit)
+                            && (!self.fold[x.0 as usize]
+                                || matches!(f.ty(x), Ty::I32 | Ty::I64))) =>
+                    {
+                        let bytes = if f.ty(x) == Ty::V128 {
+                            16
+                        } else {
+                            f.ty(x).bits() / 8
+                        };
+                        Some((addr, bytes))
+                    }
+                    _ => None,
+                };
+                if let Some((addr, bytes)) = cand
+                    && f.ty(addr) == Ty::I64
+                    && self.uses[addr.0 as usize] == 1
+                    && same_hoisted_spine(bi, def_block[addr.0 as usize])
+                    && self.flags_of[addr.0 as usize].is_none()
+                    && self.carry[addr.0 as usize].is_none()
+                    && !self.narrow32[addr.0 as usize]
+                    && !self.fold[addr.0 as usize]
+                    && let Op::Bin(BinOp::Add, lhs, rhs) = f.op(addr)
+                    && match (self.konst(lhs), self.konst(rhs)) {
+                        (None, None) => true,
+                        (Some(c), None) | (None, Some(c)) => large_const(c, bytes),
+                        (Some(_), Some(_)) => false,
+                    }
+                    && fits_reg_idx(lhs, bytes, &self.fold)
+                    && fits_reg_idx(rhs, bytes, &self.fold)
+                {
+                    self.fold[addr.0 as usize] = true;
+                }
+            }
+        }
+    }
+
+    /// Detect a single-backedge counted loop whose exit compare can be clamped in the
+    /// preheader to `<= chunk` iterations, eliminating per-iteration `trip` (`sub; cbnz`).
+    #[allow(clippy::too_many_arguments)]
+    fn detect_counted_loop(
+        &mut self,
+        preds_list: &[Vec<usize>],
+        in_loop: &[bool],
+        backedges: &[(usize, &ExitState)],
+        flags: LoopFlags,
+        entry_flags: Option<Value>,
+        post_unwritten_ymm_zero: u16,
+        x87: Option<&LoopX87>,
+    ) -> Option<CountedChunk> {
+        let f = self.f;
+        if self.fuel_poll
+            || backedges.len() != 1
+            || post_unwritten_ymm_zero != 0
+            || !matches!(flags, LoopFlags::Dead | LoopFlags::DeferredCold { .. })
+            || x87.is_some_and(|lx| {
+                lx.defer_fsw.is_some()
+                    || lx.defer_ftw.is_some()
+                    || lx.defer_fip.is_some()
+                    || lx.defer_mmx.is_some()
+            })
+        {
+            return None;
+        }
+        let (be_bi, s_back) = backedges[0];
+        if preds_list[be_bi].len() != 1 || !self.is_exit_only(Block(be_bi as u32)) {
+            return None;
+        }
+        let cmp_bi = preds_list[be_bi][0];
+        let Some(Term::BrIf { cond, then, els }) = f.blocks[cmp_bi].term else {
+            return None;
+        };
+        let exit_bi = els.0 as usize;
+        if then.0 as usize != be_bi
+            || be_bi != cmp_bi + 1
+            || exit_bi != cmp_bi + 2
+            || exit_bi >= f.blocks.len()
+            || preds_list[exit_bi].len() != 1
+            || !f.blocks[exit_bi].params.is_empty()
+            || in_loop[exit_bi]
+        {
+            return None;
+        }
+        let Op::Cond(fl, cc) = f.op(cond) else {
+            return None;
+        };
+        if !matches!(cc, Cc::Ne | Cc::B | Cc::A | Cc::L | Cc::G) {
+            return None;
+        }
+        // All flags read by `cc` must come from one `FlagOp::Sub` producer `fl_src`.
+        let need = cc.reads();
+        let mut fl_src_opt = None;
+        for &flag in &Flag::ALL {
+            if need.has(flag) {
+                let s = self.src(fl, flag);
+                match fl_src_opt {
+                    None => fl_src_opt = Some(s),
+                    Some(prev) if prev == s => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        let fl_src = fl_src_opt?;
+        let Op::Flags {
+            op: FlagOp::Sub,
+            a,
+            b,
+            r,
+        } = f.op(fl_src)
+        else {
+            return None;
+        };
+        let sz = match f.ty(a) {
+            Ty::I32 => Sz::W,
+            Ty::I64 => Sz::X,
+            _ => return None,
+        };
+        if self.hot_uses[r.0 as usize] > 1 || self.carry[r.0 as usize].is_some() {
+            return None;
+        }
+        // Ensure `fl_src` is not consumed by any other hot `Cond`/`FlagsBits`/`FlagsSel` inside `in_loop`.
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            if !in_loop[bi] {
+                continue;
+            }
+            for &v in &blk.insts {
+                if v == cond || !self.hot_live[v.0 as usize] {
+                    continue;
+                }
+                match f.op(v) {
+                    Op::Cond(cfl, ccc) => {
+                        for &flag in &Flag::ALL {
+                            if ccc.reads().has(flag) && self.src(cfl, flag) == fl_src {
+                                return None;
+                            }
+                        }
+                    }
+                    Op::FlagsBits(cfl) => {
+                        for &flag in &Flag::ALL {
+                            if self.src(cfl, flag) == fl_src {
+                                return None;
+                            }
+                        }
+                    }
+                    Op::FlagsSel { new, old, .. } => {
+                        for src_fl in [new, old] {
+                            for &flag in &Flag::ALL {
+                                if self.src(src_fl, flag) == fl_src {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Match induction variable `iv_next = iv0 +/- step` against `s_back.gpr[iv_gpr]`.
+        let unwrap_getreg = |v: Value| -> Option<u8> {
+            match f.op(v) {
+                Op::GetReg(Gpr(g)) if g != Gpr::RSP.0 => Some(g),
+                Op::Cast(Cast::Trunc, inner) if sz == Sz::W => match f.op(inner) {
+                    Op::GetReg(Gpr(g)) if g != Gpr::RSP.0 => Some(g),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let match_iv = |v: Value| -> Option<(u8, i64)> {
+            let (iv0, step) = match f.op(v) {
+                Op::Bin(BinOp::Add, x, y) => {
+                    if let Some(k) = self.konst(y) {
+                        (
+                            x,
+                            if sz == Sz::W {
+                                (k as i32) as i64
+                            } else {
+                                k as i64
+                            },
+                        )
+                    } else {
+                        let k = self.konst(x)?;
+                        (
+                            y,
+                            if sz == Sz::W {
+                                (k as i32) as i64
+                            } else {
+                                k as i64
+                            },
+                        )
+                    }
+                }
+                Op::Bin(BinOp::Sub, x, y) => {
+                    let k = self.konst(y)?;
+                    let s = if sz == Sz::W {
+                        (k as i32) as i64
+                    } else {
+                        k as i64
+                    };
+                    (x, s.checked_neg()?)
+                }
+                _ => return None,
+            };
+            let g = unwrap_getreg(iv0)?;
+            if !(1..=4096).contains(&step.unsigned_abs()) {
+                return None;
+            }
+            let back_v = s_back.gpr[g as usize]?;
+            let back_matches = back_v == v
+                || (sz == Sz::W
+                    && matches!(f.op(back_v), Op::Cast(Cast::Zext, inner) if inner == v));
+            back_matches.then_some((g, step))
+        };
+        let match_limit = |v: Value, iv_gpr: u8| -> Option<CountedLimit> {
+            if let Some(c) = self.konst(v) {
+                let c_eff = if sz == Sz::W { c & 0xffff_ffff } else { c };
+                return Some(CountedLimit::Const(c_eff));
+            }
+            let g = unwrap_getreg(v)?;
+            if g == iv_gpr {
+                return None;
+            }
+            let inv = match s_back.gpr[g as usize] {
+                None => true,
+                Some(bv) => f.op(bv) == Op::GetReg(Gpr(g)),
+            };
+            inv.then_some(CountedLimit::Gpr(g))
+        };
+
+        let (iv_on_left, iv_next, iv_gpr, step, lim_val, lim) = if let Some((g, s)) = match_iv(a)
+            && let Some(lim) = match_limit(b, g)
+        {
+            (true, a, g, s, b, lim)
+        } else if let Some((g, s)) = match_iv(b)
+            && let Some(lim) = match_limit(a, g)
+        {
+            (false, b, g, s, a, lim)
+        } else {
+            return None;
+        };
+
+        let kind = match (cc, iv_on_left, step > 0) {
+            (Cc::Ne, _, _) if step.unsigned_abs().is_power_of_two() => CountedKind::Ne,
+            (Cc::B, true, true) | (Cc::A, false, true) => CountedKind::Ult,
+            (Cc::A, true, false) | (Cc::B, false, false) => CountedKind::Ugt,
+            (Cc::L, true, true) | (Cc::G, false, true) => CountedKind::Slt,
+            (Cc::G, true, false) | (Cc::L, false, false) => CountedKind::Sgt,
+            _ => return None,
+        };
+
+        let needs_iv_init = matches!(flags, LoopFlags::DeferredCold { .. });
+        if needs_iv_init {
+            // Verify `iv_gpr` (and `lim_g` if register) are unmodified in every `ef`-reading
+            // cold state so `finish_loop_exit_cold` can test `HOMES[iv_gpr] == iv_init` and
+            // recompute `subs zr, real_lhs, real_rhs` on `iter > 0`.
+            let ef = entry_flags?;
+            let gpr_unmod = |st: &ExitState, g: u8| match st.gpr[g as usize] {
+                None => true,
+                Some(v) => f.op(v) == Op::GetReg(Gpr(g)),
+            };
+            let check_st = |st: &ExitState| -> bool {
+                let Some(sfl) = st.flags else {
+                    return true;
+                };
+                if self.cold_ef_mask(sfl, ef).is_none_or(|m| m.0 == 0) {
+                    return true;
+                }
+                if !gpr_unmod(st, iv_gpr) {
+                    return false;
+                }
+                if let CountedLimit::Gpr(lg) = lim
+                    && !gpr_unmod(st, lg)
+                {
+                    return false;
+                }
+                true
+            };
+            for (_, snap) in &f.snapshots {
+                if !check_st(snap) {
+                    return None;
+                }
+            }
+            for (bi, blk) in f.blocks.iter().enumerate() {
+                if in_loop[bi]
+                    && let Some(Term::BrIf { then: t, .. }) = &blk.term
+                    && self.is_trap_exit(*t)
+                    && let Some(Term::Exit { state, .. }) = &f.block(*t).term
+                    && !check_st(state)
+                {
+                    return None;
+                }
+            }
+        }
+
+        // Skip hot emission of `r = Sub(a, b)` (materialized on demand only if a cold exit
+        // reads PF/AF from `fl_src`); hot loop compares directly against `chunk_limit`.
+        self.fold[r.0 as usize] = true;
+        self.flags_of[r.0 as usize] = None;
+
+        Some(CountedChunk {
+            be_bi,
+            exit_bi,
+            fl_src,
+            cond,
+            iv_gpr,
+            iv_next,
+            lim_val,
+            lim,
+            iv_on_left,
+            kind,
+            sz,
+            step,
+            needs_iv_init,
+            chunk_limit: ZR,
+            iv_init: None,
+        })
+    }
+
+    /// Select loop-invariant `PROOF_READONLY_PAGE` constant-address `Plain` loads inside
+    /// `in_loop` to hoist once into the loop preheader (`tb_sse` X86, `tb_x87` X64).
+    fn select_hoist_ro_loads(
+        &self,
+        in_loop: &[bool],
+        used_neon_pre: usize,
+        has_loop_x87: bool,
+    ) -> Vec<(Value, u64, Ty, bool, Vec<Value>)> {
+        let f = self.f;
+        if f.provenance.is_empty() {
+            return Vec::new();
+        }
+        // Leave >= 2 slots for `!afp` `saved_scalar_xmm` + >= 5 scratch NEON regs (`v16..v30`).
+        let mut neon_budget = if has_loop_x87 {
+            0
+        } else {
+            8usize.saturating_sub(used_neon_pre + 2)
+        };
+        let mut gpr_budget = 2usize;
+        let mut out: Vec<(Value, u64, Ty, bool, Vec<Value>)> = Vec::new();
+        for (bi, b) in f.blocks.iter().enumerate() {
+            if !in_loop[bi] {
+                continue;
+            }
+            for &v in &b.insts {
+                if !self.hot_live[v.0 as usize] || self.sext_load[v.0 as usize].is_some() {
+                    continue;
+                }
+                let Op::Load {
+                    addr,
+                    ord: Ordering::Plain,
+                    ..
+                } = f.op(v)
+                else {
+                    continue;
+                };
+                let ty = f.ty(v);
+                let is_x87_fp = self.x87_fp_use[v.0 as usize] && matches!(ty, Ty::I32 | Ty::I64);
+                let is_vec = ty == Ty::V128;
+                if !is_vec && !is_x87_fp && !matches!(ty, Ty::I32 | Ty::I64) {
+                    continue;
+                }
+                let Some(c) = self.konst(addr) else {
+                    continue;
+                };
+                let is_ro = f
+                    .provenance
+                    .iter()
+                    .any(|r| r.value == v && r.why == Provenance::Proof(PROOF_READONLY_PAGE));
+                if !is_ro {
+                    continue;
+                }
+                if let Some(entry) = out
+                    .iter_mut()
+                    .find(|&&mut (_, ec, ety, ex87, _)| ec == c && ety == ty && ex87 == is_x87_fp)
+                {
+                    entry.4.push(v);
+                    continue;
+                }
+                if is_vec || is_x87_fp {
+                    if neon_budget == 0 {
+                        continue;
+                    }
+                    neon_budget -= 1;
+                } else {
+                    if gpr_budget == 0 {
+                        continue;
+                    }
+                    gpr_budget -= 1;
+                }
+                out.push((v, c, ty, is_x87_fp, Vec::new()));
+            }
+        }
+        out
+    }
+
     /// Select up to `budget` loop-invariant `ReadHost` / non-immediate `Const`
     /// values inside `in_loop` to hoist into the preheader.
     fn select_hoist_vals(
@@ -2098,23 +2700,37 @@ impl Lower<'_> {
         in_loop: &[bool],
         hoist_x87_fp: bool,
         needs_entry_nzcv: bool,
+        needs_iv_init: bool,
+        hoist_ro_loads: &[(Value, u64, Ty, bool, Vec<Value>)],
     ) -> Vec<Value> {
         let f = self.f;
         let n = f.insts.len();
+        let ro_gpr_count = hoist_ro_loads
+            .iter()
+            .filter(|&&(_, _, ty, is_x87, _)| ty != Ty::V128 && !is_x87)
+            .count();
         // Keep ample scratch headroom (11 scratch GPRs + up to 6 dead guest GPRs
-        // in 32-bit Mode::X86; trip takes 1, fuel_base 1, entry_rsp 1, hoisted
-        // x87_fp takes 1, entry_nzcv 1).
+        // in 32-bit Mode::X86; trip/chunk_limit takes 1, fuel_base 1, entry_rsp 1,
+        // hoisted x87_fp takes 1, entry_nzcv 1, iv_init 1, ro_gpr loads).
         let used_pre = 1
             + usize::from(self.fuel_poll)
             + usize::from(self.entry_rsp.is_some())
             + usize::from(hoist_x87_fp)
-            + usize::from(needs_entry_nzcv);
+            + usize::from(needs_entry_nzcv)
+            + usize::from(needs_iv_init)
+            + ro_gpr_count;
         let extra_dead = (0..16).filter(|&g| super::dead_gpr(f, g)).count();
         let cap = 5 + extra_dead.min(4);
         let budget = cap.saturating_sub(used_pre);
         if budget == 0 {
             return Vec::new();
         }
+
+        let is_hoisted_ro = |v: Value| {
+            hoist_ro_loads
+                .iter()
+                .any(|(rep, _, _, _, dups)| *rep == v || dups.contains(&v))
+        };
 
         // Identify which `Op::Const` values actually need a register materialization
         // on the hot path (as opposed to being folded into immediate operands).
@@ -2124,7 +2740,7 @@ impl Lower<'_> {
                 continue;
             }
             for &v in &b.insts {
-                if !self.hot_live[v.0 as usize] {
+                if !self.hot_live[v.0 as usize] || is_hoisted_ro(v) {
                     continue;
                 }
                 match f.op(v) {
@@ -2137,9 +2753,12 @@ impl Lower<'_> {
                         if let Some(cb) = self.konst(b)
                             && cb != 0
                         {
-                            let sz = sz_of(f.ty(v));
+                            let ty = f.ty(v);
+                            let sz = sz_of(ty);
+                            let neg_fits = matches!(ty, Ty::I32 | Ty::I64)
+                                && imm12(cb.wrapping_neg() & ty.mask()).is_some();
                             let folded = match op {
-                                BinOp::Add | BinOp::Sub => imm12(cb).is_some(),
+                                BinOp::Add | BinOp::Sub => imm12(cb).is_some() || neg_fits,
                                 BinOp::And | BinOp::Or | BinOp::Xor => {
                                     super::a64::bitmask(cb, sz).is_some()
                                 }
@@ -2333,8 +2952,213 @@ impl Lower<'_> {
             }
         }
 
-        // 2. Trip counter (and exact `fuel_base = F - start_trip` when `fuel_poll`), 0 NZCV clobber.
-        if self.fuel_poll {
+        // 2. Trip counter (or preheader-clamped `chunk_limit` for `CountedChunk`), 0 NZCV clobber.
+        if let Some(ref mut counted) = info.counted {
+            let (chunk_val, _, _) = self.loop_chunk();
+            let sz = counted.sz;
+            let abs_step = counted.step.unsigned_abs();
+            let span = (chunk_val as u64) * abs_step;
+            let iv0 = Reg::P(HOMES[counted.iv_gpr as usize]);
+            let save_nzcv = if matches!(info.flags, LoopFlags::DeferredCold { .. }) {
+                let sv = self.new_v();
+                self.emit(Inst::MrsNzcv { rd: sv });
+                Some(sv)
+            } else {
+                None
+            };
+            if counted.needs_iv_init {
+                let init_r = self.new_v();
+                self.alu_to(AluOp::Orr, sz, init_r, ZR, iv0, Shift::Lsl, 0);
+                counted.iv_init = Some(init_r);
+            }
+            let lim_r = match counted.lim {
+                CountedLimit::Gpr(lg) => Reg::P(HOMES[lg as usize]),
+                CountedLimit::Const(c) => self.mov_const(c, sz),
+            };
+            let t_span = self.mov_const(span, sz);
+            let chunk_lim = self.new_v();
+            match counted.kind {
+                CountedKind::Ne => {
+                    let t_chk = self.alu(
+                        if counted.step > 0 {
+                            AluOp::Add
+                        } else {
+                            AluOp::Sub
+                        },
+                        sz,
+                        iv0,
+                        t_span,
+                    );
+                    let t_rem = if counted.step > 0 {
+                        self.alu(AluOp::Sub, sz, lim_r, iv0)
+                    } else {
+                        self.alu(AluOp::Sub, sz, iv0, lim_r)
+                    };
+                    let t_m1 = self.new_v();
+                    self.emit(Inst::AddImm {
+                        op: AddOp::Sub,
+                        sz,
+                        rd: t_m1,
+                        rn: t_rem,
+                        imm12: 1,
+                        lsl12: false,
+                    });
+                    self.alu_to(AluOp::Subs, sz, ZR, t_m1, t_span, Shift::Lsl, 0);
+                    if abs_step > 1 {
+                        let t_sel = self.new_v();
+                        self.emit(Inst::Csel {
+                            op: CsOp::Csel,
+                            sz,
+                            rd: t_sel,
+                            rn: lim_r,
+                            rm: t_chk,
+                            cond: Cond::Lo,
+                        });
+                        self.emit(Inst::LogImm {
+                            op: LogOp::Ands,
+                            sz,
+                            rd: ZR,
+                            rn: t_rem,
+                            imm: abs_step - 1,
+                        });
+                        self.emit(Inst::Csel {
+                            op: CsOp::Csel,
+                            sz,
+                            rd: chunk_lim,
+                            rn: t_sel,
+                            rm: t_chk,
+                            cond: Cond::Eq,
+                        });
+                    } else {
+                        self.emit(Inst::Csel {
+                            op: CsOp::Csel,
+                            sz,
+                            rd: chunk_lim,
+                            rn: lim_r,
+                            rm: t_chk,
+                            cond: Cond::Lo,
+                        });
+                    }
+                }
+                CountedKind::Ult => {
+                    let t_add = self.new_v();
+                    self.alu_to(AluOp::Adds, sz, t_add, iv0, t_span, Shift::Lsl, 0);
+                    let t_chk = self.new_v();
+                    self.emit(Inst::Csel {
+                        op: CsOp::Csel,
+                        sz,
+                        rd: t_chk,
+                        rn: ZR,
+                        rm: t_add,
+                        cond: Cond::Hs,
+                    });
+                    self.alu_to(AluOp::Subs, sz, ZR, lim_r, t_chk, Shift::Lsl, 0);
+                    self.emit(Inst::Csel {
+                        op: CsOp::Csel,
+                        sz,
+                        rd: chunk_lim,
+                        rn: lim_r,
+                        rm: t_chk,
+                        cond: Cond::Lo,
+                    });
+                }
+                CountedKind::Ugt => {
+                    let t_sub = self.new_v();
+                    self.alu_to(AluOp::Subs, sz, t_sub, iv0, t_span, Shift::Lsl, 0);
+                    let t_chk = self.new_v();
+                    self.emit(Inst::Csel {
+                        op: CsOp::Csinv,
+                        sz,
+                        rd: t_chk,
+                        rn: t_sub,
+                        rm: ZR,
+                        cond: Cond::Hs,
+                    });
+                    self.alu_to(AluOp::Subs, sz, ZR, lim_r, t_chk, Shift::Lsl, 0);
+                    self.emit(Inst::Csel {
+                        op: CsOp::Csel,
+                        sz,
+                        rd: chunk_lim,
+                        rn: lim_r,
+                        rm: t_chk,
+                        cond: Cond::Hi,
+                    });
+                }
+                CountedKind::Slt => {
+                    let t_add = self.new_v();
+                    self.alu_to(AluOp::Adds, sz, t_add, iv0, t_span, Shift::Lsl, 0);
+                    let t_min = self.new_v();
+                    self.emit(Inst::MovWide {
+                        op: MovOp::Z,
+                        sz,
+                        rd: t_min,
+                        imm16: 0x8000,
+                        hw: if sz == Sz::W { 1 } else { 3 },
+                    });
+                    let t_chk = self.new_v();
+                    self.emit(Inst::Csel {
+                        op: CsOp::Csel,
+                        sz,
+                        rd: t_chk,
+                        rn: t_min,
+                        rm: t_add,
+                        cond: Cond::Vs,
+                    });
+                    self.alu_to(AluOp::Subs, sz, ZR, lim_r, t_chk, Shift::Lsl, 0);
+                    self.emit(Inst::Csel {
+                        op: CsOp::Csel,
+                        sz,
+                        rd: chunk_lim,
+                        rn: lim_r,
+                        rm: t_chk,
+                        cond: Cond::Lt,
+                    });
+                }
+                CountedKind::Sgt => {
+                    let t_sub = self.new_v();
+                    self.alu_to(AluOp::Subs, sz, t_sub, iv0, t_span, Shift::Lsl, 0);
+                    let max_val = if sz == Sz::W {
+                        i32::MAX as u64
+                    } else {
+                        i64::MAX as u64
+                    };
+                    let t_max = self.mov_const(max_val, sz);
+                    let t_chk = self.new_v();
+                    self.emit(Inst::Csel {
+                        op: CsOp::Csel,
+                        sz,
+                        rd: t_chk,
+                        rn: t_max,
+                        rm: t_sub,
+                        cond: Cond::Vs,
+                    });
+                    self.alu_to(AluOp::Subs, sz, ZR, lim_r, t_chk, Shift::Lsl, 0);
+                    self.emit(Inst::Csel {
+                        op: CsOp::Csel,
+                        sz,
+                        rd: chunk_lim,
+                        rn: lim_r,
+                        rm: t_chk,
+                        cond: Cond::Gt,
+                    });
+                }
+            }
+            counted.chunk_limit = chunk_lim;
+            if let Some(sv) = save_nzcv {
+                self.emit(Inst::MsrNzcv { rn: sv });
+                if matches!(
+                    info.flags,
+                    LoopFlags::DeferredCold {
+                        cf_recon: ColdCfRecon::EntryCf,
+                        ..
+                    }
+                ) {
+                    info.entry_nzcv = Some(sv);
+                }
+            }
+            info.trip = 0;
+            info.fuel_base = None;
+        } else if self.fuel_poll {
             let fuel_orig = self.new_v();
             self.emit(Inst::Ld {
                 sz: MSz::X,
@@ -2404,13 +3228,15 @@ impl Lower<'_> {
         }
 
         // 2b. Save entry `NZCV` once in preheader if `ColdCfRecon::EntryCf` needs it.
-        if matches!(
-            info.flags,
-            LoopFlags::DeferredCold {
-                cf_recon: ColdCfRecon::EntryCf,
-                ..
-            }
-        ) {
+        if info.entry_nzcv.is_none()
+            && matches!(
+                info.flags,
+                LoopFlags::DeferredCold {
+                    cf_recon: ColdCfRecon::EntryCf,
+                    ..
+                }
+            )
+        {
             let rd = self.new_v();
             self.emit(Inst::MrsNzcv { rd });
             info.entry_nzcv = Some(rd);
@@ -2561,6 +3387,60 @@ impl Lower<'_> {
                     rm: m8f,
                 });
                 *mask_r = d;
+            }
+        }
+
+        // 5g. Hoist `PROOF_READONLY_PAGE` constant-address `Plain` loads into locked regs.
+        if !info.hoist_ro_loads.is_empty() {
+            let x16 = Reg::P(SCRATCH0);
+            for &(rep, addr, ty, is_x87_fp, ref dups) in &info.hoist_ro_loads {
+                for inst in mov_imm_seq(x16, ZR, addr, Sz::X) {
+                    self.emit(inst);
+                }
+                if ty == Ty::V128 {
+                    let d = self.new_q();
+                    self.emit(Inst::LdQ {
+                        rt: d,
+                        rn: x16,
+                        off: 0,
+                    });
+                    self.set_vreg(rep, d, false);
+                    for &dv in dups {
+                        self.set_vreg(dv, d, false);
+                    }
+                } else if is_x87_fp {
+                    let d = self.new_q();
+                    self.emit(if ty == Ty::I32 {
+                        Inst::LdS {
+                            rt: d,
+                            rn: x16,
+                            off: 0,
+                        }
+                    } else {
+                        Inst::LdD {
+                            rt: d,
+                            rn: x16,
+                            off: 0,
+                        }
+                    });
+                    self.x87_dreg[rep.0 as usize] = Some(d);
+                    for &dv in dups {
+                        self.x87_dreg[dv.0 as usize] = Some(d);
+                    }
+                } else {
+                    let d = self.new_v();
+                    self.emit(Inst::Ld {
+                        sz: if ty == Ty::I32 { MSz::W } else { MSz::X },
+                        rt: d,
+                        rn: x16,
+                        off: 0,
+                        acq: false,
+                    });
+                    self.set_vreg(rep, d, true);
+                    for &dv in dups {
+                        self.set_vreg(dv, d, true);
+                    }
+                }
             }
         }
 
@@ -3399,9 +4279,13 @@ impl Lower<'_> {
         self.leave_x87_fp();
         self.flush_loop_fuel();
         self.flush_loop_x87_to_post()?;
-        let (to_flush, post_zero) = match &self.loop_info {
-            Some(li) => (li.post_unwritten_ymm.clone(), li.post_unwritten_ymm_zero),
-            None => (Vec::new(), 0),
+        let (to_flush, post_zero, post_upper) = match &self.loop_info {
+            Some(li) => (
+                li.post_unwritten_ymm.clone(),
+                li.post_unwritten_ymm_zero,
+                li.post_restore_upper.clone(),
+            ),
+            None => (Vec::new(), 0, Vec::new()),
         };
         if !to_flush.is_empty() {
             for &(y, home) in &to_flush {
@@ -3420,20 +4304,40 @@ impl Lower<'_> {
         if post_zero != 0 {
             self.emit_loop_iter_gt0_zero_ymm(post_zero, to_flush.is_empty());
         }
+        // Restore `!afp` upper lanes of any `in_loop` scalar values demanded by `!in_loop`
+        // consumers ONCE here before `MInst::LoopExit` unlocks `saved_scalar_xmm`.
+        for (v, esz, src) in post_upper {
+            if let Some(rv) = self.vreg[v.0 as usize] {
+                let rs = self.upper_src_reg(src);
+                let d = self.new_q();
+                self.emit(Inst::VLogic {
+                    op: VLog::Orr,
+                    rd: d,
+                    rn: rs,
+                    rm: rs,
+                });
+                self.emit(Inst::InsLane0 { esz, rd: d, rn: rv });
+                self.set_vreg(v, d, false);
+            }
+        }
         self.out.push(MInst::LoopExit);
         self.in_loop_active = false;
         Ok(())
     }
 
-    /// Compute `(cf_recon_opt, need_pf, need_af, recon_opt)` if `state` is a cold fault/trap
-    /// exit requiring `iter > 0` deferred back-edge flag reconstruction.
+    /// Compute `(need_counted_nzcv, cf_recon_opt, need_pf, need_af, recon_opt)` if `state`
+    /// is a cold fault/trap exit requiring `iter > 0` deferred back-edge flag reconstruction.
+    #[allow(clippy::type_complexity)]
     fn deferred_flag_fixup(
         &self,
         state: &ExitState,
-    ) -> Option<(Option<ColdCfRecon>, bool, bool, Option<ColdFlagRecon>)> {
+    ) -> Option<(bool, Option<ColdCfRecon>, bool, bool, Option<ColdFlagRecon>)> {
         let li = self.loop_info.as_ref()?;
         let LoopFlags::DeferredCold {
-            recon, cf_recon, ..
+            fl_nzv,
+            recon,
+            cf_recon,
+            ..
         } = li.flags
         else {
             return None;
@@ -3441,10 +4345,13 @@ impl Lower<'_> {
         let ef = li.entry_flags?;
         let fl = state.flags?;
         let ef_mask = self.cold_ef_mask(fl, ef)?;
+        let need_counted_nzcv = li.counted.as_ref().is_some_and(|c| c.fl_src == fl_nzv)
+            && (ef_mask.0 & (FlagSet::CF.0 | FlagSet::ZF.0 | FlagSet::SF.0 | FlagSet::OF.0)) != 0;
         let need_cf = ef_mask.has(Flag::Cf) && cf_recon != ColdCfRecon::FromNzcv { invert: false };
         let need_pf = ef_mask.has(Flag::Pf);
         let need_af = ef_mask.has(Flag::Af);
-        (need_cf || need_pf || need_af).then_some((
+        (need_counted_nzcv || need_cf || need_pf || need_af).then_some((
+            need_counted_nzcv,
             need_cf.then_some(cf_recon),
             need_pf,
             need_af,
@@ -3460,9 +4367,9 @@ impl Lower<'_> {
 
     /// Finalize an exit/trap/fault stub inside `in_loop` AFTER `write_back_regs`:
     /// flushes `state.fuel` and, if `state` references `entry_flags` under
-    /// `LoopFlags::DeferredCold`, reconstructs `CF`/`PF`/`AF` when `iter > 0`.
-    /// Uses only `x16`/`x17`, preserves `N/Z/V` in `NZCV`, and reads unmodified guest
-    /// GPRs from `HOMES` + `trip`/`fuel_base`/`entry_nzcv` from scratch regs.
+    /// `LoopFlags::DeferredCold`, reconstructs `CF`/`PF`/`AF` (and exact `NZCV` for
+    /// `CountedChunk`) when `iter > 0`. Uses only `x16`/`x17`, preserves `N/Z/V` in
+    /// `NZCV` on `iter == 0`, and reads unmodified guest GPRs from `HOMES`.
     pub(super) fn finish_loop_exit_cold(&mut self, state: &ExitState) {
         let Some(li) = &self.loop_info else {
             return;
@@ -3470,6 +4377,10 @@ impl Lower<'_> {
         let trip = Reg::V(li.trip);
         let fuel_base = li.fuel_base;
         let entry_nzcv = li.entry_nzcv;
+        let counted_cold = li
+            .counted
+            .as_ref()
+            .map(|c| (c.iv_gpr, c.iv_init, c.lim, c.iv_on_left, c.sz));
         let fixup = self.deferred_flag_fixup(state);
         let x16 = Reg::P(SCRATCH0);
         let x17 = Reg::P(SCRATCH1);
@@ -3486,7 +4397,7 @@ impl Lower<'_> {
                     rel: false,
                 });
             }
-            (fb_opt, Some((cf_opt, need_pf, need_af, recon_opt))) => {
+            (fb_opt, Some((need_counted_nzcv, cf_opt, need_pf, need_af, recon_opt))) => {
                 let iter0_ok = self.label();
                 if let Some(fb) = fb_opt {
                     // `x16 = fb + trip = exact new fuel`; `x17 = orig fuel` in CpuState.
@@ -3513,6 +4424,23 @@ impl Lower<'_> {
                         rt: x17,
                         target: iter0_ok,
                     });
+                } else if let Some((iv_gpr, Some(iv_init), _, _, sz)) = counted_cold {
+                    // `HOMES[iv_gpr] == iv_init` iff `iters_taken == 0` (0 NZCV clobber!).
+                    self.alu_to(
+                        AluOp::Eor,
+                        sz,
+                        x16,
+                        Reg::P(HOMES[iv_gpr as usize]),
+                        iv_init,
+                        Shift::Lsl,
+                        0,
+                    );
+                    self.emit(Inst::Cbz {
+                        nz: false,
+                        sz,
+                        rt: x16,
+                        target: iter0_ok,
+                    });
                 } else {
                     let (_, sub_imm12, sub_lsl12) = self.loop_chunk();
                     self.emit(Inst::AddImm {
@@ -3529,6 +4457,32 @@ impl Lower<'_> {
                         rt: x16,
                         target: iter0_ok,
                     });
+                }
+                if need_counted_nzcv && let Some((iv_gpr, _, lim, iv_on_left, sz)) = counted_cold {
+                    let iv_r = Reg::P(HOMES[iv_gpr as usize]);
+                    let lim_r = match lim {
+                        CountedLimit::Gpr(lg) => Reg::P(HOMES[lg as usize]),
+                        CountedLimit::Const(c) => {
+                            for inst in mov_imm_seq(x17, ZR, c, sz) {
+                                self.out.push(MInst::I(inst));
+                            }
+                            x17
+                        }
+                    };
+                    let (lhs, rhs) = if iv_on_left {
+                        (iv_r, lim_r)
+                    } else {
+                        (lim_r, iv_r)
+                    };
+                    self.out.push(MInst::I(Inst::Alu {
+                        op: AluOp::Subs,
+                        sz,
+                        rd: ZR,
+                        rn: lhs,
+                        rm: rhs,
+                        shift: Shift::Lsl,
+                        amt: 0,
+                    }));
                 }
                 if let Some(cf) = cf_opt {
                     self.emit_cold_cf_recon(cf, entry_nzcv);
@@ -3916,6 +4870,147 @@ impl Lower<'_> {
         els: Block,
         block_labels: &[Label],
     ) -> Result<(usize, bool), Error> {
+        let counted_match = self.loop_info.as_ref().and_then(|li| {
+            let c = li.counted.as_ref()?;
+            (c.be_bi == then.0 as usize && c.exit_bi == els.0 as usize && c.cond == cond).then_some(
+                (
+                    li.loop_top,
+                    li.flags,
+                    c.fl_src,
+                    c.iv_next,
+                    c.lim_val,
+                    c.lim,
+                    c.iv_on_left,
+                    c.kind,
+                    c.sz,
+                    c.chunk_limit,
+                ),
+            )
+        });
+        if let Some((
+            loop_top,
+            flags_mode,
+            fl_src,
+            iv_next,
+            lim_val,
+            lim,
+            iv_on_left,
+            kind,
+            sz,
+            chunk_limit,
+        )) = counted_match
+        {
+            let Some(Term::Exit { state: s_back, .. }) = &self.f.block(then).term else {
+                return Err(Error::Internal(format!("{then} is not a back-edge exit")));
+            };
+            // Materialize any deferred non-const GPR values BEFORE touching `NZCV`.
+            for &g in s_back.gpr.iter().flatten() {
+                if self.vreg[g.0 as usize].is_none() && !matches!(self.f.op(g), Op::Const(_)) {
+                    self.val(g)?;
+                }
+            }
+            let iv_r = self.val(iv_next)?;
+            let arm_cc = match (kind, iv_on_left) {
+                (CountedKind::Ne, _) => Cond::Ne,
+                (CountedKind::Ult, true) | (CountedKind::Ugt, false) => Cond::Lo,
+                (CountedKind::Ugt, true) | (CountedKind::Ult, false) => Cond::Hi,
+                (CountedKind::Slt, true) | (CountedKind::Sgt, false) => Cond::Lt,
+                (CountedKind::Sgt, true) | (CountedKind::Slt, false) => Cond::Gt,
+            };
+            // Hot back-edge compare against preheader-clamped `chunk_limit` (0 `LoopDec`!).
+            let (hot_lhs, hot_rhs) = if iv_on_left {
+                (iv_r, chunk_limit)
+            } else {
+                (chunk_limit, iv_r)
+            };
+            let exit_check_lbl = self.label();
+            self.alu_to(AluOp::Subs, sz, ZR, hot_lhs, hot_rhs, Shift::Lsl, 0);
+            self.nzcv = Some((fl_src, Form::Sub));
+            self.emit(Inst::Bcond(arm_cc.invert(), exit_check_lbl));
+
+            // Hot back-edge continuation: zero `LoopDec`, zero unused label between Bcond and B!
+            let saved = (self.save_path_state(), self.x87_fp, self.in_loop_active);
+            self.out.push(MInst::SideExitBegin);
+            if let LoopFlags::DeferredCold {
+                fl_nzv,
+                expected_form,
+                ..
+            } = flags_mode
+                && fl_nzv != fl_src
+            {
+                let got = self.ensure_nzcv(fl_nzv)?;
+                if got != expected_form {
+                    self.emit(Inst::Cfinv);
+                    self.nzcv = Some((fl_nzv, expected_form));
+                }
+            }
+            self.emit_backedge_parmove(s_back)?;
+            self.out.push(MInst::LoopBack);
+            self.emit(Inst::B(loop_top));
+            self.out.push(MInst::SideExitEnd);
+            self.restore_saved_path_state(saved.0);
+            self.x87_fp = saved.1;
+            self.in_loop_active = saved.2;
+
+            // Loop-exit disambiguator (runs ONCE per chunk/exit):
+            // 1. `chunk_limit == real_limit` (0 NZCV clobber!) -> real exit at `els`.
+            // 2. Otherwise re-compare against `real_limit`: if still continuing -> cold yield,
+            //    else fall through to `els` with exact `NZCV` from `subs zr, real_lhs, real_rhs`.
+            let x16 = Reg::P(SCRATCH0);
+            let x17 = Reg::P(SCRATCH1);
+            let yield_lbl = self.label();
+            self.out.push(MInst::Label(exit_check_lbl));
+            let real_lim = match lim {
+                CountedLimit::Gpr(_) => self.val(lim_val)?,
+                CountedLimit::Const(c) => {
+                    for inst in mov_imm_seq(x17, ZR, c, sz) {
+                        self.emit(inst);
+                    }
+                    x17
+                }
+            };
+            self.alu_to(AluOp::Eor, sz, x16, chunk_limit, real_lim, Shift::Lsl, 0);
+            self.emit(Inst::Cbz {
+                nz: false,
+                sz,
+                rt: x16,
+                target: block_labels[els.0 as usize],
+            });
+            let (real_lhs, real_rhs) = if iv_on_left {
+                (iv_r, real_lim)
+            } else {
+                (real_lim, iv_r)
+            };
+            self.alu_to(AluOp::Subs, sz, ZR, real_lhs, real_rhs, Shift::Lsl, 0);
+            self.emit(Inst::Bcond(arm_cc, yield_lbl));
+
+            // Cold out-of-line yield stub (1/4096 iterations).
+            let ysaved = (
+                self.save_path_state(),
+                self.x87_fp,
+                self.in_loop_active,
+                self.in_loop_cold_exit,
+            );
+            self.in_loop_cold_exit = true;
+            self.nzcv = Some((fl_src, Form::Sub));
+            self.out.push(MInst::TrapBegin);
+            self.out.push(MInst::Label(yield_lbl));
+            self.leave_x87_fp();
+            self.flush_loop_x87_to_post()?;
+            self.write_back(s_back, None, None)?;
+            self.exit_tail(ExitKind::Direct {
+                target: self.f.pc,
+                backedge: true,
+            })?;
+            self.out.push(MInst::TrapEnd);
+            self.restore_saved_path_state(ysaved.0);
+            self.x87_fp = ysaved.1;
+            self.in_loop_active = ysaved.2;
+            self.in_loop_cold_exit = ysaved.3;
+
+            self.nzcv = Some((fl_src, Form::Sub));
+            return Ok((els.0 as usize, true));
+        }
         self.branch_unless(cond, block_labels[els.0 as usize])?;
         let saved = (self.save_path_state(), self.x87_fp, self.in_loop_active);
         self.out.push(MInst::SideExitBegin);
