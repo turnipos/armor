@@ -1943,3 +1943,59 @@ fn privileged_ops_distinguished_from_user_gp_and_str_clwb_ud() {
     let f_clwb = build64(&[0x66, 0x0f, 0xae, 0x30, 0xc3]);
     assert_eq!(f_clwb.guest_insts, 2);
 }
+
+#[test]
+fn non_first_invalid_opcode_and_rip_rel_self_mod_store_end_region() {
+    let cfg64 = super::Cfg {
+        mxcsr_masks: crate::MXCSR_ALL_MASKED,
+        ..Default::default()
+    };
+    // Self-decrypting stub: `xor dword [rip+0], 0x8b07e98f` followed by encrypted
+    // bytes starting with `0x1f` (`pop ds`, invalid in 64-bit mode).
+    let stub = [
+        0x81, 0x35, 0x00, 0x00, 0x00, 0x00, 0x8f, 0xe9, 0x07, 0x8b, // xor [rip+0], imm32
+        0x1f, 0x79, 0x08, 0x29, // encrypted `90 90 0f a2`
+        0x81, 0x05, 0xf2, 0xff, 0xff, 0xff, 0x8f, 0xe8, 0xf8, 0x86, // add [rip-14], imm32
+        0xc3, // ret
+    ];
+    let f = super::build_cfg(&stub, PC, 64, cfg64).unwrap();
+    assert_eq!(f.guest_insts, 1);
+    assert_eq!(f.guest_len, 10);
+    assert_eq!(
+        last_exit(&f),
+        ExitKind::Direct {
+            target: PC + 10,
+            backedge: false,
+        }
+    );
+
+    // Even when the following bytes decode as valid instructions (`nop; nop; cpuid`),
+    // a RIP-relative store targeting ahead in the same stub still ends the region.
+    let stub_valid_next = [
+        0x81, 0x35, 0x00, 0x00, 0x00, 0x00, 0x8f, 0xe9, 0x07, 0x8b, // xor [rip+0], imm32
+        0x90, 0x90, 0x0f, 0xa2, 0xc3,
+    ];
+    let f2 = super::build_cfg(&stub_valid_next, PC, 64, cfg64).unwrap();
+    assert_eq!(f2.guest_insts, 1);
+    assert_eq!(f2.guest_len, 10);
+    assert_eq!(
+        last_exit(&f2),
+        ExitKind::Direct {
+            target: PC + 10,
+            backedge: false,
+        }
+    );
+
+    // Non-first invalid opcode after an ordinary instruction (`nop; 0x1f`) must
+    // defer to a direct exit rather than baking `#UD` into the region.
+    let f3 = super::build_cfg(&[0x90, 0x1f], PC, 64, cfg64).unwrap();
+    assert_eq!(f3.guest_insts, 1);
+    assert_eq!(f3.guest_len, 1);
+    assert_eq!(
+        last_exit(&f3),
+        ExitKind::Direct {
+            target: PC + 1,
+            backedge: false,
+        }
+    );
+}

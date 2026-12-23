@@ -180,6 +180,13 @@ fn run_thread(p: &'static Process, init: CpuState, ctx: ThreadCtx) -> i32 {
                 reason: Reason::Timeout,
                 ..
             } => continue,
+            Stop::Fault {
+                reason: Reason::Access,
+                ..
+            } if st.rt[armor_runtime::rt::W_INEXACT] & fault::SMC_RETRY_BIT != 0 => {
+                st.rt[armor_runtime::rt::W_INEXACT] &= !fault::SMC_RETRY_BIT;
+                continue;
+            }
             Stop::Fault { reason, rip } => {
                 let fa = st.rt[armor_runtime::rt::W_FAULT_ADDR];
                 let fetch = FETCH_FAULT

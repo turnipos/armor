@@ -480,3 +480,108 @@ fn a_commit_over_translated_code_retranslates_it() {
     // SAFETY: the mapping from above; nothing runs from it any more.
     unsafe { libc::munmap(page.cast(), ps) };
 }
+
+#[test]
+fn self_decrypting_rip_relative_stub_retranslates_and_loops() {
+    // 25-byte self-decrypting / self-re-encrypting CPUID stub:
+    //   +0:  xor dword [rip+0], 0x8b07e98f   (decrypts 0x2908791f -> 0xa20f9090 = nop; nop; cpuid)
+    //   +10: 1f 79 08 29                     (0x1f is #UD in 64-bit mode while encrypted)
+    //   +14: add dword [rip-14], 0x86f8e88f  (0xa20f9090 + 0x86f8e88f = 0x2908791f, re-encrypts)
+    //   +24: ret
+    const STUB: [u8; 25] = [
+        0x81, 0x35, 0x00, 0x00, 0x00, 0x00, 0x8f, 0xe9, 0x07, 0x8b, 0x1f, 0x79, 0x08, 0x29, 0x81,
+        0x05, 0xf2, 0xff, 0xff, 0xff, 0x8f, 0xe8, 0xf8, 0x86, 0xc3,
+    ];
+    let ps = 16 << 10;
+    fault::install().unwrap();
+    for patch_smc in [true, false] {
+        let host = MacHost::new();
+        // SAFETY: fresh private RW mapping, unmapped before returning.
+        let page = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                ps,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        } as *mut u8;
+        assert_ne!(page as isize, -1);
+        let base = page as u64;
+        // SAFETY: inside the freshly mapped page.
+        unsafe { core::ptr::copy_nonoverlapping(STUB.as_ptr(), page, STUB.len()) };
+        let done_pc = base + 0x100;
+        let cache = Cache::new(
+            host,
+            Config {
+                arena_size: 2 << 20,
+                arenas: 2,
+                l2_log2: 8,
+                max_threads: 2,
+                opts: armor_core::Options::default(),
+                smc: true,
+                patch_smc,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let mut t = cache.attach().unwrap();
+        let fetch = |pc: u64, buf: &mut [u8]| {
+            let lim = base + STUB.len() as u64;
+            if pc < base || pc >= lim {
+                return 0;
+            }
+            let n = (lim - pc).min(buf.len() as u64) as usize;
+            // SAFETY: `[pc, pc + n)` lies in the mapped page.
+            unsafe { core::ptr::copy_nonoverlapping(pc as *const u8, buf.as_mut_ptr(), n) };
+            n
+        };
+        let (jit_lo, jit_hi) = cache.code_range();
+        let _armed = fault::arm(fault::Ctx {
+            jit_lo,
+            jit_hi,
+            trap_glue: cache.glue().trap,
+            index: cache.index(),
+            mem_lo: base,
+            mem_hi: base + ps as u64,
+            smc: &cache,
+        });
+        let mut stack = [0u64; 16];
+        // Execute 24 consecutive invocations (crossing Protected -> Checked threshold too!)
+        // cycling through CPUID leaf 0 and brand leaves 0x80000002..=0x80000004.
+        let leaves = [0u64, 0x8000_0002, 0x8000_0003, 0x8000_0004];
+        for iter in 0..24usize {
+            let leaf = leaves[iter % leaves.len()];
+            stack[8] = done_pc;
+            t.state.rip = base;
+            t.state.gpr[0] = leaf;
+            t.state.gpr[1] = 0;
+            t.state.gpr[2] = 0;
+            t.state.gpr[3] = 0;
+            t.state.gpr[4] = stack.as_ptr() as u64 + 64;
+            t.state.fuel = 1 << 20;
+            t.state.mxcsr = 0x1f80;
+            assert_eq!(
+                cache.run(&mut t, &fetch, Some(done_pc)),
+                Stop::Done,
+                "patch_smc={patch_smc} iter={iter} leaf={leaf:#x}: must decrypt, run cpuid, and re-encrypt without #UD"
+            );
+            if leaf == 0 {
+                assert_ne!(t.state.gpr[0] as u32, 0, "cpuid leaf 0 eax");
+                assert_ne!(t.state.gpr[3] as u32, 0, "cpuid leaf 0 ebx");
+            }
+            // SAFETY: `page` is readable for `ps` bytes.
+            let enc = unsafe { (page.add(10) as *const [u8; 4]).read_unaligned() };
+            assert_eq!(
+                enc,
+                [0x1f, 0x79, 0x08, 0x29],
+                "patch_smc={patch_smc} iter={iter}: stub must restore encrypted bytes"
+            );
+        }
+        drop(_armed);
+        cache.release_pages(base, base + ps as u64);
+        // SAFETY: unmapping our test page after disarming.
+        unsafe { libc::munmap(page.cast(), ps) };
+    }
+}

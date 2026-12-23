@@ -973,6 +973,78 @@ fn discover_cfg_in(
     discovered
 }
 
+/// True when `ins` is a RIP-relative store or read-modify-write whose effective
+/// address lies within `[region_pc, ins.next_ip() + 64)` — the inline
+/// self-modifying / self-decrypting stub pattern (`xor dword [rip+0], imm32`,
+/// `add dword [rip-14], imm32`, etc.). Ending the region immediately after such
+/// a store guarantees the following instructions are always re-fetched after
+/// the store executes, even on writable or `Checked` pages.
+fn rip_rel_self_modifies_ahead(ins: &Instruction, region_pc: u64) -> bool {
+    if ins.memory_base() != Register::RIP {
+        return false;
+    }
+    if ins.op0_kind() != OpKind::Memory
+        && !(ins.op_count() >= 2
+            && ins.op1_kind() == OpKind::Memory
+            && ins.mnemonic() == Mnemonic::Xchg)
+    {
+        return false;
+    }
+    if matches!(
+        ins.mnemonic(),
+        Mnemonic::Cmp
+            | Mnemonic::Test
+            | Mnemonic::Bt
+            | Mnemonic::Lea
+            | Mnemonic::Jmp
+            | Mnemonic::Call
+            | Mnemonic::Push
+            | Mnemonic::Prefetch
+            | Mnemonic::Prefetchw
+            | Mnemonic::Prefetchwt1
+            | Mnemonic::Prefetchnta
+            | Mnemonic::Prefetcht0
+            | Mnemonic::Prefetcht1
+            | Mnemonic::Prefetcht2
+            | Mnemonic::Clflush
+            | Mnemonic::Clflushopt
+            | Mnemonic::Clwb
+            | Mnemonic::Cldemote
+            | Mnemonic::Ldmxcsr
+            | Mnemonic::Vldmxcsr
+            | Mnemonic::Fxrstor
+            | Mnemonic::Fxrstor64
+            | Mnemonic::Xrstor
+            | Mnemonic::Xrstor64
+            | Mnemonic::Fld
+            | Mnemonic::Fild
+            | Mnemonic::Fcom
+            | Mnemonic::Fcomp
+            | Mnemonic::Ficom
+            | Mnemonic::Ficomp
+            | Mnemonic::Fadd
+            | Mnemonic::Fsub
+            | Mnemonic::Fsubr
+            | Mnemonic::Fmul
+            | Mnemonic::Fdiv
+            | Mnemonic::Fdivr
+            | Mnemonic::Fiadd
+            | Mnemonic::Fisub
+            | Mnemonic::Fisubr
+            | Mnemonic::Fimul
+            | Mnemonic::Fidiv
+            | Mnemonic::Fidivr
+            | Mnemonic::Fldcw
+            | Mnemonic::Fldenv
+            | Mnemonic::Frstor
+    ) {
+        return false;
+    }
+    let ea = ins.memory_displacement64();
+    let next = ins.next_ip();
+    ea >= region_pc && ea < next.saturating_add(64)
+}
+
 /// Fast path for straight-line traces (no internal forward branches).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -1024,13 +1096,21 @@ fn build_straight(
                         target: next,
                         backedge: false,
                     });
-                } else {
+                } else if n == 0 {
                     t.exit(ExitKind::Trap {
                         kind: TrapKind::InvalidOpcode,
                         pc: next,
                     });
                     next = ins.next_ip();
                     n += 1;
+                } else {
+                    // Defer non-first `#UD` to a direct exit so a preceding
+                    // self-modifying store decrypts `next` before it is decoded
+                    // and `guest_len` never covers stale encrypted bytes.
+                    t.exit(ExitKind::Direct {
+                        target: next,
+                        backedge: false,
+                    });
                 }
                 break;
             }
@@ -1044,6 +1124,13 @@ fn build_straight(
                 n += 1;
                 next = ins.next_ip();
                 if flow == Flow::End {
+                    break;
+                }
+                if flow == Flow::Next && rip_rel_self_modifies_ahead(&ins, pc) {
+                    t.exit(ExitKind::Direct {
+                        target: next,
+                        backedge: false,
+                    });
                     break;
                 }
             }
@@ -1363,7 +1450,7 @@ fn build_dag(
                             target: cur_ip,
                             backedge: false,
                         });
-                    } else if k == 0 {
+                    } else if n == 0 {
                         t.exit(ExitKind::Trap {
                             kind: TrapKind::InvalidOpcode,
                             pc: cur_ip,
@@ -1372,8 +1459,9 @@ fn build_dag(
                             max_next_ip[b_span as usize].max(ins.next_ip());
                         n += 1;
                     } else {
-                        // Defer non-entry #UD traps to a direct exit so cold invalid bytes
-                        // never expand `guest_len` or execute unless reached.
+                        // Defer non-first #UD traps to a direct exit so cold or
+                        // self-encrypted invalid bytes never expand `guest_len`
+                        // or execute unless reached.
                         t.exit(ExitKind::Direct {
                             target: cur_ip,
                             backedge: false,
@@ -1405,7 +1493,7 @@ fn build_dag(
                     max_next_ip[b_span as usize] = max_next_ip[b_span as usize].max(next_ip);
                     match flow {
                         Flow::Next => {
-                            if straddles {
+                            if straddles || rip_rel_self_modifies_ahead(&ins, pc) {
                                 t.exit(ExitKind::Direct {
                                     target: next_ip,
                                     backedge: false,
