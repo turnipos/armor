@@ -34,8 +34,9 @@ pub fn wrap_guard_wanted(get: RawGetter<'_>) -> bool {
 
 /// Translator options for 32-bit WoW64 guest code. `base` carries the host
 /// features. The guest is mapped 1:1 in the low 4 GiB (`guest_base` 0). AVX /
-/// AVX2 / FMA3 / BMI2 follow `k.avx` (default on) and are intersected by
-/// `sim::process_init` with the runtime `WOW64_CONTEXT_XSTATE` probe.
+/// AVX2 / FMA3 / BMI2 are opt-in via `ARMOR_WOW64_AVX=1` (default off; when
+/// requested, `sim::process_init` intersects with the runtime
+/// `WOW64_CONTEXT_XSTATE` probe).
 pub fn x86_options(base: Options, k: Knobs) -> Option<Options> {
     let mut features = base.features;
     if k.no_afp {
@@ -57,12 +58,13 @@ pub fn x86_options(base: Options, k: Knobs) -> Option<Options> {
         in_region_loops: k.in_region_loops,
         indirect_ic: k.indirect_ic,
         inline_l1_indirect: k.inline_l1_indirect,
-        // Off unless `ARMOR_INLINE_RAS=1` (`Knobs::inline_ras_for`).
+        // Off unless `ARMOR_WOW64_RAS=1` or `ARMOR_INLINE_RAS=1` (`Knobs::inline_ras_for`).
         inline_ras: k.inline_ras_for(Mode::X86),
         // `sim::process_init` keeps it only once the 4 GiB guard is reserved.
         wrap_guard: k.wrap_guard,
+        // Off unless `ARMOR_WOW64_AVX=1` (and not disabled via `ARMOR_AVX=0`);
         // `sim::process_init` keeps it only once `WOW64_CONTEXT_XSTATE` is verified.
-        avx: k.avx,
+        avx: k.avx && k.wow64_avx,
         tso_forward: k.tso_forward,
         ..base
     })
@@ -183,16 +185,39 @@ mod tests {
         assert_eq!(o.policy, Policy::Proven);
         assert!(!o.fuel_poll);
         assert!(
-            o.avx,
-            "32-bit default: AVX/AVX2 on (process_init gates on WOW64_CONTEXT_XSTATE)"
+            !o.avx,
+            "32-bit default: AVX/AVX2 off (opt-in via ARMOR_WOW64_AVX=1)"
+        );
+        let opt_in_avx = Knobs {
+            wow64_avx: true,
+            ..Knobs::default()
+        };
+        assert!(
+            x86_options(base, opt_in_avx).unwrap().avx,
+            "ARMOR_WOW64_AVX=1 enables AVX (process_init gates on WOW64_CONTEXT_XSTATE)"
         );
         let no_avx = Knobs {
             avx: false,
+            wow64_avx: true,
             ..Knobs::default()
         };
-        assert!(!x86_options(base, no_avx).unwrap().avx, "ARMOR_AVX=0");
+        assert!(
+            !x86_options(base, no_avx).unwrap().avx,
+            "ARMOR_AVX=0 overrides ARMOR_WOW64_AVX=1"
+        );
         assert!(o.in_region_loops && o.indirect_ic && o.inline_l1_indirect);
-        assert!(o.inline_ras, "32-bit default: pinned-x23 inline RAS on");
+        assert!(
+            !o.inline_ras,
+            "32-bit default: inline RAS off (opt-in via ARMOR_WOW64_RAS=1)"
+        );
+        let opt_in_ras = Knobs {
+            wow64_ras: Some(true),
+            ..Knobs::default()
+        };
+        assert!(
+            x86_options(base, opt_in_ras).unwrap().inline_ras,
+            "ARMOR_WOW64_RAS=1"
+        );
         let no_ras = Knobs {
             inline_ras: Some(false),
             ..Knobs::default()

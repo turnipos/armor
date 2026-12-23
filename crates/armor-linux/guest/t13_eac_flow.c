@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
@@ -266,12 +267,85 @@ static void test_sud(void) {
   CHECK(prctl(59, 0, 0, 0, 0) == 0);
 }
 
+// Instruction straddling from an RX page into a PROT_NONE page must deliver
+// a recoverable execute SIGSEGV with si_addr/cr2 at next_page and RIP/EIP at
+// the straddling instruction start (never fatal SIGILL).
+static volatile uintptr_t straddle_expect_pc;
+static volatile uintptr_t straddle_expect_page;
+static volatile sig_atomic_t straddle_hits, straddle_ok;
+
+static void on_straddle_segv(int s, siginfo_t *i, void *v) {
+  ucontext_t *uc = v;
+  straddle_hits++;
+#if defined(__x86_64__)
+  uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+  unsigned long err = (unsigned long)uc->uc_mcontext.gregs[REG_ERR];
+#else
+  uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_EIP];
+  unsigned long err = (unsigned long)uc->uc_mcontext.gregs[REG_ERR];
+#endif
+  // Execute fault on a present NX page: SEGV_ACCERR + P|U|I/D (0x15).
+  straddle_ok = s == SIGSEGV && i->si_code == SEGV_ACCERR &&
+                (uintptr_t)i->si_addr == straddle_expect_page &&
+                rip == straddle_expect_pc && (err & 0x15) == 0x15;
+  // Unlock the second page so returning from the handler resumes at `rip`.
+  mprotect((void *)straddle_expect_page, 4096, PROT_READ | PROT_EXEC);
+}
+
+static void test_straddling_fetch_fault(void) {
+  unsigned char *mem =
+      mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(mem != MAP_FAILED);
+  if (mem == MAP_FAILED) return;
+
+  struct sigaction sa = {0}, old = {0};
+  sa.sa_sigaction = on_straddle_segv;
+  sa.sa_flags = SA_SIGINFO;
+  CHECK(sigaction(SIGSEGV, &sa, &old) == 0);
+
+  // Place a multi-byte instruction at page0 + 4094 so it straddles into page1:
+  // x86-64: `c5 f8 57 c0` (2-byte VEX `vxorps xmm0, xmm0, xmm0`) + `mov eax, 42; ret`
+  // i386:   `66 0f ef c0` (SSE2 `pxor xmm0, xmm0`) + `mov eax, 42; ret`
+  unsigned char *entry = mem + 4094;
+#if defined(__x86_64__)
+  static const unsigned char stub[] = {
+      0xc5, 0xf8, 0x57, 0xc0,       // vxorps xmm0, xmm0, xmm0 (2B on page0, 2B on page1)
+      0xb8, 0x2a, 0x00, 0x00, 0x00, // mov eax, 42
+      0xc3,                         // ret
+  };
+#else
+  static const unsigned char stub[] = {
+      0x66, 0x0f, 0xef, 0xc0,       // pxor xmm0, xmm0 (2B on page0, 2B on page1)
+      0xb8, 0x2a, 0x00, 0x00, 0x00, // mov eax, 42
+      0xc3,                         // ret
+  };
+#endif
+  memcpy(entry, stub, sizeof stub);
+  CHECK(mprotect(mem, 4096, PROT_READ | PROT_EXEC) == 0);
+  CHECK(mprotect(mem + 4096, 4096, PROT_NONE) == 0);
+
+  straddle_expect_pc = (uintptr_t)entry;
+  straddle_expect_page = (uintptr_t)(mem + 4096);
+  straddle_hits = 0;
+  straddle_ok = 0;
+
+  int (*fn)(void) = (int (*)(void))entry;
+  int res = fn();
+  CHECK(res == 42);
+  CHECK(straddle_hits == 1);
+  CHECK(straddle_ok == 1);
+
+  sigaction(SIGSEGV, &old, NULL);
+  munmap(mem, 8192);
+}
+
 int main(void) {
   test_signal_fp();
   test_ptrace_fp();
   test_syscall_info();
   test_clear_sighand();
   test_sud();
+  test_straddling_fetch_fault();
   printf(fails ? "t13_eac_flow FAIL (%d)\n" : "t13_eac_flow PASS\n", fails);
   return fails != 0;
 }

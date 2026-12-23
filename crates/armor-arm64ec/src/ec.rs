@@ -711,7 +711,9 @@ pub fn process_init(host: WineHost) -> Result<Entries, &'static str> {
         pdata_whole: k.pdata_whole,
         volatile_metadata: k.volatile_metadata,
         stats_log: k.stats,
-        st_tso: k.st_tso,
+        // Strictly off on Wine/Proton DLLs: native ARM64 DXVK/audio/wineserver
+        // threads can share guest memory even when only 1 guest thread exists.
+        st_tso: false,
         ..Config::default()
     };
     let cache = Box::leak(Box::new(Cache::new(host, cfg).map_err(|_| "code cache")?));

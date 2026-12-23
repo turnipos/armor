@@ -267,7 +267,9 @@ pub fn process_init() -> Result<(), &'static str> {
         stats_log: knobs.stats,
         patch_smc: knobs.patch_smc,
         checked_inline: knobs.checked_inline,
-        st_tso: knobs.st_tso,
+        // Strictly off on Wine/Proton DLLs: native ARM64 DXVK/audio/wineserver
+        // threads can share guest memory even when only 1 guest thread exists.
+        st_tso: false,
         ..Config::default()
     };
     let Ok(c_ptr) = new_cache_boxed(host, cfg) else {
@@ -770,6 +772,13 @@ pub extern "C" fn simulate() {
                 let mut b = [0u8; 2];
                 let insn = (fetch(rip, &mut b) == 2).then_some(b);
                 raise(td, area, bridge::raise_for(reason, rip, fault, insn));
+            }
+            Stop::Translate {
+                pc,
+                error: armor_core::Error::Truncated { pc: at },
+            } if at == pc => {
+                td.thread.state.rip = pc & 0xffff_ffff;
+                raise(td, area, bridge::truncated_fetch(pc));
             }
             Stop::Translate { pc, .. } => {
                 let mut b = [0u8; 1];

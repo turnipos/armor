@@ -210,6 +210,35 @@ fn run_thread(p: &'static Process, init: CpuState, ctx: ThreadCtx) -> i32 {
                     }
                 }
             }
+            // Instruction straddling into a non-executable or unmapped page:
+            // deliver an x86 execute #PF (SIGSEGV) at `next_page` while keeping
+            // guest RIP at `pc`, matching `armor-arm64ec` so a signal handler
+            // (e.g. page-unlocking loaders) can `mprotect` the page and resume.
+            Stop::Translate {
+                pc,
+                error: armor_core::Error::Truncated { pc: at },
+            } if at == pc => {
+                st.rip = pc;
+                st.exit_site = 0;
+                let next_page = crate::signal::truncated_fetch_page(pc, p.i386);
+                let nx = host::GUEST_MAPS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .exec_len(next_page, 1)
+                    == Some(0);
+                let (info, trap) = crate::signal::fetch_fault_signal(next_page, nx);
+                match ptrace::signal_stop(c.pt_slot, st, p.i386, c.sel, &info) {
+                    Some(0) => {}
+                    Some(s) if s != info.signo() => {
+                        let user = crate::signal::SigInfo::new(s, 0);
+                        signals::deliver(p, c, st, s, user, Default::default(), false);
+                    }
+                    _ => {
+                        signals::deliver(p, c, st, info.signo(), info, trap, true);
+                    }
+                }
+                continue;
+            }
             Stop::Translate { pc, error } => {
                 // A few rare instructions the translator lacks run on the host.
                 let mut b = [0u8; 16];

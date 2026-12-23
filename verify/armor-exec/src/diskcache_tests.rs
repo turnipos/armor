@@ -1740,6 +1740,51 @@ fn b4_v9_mmap_entry_flags_live_and_superblock_smc() {
     );
     assert!(stat(&c3.stats.translations) >= 1);
     c3.detach(t3);
+
+    // --- Part 5: Multi-page target SMC on trailing page must unlink flag-dependent caller ---
+    // Place Target M starting 2 bytes before page boundary (`base + 0x9ffe`), spanning onto
+    // `base + 0xa000`: initially `xor eax, eax; ret` (`entry_flags_live = 0`, 3 bytes: 2B on
+    // page 0x9000, 1B on page 0xa000). Caller C at `base + 0x8000` does `sub rcx, 1; jmp M`.
+    // Mutating ONLY page `0xa000` (leaving `0x9000` untouched!) must still unlink Caller C.
+    let mut img2 = vec![0xccu8; 0x1_0000];
+    let pc_c = base + 0x8000;
+    let pc_m = base + 0x9ffe;
+    let rel_cm = (pc_m as i64 - (pc_c as i64 + 9)) as i32;
+    img2[0x8000..0x8004].copy_from_slice(&[0x48, 0x83, 0xe9, 0x01]); // sub rcx, 1
+    img2[0x8004] = 0xe9;
+    img2[0x8005..0x8009].copy_from_slice(&rel_cm.to_le_bytes());
+    // Target M at 0x9ffe: `90 90` on page 0x9000, then `31 c0 c3` (`xor eax, eax; ret`) on page 0xa000.
+    img2[0x9ffe..0xa003].copy_from_slice(&[0x90, 0x90, 0x31, 0xc0, 0xc3]);
+
+    let c4 = Cache::new(
+        MacHost::new(),
+        Config {
+            arena_size: 4 << 20,
+            arenas: 2,
+            l2_log2: 12,
+            max_threads: 4,
+            opts,
+            smc: false,
+            ..Config::default()
+        },
+    )
+    .expect("cache4");
+    let mut t4 = c4.attach().expect("attach4");
+    // Prime Target M first (`entry_flags_live = 0`), then Caller C (narrows flags to 0).
+    assert_eq!(run_fn(&c4, &mut t4, &img2, pc_m, 0), 0);
+    assert_eq!(run_fn(&c4, &mut t4, &img2, pc_c, 0), 0);
+    assert!(c4.lookup(pc_c).is_some());
+
+    // Mutate ONLY page `base + 0xa000` (`mov eax, 10; adc eax, 0; ret`, now reads CF!).
+    img2[0xa000..0xa009].copy_from_slice(&[0xb8, 10, 0, 0, 0, 0x83, 0xd0, 0x00, 0xc3]);
+    c4.invalidate(Some(&mut t4), base + 0xa000, base + 0xa009);
+    assert!(
+        c4.lookup(pc_c).is_none(),
+        "mutating trailing page of multi-page target M must unlink flag-dependent caller C"
+    );
+    // Running C with rcx=0 -> `sub 0, 1` sets CF=1 -> M returns `10 + 1 = 11`!
+    assert_eq!(run_fn(&c4, &mut t4, &img2, pc_c, 0), 11);
+    c4.detach(t4);
     drop(mem);
 }
 

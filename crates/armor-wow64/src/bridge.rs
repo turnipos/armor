@@ -426,6 +426,19 @@ pub fn translate_failure(pc: u64, fetchable: bool) -> Raise {
     }
 }
 
+/// `Stop::Translate { pc, error: Error::Truncated { pc: at } }` when `at == pc`:
+/// the instruction started on a readable page and straddled into a locked or
+/// unmapped next page. Raise an execute AV at the next page with `EIP = pc`.
+pub fn truncated_fetch(pc: u64) -> Raise {
+    let eip = pc & 0xffff_ffff;
+    let next_page = (eip.wrapping_add(4096) & !0xfff) & 0xffff_ffff;
+    Raise::Record(ExceptionRecord::new(
+        STATUS_ACCESS_VIOLATION,
+        eip,
+        &[ACCESS_EXECUTE, next_page],
+    ))
+}
+
 /// `Stop::Native { rip }` that isn't the bridge: the guest jumped to an
 /// address it can't run.
 pub fn stray_native(rip: u64) -> Raise {
@@ -749,6 +762,23 @@ mod tests {
         };
         assert_eq!((r.info[0], r.info[1]), (ACCESS_EXECUTE, 0x5000));
         assert_eq!(translate_failure(0x5000, true), Raise::Vector(6));
+        let Raise::Record(r) = truncated_fetch(0x40_1ffe) else {
+            panic!()
+        };
+        assert_eq!(
+            (r.code, r.address, r.nparams, r.info[0], r.info[1]),
+            (
+                STATUS_ACCESS_VIOLATION,
+                0x40_1ffe,
+                2,
+                ACCESS_EXECUTE,
+                0x40_2000
+            )
+        );
+        let Raise::Record(r) = truncated_fetch(0xffff_fffe) else {
+            panic!()
+        };
+        assert_eq!((r.address, r.info[1]), (0xffff_fffe, 0));
         assert_eq!(core::mem::size_of::<ExceptionRecord>(), 152);
         assert_eq!(core::mem::offset_of!(ExceptionRecord, info), 32);
     }

@@ -99,6 +99,13 @@ pub struct Trap {
     pub cr2: u64,
 }
 
+/// Next guest 4 KiB page for an instruction fetch that truncated across a page
+/// boundary (`Error::Truncated { pc }`), wrapping at 4 GiB in i386 mode.
+pub const fn truncated_fetch_page(pc: u64, i386: bool) -> u64 {
+    let next = pc.wrapping_add(4096) & !0xfff;
+    if i386 { next & 0xffff_ffff } else { next }
+}
+
 /// A guest instruction fetch at `rip` that got no bytes, as x86 Linux
 /// reports it: `nx` when a guest mapping covers `rip` without `PROT_EXEC`
 /// (page present, error code P|U|I/D, `SEGV_ACCERR`), else not present
@@ -1566,6 +1573,32 @@ mod tests {
             u32::from_le_bytes(i.0[28..32].try_into().unwrap()),
             AUDIT_ARCH_X86_64
         );
+    }
+
+    #[test]
+    fn truncated_fetch_page_and_signal_match_hardware() {
+        // 2-byte VEX instruction at +0x1e4ffe straddling into locked +0x1e5000.
+        let pc64 = 0x7fff_001e_4ffe;
+        let next64 = truncated_fetch_page(pc64, false);
+        assert_eq!(next64, 0x7fff_001e_5000);
+        let (info_nx, trap_nx) = fetch_fault_signal(next64, true);
+        assert_eq!(info_nx.signo(), sig::SIGSEGV);
+        assert_eq!(info_nx.code(), code::SEGV_ACCERR);
+        assert_eq!(info_nx.addr(), next64);
+        assert_eq!(trap_nx.trapno, trap::PF);
+        assert_eq!(trap_nx.err, 0x15);
+        assert_eq!(trap_nx.cr2, next64);
+
+        let (info_unmap, trap_unmap) = fetch_fault_signal(next64, false);
+        assert_eq!(info_unmap.signo(), sig::SIGSEGV);
+        assert_eq!(info_unmap.code(), code::SEGV_MAPERR);
+        assert_eq!(info_unmap.addr(), next64);
+        assert_eq!(trap_unmap.err, 0x14);
+        assert_eq!(trap_unmap.cr2, next64);
+
+        // i386 wraps at 4 GiB.
+        assert_eq!(truncated_fetch_page(0x0040_1ffe, true), 0x0040_2000);
+        assert_eq!(truncated_fetch_page(0xffff_fffe, true), 0);
     }
 
     #[test]

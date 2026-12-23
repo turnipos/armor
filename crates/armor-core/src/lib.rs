@@ -519,11 +519,16 @@ pub fn translate_probed_with(
     } else {
         None
     };
-    let build_ctx = frontend::BuildCtx {
-        target_flags: ctx.target_flags,
-        fetch_span: ctx.fetch_span,
-    };
+    let mut allow_superblock = ctx.fetch_span.is_some();
     loop {
+        let build_ctx = frontend::BuildCtx {
+            target_flags: ctx.target_flags,
+            fetch_span: if allow_superblock {
+                ctx.fetch_span
+            } else {
+                None
+            },
+        };
         let built = frontend::build_cfg_with_in(
             &mut s.0.frontend,
             code,
@@ -621,6 +626,13 @@ pub fn translate_probed_with(
                 if s.0.frontend.x87_cached_loop && !s.0.backend.looped =>
             {
                 s.0.frontend.x87_cache_loops = false;
+            }
+            Ok(ref c)
+                if allow_superblock
+                    && !f.extra_spans.is_empty()
+                    && c.hot() > ir::MAX_SUPERBLOCK_HOT_BYTES =>
+            {
+                allow_superblock = false;
             }
             Err(Error::RegAlloc | Error::Backend(_)) if f.guest_insts > 1 => {
                 max = f.guest_insts / 2
