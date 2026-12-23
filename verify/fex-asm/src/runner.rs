@@ -161,6 +161,7 @@ impl Host for FexHost {
             pmull: self.hwcap & HWCAP_PMULL != 0,
             sha: (self.hwcap & HWCAP_SHA1 != 0) && (self.hwcap & HWCAP_SHA2 != 0),
             frintts: self.hwcap2 & HWCAP2_FRINT != 0,
+            hw_tso: false,
             page_size: self.page,
         }
     }
