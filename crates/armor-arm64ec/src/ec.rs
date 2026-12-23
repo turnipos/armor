@@ -1751,7 +1751,10 @@ global_asm!(
     "  eor x14, x30, x14",
     "  cbz x14, 28f",
     "  tbz x10, #1, 26f",
-    "  ldr x13, [sp]",
+    // SP is 8 mod 16 after `armor_ExitToX64`'s `str lr, [sp, #-8]!`; dereference
+    // via a GPR so AArch64 SCTLR_EL1.SA0 never raises an SP alignment fault.
+    "  mov x13, sp",
+    "  ldr x13, [x13]",
     "  ldr x14, [x28, #{w_ras_epoch}]",
     "  eor x13, x13, x14, lsl #48",
     "  adrp x14, armor_ec_ret_fast",
