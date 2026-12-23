@@ -7703,11 +7703,6 @@ fn runtime_ic_patches_hits_misses_and_unpatches_on_smc() {
     let compiled_jmp = armor_core::translate(&code, base, &opts).unwrap();
     assert_eq!(compiled_jmp.ic_sites.len(), 1);
     let ic = compiled_jmp.ic_sites[0];
-    let orig_branch = u32::from_le_bytes(
-        compiled_jmp.code[ic.branch_offset as usize..ic.branch_offset as usize + 4]
-            .try_into()
-            .unwrap(),
-    );
 
     let run_jmp = |fl: &mut Armor, buf: &[u8], target: u64, rflags: u64| -> (u64, u64, u64) {
         let fetch = slice_fetch(base, buf);
@@ -7732,13 +7727,16 @@ fn runtime_ic_patches_hits_misses_and_unpatches_on_smc() {
     assert_eq!((rax, r8), (0x1111, 0x156));
     assert_eq!(fl.cache.stats.ic_patched.load(Relaxed), ic0 + 1);
     let src_entry = fl.cache.lookup(base).expect("src translated");
-    // The literal lives in the region's cold part, the branch in its hot code.
+    // The literal and slow path live in the region's cold part, the branch in its hot code.
     let src_info = fl.cache.index().region_at(src_entry).expect("src region");
-    let (lit_addr, branch_addr) = (
+    let (lit_addr, branch_addr, slow_addr) = (
         src_info.addr_of(ic.literal_offset),
         src_info.addr_of(ic.branch_offset),
+        src_info.addr_of(ic.slow_offset),
     );
-    assert!(lit_addr >= src_info.end && branch_addr < src_info.end);
+    let orig_branch =
+        armor_runtime::glue::branch(branch_addr, slow_addr).expect("relocated b slow_offset");
+    assert!(lit_addr >= src_info.end && slow_addr >= src_info.end && branch_addr < src_info.end);
     // SAFETY: `lit_addr` is a live 8-byte aligned literal in cache code.
     let lit_val = unsafe { *(lit_addr as *const u64) };
     assert_eq!(

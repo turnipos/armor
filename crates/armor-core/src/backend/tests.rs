@@ -859,10 +859,16 @@ fn fast_rdtsc_uses_umulh_and_no_hot_udiv() {
         .position(|s| s.starts_with("adr "))
         .expect("exit stub");
     let hot = lines[..exit_pos].join("\n");
+    let cold = lines[exit_pos..].join("\n");
     assert_eq!(
         hot.lines().filter(|s| s.starts_with("umulh ")).count(),
-        2,
-        "expected 2 umulh fast paths (19.2 MHz and 24 MHz):\n{hot}"
+        1,
+        "expected 1 hot umulh fast path (19.2 MHz):\n{hot}"
+    );
+    assert_eq!(
+        cold.lines().filter(|s| s.starts_with("umulh ")).count(),
+        1,
+        "expected 1 cold umulh fast path (24 MHz):\n{cold}"
     );
     assert!(
         !hot.contains("udiv "),
@@ -1013,20 +1019,23 @@ fn indirect_ic_emits_zero_nzcv_4inst_sites_and_aligned_literals() {
                 .unwrap(),
         );
         assert_eq!(init_lit, 0, "{name}: initial literal must be 0");
-        assert_eq!(
+        assert!(
+            site.slow_offset as usize >= c.hot(),
+            "{name}: slow_offset ({}) must be outlined into cold part (hot={})",
             site.slow_offset,
-            site.branch_offset + 4,
-            "{name}: slow_offset must immediately follow branch_offset"
+            c.hot()
         );
-        // `b +4` encodes as `0x1400_0001`.
+        // Initial branch at `branch_offset` must be an unconditional `b slow_offset`.
         let br_word = u32::from_le_bytes(
             c.code[site.branch_offset as usize..site.branch_offset as usize + 4]
                 .try_into()
                 .unwrap(),
         );
+        let expected_disp = ((site.slow_offset as i64 - site.branch_offset as i64) / 4) as u32 & 0x03ff_ffff;
         assert_eq!(
-            br_word, 0x1400_0001,
-            "{name}: initial branch at {} must be `b +4`, got {br_word:#010x}",
+            br_word,
+            0x1400_0000 | expected_disp,
+            "{name}: initial branch at {} must be `b slow_offset`, got {br_word:#010x}",
             site.branch_offset
         );
 
@@ -1193,11 +1202,11 @@ fn inline_l1_indirect_emits_zero_nzcv_probe_standalone_and_with_ic() {
             let d = dis(&c);
             if !d.is_empty() {
                 assert!(
-                    d.contains("crc32cx w9, wzr,") && d.contains("add x11, x24, x9"),
-                    "{name} standalone fp={fuel_poll}: missing crc32cx + pinned x24 L1 probe:\n{d}"
+                    d.contains("crc32cx w9, wzr,") && d.contains("add x11, x11, x9"),
+                    "{name} standalone fp={fuel_poll}: missing crc32cx L1 probe:\n{d}"
                 );
                 assert!(
-                    d.contains("ldp x9, x30, [x11]") && d.contains("ldp x12, x11, [x11, #16]"),
+                    d.contains("ldp x9, x30, [x11]") && d.contains("ldp x12, x30, [x11, #16]"),
                     "{name} standalone fp={fuel_poll}: missing 2-way L1 ldp pair:\n{d}"
                 );
                 assert!(
@@ -1238,7 +1247,10 @@ fn inline_l1_indirect_emits_zero_nzcv_probe_standalone_and_with_ic() {
             let site = c_both.ic_sites[0];
             assert_eq!(site.kind, expected_kind);
             assert_eq!(site.literal_offset % 8, 0);
-            assert_eq!(site.slow_offset, site.branch_offset + 4);
+            assert!(
+                site.slow_offset as usize >= c_both.hot(),
+                "{name} combined: slow_offset must be cold"
+            );
             let slow = site.slow_offset as usize;
             let w0 = u32::from_le_bytes(c_both.code[slow..slow + 4].try_into().unwrap());
             let w1 = u32::from_le_bytes(c_both.code[slow + 4..slow + 8].try_into().unwrap());
@@ -1253,11 +1265,11 @@ fn inline_l1_indirect_emits_zero_nzcv_probe_standalone_and_with_ic() {
             let db = dis(&c_both);
             if !db.is_empty() {
                 assert!(
-                    db.contains("crc32cx w9, wzr,") && db.contains("add x11, x24, x9"),
-                    "{name} combined fp={fuel_poll}: missing crc32cx + pinned x24 L1 probe:\n{db}"
+                    db.contains("crc32cx w9, wzr,") && db.contains("add x11, x11, x9"),
+                    "{name} combined fp={fuel_poll}: missing crc32cx L1 probe:\n{db}"
                 );
                 assert!(
-                    db.contains("ldp x9, x30, [x11]") && db.contains("ldp x12, x11, [x11, #16]"),
+                    db.contains("ldp x9, x30, [x11]") && db.contains("ldp x12, x30, [x11, #16]"),
                     "{name} combined fp={fuel_poll}: missing 2-way L1 ldp pair:\n{db}"
                 );
                 assert!(
@@ -2579,10 +2591,10 @@ fn hot_part_holds_no_cold_stubs() {
             let t = at as i64 + pc_rel(w).unwrap_or_else(|| panic!("{name}: site {w:#x}"));
             assert!(t as usize >= hot, "{name}: exit {at:#x} stub {t:#x} hot");
         }
-        // IC literals are cold; the patched branch and its slow path hot.
+        // IC literals and slow paths are cold; the patched branch is hot.
         for s in &c.ic_sites {
             assert!(s.literal_offset as usize >= hot, "{name}: IC literal hot");
-            assert!((s.branch_offset as usize) < hot && (s.slow_offset as usize) < hot);
+            assert!((s.branch_offset as usize) < hot && (s.slow_offset as usize) >= hot);
         }
         // No trap tail in hot code; every glue tail there is a direct exit
         // (indirect exits leave through it inline).
@@ -3140,9 +3152,11 @@ fn vzeroupper_exit_skips_zeroing_when_clean() {
         l.contains("ldrb\tw17, [x28, #203]") || l.contains("ldrb w17, [x28, #203]"),
         "{l}"
     );
-    assert!(l.contains("cbnz"), "{l}");
+    assert!(l.contains("cbz\tw17") || l.contains("cbz w17"), "{l}");
     assert_eq!(l.matches("xzr, xzr, [x17").count(), 16, "{l}");
     assert!(!l.contains("str\tq") && !l.contains("str q"), "{l}");
+    // Hot part holds only `ldrb; cbz; b exit` (12 B); the 16 `stp` zeroing body lives in cold.
+    assert!(c.hot() <= 12, "vzeroupper hot part too large: {} B", c.hot());
 }
 
 /// Regression (Wave 3 `x87_homes_mem` `LdpD` on 32-bit `Mode::X86` dynamic-TOP
@@ -3291,7 +3305,8 @@ fn int_flags_rep_and_dispatch_perf_patterns() {
     let c_ind = translate(&[0xff, 0xe0], PC, &Options::default()).unwrap();
     assert!(!c_ind.skip_l1_poll);
 
-    // 6. Combined `indirect_ic && inline_l1_indirect` places L1 probe in HOT code.
+    // 6. Combined `indirect_ic && inline_l1_indirect` keeps only the 16B IC check hot
+    // and outlines `slow:` + 2-way L1 probe into cold.
     let c_ic = translate(
         &[0xff, 0xe0],
         PC,
@@ -3308,7 +3323,16 @@ fn int_flags_rep_and_dispatch_perf_patterns() {
         .collect();
     let hl = disassemble(&hot_words).unwrap().join("\n");
     assert!(
-        hl.contains("ldp x9, x30") && hl.contains("br x30"),
-        "hot ic L1:\n{hl}"
+        !hl.contains("ldp x9, x30") && hl.contains("ldr x10") && hl.contains("cbnz x16"),
+        "hot ic must be compact (no inline L1 probe):\n{hl}"
+    );
+    let cold_words: Vec<u32> = c_ic.code[c_ic.hot()..]
+        .chunks(4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .collect();
+    let cl = disassemble(&cold_words).unwrap().join("\n");
+    assert!(
+        cl.contains("ldp x9, x30") && cl.contains("br x30"),
+        "cold ic L1:\n{cl}"
     );
 }

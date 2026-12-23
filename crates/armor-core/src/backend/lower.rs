@@ -12,7 +12,7 @@ use super::a64::{
 };
 use super::loops::LoopInfo;
 use super::{
-    CompileOpts, HOMES, IcKind, L1_PTR_REG, MInst, RAS_SP_REG, Reg, SCRATCH0, SCRATCH1, STATE, ZR,
+    CompileOpts, FS_BASE_REG, HOMES, IcKind, MInst, RAS_SP_REG, Reg, SCRATCH0, SCRATCH1, STATE, ZR,
     fpenv,
 };
 use crate::ir::{
@@ -201,6 +201,8 @@ pub(super) struct Lowered {
     /// Guest homes an exit leaves unwritten, each with the code index of the
     /// last such exit: not allocatable up to there.
     pub reserved: Vec<(PReg, usize)>,
+    /// True in 32-bit [`crate::Mode::X86`] (`x20` pinned to `FS_BASE_REG`).
+    pub x86: bool,
     /// True when lowered as an in-region inner loop (`Options.in_region_loops`).
     pub is_loop: bool,
     /// True when pure x87 compiled with `CompileOpts::x87_fp_armed`.
@@ -741,6 +743,7 @@ pub(super) fn lower(
         ic_sites: l.ic_sites,
         vec: l.vec,
         reserved: l.reserved,
+        x86: f.x86,
         is_loop,
         pure_x87: l.pure_x87,
         x87_sync: l.x87_sync,
@@ -813,20 +816,37 @@ fn compute_idom_into(preds_list: &[Vec<usize>], idom: &mut Vec<usize>) {
 /// Inline flag-free 2-way set-associative `crc32cx` L1 probe (runtime spec §3.2,
 /// the same hash as `armor_runtime::glue`'s `indirect_exit`) for the guest RIP
 /// in `target_reg` (`SCRATCH0` or `SCRATCH1`; `SCRATCH0` must hold the target
-/// RIP before `br lr` because native L1 targets read `x16`), using pinned
-/// `L1_PTR_REG` (`x24`) as the table base and `x9, x11, x12` as temps.
-/// Pays one unit of fuel on an L1 hit when `fuel_poll` is set (so misses fall
-/// back to glue without double-decrementing fuel). Zero `NZCV` clobber.
-fn l1_probe(out: &mut Vec<MInst>, target_reg: PReg, fuel_poll: bool, miss: Label, hit: Label) {
+/// RIP before `br lr` because native L1 targets read `x16`), loading `L1_PTR`
+/// from `[x28, #L1_PTR]` in parallel with `crc32cx` and using `x9, x11, x12` as
+/// temps. Way-0 falls straight through (`0` taken conditional branches on ~90%
+/// way-0 hits); way-1 is outlined into `way1_out`. Pays one unit of fuel on an
+/// L1 hit when `fuel_poll` is set (misses fall back without double-decrement).
+/// Zero `NZCV` clobber.
+#[allow(clippy::too_many_arguments)]
+fn l1_probe(
+    out: &mut Vec<MInst>,
+    way1_out: &mut Vec<MInst>,
+    target_reg: PReg,
+    fuel_poll: bool,
+    miss: Label,
+    hit: Label,
+    way1: Label,
+) {
     let x9 = Reg::P(PReg::x(9));
     let x11 = Reg::P(PReg::x(11));
     let x12 = Reg::P(PReg::x(12));
     let lr = Reg::P(PReg::LR);
-    let l1 = Reg::P(L1_PTR_REG);
     let tgt = Reg::P(target_reg);
     let st = Reg::P(STATE);
     let mut i = |x: Inst<Reg>| out.push(MInst::I(x));
-    // crc32cx w9, wzr, tgt (zero-extends into x9); and x9, x9, #0x3fe0 = set_idx * 32.
+    // Issue `ldr x11, [x28, #L1_PTR]` and `crc32cx` independently in parallel.
+    i(Inst::Ld {
+        sz: MSz::X,
+        rt: x11,
+        rn: st,
+        off: state::L1_PTR as i32,
+        acq: false,
+    });
     i(Inst::Crc32c {
         size: 3,
         rd: x9,
@@ -844,23 +864,17 @@ fn l1_probe(out: &mut Vec<MInst>, target_reg: PReg, fuel_poll: bool, miss: Label
         op: AluOp::Add,
         sz: Sz::X,
         rd: x11,
-        rn: l1,
+        rn: x11,
         rm: x9,
         shift: Shift::Lsl,
         amt: 0,
     });
-    // Both 16B ways live in one 64B cache line; issue both loads back-to-back.
+    // Way 0 falls straight through to `hit:` -> `br lr` (0 taken cond branches).
     i(Inst::LdpX {
         rt: x9,
         rt2: lr,
         rn: x11,
         off: 0,
-    });
-    i(Inst::LdpX {
-        rt: x12,
-        rt2: x11,
-        rn: x11,
-        off: 16,
     });
     i(Inst::Alu {
         op: AluOp::Eor,
@@ -872,34 +886,10 @@ fn l1_probe(out: &mut Vec<MInst>, target_reg: PReg, fuel_poll: bool, miss: Label
         amt: 0,
     });
     i(Inst::Cbz {
-        nz: false,
-        sz: Sz::X,
-        rt: x9,
-        target: hit,
-    });
-    i(Inst::Alu {
-        op: AluOp::Eor,
-        sz: Sz::X,
-        rd: x12,
-        rn: x12,
-        rm: tgt,
-        shift: Shift::Lsl,
-        amt: 0,
-    });
-    i(Inst::Cbz {
         nz: true,
         sz: Sz::X,
-        rt: x12,
-        target: miss,
-    });
-    i(Inst::Alu {
-        op: AluOp::Orr,
-        sz: Sz::X,
-        rd: lr,
-        rn: ZR,
-        rm: x11,
-        shift: Shift::Lsl,
-        amt: 0,
+        rt: x9,
+        target: way1,
     });
     out.push(MInst::Label(hit));
     let mut i = |x: Inst<Reg>| out.push(MInst::I(x));
@@ -934,6 +924,41 @@ fn l1_probe(out: &mut Vec<MInst>, target_reg: PReg, fuel_poll: bool, miss: Label
         });
     }
     i(Inst::Br(lr));
+
+    // Outlined way-1 probe (loads directly into `lr`, eliminating `mov lr, x11`).
+    way1_out.push(MInst::Label(way1));
+    way1_out.push(MInst::I(Inst::LdpX {
+        rt: x12,
+        rt2: lr,
+        rn: x11,
+        off: 16,
+    }));
+    way1_out.push(MInst::I(Inst::Alu {
+        op: AluOp::Eor,
+        sz: Sz::X,
+        rd: x12,
+        rn: x12,
+        rm: tgt,
+        shift: Shift::Lsl,
+        amt: 0,
+    }));
+    if fuel_poll {
+        way1_out.push(MInst::I(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x12,
+            target: hit,
+        }));
+        way1_out.push(MInst::I(Inst::B(miss)));
+    } else {
+        way1_out.push(MInst::I(Inst::Cbz {
+            nz: true,
+            sz: Sz::X,
+            rt: x12,
+            target: miss,
+        }));
+        way1_out.push(MInst::I(Inst::Br(lr)));
+    }
 }
 
 fn push_glue(out: &mut Vec<MInst>, off: u32) {
@@ -4771,6 +4796,11 @@ impl<'a> Lower<'a> {
                     // Already hoisted to the loop preheader.
                     return Ok(());
                 }
+                if self.f.x86 && r == HostReg::FsBase {
+                    // `x20` (`FS_BASE_REG`) holds `CpuState.seg_base[0]` across `Mode::X86` regions.
+                    self.set(v, Reg::P(FS_BASE_REG), true);
+                    return Ok(());
+                }
                 let d = self.new_v();
                 match r {
                     HostReg::Counter | HostReg::CounterFreq => self.emit(Inst::MrsSys {
@@ -6383,16 +6413,17 @@ impl<'a> Lower<'a> {
     }
 
     /// Store zero to the `ymm_hi` halves in `mask`. `lazy`: skip it all when
-    /// `CpuState.ymm_clean` says every half is zero already (`ldrb; cbnz`:
-    /// two instructions where `vzeroupper` used to cost 16 `str q`). When
-    /// `mask` covers all 16, mark the state clean. Only x16/x17 and `xzr`,
+    /// `CpuState.ymm_clean` says every half is zero already (`ldrb; cbz dirty`
+    /// = 8 B hot; the 16 `stp` zeroing body lives out of line in `self.stubs`).
+    /// When `mask` covers all 16, mark the state clean. Only x16/x17 and `xzr`,
     /// so nothing the register allocator places sits behind the branch; NZCV
     /// is untouched.
     pub(super) fn zero_ymm_hi(&mut self, mask: u16, lazy: bool) {
         let x16 = Reg::P(SCRATCH0);
         let x17 = Reg::P(SCRATCH1);
-        let skip = lazy.then(|| self.label());
-        if let Some(skip) = skip {
+        if lazy {
+            let dirty = self.label();
+            let done = self.label();
             self.emit(Inst::Ld {
                 sz: MSz::B,
                 rt: x17,
@@ -6401,11 +6432,47 @@ impl<'a> Lower<'a> {
                 acq: false,
             });
             self.emit(Inst::Cbz {
-                nz: true,
+                nz: false,
                 sz: Sz::W,
                 rt: x17,
-                target: skip,
+                target: dirty,
             });
+            self.out.push(MInst::Label(done));
+            self.stubs.push(MInst::Label(dirty));
+            self.stubs.push(MInst::I(Inst::AddImm {
+                op: AddOp::Add,
+                sz: Sz::X,
+                rd: x17,
+                rn: Reg::P(STATE),
+                imm12: state::YMM_HI as u16,
+                lsl12: false,
+            }));
+            for i in (0..16).filter(|i| mask & 1 << i != 0) {
+                self.stubs.push(MInst::I(Inst::StpX {
+                    rt: ZR,
+                    rt2: ZR,
+                    rn: x17,
+                    off: 16 * i,
+                }));
+            }
+            if mask == u16::MAX {
+                self.stubs.push(MInst::I(Inst::MovWide {
+                    op: MovOp::Z,
+                    sz: Sz::W,
+                    rd: x16,
+                    imm16: 1,
+                    hw: 0,
+                }));
+                self.stubs.push(MInst::I(Inst::St {
+                    sz: MSz::B,
+                    rt: x16,
+                    rn: Reg::P(STATE),
+                    off: state::YMM_CLEAN as i32,
+                    rel: false,
+                }));
+            }
+            self.stubs.push(MInst::I(Inst::B(done)));
+            return;
         }
         self.emit(Inst::AddImm {
             op: AddOp::Add,
@@ -6438,9 +6505,6 @@ impl<'a> Lower<'a> {
                 off: state::YMM_CLEAN as i32,
                 rel: false,
             });
-        }
-        if let Some(skip) = skip {
-            self.out.push(MInst::Label(skip));
         }
     }
 
@@ -9940,17 +10004,26 @@ impl<'a> Lower<'a> {
         if self.f.ty(t) != Ty::I32 {
             return Ok(None);
         }
-        // `d` = the 32-bit displacement, signed. Match both `Zext(Trunc(Add/Sub(x, k)))`
-        // (`ea_with_delta`) and `Zext(Add/Sub(Trunc(x), k))` (`esp_plus`).
+        // `d` = the 32-bit displacement, signed. Match `Zext(Trunc(Add/Sub(x, k)))`
+        // (`ea_with_delta`), `Zext(Add/Sub(Trunc(x), k))` (`esp_plus`), and
+        // `Zext(Trunc(x))` (`fs:[0]` / bare 32-bit base).
         let (x, d) = match self.f.op(t) {
             Op::Cast(Cast::Trunc, a) if self.f.ty(a) == Ty::I64 => match self.f.op(a) {
                 Op::Bin(BinOp::Add, x, c) if let Some(k) = self.konst(c) => (x, k as u32 as i32),
+                Op::Bin(BinOp::Add, c, x) if let Some(k) = self.konst(c) => (x, k as u32 as i32),
                 Op::Bin(BinOp::Sub, x, c) if let Some(k) = self.konst(c) => {
                     (x, (k as u32).wrapping_neg() as i32)
                 }
-                _ => return Ok(None),
+                _ => (a, 0),
             },
             Op::Bin(BinOp::Add, xt, c)
+                if let Op::Cast(Cast::Trunc, x) = self.f.op(xt)
+                    && self.f.ty(x) == Ty::I64
+                    && let Some(k) = self.konst(c) =>
+            {
+                (x, k as u32 as i32)
+            }
+            Op::Bin(BinOp::Add, c, xt)
                 if let Op::Cast(Cast::Trunc, x) = self.f.op(xt)
                     && self.f.ty(x) == Ty::I64
                     && let Some(k) = self.konst(c) =>
@@ -10014,6 +10087,7 @@ impl<'a> Lower<'a> {
                 // Optimistic: cleared below unless every incoming value is.
                 Op::Param(..) => true,
                 Op::GetReg(Gpr(r)) => r != 4,
+                Op::ReadHost(HostReg::FsBase) => true,
                 Op::Cast(Cast::Zext, y) => f.ty(y).bits() <= 32,
                 Op::Const(c) => c >> 32 == 0,
                 _ => false,
@@ -11886,8 +11960,7 @@ impl<'a> Lower<'a> {
                     let slow = self.label();
                     let miss = self.label();
                     let x10 = Reg::P(PReg::x(10));
-                    // Keep `lit` in x10 so the hot inline L1 probe (using pinned x24)
-                    // needs zero `eor` reconstruction and zero L1_PTR load on IC hit.
+                    // Hot IC check only (16 B): cold `slow:` and `ic_l1_cold` live in `self.stubs`.
                     self.emit(Inst::LdrLit {
                         rd: x10,
                         target: lit,
@@ -11909,31 +11982,9 @@ impl<'a> Lower<'a> {
                     });
                     self.out.push(MInst::Label(branch));
                     self.emit(Inst::B(slow));
-                    self.out.push(MInst::Label(slow));
                     self.ic_sites.push((lit, branch, slow, IcKind::Jump));
-                    self.alu_to(
-                        AluOp::Orr,
-                        Sz::X,
-                        Reg::P(SCRATCH0),
-                        ZR,
-                        Reg::P(SCRATCH1),
-                        Shift::Lsl,
-                        0,
-                    );
-                    self.out.push(MInst::I(Inst::MovWide {
-                        op: MovOp::Z,
-                        sz: Sz::X,
-                        rd: Reg::P(SCRATCH1),
-                        imm16: 0,
-                        hw: 0,
-                    }));
-                    if self.has_stub_exits {
-                        let lbl = self.exit_glue();
-                        self.emit(Inst::B(lbl));
-                    } else {
-                        push_glue(&mut self.out, state::GLUE_EXIT);
-                    }
-                    self.ic_l1_hot(miss, slow, x10);
+                    self.emit_ic_slow_cold(slow);
+                    self.ic_l1_cold(miss, slow, x10);
                     return Ok(());
                 } else if self.indirect_ic {
                     let lit = self.label();
@@ -11960,22 +12011,33 @@ impl<'a> Lower<'a> {
                     });
                     self.out.push(MInst::Label(branch));
                     self.emit(Inst::B(slow));
-                    self.out.push(MInst::Label(slow));
                     self.ic_sites.push((lit, branch, slow, IcKind::Jump));
-                    self.alu_to(
-                        AluOp::Orr,
-                        Sz::X,
-                        Reg::P(SCRATCH0),
-                        ZR,
-                        Reg::P(SCRATCH1),
-                        Shift::Lsl,
-                        0,
-                    );
+                    self.emit_ic_slow_cold(slow);
+                    return Ok(());
                 } else if self.inline_l1 {
                     let slow = self.label();
                     let hit = self.label();
-                    l1_probe(&mut self.out, SCRATCH0, self.fuel_poll, slow, hit);
-                    self.out.push(MInst::Label(slow));
+                    let way1 = self.label();
+                    l1_probe(
+                        &mut self.out,
+                        &mut self.stubs,
+                        SCRATCH0,
+                        self.fuel_poll,
+                        slow,
+                        hit,
+                        way1,
+                    );
+                    self.stubs.push(MInst::Label(slow));
+                    self.stubs.push(MInst::I(Inst::MovWide {
+                        op: MovOp::Z,
+                        sz: Sz::X,
+                        rd: Reg::P(SCRATCH1),
+                        imm16: 0,
+                        hw: 0,
+                    }));
+                    let lbl = self.exit_glue();
+                    self.stubs.push(MInst::I(Inst::B(lbl)));
+                    return Ok(());
                 }
                 self.out.push(MInst::I(Inst::MovWide {
                     op: MovOp::Z,
@@ -12090,20 +12152,9 @@ impl<'a> Lower<'a> {
                     });
                     self.out.push(MInst::Label(branch));
                     self.emit(Inst::B(slow));
-                    self.out.push(MInst::Label(slow));
                     self.ic_sites.push((lit, branch, slow, IcKind::Call));
-                    // Exact `mov x16, x17; movz x17, #0` signature required by `cache.rs::publish`.
-                    self.alu_to(AluOp::Orr, Sz::X, x16, ZR, x17, Shift::Lsl, 0);
-                    self.out.push(MInst::I(Inst::MovWide {
-                        op: MovOp::Z,
-                        sz: Sz::X,
-                        rd: x17,
-                        imm16: 0,
-                        hw: 0,
-                    }));
-                    let lbl = self.exit_glue();
-                    self.emit(Inst::B(lbl));
-                    self.ic_l1_hot(miss, slow, x10);
+                    self.emit_ic_slow_cold(slow);
+                    self.ic_l1_cold(miss, slow, x10);
                 } else if self.indirect_ic {
                     // `x17 = target`, `x15 = ret_pc`; `bl after_cont` sets `x30 = &cont`
                     // AND primes the CPU hardware RSB with `&cont` (0 `blr`, 0 `ret`).
@@ -12151,20 +12202,8 @@ impl<'a> Lower<'a> {
                     });
                     self.out.push(MInst::Label(branch));
                     self.emit(Inst::B(slow));
-                    self.out.push(MInst::Label(slow));
                     self.ic_sites.push((lit, branch, slow, IcKind::Call));
-                    // Slow L1 path (RAS already pushed): x16 = target RIP, x17 = 0 -> GLUE_EXIT.
-                    // Exact `mov x16, x17; movz x17, #0` signature required by `cache.rs::publish`.
-                    self.alu_to(AluOp::Orr, Sz::X, x16, ZR, x17, Shift::Lsl, 0);
-                    self.out.push(MInst::I(Inst::MovWide {
-                        op: MovOp::Z,
-                        sz: Sz::X,
-                        rd: x17,
-                        imm16: 0,
-                        hw: 0,
-                    }));
-                    let lbl = self.exit_glue();
-                    self.emit(Inst::B(lbl));
+                    self.emit_ic_slow_cold(slow);
                 } else if self.inline_l1 {
                     // `x16 = target`, `x15 = ret_pc`: `bl after_cont` sets `x30 = &cont`
                     // and primes the CPU hardware RSB with `&cont`.
@@ -12173,6 +12212,7 @@ impl<'a> Lower<'a> {
                     let after_cont = self.label();
                     let slow = self.label();
                     let hit = self.label();
+                    let way1 = self.label();
                     let x9 = Reg::P(PReg::x(9));
                     let x15 = Reg::P(PReg::x(15));
                     let lr = Reg::P(PReg::LR);
@@ -12196,7 +12236,15 @@ impl<'a> Lower<'a> {
                         rn: Reg::P(RAS_SP_REG),
                         off: 16,
                     });
-                    l1_probe(&mut self.out, SCRATCH0, self.fuel_poll, slow, hit);
+                    l1_probe(
+                        &mut self.out,
+                        &mut self.stubs,
+                        SCRATCH0,
+                        self.fuel_poll,
+                        slow,
+                        hit,
+                        way1,
+                    );
                     let exit_lbl = self.exit_glue();
                     self.stubs.push(MInst::Label(slow));
                     self.stubs.push(MInst::I(Inst::MovWide {
@@ -13386,9 +13434,10 @@ impl<'a> Lower<'a> {
         self.alu_to(AluOp::Add, Sz::X, x16, rc, rc, Shift::Lsl, 1);
         self.alu_to(AluOp::Add, Sz::X, x16, rc, x16, Shift::Lsl, 2);
         self.alu_to(AluOp::Add, Sz::X, x16, x17, x16, Shift::Lsl, 2);
-        self.emit(Inst::B(done));
 
-        // 24 MHz (Apple Silicon): floor(cnt * 125 / 3) = 41 * cnt + umulh(cnt, 0xAAAA...AAAB).
+        // Cold out-of-line: 24 MHz (Apple Silicon), 1 GHz identity, and general
+        // `q*1e9 + (r*1e9)/freq`. Keeps the 19.2 MHz hot path fall-through (0 taken branches).
+        self.out.push(MInst::TrapBegin);
         self.out.push(MInst::Label(check_24m));
         for i in mov_imm_seq(x16, ZR, 24_000_000, Sz::X) {
             self.emit(i);
@@ -13424,9 +13473,8 @@ impl<'a> Lower<'a> {
         self.alu_to(AluOp::Add, Sz::X, x16, rc, rc, Shift::Lsl, 2);
         self.alu_to(AluOp::Add, Sz::X, x16, rc, x16, Shift::Lsl, 3);
         self.alu_to(AluOp::Add, Sz::X, x16, x16, x17, Shift::Lsl, 0);
+        self.emit(Inst::B(done));
 
-        // Cold out-of-line: 1 GHz identity + general `q*1e9 + (r*1e9)/freq`.
-        self.out.push(MInst::TrapBegin);
         self.out.push(MInst::Label(slow));
         for i in mov_imm_seq(x16, ZR, 1_000_000_000, Sz::X) {
             self.emit(i);
@@ -13631,23 +13679,69 @@ impl<'a> Lower<'a> {
         push_glue(&mut self.stubs, state::GLUE_RET);
     }
 
-    /// Hot inline 2-way L1 probe emitted immediately after `slow:` for combined
+    /// Cold IC slow path at `slow` in `self.stubs`: preserves the exact
+    /// `mov x16, x17; movz x17, #0` signature required by `cache.rs::lay_out`.
+    fn emit_ic_slow_cold(&mut self, slow: Label) {
+        let x16 = Reg::P(SCRATCH0);
+        let x17 = Reg::P(SCRATCH1);
+        let lbl = self.exit_glue();
+        self.stubs.push(MInst::Label(slow));
+        self.stubs.push(MInst::I(Inst::Alu {
+            op: AluOp::Orr,
+            sz: Sz::X,
+            rd: x16,
+            rn: ZR,
+            rm: x17,
+            shift: Shift::Lsl,
+            amt: 0,
+        }));
+        self.stubs.push(MInst::I(Inst::MovWide {
+            op: MovOp::Z,
+            sz: Sz::X,
+            rd: x17,
+            imm16: 0,
+            hw: 0,
+        }));
+        self.stubs.push(MInst::I(Inst::B(lbl)));
+    }
+
+    /// Cold inline 2-way L1 probe emitted in `self.stubs` for combined
     /// `indirect_ic && inline_l1`: `lit_reg` (`x10`) holds the cached literal
-    /// (`0` if unpatched), `x24` holds pinned `L1_PTR`, and `x17` holds the
-    /// target guest RIP. Zero `eor` reconstruction, zero cold-slab jump.
-    fn ic_l1_hot(&mut self, miss: Label, slow: Label, lit_reg: Reg) {
+    /// (`0` if unpatched), and `x17` holds the target guest RIP. Outlined out
+    /// of the hot stream (-64 B hot per indirect site); way-0 falls straight
+    /// through to `br lr`.
+    fn ic_l1_cold(&mut self, miss: Label, slow: Label, lit_reg: Reg) {
         let x16 = Reg::P(SCRATCH0);
         let x17 = Reg::P(SCRATCH1);
         let hit = self.label();
-        self.out.push(MInst::Label(miss));
-        self.emit(Inst::Cbz {
+        let way1 = self.label();
+        self.stubs.push(MInst::Label(miss));
+        self.stubs.push(MInst::I(Inst::Cbz {
             nz: false,
             sz: Sz::X,
             rt: lit_reg,
             target: slow,
-        });
-        self.alu_to(AluOp::Orr, Sz::X, x16, ZR, x17, Shift::Lsl, 0);
-        l1_probe(&mut self.out, SCRATCH1, self.fuel_poll, slow, hit);
+        }));
+        self.stubs.push(MInst::I(Inst::Alu {
+            op: AluOp::Orr,
+            sz: Sz::X,
+            rd: x16,
+            rn: ZR,
+            rm: x17,
+            shift: Shift::Lsl,
+            amt: 0,
+        }));
+        let mut way1_buf = Vec::new();
+        l1_probe(
+            &mut self.stubs,
+            &mut way1_buf,
+            SCRATCH1,
+            self.fuel_poll,
+            slow,
+            hit,
+            way1,
+        );
+        self.stubs.extend(way1_buf);
     }
 
     fn fuel_check(&mut self, timeout: Label) {

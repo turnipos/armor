@@ -26,9 +26,13 @@ pub(super) enum AInst {
 }
 
 /// Allocation order: scratch-only registers first, then guest homes.
-/// `x23` (`RAS_SP_REG`) and `x24` (`L1_PTR_REG`) are pinned across regions.
-const POOL: [u8; 25] = [
-    9, 10, 11, 12, 13, 14, 15, 6, 7, 30, 0, 1, 2, 3, 4, 5, 8, 19, 20, 21, 22, 25, 26, 27, 29,
+/// `x23` (`RAS_SP_REG`) is pinned across regions (`x24` is free scratch).
+const POOL: [u8; 26] = [
+    9, 10, 11, 12, 13, 14, 15, 6, 7, 30, 24, 0, 1, 2, 3, 4, 5, 8, 19, 20, 21, 22, 25, 26, 27, 29,
+];
+/// `Mode::X86` GPR pool: omits `x20` (`FS_BASE_REG`, pinned to `CpuState.seg_base[0]`).
+const POOL_X86: [u8; 25] = [
+    9, 10, 11, 12, 13, 14, 15, 6, 7, 30, 24, 0, 1, 2, 3, 4, 5, 8, 19, 21, 22, 25, 26, 27, 29,
 ];
 /// SIMD&FP: v16–v30 first, then the XMM homes v0–v15 (v31 is move scratch).
 const VPOOL: [u8; 31] = [
@@ -249,6 +253,8 @@ struct Alloc {
     in_loop_ra: Vec<bool>,
     /// True while allocating inside a loop body block (enforces `locked`).
     lock_active: bool,
+    /// True in 32-bit `Mode::X86` (`x20` pinned to `FS_BASE_REG`, excluded from GPR pool).
+    x86: bool,
     /// [`Alloc::alloc_edge`]'s lists, kept across edges and compiles.
     edge_bufs: EdgeBufs,
 }
@@ -336,8 +342,14 @@ impl Alloc {
             locked: [false; NREGS],
             in_loop_ra: Vec::new(),
             lock_active: false,
+            x86: false,
             edge_bufs: EdgeBufs::default(),
         }
+    }
+
+    #[inline]
+    fn gpr_pool(&self) -> &'static [u8] {
+        if self.x86 { &POOL_X86 } else { &POOL }
     }
 
     fn next_use(&self, v: u32, i: usize) -> usize {
@@ -483,8 +495,13 @@ impl Alloc {
                 }
             }
             let to_start = self.block_starts[to_rb];
+            let gpr_pool = self.gpr_pool();
             for &(pv, src) in live_params.iter() {
-                let base: &[u8] = if self.vec[pv as usize] { &VPOOL } else { &POOL };
+                let base: &[u8] = if self.vec[pv as usize] {
+                    &VPOOL
+                } else {
+                    gpr_pool
+                };
                 let avail = |p: PReg, tgt: &State, until: &[Option<usize>]| {
                     base.contains(&p.0)
                         && tgt.occ[p.0 as usize].is_none()
@@ -661,7 +678,11 @@ impl Alloc {
         hint_limit: usize,
         prefer: Option<PReg>,
     ) -> Result<(PReg, Option<u32>), Error> {
-        let base: &[u8] = if self.vec[v as usize] { &VPOOL } else { &POOL };
+        let base: &[u8] = if self.vec[v as usize] {
+            &VPOOL
+        } else {
+            self.gpr_pool()
+        };
         let until = &self.reserved_until;
         let pool = || {
             base.iter()
@@ -902,6 +923,7 @@ pub(super) fn allocate_loop(
 ) -> Result<(Vec<AInst>, u32, u32, usize), Error> {
     let n = low.nvregs as usize;
     let mut a = bufs.alloc.take().unwrap_or_else(Alloc::empty);
+    a.x86 = low.x86;
     let code = &low.code;
     let has_loop = code.iter().any(|m| matches!(m, MInst::LoopHeader));
     let is_multi = has_loop
@@ -1804,6 +1826,7 @@ mod tests {
             ic_sites: Vec::new(),
             vec: alloc::vec![false; nv as usize],
             reserved: Vec::new(),
+            x86: false,
             is_loop: false,
             pure_x87: false,
             x87_sync: false,

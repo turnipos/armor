@@ -3092,3 +3092,64 @@ fn i386_x87_ie_invalid_ops_and_memory_fsub() {
     assert_eq!(st.gpr[EBX], 1);
     assert_eq!(st.gpr[EAX], 0);
 }
+
+#[test]
+fn i386_in_register_arm_x87_sse_ping_pong_and_pinned_fs() {
+    let (_g, mut x) = x86_with(Options {
+        x87_fp_armed: true,
+        in_region_loops: false,
+        ..Options::default()
+    });
+    let mem = MEM + 0x200;
+    x.put64(mem, 1.5f64.to_bits());
+    x.put64(mem + 8, 2.5f64.to_bits());
+    x.put64(mem + 16, 0.0f64.to_bits());
+    x.put32(TEB + 0x18, TEB);
+    x.put32(TEB + 0x30, PEB);
+
+    // Three separate functions called in a loop to force Int -> x87 -> SSE -> x87 -> SSE
+    // transitions across regions via in-register `arm_x87` / `arm_fp` (zero JIT exits):
+    //  +0x00: main loop (32x): read fs:[0x18], call +0x100, call +0x120, read fs:[0x30], dec ecx, jne +0, jmp +0x140 (end)
+    //  +0x100: pure x87 (fld qword [ebx]; fadd qword [ebx+8]; fstp qword [ebx+16]; ret)
+    //  +0x120: SSE2     (movsd xmm0, [ebx+16]; addsd xmm0, [ebx]; movsd [ebx+16], xmm0; ret)
+    //  +0x140: end
+    let mut code = vec![0x90u8; 0x140];
+    #[rustfmt::skip]
+    let main: &[u8] = &[
+        0x64, 0xa1, 0x18, 0x00, 0x00, 0x00,       // +0:  mov eax, fs:[0x18]
+        0xe8, 0xf5, 0x00, 0x00, 0x00,             // +6:  call +0x100 (11 + 0xf5 = 0x100)
+        0xe8, 0x10, 0x01, 0x00, 0x00,             // +11: call +0x120 (16 + 0x110 = 0x120)
+        0x64, 0x8b, 0x15, 0x30, 0x00, 0x00, 0x00, // +16: mov edx, fs:[0x30]
+        0x49,                                     // +23: dec ecx
+        0x75, 0xe6,                               // +24: jne +0 (26 - 26 = 0)
+        0xe9, 0x21, 0x01, 0x00, 0x00,             // +26: jmp +0x140 (31 + 0x121 = 0x140)
+    ];
+    #[rustfmt::skip]
+    let func_x87: &[u8] = &[
+        0xdd, 0x03,             // fld qword [ebx]
+        0xdc, 0x43, 0x08,       // fadd qword [ebx+8]
+        0xdd, 0x5b, 0x10,       // fstp qword [ebx+16]
+        0xc3,                   // ret
+    ];
+    #[rustfmt::skip]
+    let func_sse: &[u8] = &[
+        0xf2, 0x0f, 0x10, 0x43, 0x10, // movsd xmm0, [ebx+16]
+        0xf2, 0x0f, 0x58, 0x03,       // addsd xmm0, [ebx]
+        0xf2, 0x0f, 0x11, 0x43, 0x10, // movsd [ebx+16], xmm0
+        0xc3,                         // ret
+    ];
+    code[0..main.len()].copy_from_slice(main);
+    code[0x100..0x100 + func_x87.len()].copy_from_slice(func_x87);
+    code[0x120..0x120 + func_sse.len()].copy_from_slice(func_sse);
+
+    let (stop, st) = x.run(&code, &|st| {
+        st.gpr[EBX] = u64::from(mem);
+        st.gpr[ECX] = 32;
+        st.mxcsr = 0x1f80;
+    });
+    done(&stop);
+    assert_eq!(st.gpr[EAX], u64::from(TEB));
+    assert_eq!(st.gpr[EDX], u64::from(PEB));
+    assert_eq!(st.gpr[ECX], 0);
+    assert_eq!(f64::from_bits(x.get64(mem + 16)), 5.5);
+}
