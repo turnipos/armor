@@ -11754,3 +11754,381 @@ fn counted_chunk_loops_exact_across_boundaries_and_wraparound() {
         );
     }
 }
+
+#[test]
+fn repe_repne_cmpsb_scasb_matrix_and_faults_match_rosetta() {
+    let mut ros = armor_oracle::process::Process::rosetta().unwrap();
+    let ops: &[(&str, &[u8], bool, bool)] = &[
+        ("repe cmpsb", &[0xf3, 0xa6], true, false),
+        ("repne cmpsb", &[0xf2, 0xa6], true, true),
+        ("repe scasb", &[0xf3, 0xae], false, false),
+        ("repne scasb", &[0xf2, 0xae], false, true),
+    ];
+
+    // 1. Exhaustive Rosetta comparison across counts, stop offsets (including page
+    //    boundaries), alignments, full exhaustion, RCX=0, and both DF=0 / DF=1.
+    for &(name, code, is_cmps, repne) in ops {
+        let stop_offsets: &[Option<usize>] = &[
+            None,
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(14),
+            Some(15),
+            Some(16),
+            Some(17),
+            Some(31),
+            Some(32),
+            Some(33),
+            Some(4095),
+            Some(4096),
+            Some(4097),
+        ];
+        for &df in &[false, true] {
+            for &rcx in &[0u64, 1, 2, 15, 16, 17, 32, 64, 4100] {
+                for &stop_at in stop_offsets {
+                    if let Some(pos) = stop_at
+                        && pos as u64 >= rcx
+                    {
+                        continue;
+                    }
+                    // Keep DF=1 within the 0x3000 buffer without crossing below 0.
+                    if df && rcx > 64 {
+                        continue;
+                    }
+                    let mut c = case(code);
+                    c.mem = vec![0x42u8; 0x3000];
+                    let rsi_off = if df { 0x0400u64 } else { 0x0003u64 };
+                    let rdi_off = if df { 0x1800u64 } else { 0x1005u64 };
+                    // Initialize arrays so every byte continues the loop unless overridden at `stop_at`.
+                    if is_cmps {
+                        if repne {
+                            // REPNE CMPSB continues while mem[rsi] != mem[rdi].
+                            for b in &mut c.mem[0x0000..0x1000] {
+                                *b = 0x31;
+                            }
+                            for b in &mut c.mem[0x1000..0x3000] {
+                                *b = 0x79;
+                            }
+                        } else {
+                            // REPE CMPSB continues while mem[rsi] == mem[rdi].
+                            for i in 0usize..0x1000 {
+                                let v = (i.wrapping_mul(17) ^ 0x55) as u8;
+                                c.mem[i] = v;
+                                c.mem[0x1000 + i] = v;
+                            }
+                            if !df {
+                                // Copy exact pattern to misaligned offsets.
+                                for k in 0..rcx.min(4100) as usize {
+                                    let v = (k.wrapping_mul(29).wrapping_add(7)) as u8;
+                                    c.mem[rsi_off as usize + k] = v;
+                                    c.mem[rdi_off as usize + k] = v;
+                                }
+                            }
+                        }
+                    } else {
+                        c.gpr[RAX] = 0x5a;
+                        let fill = if repne { 0x13 } else { 0x5a };
+                        c.mem.fill(fill);
+                    }
+                    if let Some(pos) = stop_at {
+                        let di = if df {
+                            rdi_off as usize - pos
+                        } else {
+                            rdi_off as usize + pos
+                        };
+                        let si = if df {
+                            rsi_off as usize - pos
+                        } else {
+                            rsi_off as usize + pos
+                        };
+                        if is_cmps {
+                            if repne {
+                                c.mem[di] = c.mem[si]; // make equal -> stop
+                            } else {
+                                c.mem[di] = c.mem[si].wrapping_add(0x41); // make unequal -> stop
+                            }
+                        } else if repne {
+                            c.mem[di] = 0x5a; // equal AL -> stop
+                        } else {
+                            c.mem[di] = 0x99; // unequal AL -> stop
+                        }
+                    }
+                    // Seed non-trivial entry status flags so RCX=0 preservation is checked!
+                    c.rflags = 0x897 | if df { 0x400 } else { 0 };
+                    c.gpr[RCX] = rcx;
+                    c.gpr[6] = MEM_BASE + rsi_off;
+                    c.gpr[7] = MEM_BASE + rdi_off;
+                    let sr = ros.run(&c).unwrap();
+                    let (_g, mut f) = armor();
+                    let sf = f.run(&c).unwrap();
+                    assert_eq!(
+                        sf.gpr, sr.gpr,
+                        "{name} df={df} rcx={rcx} stop={stop_at:?}: GPR mismatch"
+                    );
+                    assert_eq!(
+                        sf.rflags & 0xcdd,
+                        sr.rflags & 0xcdd,
+                        "{name} df={df} rcx={rcx} stop={stop_at:?}: RFLAGS mismatch (got={:#x} want={:#x})",
+                        sf.rflags & 0xcdd,
+                        sr.rflags & 0xcdd
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Exact I3 faults:
+    //    (a) Fault at byte 0 preserves entry RFLAGS + exact RSI/RDI/RCX.
+    //    (b) Fault at byte `k > 0` (k = 1, 16, 17, 35) sets RFLAGS to the exact
+    //        comparison flags of byte `k - 1` and exact advanced RSI/RDI/RCX!
+    for &(name, code, is_cmps, repne) in ops {
+        let (_g, mut f) = armor();
+        for &k in &[0usize, 1, 16, 17, 35] {
+            let mut c = case(code);
+            c.mem = vec![0x42u8; 0x4000];
+            if is_cmps {
+                if repne {
+                    // Continue while mem[rsi] != mem[rdi]: byte k-1 has 0x20 - 0x70 (CF=1,SF=1,OF=0,ZF=0,AF=0,PF=0)
+                    c.mem[0x100..0x200].fill(0x20);
+                    c.mem[0x3f80..0x4000].fill(0x70);
+                } else {
+                    c.mem[0x100..0x200].fill(0x55);
+                    c.mem[0x3f80..0x4000].fill(0x55);
+                }
+            } else {
+                c.gpr[RAX] = 0x5a;
+                c.mem[0x3f80..0x4000].fill(if repne { 0x13 } else { 0x5a });
+            }
+            let init_flags = 0x897u64; // CF|PF|AF|SF|OF set, ZF=0
+            c.rflags = init_flags;
+            c.gpr[RCX] = 64;
+            c.gpr[6] = MEM_BASE + 0x100;
+            c.gpr[7] = MEM_BASE + (0x4000 - k) as u64; // faults at byte `k` (MEM_BASE + 0x4000 unmapped!)
+            let (stop, st) = run_stop(&mut f, &c);
+            assert_eq!(
+                stop,
+                Stop::Fault {
+                    reason: Reason::Access,
+                    rip: CODE_BASE
+                },
+                "{name} fault at k={k}"
+            );
+            assert_eq!(st.gpr[RCX], 64 - k as u64, "{name} k={k} RCX");
+            assert_eq!(st.gpr[7], MEM_BASE + 0x4000, "{name} k={k} RDI");
+            if is_cmps {
+                assert_eq!(st.gpr[6], MEM_BASE + 0x100 + k as u64, "{name} k={k} RSI");
+            }
+            if k == 0 {
+                assert_eq!(
+                    st.rflags & 0x8d5,
+                    init_flags & 0x8d5,
+                    "{name} k=0 must preserve entry RFLAGS (got={:#x} want={:#x})",
+                    st.rflags & 0x8d5,
+                    init_flags & 0x8d5
+                );
+            } else {
+                // Compare against Rosetta running exactly `k` iterations (no fault).
+                let mut ck = c.clone();
+                ck.gpr[RCX] = k as u64;
+                let sr = ros.run(&ck).unwrap();
+                assert_eq!(
+                    st.rflags & 0x8d5,
+                    sr.rflags & 0x8d5,
+                    "{name} k={k} fault RFLAGS must match byte k-1 (got={:#x} want={:#x})",
+                    st.rflags & 0x8d5,
+                    sr.rflags & 0x8d5
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ptest_pmulld_store_group_and_minss_match_rosetta() {
+    let mut ros = armor_oracle::process::Process::rosetta().unwrap();
+
+    // 1. PTEST / VPTEST (128 & 256, including self `a == b`): verify ALL 6 flags
+    //    (especially PF=0, AF=0, OF=0, SF=0, ZF, CF) + conditional branches!
+    #[rustfmt::skip]
+    let ptest_flags: &[u8] = &[
+        0x66, 0x0f, 0x38, 0x17, 0xc1, // ptest xmm0, xmm1
+        0x9c,                         // pushfq
+        0x58,                         // pop rax
+        0x66, 0x0f, 0x38, 0x17, 0xd2, // ptest xmm2, xmm2 (a == b -> CF=0!)
+        0x9c,                         // pushfq
+        0x5b,                         // pop rbx
+        0x66, 0x0f, 0x38, 0x17, 0xc1, // ptest xmm0, xmm1
+        0x0f, 0x94, 0xc1,             // sete cl
+        0x0f, 0x92, 0xc2,             // setb dl
+    ];
+    for &(x0, x1, x2) in &[
+        (0u128, 0u128, 0u128),
+        (0u128, 0xffff_ffff_ffff_ffff_u128, 1u128),
+        (
+            0x1234_5678u128,
+            0x1234_5678u128,
+            0x8000_0000_0000_0000_0000_0000_0000_0000u128,
+        ),
+        (
+            0x00ff_00ff_0000_0000_0000_0000_1111_2222u128,
+            0x00ff_0000_0000_0000_0000_0000_0000_0001u128,
+            0u128,
+        ),
+        (
+            0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffffu128,
+            0x0000_0000_0000_0000_0000_0000_0000_0000u128,
+            0xffu128,
+        ),
+    ] {
+        let mut c = case(ptest_flags);
+        c.mem = vec![0; 0x2000];
+        c.gpr[4] = MEM_BASE + 0x1000;
+        c.rflags = 0x8d5; // start with ALL flags set to verify PTEST clears OF/SF/AF/PF!
+        c.xmm[0] = x0;
+        c.xmm[1] = x1;
+        c.xmm[2] = x2;
+        let (_g, mut f) = armor();
+        let sf = f.run(&c).unwrap();
+        // Verify exact Intel SDM PTEST semantics directly (Rosetta 2 has a known erratum
+        // leaving OF/SF/AF/PF uncleared on PTEST; see difffuzz/src/errata.rs).
+        let want_zf = u64::from((x0 & x1) == 0);
+        let want_cf = u64::from((x1 & !x0) == 0);
+        let want_fl = (want_zf << 6) | want_cf;
+        let want_self = u64::from(x2 == 0) << 6 | 1; // x2 & !x2 == 0 => CF=1!
+        assert_eq!(
+            sf.gpr[RAX] & 0x8d5,
+            want_fl,
+            "ptest rflags x0={x0:#x} x1={x1:#x}"
+        );
+        assert_eq!(sf.gpr[3] & 0x8d5, want_self, "ptest self rflags x2={x2:#x}");
+        assert_eq!(sf.gpr[RCX] & 0xff, want_zf, "ptest sete");
+        assert_eq!(sf.gpr[2] & 0xff, want_cf, "ptest setb");
+        assert_eq!(sf.rflags & 0x8d5, want_fl, "ptest exit rflags");
+    }
+
+    // 2. SSE2 `pmuludq`x2 -> `mul v.4s` fusion across signed/unsigned/overflow lanes.
+    #[rustfmt::skip]
+    let sse2_pmulld: &[u8] = &[
+        0x66, 0x0f, 0x6f, 0xd0,       // movdqa xmm2, xmm0
+        0x66, 0x0f, 0x73, 0xd2, 0x20, // psrlq xmm2, 32
+        0x66, 0x0f, 0x6f, 0xd9,       // movdqa xmm3, xmm1
+        0x66, 0x0f, 0x73, 0xd3, 0x20, // psrlq xmm3, 32
+        0x66, 0x0f, 0xf4, 0xc1,       // pmuludq xmm0, xmm1
+        0x66, 0x0f, 0xf4, 0xd3,       // pmuludq xmm2, xmm3
+        0x66, 0x0f, 0x70, 0xc0, 0x08, // pshufd xmm0, xmm0, 0x08
+        0x66, 0x0f, 0x70, 0xd2, 0x08, // pshufd xmm2, xmm2, 0x08
+        0x66, 0x0f, 0x62, 0xc2,       // punpckldq xmm0, xmm2
+    ];
+    let mut c = case(sse2_pmulld);
+    c.xmm[0] = u128::from_le_bytes([
+        0xff, 0xff, 0xff, 0x7f, 0x01, 0x00, 0x00, 0x80, 0x34, 0x12, 0xcd, 0xab, 0x00, 0x00, 0x00,
+        0x00,
+    ]);
+    c.xmm[1] = u128::from_le_bytes([
+        0x03, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x78, 0x56, 0x34, 0x12, 0xef, 0xbe, 0xad,
+        0xde,
+    ]);
+    let sr = ros.run(&c).unwrap();
+    let sf = {
+        let (_g, mut f) = armor();
+        f.run(&c).unwrap()
+    };
+    assert_eq!(sf.xmm[0], sr.xmm[0], "sse2 pmulld fusion mismatch");
+
+    // 3. Contiguous 4x unaligned `movups` store-align dedup: aligned, unaligned, AND
+    //    exact I3 fault on store #2 (at MEM_BASE + 0x4000)!
+    #[rustfmt::skip]
+    let four_stores: &[u8] = &[
+        0x0f, 0x11, 0x07,       // +0: movups [rdi], xmm0
+        0x0f, 0x11, 0x4f, 0x10, // +3: movups [rdi+16], xmm1
+        0x0f, 0x11, 0x57, 0x20, // +7: movups [rdi+32], xmm2
+        0x0f, 0x11, 0x5f, 0x30, // +11: movups [rdi+48], xmm3
+    ];
+    for &off in &[0x200u64, 0x205u64] {
+        let mut c = case(four_stores);
+        c.mem = vec![0; 0x1000];
+        c.gpr[7] = MEM_BASE + off;
+        c.xmm[0] = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+        c.xmm[1] = 0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000;
+        c.xmm[2] = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+        c.xmm[3] = 0xdead_beef_cafe_babe_1337_c0de_baad_f00d;
+        let sr = ros.run(&c).unwrap();
+        let (_g, mut f) = armor();
+        let sf = f.run(&c).unwrap();
+        assert_eq!(sf.mem, sr.mem, "four_stores off={off:#x}");
+    }
+    // Fault on store #2: aligned 0x3fe0 (+32 = 0x4000) and unaligned 0x3fd5 (+32 = 0x3ff5..0x4005).
+    for &off in &[0x3fe0u64, 0x3fd5u64] {
+        let (_g, mut f) = armor();
+        let mut c = case(four_stores);
+        c.mem = vec![0; 0x4000];
+        c.gpr[7] = MEM_BASE + off;
+        c.xmm[0] = 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00;
+        c.xmm[1] = 0xaabb_ccdd_eeff_0011_2233_4455_6677_8899;
+        c.xmm[2] = 0x5555_5555_5555_5555_5555_5555_5555_5555;
+        let (stop, st) = run_stop(&mut f, &c);
+        assert_eq!(
+            stop,
+            Stop::Fault {
+                reason: Reason::Access,
+                rip: CODE_BASE + 7
+            },
+            "four_stores fault off={off:#x} must blame store #2"
+        );
+        let o = off as usize;
+        assert_eq!(
+            u128::from_le_bytes(st.mem[o..o + 16].try_into().unwrap()),
+            c.xmm[0]
+        );
+        assert_eq!(
+            u128::from_le_bytes(st.mem[o + 16..o + 32].try_into().unwrap()),
+            c.xmm[1]
+        );
+    }
+
+    // 4. `!afp` (`Features::BASELINE`) scalar `minss`/`maxss` across live integer flags
+    //    matches Rosetta on NaN, -0.0/+0.0, normals, and preserves upper 96 bits & flags!
+    #[rustfmt::skip]
+    let min_max_live_flags: &[u8] = &[
+        0x48, 0x39, 0xd8,       // cmp rax, rbx
+        0xf3, 0x0f, 0x5d, 0xc1, // minss xmm0, xmm1
+        0xf3, 0x0f, 0x5f, 0xd3, // maxss xmm2, xmm3
+        0x0f, 0x9c, 0xc1,       // setl cl
+    ];
+    let vals: &[f32] = &[
+        0.0,
+        -0.0,
+        1.5,
+        -2.5,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    let (_g, mut f_base) = armor_with(Options {
+        features: armor_core::Features::BASELINE,
+        ..Options::default()
+    });
+    for &a in vals {
+        for &b in vals {
+            let mut c = case(min_max_live_flags);
+            c.gpr[RAX] = 3;
+            c.gpr[3] = 7;
+            c.xmm[0] = (0xdead_beef_cafe_babe_1234_5678u128 << 32) | a.to_bits() as u128;
+            c.xmm[1] = (0xaaaa_bbbb_cccc_dddd_eeee_ffffu128 << 32) | b.to_bits() as u128;
+            c.xmm[2] = (0x1111_2222_3333_4444_5555_6666u128 << 32) | a.to_bits() as u128;
+            c.xmm[3] = (0x9999_8888_7777_6666_5555_4444u128 << 32) | b.to_bits() as u128;
+            let sr = ros.run(&c).unwrap();
+            let sf = f_base.run(&c).unwrap();
+            assert_eq!(sf.xmm[0], sr.xmm[0], "minss({a:?}, {b:?}) mismatch");
+            assert_eq!(sf.xmm[2], sr.xmm[2], "maxss({a:?}, {b:?}) mismatch");
+            assert_eq!(
+                sf.gpr[RCX] & 0xff,
+                sr.gpr[RCX] & 0xff,
+                "live flags clobbered"
+            );
+            assert_eq!(sf.rflags & 0x8d5, sr.rflags & 0x8d5, "exit rflags");
+            assert_eq!(sf.mxcsr & 0x3f, sr.mxcsr & 0x3f, "mxcsr({a:?}, {b:?})");
+        }
+    }
+}

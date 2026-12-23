@@ -552,6 +552,9 @@ pub enum FlagOp {
         esz: u8,
         signal: bool,
     },
+    /// PTEST/VPTEST: `a` and `b` are `V128` (`r` = `a`); `ZF = (a == 0)`,
+    /// `CF = (b == 0)`, and `SF = OF = PF = AF = 0`.
+    PTest,
 }
 
 /// A guest exit's reason.
@@ -647,11 +650,13 @@ pub enum HostReg {
     GsBase,
 }
 
-/// Kind of inline bounded repeated string loop (`REP MOVS*` / `REP STOS*`).
+/// Kind of inline bounded repeated string loop (`REP MOVS*/STOS*/CMPSB/SCASB`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepStringOp {
     Movs,
     Stos,
+    Cmps { repne: bool },
+    Scas { repne: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2194,9 +2199,15 @@ impl fmt::Display for Func {
                             next_ip,
                             gapped,
                         } => {
-                            write!(f, "  rep_")?;
-                            lower_name(op, f)?;
-                            write!(f, ".{ty}.")?;
+                            let op_name = match op {
+                                RepStringOp::Movs => "rep_movs",
+                                RepStringOp::Stos => "rep_stos",
+                                RepStringOp::Cmps { repne: false } => "repe_cmps",
+                                RepStringOp::Cmps { repne: true } => "repne_cmps",
+                                RepStringOp::Scas { repne: false } => "repe_scas",
+                                RepStringOp::Scas { repne: true } => "repne_scas",
+                            };
+                            write!(f, "  {op_name}.{ty}.")?;
                             lower_name(ord, f)?;
                             if *gapped {
                                 write!(f, ".gap")?;

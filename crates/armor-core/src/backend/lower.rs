@@ -1814,10 +1814,15 @@ impl<'a> Lower<'a> {
                                 a: m,
                                 b: k,
                                 r,
-                            } if self.konst(k) == Some(0xffff)
-                                && self.uses[r.0 as usize] == fl_refs(fl, r)
+                            } if self.uses[r.0 as usize] == fl_refs(fl, r)
                                 && self.uses[m.0 as usize] == 1 + fl_refs(fl, m)
-                                && let Some((0, None, v_fold)) = self.match_vmovmask_chain(m) =>
+                                && let Some((esz, hi, v_fold)) = self.match_vmovmask_chain(m)
+                                && matches!(
+                                    (esz, hi.is_some(), self.konst(k)),
+                                    (0, false, Some(0xffff))
+                                        | (2, false, Some(0xf))
+                                        | (2, true, Some(0xff))
+                                ) =>
                             {
                                 for u in v_fold.into_iter().flatten() {
                                     self.fold[u.0 as usize] = true;
@@ -4470,6 +4475,19 @@ impl<'a> Lower<'a> {
             {
                 Ok(())
             }
+            Op::Store { .. } if self.vreg[v.0 as usize].is_some() => Ok(()),
+            Op::Store {
+                addr,
+                v: x,
+                ord: Ordering::Tso,
+                ..
+            } if self.f.ty(x) == Ty::V128
+                && self.feat.lrcpc2
+                && !self.is_aligned16(addr)
+                && self.try_store_v128_group(v, addr, x, snap, rest)? =>
+            {
+                Ok(())
+            }
             Op::Load { addr, ord, .. } if self.f.ty(v) == Ty::V128 => {
                 if self.vreg[v.0 as usize].is_some() {
                     return Ok(());
@@ -5178,21 +5196,48 @@ impl<'a> Lower<'a> {
                 } else if scalar {
                     match op {
                         FOp::Min | FOp::Max => {
-                            let t = self.new_q();
-                            self.emit(Inst::Fcmp {
-                                esz,
-                                signal: true,
-                                rn: ra,
-                                rm: rb,
-                            });
-                            self.emit(Inst::Fcsel {
-                                esz,
-                                rd: t,
-                                rn: ra,
-                                rm: rb,
-                                cond: if op == FOp::Min { Cond::Mi } else { Cond::Gt },
-                            });
-                            self.insert_lane0_or_skip(v, a, esz, t)?
+                            if self
+                                .nzcv
+                                .is_some_and(|(cur, _)| self.hot_direct_flag[cur.0 as usize])
+                                && (!self.upper_zero(a, esz)
+                                    || self.upper_zero(b, esz)
+                                    || self.skip_upper_lane(v, esz))
+                            {
+                                // Scalar `fcmgt s/d` + `bsl`: exact lane-0 compare and
+                                // IEEE-754 `#I`/`#D` exceptions with ZERO `NZCV` clobber
+                                // when hardware `NZCV` is live (avoids `mrs`/`msr nzcv`).
+                                let (x, y) = if op == FOp::Min { (rb, ra) } else { (ra, rb) };
+                                let mask = self.new_q();
+                                self.emit(Inst::FcmScalar {
+                                    op: V3Op::Fcmgt,
+                                    esz,
+                                    rd: mask,
+                                    rn: x,
+                                    rm: y,
+                                });
+                                self.emit(Inst::Bsl {
+                                    rd: mask,
+                                    rn: ra,
+                                    rm: rb,
+                                });
+                                self.insert_lane0_or_skip(v, a, esz, mask)?
+                            } else {
+                                let t = self.new_q();
+                                self.emit(Inst::Fcmp {
+                                    esz,
+                                    signal: true,
+                                    rn: ra,
+                                    rm: rb,
+                                });
+                                self.emit(Inst::Fcsel {
+                                    esz,
+                                    rd: t,
+                                    rn: ra,
+                                    rm: rb,
+                                    cond: if op == FOp::Min { Cond::Mi } else { Cond::Gt },
+                                });
+                                self.insert_lane0_or_skip(v, a, esz, t)?
+                            }
                         }
                         _ => {
                             let t = self.new_q();
@@ -7148,6 +7193,249 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Group up to 4 contiguous unaligned `V128` TSO stores with identical mod-16
+    /// alignment (`align_key(addr, 15)`) under ONE shared `and #15; cbnz` check and
+    /// ONE cold `dmb ishst`, keeping per-store `FaultPoint` snapshots `I3`-exact.
+    fn try_store_v128_group(
+        &mut self,
+        v0: Value,
+        addr0: Value,
+        x0: Value,
+        snap0: Option<usize>,
+        rest: &[Value],
+    ) -> Result<bool, Error> {
+        let Some(key0) = self.align_key(addr0, 15) else {
+            return Ok(false);
+        };
+        if key0.is_empty() {
+            return Ok(false);
+        }
+        let base_ready = |l: &Self, a: Value| -> bool {
+            let mut cur = a;
+            for _ in 0..4 {
+                if l.vreg[cur.0 as usize].is_some()
+                    || matches!(l.f.op(cur), Op::GetReg(Gpr::RSP) | Op::Const(_))
+                {
+                    return true;
+                }
+                match l.f.op(cur) {
+                    Op::Bin(BinOp::Add, x, y) if l.konst(y).is_some() => cur = x,
+                    Op::Bin(BinOp::Add, y, x) if l.konst(y).is_some() => cur = x,
+                    Op::Bin(BinOp::Sub, x, y) if l.konst(y).is_some() => cur = x,
+                    _ => return false,
+                }
+            }
+            false
+        };
+        let sp0 =
+            snap0.map(|si| self.canonical_rsp(self.f.snapshots[si].1.gpr[Gpr::RSP.0 as usize]));
+        let mut group: [(Value, Value, Value, Option<usize>); 4] = [(v0, addr0, x0, snap0); 4];
+        let mut count = 1usize;
+        let mut cur_snap = snap0;
+        for &u in rest {
+            if count >= 4 {
+                break;
+            }
+            match self.f.op(u) {
+                Op::GuestPc(pc) => {
+                    cur_snap = self.f.snapshots.iter().position(|(p, _)| *p == pc);
+                }
+                Op::Const(_) => {}
+                Op::Bin(BinOp::Add | BinOp::Sub, a, b)
+                    if self.flags_of[u.0 as usize].is_none()
+                        && (self.konst(a).is_some() || self.konst(b).is_some()) => {}
+                Op::Store {
+                    addr,
+                    v: x,
+                    ord: Ordering::Tso,
+                    ..
+                } if self.f.ty(x) == Ty::V128
+                    && self.vreg[u.0 as usize].is_none()
+                    && self.vreg[x.0 as usize].is_some()
+                    && self.f.unwindless_gapped.binary_search(&u).is_err()
+                    && !self.is_aligned16(addr)
+                    && self.align_key(addr, 15) == Some(key0)
+                    && base_ready(self, addr)
+                    && cur_snap.map(|si| {
+                        self.canonical_rsp(self.f.snapshots[si].1.gpr[Gpr::RSP.0 as usize])
+                    }) == sp0 =>
+                {
+                    group[count] = (u, addr, x, cur_snap);
+                    count += 1;
+                }
+                _ => break,
+            }
+        }
+        if count < 2 {
+            return Ok(false);
+        }
+        self.sync_sp_for_snap(snap0)?;
+        // Resolve every store's `(rt, rn, off)` BEFORE `cbnz` and require a shared
+        // base register `rn0` so only `rt[0..count]` (<=4 V-regs) and `rn0` (1 GPR)
+        // are used inside `TrapBegin..TrapEnd`, all guaranteed resident before `cbnz`.
+        #[derive(Clone, Copy)]
+        struct StoreSlot {
+            rt: Reg,
+            off: i32,
+            fl_slow: Option<Label>,
+            fl_fast: Option<Label>,
+            snap: Option<usize>,
+        }
+        let mut resolved = [StoreSlot {
+            rt: ZR,
+            off: 0,
+            fl_slow: None,
+            fl_fast: None,
+            snap: None,
+        }; 4];
+        let mut rn0 = ZR;
+        let mut actual = 0usize;
+        for i in 0..count {
+            let (_, addr, x, s) = group[i];
+            let (rn, off) = self.addr_mode(addr, 16, false)?;
+            if off > 247 {
+                if i == 0 {
+                    return Ok(false);
+                }
+                break;
+            }
+            if i == 0 {
+                rn0 = rn;
+            } else if rn != rn0 {
+                break;
+            }
+            let rt = self.val(x)?;
+            let fl_slow = s.map(|_| self.label());
+            let fl_fast = s.map(|_| self.label());
+            resolved[i] = StoreSlot {
+                rt,
+                off,
+                fl_slow,
+                fl_fast,
+                snap: s,
+            };
+            actual = i + 1;
+        }
+        if actual < 2 {
+            return Ok(false);
+        }
+        let count = actual;
+        let x16 = Reg::P(SCRATCH0);
+        let x17 = Reg::P(SCRATCH1);
+        let slow = self.label();
+        let done = self.label();
+        // Touch every distinct `rt[i]` BEFORE `cbnz` via `fmov` (whose result is used
+        // directly by the fast path's low-64 `stlur`), and `rn0` via `and #15`, so
+        // every operand of `TrapBegin..TrapEnd` is already in a physical register at
+        // `TrapBegin` and RA state stays identical at `done`.
+        let rt0 = resolved[0].rt;
+        let mut r_lo: [Reg; 4] = [x17; 4];
+        for i in 1..count {
+            let rt = resolved[i].rt;
+            if rt == rt0 {
+                r_lo[i] = x17;
+            } else if let Some(j) = (1..i).find(|&j| resolved[j].rt == rt) {
+                r_lo[i] = r_lo[j];
+            } else {
+                let d = self.new_v();
+                self.emit(Inst::FmovFromV {
+                    sz: Sz::X,
+                    rd: d,
+                    rn: rt,
+                });
+                r_lo[i] = d;
+            }
+        }
+        self.emit(Inst::FmovFromV {
+            sz: Sz::X,
+            rd: x17,
+            rn: rt0,
+        });
+        let off0 = resolved[0].off;
+        let check_reg = if off0 & 15 == 0 {
+            rn0
+        } else {
+            let (op, imm12) = if off0 >= 0 {
+                (AddOp::Add, off0 as u16)
+            } else {
+                (AddOp::Sub, (-off0) as u16)
+            };
+            self.emit(Inst::AddImm {
+                op,
+                sz: Sz::X,
+                rd: x16,
+                rn: rn0,
+                imm12,
+                lsl12: false,
+            });
+            x16
+        };
+        self.emit(Inst::LogImm {
+            op: LogOp::And,
+            sz: Sz::X,
+            rd: x16,
+            rn: check_reg,
+            imm: 15,
+        });
+        self.emit(Inst::Cbz {
+            nz: true,
+            sz: Sz::X,
+            rt: x16,
+            target: slow,
+        });
+        self.out.push(MInst::TrapBegin);
+        self.out.push(MInst::Label(slow));
+        self.emit(Inst::Dmb(Barrier::IshSt));
+        for &slot in &resolved[..count] {
+            self.fault = slot.fl_slow;
+            self.emit_access(Inst::StQ {
+                rt: slot.rt,
+                rn: rn0,
+                off: slot.off,
+            });
+        }
+        self.fault = None;
+        self.emit(Inst::B(done));
+        self.out.push(MInst::TrapEnd);
+        for &slot in &resolved[..count] {
+            if let (Some(fl), Some(si)) = (slot.fl_slow, slot.snap) {
+                self.fault_stub_idx(fl, si)?;
+            }
+        }
+        for (i, &slot) in resolved[..count].iter().enumerate() {
+            self.emit(Inst::Umov {
+                esz: 3,
+                rd: x16,
+                rn: slot.rt,
+                si: 1,
+            });
+            self.fault = slot.fl_fast;
+            self.emit_access(Inst::St {
+                sz: MSz::X,
+                rt: r_lo[i],
+                rn: rn0,
+                off: slot.off,
+                rel: true,
+            });
+            self.emit_access(Inst::St {
+                sz: MSz::X,
+                rt: x16,
+                rn: rn0,
+                off: slot.off + 8,
+                rel: true,
+            });
+            self.fault = None;
+            if let (Some(fl), Some(si)) = (slot.fl_fast, slot.snap) {
+                self.fault_stub_idx(fl, si)?;
+            }
+        }
+        self.out.push(MInst::Label(done));
+        for &(u, _, _, _) in &group[1..count] {
+            self.vreg[u.0 as usize] = Some(ZR);
+        }
+        Ok(true)
+    }
+
     /// Byte-masked 64-bit store (`MASKMOVQ`): stores byte `k` of `data` to
     /// `addr + k` iff bit 7 of byte `k` of `mask` is set, with per-byte
     /// `FaultPoint` stubs inside `SkipBegin..SkipEnd`.
@@ -8700,20 +8988,41 @@ impl<'a> Lower<'a> {
         }
         let in_a = (0..n).filter(|&i| sel[i as usize] == i).count();
         let in_b = (0..n).filter(|&i| sel[i as usize] == n + i).count();
-        let (d, fixed) = if in_a == 0 && in_b == 0 {
+        // Check whether a single-source `ext ra, ra, #(j<<esz)` places strictly more
+        // lanes in their final positions (turns 3D cross-product `0xC9` `[1,2,0,3]` and
+        // `0xD2` `[2,0,1,3]` from 4 insns into 3: `ext + 2×ins`).
+        let mut best_ext: Option<(u8, usize)> = None;
+        for j in 1..n {
+            let hits = (0..n).filter(|&i| sel[i as usize] == (i + j) % n).count();
+            if hits > in_a.max(in_b) && best_ext.is_none_or(|(_, bh)| hits > bh) {
+                best_ext = Some((j, hits));
+            }
+        }
+        let (d, fixed, ext_j) = if let Some((j, _)) = best_ext {
+            let d = self.new_q();
+            self.emit(Inst::Ext {
+                rd: d,
+                rn: ra,
+                rm: ra,
+                idx: j << esz,
+            });
+            (d, u8::MAX, Some(j))
+        } else if in_a == 0 && in_b == 0 {
             let (rn, si) = src(sel[0]);
             let d = self.new_q();
             self.emit(Inst::DupElem { esz, rd: d, rn, si });
-            (d, sel[0])
+            (d, sel[0], None)
         } else if in_b > in_a {
-            (self.copy_q(b)?, u8::MAX)
+            (self.copy_q(b)?, u8::MAX, None)
         } else {
-            (self.copy_q(a)?, u8::MAX)
+            (self.copy_q(a)?, u8::MAX, None)
         };
-        let base_b = in_b > in_a;
+        let base_b = ext_j.is_none() && in_b > in_a;
         for i in 0..n {
             let s = sel[i as usize];
-            let placed = if fixed != u8::MAX {
+            let placed = if let Some(j) = ext_j {
+                s == (i + j) % n
+            } else if fixed != u8::MAX {
                 s == fixed
             } else if base_b {
                 s == n + i
@@ -8884,7 +9193,7 @@ impl<'a> Lower<'a> {
         d
     }
 
-    fn v2(&mut self, op: V2Op, esz: u8, q: bool, rn: Reg) -> Reg {
+    pub(super) fn v2(&mut self, op: V2Op, esz: u8, q: bool, rn: Reg) -> Reg {
         let d = self.new_q();
         self.emit(Inst::V2 {
             op,
@@ -11176,6 +11485,49 @@ impl<'a> Lower<'a> {
     ) -> Result<(), Error> {
         let can_tbz = hot_target && self.f.insts.len() < 2048;
         if self.vreg[c.0 as usize].is_none() {
+            // `FlagOp::PTest` branch (`ptest`/`vptest` + `jz/jnz/jc/jnc`):
+            // evaluate ONLY the queried vector via `umaxv.4s; fmov w; cbz/cbnz` (3 insns, 0 NZCV!).
+            if let Op::Cond(fl, cc) = self.f.op(c)
+                && matches!(cc, Cc::E | Cc::Ne | Cc::B | Cc::Ae)
+            {
+                let fl_src = if matches!(cc, Cc::E | Cc::Ne) {
+                    self.src(fl, crate::ir::Flag::Zf)
+                } else {
+                    self.src(fl, crate::ir::Flag::Cf)
+                };
+                if let Op::Flags {
+                    op: FlagOp::PTest,
+                    a,
+                    b,
+                    ..
+                } = self.f.op(fl_src)
+                {
+                    let vec = if matches!(cc, Cc::E | Cc::Ne) { a } else { b };
+                    let want_zero = matches!(cc, Cc::E | Cc::B);
+                    let jump_if_zero = want_zero == on_true;
+                    if self.is_zero_v128(vec) {
+                        if jump_if_zero {
+                            self.emit(Inst::B(target));
+                        }
+                        return Ok(());
+                    }
+                    let rv = self.val(vec)?;
+                    let red = self.v2(V2Op::Umaxv, 2, true, rv);
+                    let w = self.new_v();
+                    self.emit(Inst::FmovFromV {
+                        sz: Sz::W,
+                        rd: w,
+                        rn: red,
+                    });
+                    self.emit(Inst::Cbz {
+                        nz: !jump_if_zero,
+                        sz: Sz::W,
+                        rt: w,
+                        target,
+                    });
+                    return Ok(());
+                }
+            }
             // Fast `VMovMask` zero / all-ones branch (`umaxv` / `uminv`), `tbz`/`cbz`,
             // `cmp r, 0`, `js`/`jns` -> `tbnz`/`tbz`, and `FlagOp::Raw` (`bt`/`bsf`/`tzcnt`/`popcnt`)
             // directly from hot-only `Flags` or `Icmp(_, 0)`.
@@ -11374,14 +11726,19 @@ impl<'a> Lower<'a> {
                                 && self.fold[r.0 as usize]
                                 && self.fold[m.0 as usize]
                                 && self.vreg[m.0 as usize].is_none()
-                                && self.konst(k) == Some(0xffff)
-                                && let Some((0, None, _)) = self.match_vmovmask_chain(m)
+                                && let Some((esz, hi, _)) = self.match_vmovmask_chain(m)
+                                && matches!(
+                                    (esz, hi.is_some(), self.konst(k)),
+                                    (0, false, Some(0xffff))
+                                        | (2, false, Some(0xf))
+                                        | (2, true, Some(0xff))
+                                )
                             {
-                                // `cmp m, #0xffff; je/jne`: `m == 0xffff` iff all 16 bytes have bit 7 == 1.
+                                // `cmp m, #0xffff/#0xf/#0xff; je/jne`: all sign bits == 1.
                                 return self.emit_vmovmask_branch(
                                     m,
-                                    0,
-                                    None,
+                                    esz,
+                                    hi,
                                     true,
                                     !nonzero == on_true,
                                     target,
@@ -12601,6 +12958,16 @@ impl<'a> Lower<'a> {
         next_ip: u64,
         gapped: bool,
     ) -> Result<(), Error> {
+        if let RepStringOp::Cmps { repne } | RepStringOp::Scas { repne } = op {
+            return self.rep_string_cmp(
+                matches!(op, RepStringOp::Cmps { .. }),
+                repne,
+                ord,
+                pc,
+                next_ip,
+                gapped,
+            );
+        }
         let chunk: u16 = if self.fuel_poll { 256 } else { 4096 };
         let size = (ty.bits() / 8) as u16;
         let shift = (size.trailing_zeros() + 1) as u8;
@@ -12989,6 +13356,7 @@ impl<'a> Lower<'a> {
                         off: 32,
                     });
                 }
+                RepStringOp::Cmps { .. } | RepStringOp::Scas { .. } => unreachable!(),
             }
             add_imm(self, AddOp::Add, rdi, 64);
             add_imm(self, AddOp::Sub, rcx, e64);
@@ -13262,6 +13630,7 @@ impl<'a> Lower<'a> {
                         off: 32,
                     });
                 }
+                RepStringOp::Cmps { .. } | RepStringOp::Scas { .. } => unreachable!(),
             }
             add_imm(self, AddOp::Add, rdi, 64);
             add_imm(self, AddOp::Sub, rcx, e64);
@@ -13338,6 +13707,7 @@ impl<'a> Lower<'a> {
                 RepStringOp::Stos => {
                     emit_st(self, sz, rax, rdi);
                 }
+                RepStringOp::Cmps { .. } | RepStringOp::Scas { .. } => unreachable!(),
             }
             add_imm(self, AddOp::Add, rdi, size);
             add_imm(self, AddOp::Sub, rcx, 1);
@@ -13466,6 +13836,7 @@ impl<'a> Lower<'a> {
                         lsl12: false,
                     });
                 }
+                RepStringOp::Cmps { .. } | RepStringOp::Scas { .. } => unreachable!(),
             }
             self.emit(Inst::AddImm {
                 op: AddOp::Sub,
@@ -13550,6 +13921,7 @@ impl<'a> Lower<'a> {
                     amt: 0,
                 });
             }
+            RepStringOp::Cmps { .. } | RepStringOp::Scas { .. } => unreachable!(),
         }
         self.emit(Inst::AddImm {
             op: AddOp::Sub,
@@ -13611,6 +13983,787 @@ impl<'a> Lower<'a> {
             // A fault inside the bulk tiers skips their exit barrier.
             self.emit(Inst::Dmb(Barrier::Ish));
         }
+        push_trap(&mut self.out, pc, Reason::Access);
+        self.out.push(MInst::FaultEnd);
+        Ok(())
+    }
+
+    /// Inline bounded `REPE`/`REPNE` `CMPSB`/`SCASB` with a 16-byte NEON bulk tier
+    /// (`DF == 0`, 4 KiB page-safe with 1-byte page-crossing bridge, leaving >= 1 byte
+    /// for the scalar tail so final flags are exact) and 100% `I3`-exact fault recovery
+    /// on both byte 0 (entry flags untouched) and byte `k > 0` (byte `k - 1` flags).
+    fn rep_string_cmp(
+        &mut self,
+        is_cmps: bool,
+        repne: bool,
+        ord: Ordering,
+        pc: u64,
+        next_ip: u64,
+        gapped: bool,
+    ) -> Result<(), Error> {
+        let chunk: u16 = if self.fuel_poll { 256 } else { 4096 };
+        let rax = Reg::P(HOMES[0]);
+        let rcx = Reg::P(HOMES[1]);
+        let rsi = Reg::P(HOMES[6]);
+        let rdi = Reg::P(HOMES[7]);
+        let x9 = Reg::P(PReg::x(9));
+        let x10 = Reg::P(PReg::x(10));
+        let x11 = Reg::P(PReg::x(11));
+        let x12 = Reg::P(PReg::x(12));
+        let x13 = Reg::P(PReg::x(13));
+        let x14 = Reg::P(PReg::x(14));
+        let x16 = Reg::P(SCRATCH0);
+        let x17 = Reg::P(SCRATCH1);
+        let v28 = Reg::P(PReg::v(28));
+        let v29 = Reg::P(PReg::v(29));
+        let v30 = Reg::P(PReg::v(30));
+
+        let bulk_try = self.label();
+        let bulk_loop = self.label();
+        let bulk_mismatch = self.label();
+        let bulk_yield = self.label();
+        let bridge_one = self.label();
+        let scalar_loop = self.label();
+        let finish_flags_done = self.label();
+        let finish_flags_yield = self.label();
+        let backedge = self.label();
+        let done = self.label();
+        let done_nogap = if gapped { self.label() } else { done };
+        let fault_lbl = self.label();
+        let fault_iter0 = self.label();
+        let fence = ord != Ordering::Plain;
+
+        // 1. RCX == 0: no memory access, zero flags touched.
+        self.emit(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: rcx,
+            target: done_nogap,
+        });
+        if gapped {
+            self.sp_gap(AddOp::Sub, UNWINDLESS_SP_GAP);
+        }
+        // Save entry RCX in x13 so `fault_lbl` distinguishes byte 0 from byte `k > 0`.
+        self.emit(Inst::Alu {
+            op: AluOp::Orr,
+            sz: Sz::X,
+            rd: x13,
+            rn: ZR,
+            rm: rcx,
+            shift: Shift::Lsl,
+            amt: 0,
+        });
+        // Load DF (0/1) -> w9; x16 = 1 - (df << 1) = ±1; x17 = chunk budget.
+        self.emit(Inst::Ld {
+            sz: MSz::B,
+            rt: x9,
+            rn: Reg::P(STATE),
+            off: state::DF as i32,
+            acq: false,
+        });
+        self.emit(Inst::MovWide {
+            op: MovOp::Z,
+            sz: Sz::X,
+            rd: x17,
+            imm16: 1,
+            hw: 0,
+        });
+        self.emit(Inst::Alu {
+            op: AluOp::Sub,
+            sz: Sz::X,
+            rd: x16,
+            rn: x17,
+            rm: x9,
+            shift: Shift::Lsl,
+            amt: 1,
+        });
+        self.emit(Inst::MovWide {
+            op: MovOp::Z,
+            sz: Sz::X,
+            rd: x17,
+            imm16: chunk,
+            hw: 0,
+        });
+        // DF != 0 -> scalar loop.
+        self.emit(Inst::Cbz {
+            nz: true,
+            sz: Sz::W,
+            rt: x9,
+            target: scalar_loop,
+        });
+
+        // Helper: flag-free unsigned min(a, b) into `dst` using `tmp` (`a, b <= 2^62`).
+        let emit_min_flagfree = |l: &mut Self, dst: Reg, a: Reg, b: Reg, tmp: Reg| {
+            l.emit(Inst::Alu {
+                op: AluOp::Sub,
+                sz: Sz::X,
+                rd: tmp,
+                rn: a,
+                rm: b,
+                shift: Shift::Lsl,
+                amt: 0,
+            });
+            l.emit(Inst::Alu {
+                op: AluOp::And,
+                sz: Sz::X,
+                rd: tmp,
+                rn: tmp,
+                rm: tmp,
+                shift: Shift::Asr,
+                amt: 63,
+            });
+            l.emit(Inst::Alu {
+                op: AluOp::Add,
+                sz: Sz::X,
+                rd: dst,
+                rn: b,
+                rm: tmp,
+                shift: Shift::Lsl,
+                amt: 0,
+            });
+        };
+        let emit_ld_byte = |l: &mut Self, rt: Reg, rn: Reg| {
+            l.out.push(MInst::FaultPoint(fault_lbl));
+            match ord {
+                Ordering::Plain => l.emit(Inst::Ld {
+                    sz: MSz::B,
+                    rt,
+                    rn,
+                    off: 0,
+                    acq: false,
+                }),
+                Ordering::TsoSplit => {
+                    l.emit(Inst::Ld {
+                        sz: MSz::B,
+                        rt,
+                        rn,
+                        off: 0,
+                        acq: false,
+                    });
+                    l.emit(Inst::Dmb(Barrier::IshLd));
+                }
+                _ if !l.feat.lrcpc2 => l.emit(Inst::LdAcq {
+                    sz: MSz::B,
+                    rt,
+                    rn,
+                    rcpc: l.feat.lrcpc,
+                }),
+                _ => l.emit(Inst::Ld {
+                    sz: MSz::B,
+                    rt,
+                    rn,
+                    off: 0,
+                    acq: true,
+                }),
+            }
+        };
+        let emit_sub8_flags = |l: &mut Self, wa: Reg, wb: Reg| {
+            l.emit(Inst::Alu {
+                op: AluOp::Sub,
+                sz: Sz::W,
+                rd: x11,
+                rn: wa,
+                rm: wb,
+                shift: Shift::Lsl,
+                amt: 0,
+            });
+            l.emit(Inst::St {
+                sz: MSz::B,
+                rt: x11,
+                rn: Reg::P(STATE),
+                off: state::PF as i32,
+                rel: false,
+            });
+            l.emit(Inst::Alu {
+                op: AluOp::Eor,
+                sz: Sz::W,
+                rd: x12,
+                rn: wa,
+                rm: wb,
+                shift: Shift::Lsl,
+                amt: 0,
+            });
+            l.emit(Inst::Alu {
+                op: AluOp::Eor,
+                sz: Sz::W,
+                rd: x12,
+                rn: x12,
+                rm: x11,
+                shift: Shift::Lsl,
+                amt: 0,
+            });
+            l.emit(Inst::St {
+                sz: MSz::B,
+                rt: x12,
+                rn: Reg::P(STATE),
+                off: state::AF as i32,
+                rel: false,
+            });
+            l.emit(Inst::Bitfield {
+                op: BfOp::Ubfm,
+                sz: Sz::W,
+                rd: x11,
+                rn: wa,
+                immr: 8,
+                imms: 7,
+            });
+            l.emit(Inst::Alu {
+                op: AluOp::Subs,
+                sz: Sz::W,
+                rd: ZR,
+                rn: x11,
+                rm: wb,
+                shift: Shift::Lsl,
+                amt: 24,
+            });
+            l.emit(Inst::Cfinv);
+        };
+
+        // 2. Bulk 16B NEON tier (`DF == 0`, leaves >= 1 byte for scalar tail).
+        if !is_cmps {
+            self.emit(Inst::DupGpr {
+                esz: 0,
+                rd: v28,
+                rn: rax,
+            });
+        }
+        self.out.push(MInst::Label(bulk_try));
+        // `x9 = (rcx - 1) >> 4`: max 16B chunks keeping `rcx >= 1` for scalar tail.
+        self.emit(Inst::AddImm {
+            op: AddOp::Sub,
+            sz: Sz::X,
+            rd: x9,
+            rn: rcx,
+            imm12: 1,
+            lsl12: false,
+        });
+        self.emit(Inst::Bitfield {
+            op: BfOp::Ubfm,
+            sz: Sz::X,
+            rd: x9,
+            rn: x9,
+            immr: 4,
+            imms: 63,
+        });
+        self.emit(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x9,
+            target: scalar_loop,
+        });
+        // `x10 = (4096 - (rdi & 4095)) >> 4`: safe 16B chunks in `rdi`'s current 4 KiB page.
+        self.emit(Inst::LogImm {
+            op: LogOp::And,
+            sz: Sz::X,
+            rd: x10,
+            rn: rdi,
+            imm: 4095,
+        });
+        self.emit(Inst::MovWide {
+            op: MovOp::Z,
+            sz: Sz::X,
+            rd: x14,
+            imm16: 4096,
+            hw: 0,
+        });
+        self.emit(Inst::Alu {
+            op: AluOp::Sub,
+            sz: Sz::X,
+            rd: x10,
+            rn: x14,
+            rm: x10,
+            shift: Shift::Lsl,
+            amt: 0,
+        });
+        self.emit(Inst::Bitfield {
+            op: BfOp::Ubfm,
+            sz: Sz::X,
+            rd: x10,
+            rn: x10,
+            immr: 4,
+            imms: 63,
+        });
+        if is_cmps {
+            self.emit(Inst::LogImm {
+                op: LogOp::And,
+                sz: Sz::X,
+                rd: x12,
+                rn: rsi,
+                imm: 4095,
+            });
+            self.emit(Inst::Alu {
+                op: AluOp::Sub,
+                sz: Sz::X,
+                rd: x12,
+                rn: x14,
+                rm: x12,
+                shift: Shift::Lsl,
+                amt: 0,
+            });
+            self.emit(Inst::Bitfield {
+                op: BfOp::Ubfm,
+                sz: Sz::X,
+                rd: x12,
+                rn: x12,
+                immr: 4,
+                imms: 63,
+            });
+            emit_min_flagfree(self, x10, x10, x12, x11);
+        }
+        // Page boundary within 16B -> bridge 1 scalar byte, then re-enter bulk!
+        self.emit(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x10,
+            target: bridge_one,
+        });
+        // `x11 = min(min(x9, x10), x17)` (clamped to chunk budget; `x9` fits <= 2^60, `x10 <= 256`).
+        emit_min_flagfree(self, x11, x9, x10, x12);
+        emit_min_flagfree(self, x11, x11, x17, x12);
+        self.emit(Inst::Alu {
+            op: AluOp::Sub,
+            sz: Sz::X,
+            rd: x17,
+            rn: x17,
+            rm: x11,
+            shift: Shift::Lsl,
+            amt: 0,
+        });
+        if fence {
+            self.emit(Inst::Dmb(Barrier::Ish));
+        }
+        self.out.push(MInst::Label(bulk_loop));
+        if is_cmps {
+            self.out.push(MInst::FaultPoint(fault_lbl));
+            self.emit(Inst::LdQ {
+                rt: v28,
+                rn: rsi,
+                off: 0,
+            });
+        }
+        self.out.push(MInst::FaultPoint(fault_lbl));
+        self.emit(Inst::LdQ {
+            rt: v29,
+            rn: rdi,
+            off: 0,
+        });
+        self.emit(Inst::V3 {
+            op: V3Op::Cmeq,
+            esz: 0,
+            rd: v30,
+            rn: v28,
+            rm: v29,
+        });
+        self.emit(Inst::V2 {
+            op: if repne { V2Op::Umaxv } else { V2Op::Uminv },
+            esz: 0,
+            q: true,
+            rd: v30,
+            rn: v30,
+        });
+        self.emit(Inst::FmovFromV {
+            sz: Sz::W,
+            rd: x9,
+            rn: v30,
+        });
+        self.emit(Inst::Cbz {
+            nz: repne,
+            sz: Sz::W,
+            rt: x9,
+            target: bulk_mismatch,
+        });
+        if is_cmps {
+            self.emit(Inst::AddImm {
+                op: AddOp::Add,
+                sz: Sz::X,
+                rd: rsi,
+                rn: rsi,
+                imm12: 16,
+                lsl12: false,
+            });
+        }
+        self.emit(Inst::AddImm {
+            op: AddOp::Add,
+            sz: Sz::X,
+            rd: rdi,
+            rn: rdi,
+            imm12: 16,
+            lsl12: false,
+        });
+        self.emit(Inst::AddImm {
+            op: AddOp::Sub,
+            sz: Sz::X,
+            rd: rcx,
+            rn: rcx,
+            imm12: 16,
+            lsl12: false,
+        });
+        self.emit(Inst::AddImm {
+            op: AddOp::Sub,
+            sz: Sz::X,
+            rd: x11,
+            rn: x11,
+            imm12: 1,
+            lsl12: false,
+        });
+        self.emit(Inst::Cbz {
+            nz: true,
+            sz: Sz::X,
+            rt: x11,
+            target: bulk_loop,
+        });
+        if fence {
+            self.emit(Inst::Dmb(Barrier::Ish));
+        }
+        self.emit(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x17,
+            target: bulk_yield,
+        });
+        self.emit(Inst::B(bulk_try));
+
+        // 2b. Single-byte page-crossing bridge (`DF == 0`, `rcx >= 17`, `x17 > 0`).
+        self.out.push(MInst::Label(bridge_one));
+        if is_cmps {
+            emit_ld_byte(self, x9, rsi);
+        } else {
+            self.emit(Inst::Bitfield {
+                op: BfOp::Ubfm,
+                sz: Sz::W,
+                rd: x9,
+                rn: rax,
+                immr: 0,
+                imms: 7,
+            });
+        }
+        emit_ld_byte(self, x10, rdi);
+        if is_cmps {
+            self.emit(Inst::AddImm {
+                op: AddOp::Add,
+                sz: Sz::X,
+                rd: rsi,
+                rn: rsi,
+                imm12: 1,
+                lsl12: false,
+            });
+        }
+        self.emit(Inst::AddImm {
+            op: AddOp::Add,
+            sz: Sz::X,
+            rd: rdi,
+            rn: rdi,
+            imm12: 1,
+            lsl12: false,
+        });
+        self.emit(Inst::AddImm {
+            op: AddOp::Sub,
+            sz: Sz::X,
+            rd: rcx,
+            rn: rcx,
+            imm12: 1,
+            lsl12: false,
+        });
+        self.emit(Inst::Alu {
+            op: AluOp::Eor,
+            sz: Sz::W,
+            rd: x11,
+            rn: x9,
+            rm: x10,
+            shift: Shift::Lsl,
+            amt: 0,
+        });
+        self.emit(Inst::Cbz {
+            nz: !repne,
+            sz: Sz::W,
+            rt: x11,
+            target: finish_flags_done,
+        });
+        self.emit(Inst::AddImm {
+            op: AddOp::Sub,
+            sz: Sz::X,
+            rd: x17,
+            rn: x17,
+            imm12: 1,
+            lsl12: false,
+        });
+        self.emit(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x17,
+            target: finish_flags_yield,
+        });
+        self.emit(Inst::B(bulk_try));
+
+        // 2c. Bulk chunk exhausted (`x17 == 0`, `rcx >= 1`): set last-byte flags and yield.
+        self.out.push(MInst::Label(bulk_yield));
+        if !repne {
+            // Every bulk byte matched: exact flags of `x - x` (`ZF=1, PF=even(0), AF=0`).
+            self.emit(Inst::MovWide {
+                op: MovOp::Z,
+                sz: Sz::X,
+                rd: x11,
+                imm16: 0x4000,
+                hw: 1,
+            });
+            self.emit(Inst::MsrNzcv { rn: x11 });
+            self.emit(Inst::St {
+                sz: MSz::B,
+                rt: ZR,
+                rn: Reg::P(STATE),
+                off: state::PF as i32,
+                rel: false,
+            });
+            self.emit(Inst::St {
+                sz: MSz::B,
+                rt: ZR,
+                rn: Reg::P(STATE),
+                off: state::AF as i32,
+                rel: false,
+            });
+            self.emit(Inst::B(backedge));
+        } else {
+            if is_cmps {
+                self.emit(Inst::Ld {
+                    sz: MSz::B,
+                    rt: x9,
+                    rn: rsi,
+                    off: -1,
+                    acq: false,
+                });
+            } else {
+                self.emit(Inst::Bitfield {
+                    op: BfOp::Ubfm,
+                    sz: Sz::W,
+                    rd: x9,
+                    rn: rax,
+                    immr: 0,
+                    imms: 7,
+                });
+            }
+            self.emit(Inst::Ld {
+                sz: MSz::B,
+                rt: x10,
+                rn: rdi,
+                off: -1,
+                acq: false,
+            });
+            self.emit(Inst::B(finish_flags_yield));
+        }
+
+        // 2d. Mismatch (or match for REPNE) inside the current 16B vector: finish in scalar loop.
+        self.out.push(MInst::Label(bulk_mismatch));
+        if fence {
+            self.emit(Inst::Dmb(Barrier::Ish));
+        }
+        // Guarantee at least 16 scalar iterations so the mismatch in this 16B completes without yield.
+        self.emit(Inst::AddImm {
+            op: AddOp::Add,
+            sz: Sz::X,
+            rd: x17,
+            rn: x17,
+            imm12: 16,
+            lsl12: false,
+        });
+
+        // 3. Scalar byte loop (handles `< 17` tail, mismatch inside 16B, and `DF == 1`).
+        self.out.push(MInst::Label(scalar_loop));
+        if is_cmps {
+            emit_ld_byte(self, x9, rsi);
+        } else {
+            self.emit(Inst::Bitfield {
+                op: BfOp::Ubfm,
+                sz: Sz::W,
+                rd: x9,
+                rn: rax,
+                immr: 0,
+                imms: 7,
+            });
+        }
+        emit_ld_byte(self, x10, rdi);
+        if is_cmps {
+            self.emit(Inst::Alu {
+                op: AluOp::Add,
+                sz: Sz::X,
+                rd: rsi,
+                rn: rsi,
+                rm: x16,
+                shift: Shift::Lsl,
+                amt: 0,
+            });
+        }
+        self.emit(Inst::Alu {
+            op: AluOp::Add,
+            sz: Sz::X,
+            rd: rdi,
+            rn: rdi,
+            rm: x16,
+            shift: Shift::Lsl,
+            amt: 0,
+        });
+        self.emit(Inst::AddImm {
+            op: AddOp::Sub,
+            sz: Sz::X,
+            rd: rcx,
+            rn: rcx,
+            imm12: 1,
+            lsl12: false,
+        });
+        self.emit(Inst::Alu {
+            op: AluOp::Eor,
+            sz: Sz::W,
+            rd: x11,
+            rn: x9,
+            rm: x10,
+            shift: Shift::Lsl,
+            amt: 0,
+        });
+        self.emit(Inst::Cbz {
+            nz: !repne,
+            sz: Sz::W,
+            rt: x11,
+            target: finish_flags_done,
+        });
+        self.emit(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: rcx,
+            target: finish_flags_done,
+        });
+        self.emit(Inst::AddImm {
+            op: AddOp::Sub,
+            sz: Sz::X,
+            rd: x17,
+            rn: x17,
+            imm12: 1,
+            lsl12: false,
+        });
+        self.emit(Inst::Cbz {
+            nz: true,
+            sz: Sz::X,
+            rt: x17,
+            target: scalar_loop,
+        });
+
+        // 4. Write exact 8-bit `SUB w9, w10` flags for yield or completion.
+        self.out.push(MInst::Label(finish_flags_yield));
+        emit_sub8_flags(self, x9, x10);
+        self.out.push(MInst::Label(backedge));
+        if gapped {
+            self.sp_gap(AddOp::Add, UNWINDLESS_SP_GAP);
+        }
+        self.exit_tail(ExitKind::Direct {
+            target: pc,
+            backedge: true,
+        })?;
+
+        self.out.push(MInst::Label(finish_flags_done));
+        emit_sub8_flags(self, x9, x10);
+        self.out.push(MInst::Label(done));
+        if gapped {
+            self.sp_gap(AddOp::Add, UNWINDLESS_SP_GAP);
+            self.out.push(MInst::Label(done_nogap));
+        }
+        self.exit_tail(ExitKind::Direct {
+            target: next_ip,
+            backedge: false,
+        })?;
+
+        // 5. Cold `I3`-exact fault stub: byte 0 keeps entry flags untouched; byte `k > 0`
+        //    sets exact flags from byte `k - 1` before trapping with `Reason::Access`.
+        self.out.push(MInst::FaultBegin);
+        self.out.push(MInst::Label(fault_lbl));
+        if gapped {
+            self.sp_gap(AddOp::Add, UNWINDLESS_SP_GAP);
+        }
+        if fence {
+            self.emit(Inst::Dmb(Barrier::Ish));
+        }
+        self.emit(Inst::Alu {
+            op: AluOp::Eor,
+            sz: Sz::X,
+            rd: x11,
+            rn: rcx,
+            rm: x13,
+            shift: Shift::Lsl,
+            amt: 0,
+        });
+        self.emit(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x11,
+            target: fault_iter0,
+        });
+        if !repne {
+            self.emit(Inst::MovWide {
+                op: MovOp::Z,
+                sz: Sz::X,
+                rd: x11,
+                imm16: 0x4000,
+                hw: 1,
+            });
+            self.emit(Inst::MsrNzcv { rn: x11 });
+            self.emit(Inst::St {
+                sz: MSz::B,
+                rt: ZR,
+                rn: Reg::P(STATE),
+                off: state::PF as i32,
+                rel: false,
+            });
+            self.emit(Inst::St {
+                sz: MSz::B,
+                rt: ZR,
+                rn: Reg::P(STATE),
+                off: state::AF as i32,
+                rel: false,
+            });
+        } else {
+            if is_cmps {
+                self.emit(Inst::Alu {
+                    op: AluOp::Sub,
+                    sz: Sz::X,
+                    rd: x11,
+                    rn: rsi,
+                    rm: x16,
+                    shift: Shift::Lsl,
+                    amt: 0,
+                });
+                self.emit(Inst::Ld {
+                    sz: MSz::B,
+                    rt: x9,
+                    rn: x11,
+                    off: 0,
+                    acq: false,
+                });
+            } else {
+                self.emit(Inst::Bitfield {
+                    op: BfOp::Ubfm,
+                    sz: Sz::W,
+                    rd: x9,
+                    rn: rax,
+                    immr: 0,
+                    imms: 7,
+                });
+            }
+            self.emit(Inst::Alu {
+                op: AluOp::Sub,
+                sz: Sz::X,
+                rd: x11,
+                rn: rdi,
+                rm: x16,
+                shift: Shift::Lsl,
+                amt: 0,
+            });
+            self.emit(Inst::Ld {
+                sz: MSz::B,
+                rt: x10,
+                rn: x11,
+                off: 0,
+                acq: false,
+            });
+            emit_sub8_flags(self, x9, x10);
+        }
+        self.out.push(MInst::Label(fault_iter0));
         push_trap(&mut self.out, pc, Reason::Access);
         self.out.push(MInst::FaultEnd);
         Ok(())

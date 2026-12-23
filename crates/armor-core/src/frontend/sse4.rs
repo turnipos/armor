@@ -5,7 +5,7 @@
 
 use super::{Loc, Tr, unsupported};
 use crate::Error;
-use crate::ir::{BinOp, Cast, FlagOp, IntCc, Op, Ty, VOp, VShift, Value};
+use crate::ir::{Cast, FlagOp, Op, Ty, VOp, VShift, Value};
 use iced_x86::{Instruction, Mnemonic as M, OpKind};
 
 impl Tr {
@@ -240,18 +240,20 @@ impl Tr {
                 self.xmm[d] = Some(v);
             }
             M::Ptest => {
-                // ZF = (a & b) == 0, CF = (!a & b) == 0; the rest cleared.
+                // ZF = (a & b) == 0, CF = (!a & b) == 0; SF/OF/PF/AF cleared.
                 let d = Self::xmm_reg(i, i.op0_register())?;
                 let a = self.xmm_val(d);
                 let b = self.read_x(i, 1, true)?;
-                let and = self.push(Op::VBin(VOp::And, a, b), Ty::V128);
-                let andn = self.push(Op::VBin(VOp::AndNot, a, b), Ty::V128);
-                let zf = self.v_is_zero(and);
-                let cf = self.v_is_zero(andn);
-                let six = self.konst(Ty::I64, 6);
-                let zf = self.bin(BinOp::Shl, zf, six);
-                let bits = self.bin(BinOp::Or, zf, cf);
-                self.flags = Some(self.flags_op(FlagOp::Raw, bits, bits, bits));
+                let (and, andn) = if a == b {
+                    let z = self.push(Op::VBin(VOp::Xor, a, a), Ty::V128);
+                    (a, z)
+                } else {
+                    (
+                        self.push(Op::VBin(VOp::And, a, b), Ty::V128),
+                        self.push(Op::VBin(VOp::AndNot, a, b), Ty::V128),
+                    )
+                };
+                self.flags = Some(self.flags_op(FlagOp::PTest, and, andn, and));
             }
             M::Aesenc | M::Aesenclast | M::Aesdec | M::Aesdeclast => {
                 if !self.aes {
@@ -341,16 +343,6 @@ impl Tr {
             _ => return Ok(false),
         }
         Ok(true)
-    }
-
-    /// 1 when all 128 bits are zero, else 0 (I64).
-    pub(super) fn v_is_zero(&mut self, v: Value) -> Value {
-        let lo = self.push(Op::VLaneToInt(v, 0), Ty::I64);
-        let hi = self.push(Op::VLaneToInt(v, 1), Ty::I64);
-        let or = self.bin(BinOp::Or, lo, hi);
-        let z = self.konst(Ty::I64, 0);
-        let c = self.push(Op::Icmp(IntCc::Eq, or, z), Ty::B1);
-        self.cast(Cast::Zext, c, Ty::I64)
     }
 
     /// An XMM register, or a narrow memory operand (its own size) loaded

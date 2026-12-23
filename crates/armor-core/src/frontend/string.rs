@@ -46,6 +46,12 @@ impl Tr {
             let inline_op = match m {
                 M::Movsb | M::Movsw | M::Movsd | M::Movsq => Some(RepStringOp::Movs),
                 M::Stosb | M::Stosw | M::Stosd | M::Stosq => Some(RepStringOp::Stos),
+                M::Cmpsb => Some(RepStringOp::Cmps {
+                    repne: i.has_repne_prefix(),
+                }),
+                M::Scasb => Some(RepStringOp::Scas {
+                    repne: i.has_repne_prefix(),
+                }),
                 _ => None,
             };
             if let Some(op) = inline_op {

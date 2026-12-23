@@ -5698,23 +5698,58 @@ impl<H: Host> Cache<H> {
                         && !pre_checked
                         && opts.max_insts > 1
                         && !self.has_single.load(Ordering::Acquire);
+                    let rip_guest_page = rip & !0xfff;
+                    let rip_guest_page_end = rip_guest_page.saturating_add(0x1000);
+                    let allow_cold_flags = allow_ext_flags
+                        && (!self.cfg.disk_cache
+                            || !Self::bloom_may_hit(
+                                &self.module_bloom,
+                                rip,
+                                rip.saturating_add(1),
+                            )
+                            || self.disk.lock_with(|| {}).exec_span_cap(rip, 1) > 0);
+                    let bitness = if self.cfg.opts.mode == armor_core::Mode::X86 {
+                        32
+                    } else {
+                        64
+                    };
                     let target_flags_cb = |target: u64| -> armor_core::ir::FlagSet {
                         if !allow_ext_flags {
                             return armor_core::ir::FlagSet::ALL;
                         }
-                        let Some(e) = self.lookup(target) else {
+                        if let Some(e) = self.lookup(target) {
+                            // SAFETY: `e` is live in L2 while this thread is in simulation.
+                            let info = unsafe { info_at(e) };
+                            if info.immutable()
+                                && !info.checked()
+                                && info.mxcsr_masks == MXCSR_ALL_MASKED
+                            {
+                                return armor_core::ir::FlagSet(info.entry_flags_live());
+                            }
                             return armor_core::ir::FlagSet::ALL;
-                        };
-                        // SAFETY: `e` is live in L2 while this thread is in simulation.
-                        let info = unsafe { info_at(e) };
-                        if info.immutable()
-                            && !info.checked()
-                            && info.mxcsr_masks == MXCSR_ALL_MASKED
-                        {
-                            armor_core::ir::FlagSet(info.entry_flags_live())
-                        } else {
-                            armor_core::ir::FlagSet::ALL
                         }
+                        // Cold-target same-4KiB-page SMC-safe byte lookahead: `rip`'s 4 KiB
+                        // guest page is already tracked and generation-checked (and immutable
+                        // when disk-cached), so reading up to 48 bytes within it computes
+                        // conservative `entry_flags_live` with zero locks or syscalls.
+                        if allow_cold_flags
+                            && target >= rip_guest_page
+                            && target < rip_guest_page_end
+                            && !self.host.is_native(target)
+                        {
+                            let mut buf = [0u8; 48];
+                            let want = (rip_guest_page_end - target).min(buf.len() as u64) as usize;
+                            let got = fetch(target, &mut buf[..want]);
+                            if got > 0 {
+                                return armor_core::frontend::quick_entry_flags_live(
+                                    &buf[..got],
+                                    target,
+                                    bitness,
+                                    opts.avx,
+                                );
+                            }
+                        }
+                        armor_core::ir::FlagSet::ALL
                     };
                     let has_unaligned_global = self.has_unaligned.load(Ordering::Acquire);
                     let split_cb = |pc: u64| -> bool {
@@ -6021,15 +6056,21 @@ impl<H: Host> Cache<H> {
             // Step 3: discard if a flush ran, ST-TSO transitioned to MT, PE
             // hints changed, any source page's generation moved, or any
             // cross-region `entry_flags_live` target changed since step 1.
+            let rip_guest_page = rip & !0xfff;
+            let rip_guest_page_end = rip_guest_page.saturating_add(0x1000);
             let flag_deps_ok = c.flag_dep_targets.iter().all(|&(dep_rip, used_live)| {
-                self.lookup(dep_rip).is_some_and(|e| {
+                if let Some(e) = self.lookup(dep_rip) {
                     // SAFETY: `e` is live under `CodeLock`.
                     let info = unsafe { info_at(e) };
                     info.immutable()
                         && !info.checked()
                         && info.mxcsr_masks == MXCSR_ALL_MASKED
                         && (info.entry_flags_live() & !used_live) == 0
-                })
+                } else {
+                    // Same-4KiB-page cold lookahead is validated by `pages_unchanged` below
+                    // and invalidated whenever `rip`'s page changes.
+                    dep_rip >= rip_guest_page && dep_rip < rip_guest_page_end
+                }
             });
             if self.epoch() != epoch
                 || (st_tso && self.mt_state.load(Ordering::Acquire) != ST_ACTIVE)
