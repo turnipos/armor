@@ -24,6 +24,7 @@ struct MemExtendedParameter {
 
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
+const MEM_TOP_DOWN: u32 = 0x0010_0000;
 const PAGE_READWRITE: u32 = 0x04;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS: u64 = 5;
@@ -247,43 +248,47 @@ pub struct WineHost {
 
 pub(crate) fn virt_alloc(len: usize, prot: u32, ec: bool) -> Result<*mut u8, HostError> {
     crate::ec::with_syscall_callback(|| {
-        let mut addr: PVOID = core::ptr::null_mut();
-        let mut size = len;
-        let st = if ec {
-            let mut p = MemExtendedParameter {
-                ty: MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS,
-                value: MEM_EXTENDED_PARAMETER_EC_CODE,
+        // Allocate top-down first so the JIT code cache, immutable glue page,
+        // emulator stacks, and return trampoline live high in the user address
+        // space instead of immediately abutting low guest thread stacks
+        // (`TEB.StackBase`), falling back to bottom-up if the host rejects it.
+        for ty in [
+            MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN,
+            MEM_COMMIT | MEM_RESERVE,
+        ] {
+            let mut addr: PVOID = core::ptr::null_mut();
+            let mut size = len;
+            let st = if ec {
+                let mut p = MemExtendedParameter {
+                    ty: MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS,
+                    value: MEM_EXTENDED_PARAMETER_EC_CODE,
+                };
+                // SAFETY: out-pointers to locals; one extended parameter.
+                unsafe {
+                    NtAllocateVirtualMemoryEx(
+                        current_process(),
+                        &mut addr,
+                        &mut size,
+                        ty,
+                        prot,
+                        &mut p,
+                        1,
+                    )
+                }
+            } else {
+                // SAFETY: as above.
+                unsafe {
+                    NtAllocateVirtualMemory(current_process(), &mut addr, 0, &mut size, ty, prot)
+                }
             };
-            // SAFETY: out-pointers to locals; one extended parameter.
-            unsafe {
-                NtAllocateVirtualMemoryEx(
-                    current_process(),
-                    &mut addr,
-                    &mut size,
-                    MEM_COMMIT | MEM_RESERVE,
-                    prot,
-                    &mut p,
-                    1,
-                )
+            if st >= 0 {
+                return Ok(addr as *mut u8);
             }
-        } else {
-            // SAFETY: as above.
-            unsafe {
-                NtAllocateVirtualMemory(
-                    current_process(),
-                    &mut addr,
-                    0,
-                    &mut size,
-                    MEM_COMMIT | MEM_RESERVE,
-                    prot,
-                )
+            if ty == (MEM_COMMIT | MEM_RESERVE) {
+                return Err(HostError(st as i64));
             }
-        };
-        if st < 0 {
-            Err(HostError(st as i64))
-        } else {
-            Ok(addr as *mut u8)
         }
+        unreachable!()
     })
 }
 
