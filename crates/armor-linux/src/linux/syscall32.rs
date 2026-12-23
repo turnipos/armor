@@ -791,13 +791,13 @@ fn fcntl32(is64: bool, a: [u64; 6]) -> Option<Result<u64, i64>> {
             (
                 u64::from_le_bytes(g[4..12].try_into().unwrap_or([0; 8])),
                 u64::from_le_bytes(g[12..20].try_into().unwrap_or([0; 8])),
-                u32_at(&g, 20),
+                u32_at(g, 20),
             )
         } else {
             (
-                sext(u64::from(u32_at(&g, 4))),
-                sext(u64::from(u32_at(&g, 8))),
-                u32_at(&g, 12),
+                sext(u64::from(u32_at(g, 4))),
+                sext(u64::from(u32_at(g, 8))),
+                u32_at(g, 12),
             )
         };
         let mut h = [0u8; 32];

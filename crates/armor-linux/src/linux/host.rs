@@ -855,16 +855,13 @@ mod tests {
         assert_eq!(h.query(a + 4096).unwrap().prot, Prot::Read);
         assert_eq!(h.query(a + 8192).unwrap().prot, Prot::ReadWriteExec);
         // The SMC hold: read-only on the host, still code to the runtime.
-        assert_eq!(
-            h.protect(a + 8192, 4096, Prot::ReadExec),
-            Ok(Prot::ReadWriteExec)
-        );
+        assert_eq!(h.protect(a + 8192, 4096, Prot::ReadExec), Ok(Prot::None));
         assert_eq!(h.query(a + 8192).unwrap().prot, Prot::ReadExec);
         invalidate_host_maps();
         assert_eq!(h.query(a + 8192).unwrap().prot, Prot::ReadExec);
         assert_eq!(
             h.protect(a + 8192, 4096, Prot::ReadWriteExec),
-            Ok(Prot::ReadExec)
+            Ok(Prot::None)
         );
         assert_eq!(h.query(a + 8192).unwrap().prot, Prot::ReadWriteExec);
         GUEST_MAPS.lock().unwrap().unmap(a, a + 3 * 4096);
@@ -880,7 +877,8 @@ mod tests {
         let a = h.alloc(4096, Prot::ReadWrite).unwrap();
         let m = h.query(a as u64).unwrap();
         assert_eq!(m.prot, Prot::ReadWrite);
-        assert_eq!(h.protect(a as u64, 4096, Prot::Read), Ok(Prot::ReadWrite));
+        assert_eq!(h.protect(a as u64, 4096, Prot::Read), Ok(Prot::None));
+        assert_eq!(h.query(a as u64).unwrap().prot, Prot::Read);
         assert!(h.now_ns() > 0);
     }
 }
