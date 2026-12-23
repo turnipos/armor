@@ -31,6 +31,10 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 static CACHE: AtomicPtr<Cache<LinuxHost>> = AtomicPtr::new(core::ptr::null_mut());
 /// Unaligned accesses finished in software (`--strace` summary).
 pub static EMULATED: AtomicU64 = AtomicU64::new(0);
+/// Bit 1 of `CpuState.rt[W_INEXACT]`: the `Reason::Access` stop from a recovery
+/// stub is an inline-SMC single-step retry rather than a guest SIGSEGV.
+pub const SMC_RETRY_BIT: u64 = 2;
+
 /// SMC write faults resolved.
 pub static SMC: AtomicU64 = AtomicU64::new(0);
 
@@ -210,6 +214,22 @@ extern "C" fn handler(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut lib
                     }
                 }
                 if cache.on_write_fault(addr) {
+                    // Inline SMC: if the store rewrote its own multi-instruction
+                    // region, mark the store single-step and exit via its recovery
+                    // stub so the dispatcher re-runs it as a 1-inst region and
+                    // re-fetches the updated bytes afterward.
+                    if in_cache
+                        && let Some(r) = cache.index().region_at(pc)
+                        && r.inst_count() > 1
+                        && r.overlaps_guest(addr, addr.saturating_add(16))
+                        && let (Some(stub), Some(rip)) = (r.fault_stub(pc), r.guest_pc_at(pc))
+                    {
+                        cache.mark_single(rip);
+                        let st = mc.regs[28] as *mut CpuState;
+                        // SAFETY: runtime word of this thread's own `CpuState`.
+                        unsafe { (*st).rt[W_INEXACT] |= SMC_RETRY_BIT };
+                        mc.pc = stub;
+                    }
                     SMC.fetch_add(1, Ordering::Relaxed);
                     note_repeat(sig, pc, addr, "SMC write fault resolved");
                     return;
@@ -246,8 +266,33 @@ fn emulate_unaligned(cache: &Cache<LinuxHost>, mc: &mut libc::mcontext_t) -> boo
     regs[..31].copy_from_slice(&mc.regs);
     regs[31] = mc.sp;
     let ea = regs[a.rn].wrapping_add(a.offset as u64);
-    if ea < MMAP_MIN || ea.checked_add(1 << a.size).is_none_or(|e| e > GUEST_TOP_64) {
+    let Some(end) = ea.checked_add(1 << a.size) else {
         return false;
+    };
+    if ea < MMAP_MIN || end > GUEST_TOP_64 {
+        return false;
+    }
+    // A 16-byte-crossing store into SMC-held pages: release them before
+    // running the software store so it never faults recursively.
+    if !a.kind.is_load() {
+        let p0 = ea & !0xfff;
+        let p1 = (end - 1) & !0xfff;
+        let smc0 = cache.on_write_fault(ea);
+        let smc1 = p1 != p0 && cache.on_write_fault(end - 1);
+        if (smc0 || smc1)
+            && let Some(r) = cache.index().region_at(pc)
+            && r.inst_count() > 1
+            && r.overlaps_guest(ea, end)
+            && let (Some(stub), Some(rip)) = (r.fault_stub(pc), r.guest_pc_at(pc))
+        {
+            cache.mark_single(rip);
+            let st = mc.regs[28] as *mut CpuState;
+            // SAFETY: runtime word of this thread's own `CpuState`.
+            unsafe { (*st).rt[W_INEXACT] |= SMC_RETRY_BIT };
+            mc.pc = stub;
+            SMC.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
     }
     // SAFETY: the access lies in the guest window.
     unsafe { unaligned::emulate(a, &mut regs) };
