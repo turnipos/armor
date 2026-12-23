@@ -561,6 +561,23 @@ fn assemble(
                 idx += 2;
                 continue;
             }
+            // Invert `b.cond exit_lbl; b target; exit_lbl:` -> `b.!cond target`
+            // (eliminates the jump-over on counted loops when back-edge ParMove is empty).
+            ra::AInst::I(Inst::Bcond(cc, exit_lbl))
+                if idx + 1 < part_end
+                    && matches!(
+                        code[idx + 1],
+                        ra::AInst::I(Inst::B(_target))
+                            if falls_through_to(&code[idx + 2..part_end], exit_lbl)
+                    ) =>
+            {
+                let ra::AInst::I(Inst::B(target)) = code[idx + 1] else {
+                    unreachable!();
+                };
+                asm.push(Inst::Bcond(cc.invert(), target));
+                idx += 2;
+                continue;
+            }
             ra::AInst::I(Inst::B(target))
                 if !matches!(idx.checked_sub(1).and_then(|p| code.get(p)), Some(ra::AInst::Label(l)) if is_patchable_site(*l))
                     && falls_through_to(&code[idx + 1..part_end], target) => {}
@@ -655,10 +672,9 @@ fn assemble(
         })
         .copied()
         .collect();
-    let has_ro = relaxed.iter().any(|r| {
-        r.why
-            == crate::policy::Provenance::Proof(crate::policy::PROOF_READONLY_PAGE)
-    });
+    let has_ro = relaxed
+        .iter()
+        .any(|r| r.why == crate::policy::Provenance::Proof(crate::policy::PROOF_READONLY_PAGE));
     let ro_ranges = if has_ro {
         f.ro_ranges.clone()
     } else {

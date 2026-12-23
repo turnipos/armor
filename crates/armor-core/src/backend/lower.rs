@@ -24,6 +24,7 @@ use crate::state::{self, Reason};
 use crate::{Error, Features};
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::vec;
 use alloc::vec::Vec;
 
 /// Inline zero-allocation key for [`Lower::align_key`] (at most 12 additive terms).
@@ -298,7 +299,7 @@ pub(super) struct Lower<'a> {
     pub(super) zx: Vec<bool>,
     nv: u32,
     vec: Vec<bool>,
-    uses: Vec<u32>,
+    pub(super) uses: Vec<u32>,
     /// Values reachable from hot effects and non-cold-trap terminators
     /// (excluding cold `f.snapshots` and cold side-exit traps).
     pub(super) hot_live: Vec<bool>,
@@ -307,7 +308,7 @@ pub(super) struct Lower<'a> {
     /// annotation still sees them.
     pub(super) cold_live: Vec<bool>,
     /// Use counts from hot instructions and non-cold-trap terminators.
-    hot_uses: Vec<u32>,
+    pub(super) hot_uses: Vec<u32>,
     /// Flags values directly consumed by a hot `Cond`, `FlagsBits`, or `FlagsSel`.
     hot_direct_flag: Vec<bool>,
     /// Per `Ty::Flags` value: which status flags are demanded downstream.
@@ -322,17 +323,17 @@ pub(super) struct Lower<'a> {
     pub(super) flags_of: Vec<Option<Value>>,
     /// Values folded into their single user (constant left shifts into
     /// add/sub; ADC/SBB's inner add/sub and carry-in into ADCS/SBCS).
-    fold: Vec<bool>,
+    pub(super) fold: Vec<bool>,
     /// `Load` whose sole consumer is `Cast::Sext`: lower directly as `LdSigned` / `LdReg`.
-    sext_load: Vec<Option<Sz>>,
+    pub(super) sext_load: Vec<Option<Sz>>,
     /// 64-bit Add/Sub whose sole user is `Cast::Trunc` to I32: compute in W.
-    narrow32: Vec<bool>,
+    pub(super) narrow32: Vec<bool>,
     /// i386 regions: I64 values provably below 2³² ([`Self::below_4g_values`]):
     /// truncating one is free, and [`Self::wrap_guard`] folds them as bases.
     below4g: Vec<bool>,
     /// ADC/SBB results lowered to ADCS/SBCS: the `cond.b` carry-in and the
     /// flags value computed from them, if any.
-    carry: Vec<Option<(Value, Option<Value>)>>,
+    pub(super) carry: Vec<Option<(Value, Option<Value>)>>,
     /// Flag bits already computed on this path, by (flags value, flag).
     pub bits: Vec<((u32, u8), Reg)>,
     /// Flags values some hot exit writes back directly.
@@ -428,7 +429,7 @@ pub(super) struct Lower<'a> {
     /// Per IR value (`Ty::I64`): cached NEON `d` register holding its `f64` bits.
     pub(super) x87_dreg: Vec<Option<Reg>>,
     /// Per IR value (`Ty::I64`): consumed as an `f64` by `X87Bin`/`X87Un`/`X87Cmp`/`SetX87St`.
-    x87_fp_use: Vec<bool>,
+    pub(super) x87_fp_use: Vec<bool>,
     /// `Mode::X86` with a dynamic `TOP` touching `CpuState.x87_st`: the x87
     /// homes go to `CpuState` on entry and come back at every exit.
     pub(super) x87_mem: bool,
@@ -646,6 +647,7 @@ pub(super) fn lower(
     if opts.in_region_loops {
         probe(crate::Stage::Lower);
         l.loop_info = l.detect_loop(&preds_list);
+        l.refold_preheader_aligned_addrs(&preds_list);
         if l.loop_defers_backedge_flags() {
             // Sink PF/AF/cfinv out of hot loop bodies into cold exits, yields, and fault stubs.
             for (bi, b) in f.blocks.iter().enumerate() {
@@ -1683,6 +1685,13 @@ impl<'a> Lower<'a> {
                         } else {
                             f.ty(v).bits() / 8
                         };
+                        let large_const = |c: u64| {
+                            let s = c as i64;
+                            c != 0
+                                && imm12(c).is_none()
+                                && !(-256..=255).contains(&s)
+                                && !(c.is_multiple_of(bytes as u64) && c / bytes as u64 <= 4095)
+                        };
                         if f.ty(addr) == Ty::I64
                             && self.uses[addr.0 as usize] == 1
                             && def_block[addr.0 as usize] == bi
@@ -1691,8 +1700,11 @@ impl<'a> Lower<'a> {
                             && !self.narrow32[addr.0 as usize]
                             && !self.fold[addr.0 as usize]
                             && let Op::Bin(BinOp::Add, lhs, rhs) = f.op(addr)
-                            && self.konst(lhs).is_none()
-                            && self.konst(rhs).is_none()
+                            && match (self.konst(lhs), self.konst(rhs)) {
+                                (None, None) => true,
+                                (Some(c), None) | (None, Some(c)) => large_const(c),
+                                (Some(_), Some(_)) => false,
+                            }
                             && fits_reg_idx(lhs, bytes, &self.fold)
                             && fits_reg_idx(rhs, bytes, &self.fold)
                         {
@@ -1716,6 +1728,13 @@ impl<'a> Lower<'a> {
                         } else {
                             f.ty(x).bits() / 8
                         };
+                        let large_const = |c: u64| {
+                            let s = c as i64;
+                            c != 0
+                                && imm12(c).is_none()
+                                && !(-256..=255).contains(&s)
+                                && !(c.is_multiple_of(bytes as u64) && c / bytes as u64 <= 4095)
+                        };
                         if f.ty(addr) == Ty::I64
                             && self.uses[addr.0 as usize] == 1
                             && def_block[addr.0 as usize] == bi
@@ -1724,8 +1743,11 @@ impl<'a> Lower<'a> {
                             && !self.narrow32[addr.0 as usize]
                             && !self.fold[addr.0 as usize]
                             && let Op::Bin(BinOp::Add, lhs, rhs) = f.op(addr)
-                            && self.konst(lhs).is_none()
-                            && self.konst(rhs).is_none()
+                            && match (self.konst(lhs), self.konst(rhs)) {
+                                (None, None) => true,
+                                (Some(c), None) | (None, Some(c)) => large_const(c),
+                                (Some(_), Some(_)) => false,
+                            }
                             && fits_reg_idx(lhs, bytes, &self.fold)
                             && fits_reg_idx(rhs, bytes, &self.fold)
                         {
@@ -2146,10 +2168,21 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// True if `v` had its deferred `!afp` upper lanes restored into `self.vreg[v]`
+    /// upon leaving the loop via `leave_loop_to_post()`.
+    pub(super) fn is_post_restored_upper(&self, v: Value) -> bool {
+        !self.in_loop_active
+            && self
+                .loop_info
+                .as_ref()
+                .is_some_and(|li| li.post_restore_upper.iter().any(|&(pv, _, _)| pv == v))
+    }
+
     /// Fresh vector register holding the architectural upper lanes of `base` (using its
     /// deferred `UpperSrc` when `base` omitted `InsLane0` on the hot path).
     fn copy_upper_base(&mut self, base: Value, esz: u8) -> Result<Reg, Error> {
-        if let Some((b_esz, src)) = self.deferred_upper[base.0 as usize]
+        if !self.is_post_restored_upper(base)
+            && let Some((b_esz, src)) = self.deferred_upper[base.0 as usize]
             && b_esz == esz
         {
             let r = self.upper_src_reg(src);
@@ -2477,7 +2510,45 @@ impl<'a> Lower<'a> {
         let mut root = filled(&mut self.upper_root, n, None);
         let mut get_xmm_val: [Option<Value>; 16] = [None; 16];
         let mut get_xmm_multi = [false; 16];
-        for b in &f.blocks {
+        for (bi, b) in f.blocks.iter().enumerate() {
+            // Propagate `root` across `Ty::V128` block parameters when all incoming edges agree.
+            for (pi, &p) in b.params.iter().enumerate() {
+                if f.ty(p) != Ty::V128 {
+                    continue;
+                }
+                let mut merged: Option<(u8, u8)> = None;
+                let mut ok = false;
+                for pred in 0..bi {
+                    if let Some(Term::Br(t, args)) = &f.blocks[pred].term
+                        && t.0 as usize == bi
+                    {
+                        let Some(&a) = args.get(pi) else {
+                            ok = false;
+                            break;
+                        };
+                        let Some((ae, ax)) = root[a.0 as usize] else {
+                            ok = false;
+                            break;
+                        };
+                        match merged {
+                            None => {
+                                merged = Some((ae, ax));
+                                ok = true;
+                            }
+                            Some((me, mx)) if mx == ax && (me == ae || me == 0 || ae == 0) => {
+                                merged = Some((me.max(ae), mx));
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if ok {
+                    root[p.0 as usize] = merged;
+                }
+            }
             for &v in &b.insts {
                 match f.op(v) {
                     Op::GetXmm(x) => {
@@ -2528,6 +2599,34 @@ impl<'a> Lower<'a> {
         }
 
         let is_loop = self.loop_info.is_some();
+        let mut def_in_loop = vec![false; n];
+        let mut in_loop_pcs: Vec<u64> = Vec::new();
+        let mut has_multi_pred_post_merge = false;
+        if let Some(li) = &self.loop_info {
+            let mut blk_preds = vec![0u32; nb];
+            for b in &f.blocks {
+                if let Some(t) = &b.term {
+                    for s in t.succs() {
+                        blk_preds[s.0 as usize] += 1;
+                    }
+                }
+            }
+            for (bi, b) in f.blocks.iter().enumerate() {
+                if li.in_loop[bi] {
+                    for &p in &b.params {
+                        def_in_loop[p.0 as usize] = true;
+                    }
+                    for &v in &b.insts {
+                        def_in_loop[v.0 as usize] = true;
+                        if let Op::GuestPc(pc) = f.op(v) {
+                            in_loop_pcs.push(pc);
+                        }
+                    }
+                } else if blk_preds[bi] > 1 {
+                    has_multi_pred_post_merge = true;
+                }
+            }
+        }
         let mut loop_cand: [Option<u8>; 16] = [None; 16];
         if let Some(li) = &self.loop_info {
             // Identify loop-carried scalar XMMs written on back-edges exclusively via
@@ -2605,54 +2704,99 @@ impl<'a> Lower<'a> {
         };
 
         // Helper: run Pass B (`inst_demand`) given the accepted `loop_saved` set.
+        // For loops, also records `post_restore[u]` for `in_loop`-defined scalar values
+        // whose upper lanes are only demanded by `!in_loop` post-loop consumers (restored
+        // once in `leave_loop_to_post()` so `!in_loop` ops like `cvtss2sd` never poison
+        // the hot loop body's `saved_scalar_xmm` analysis).
         let mut dem = core::mem::take(&mut self.upper_dem);
-        let run_pass_b = |loop_saved: &[Option<u8>; 16], dem: &mut Vec<u8>| {
-            let is_eligible_root = |r: Option<(u8, u8)>| -> Option<(u8, u8)> {
-                let (esz, x) = r?;
-                if esz == 0 {
-                    return None;
+        let mut post_restore = vec![false; n];
+        let run_pass_b =
+            |loop_saved: &[Option<u8>; 16], dem: &mut Vec<u8>, post_restore: &mut Vec<bool>| {
+                let is_eligible_root = |r: Option<(u8, u8)>| -> Option<(u8, u8)> {
+                    let (esz, x) = r?;
+                    if esz == 0 {
+                        return None;
+                    }
+                    if invariant_xmm[x as usize]
+                        || loop_saved[x as usize] == Some(esz)
+                        || non_loop_defer(x)
+                    {
+                        Some((esz, x))
+                    } else {
+                        None
+                    }
+                };
+                // Eligible for one-shot restoration at `leave_loop_to_post()`.
+                let post_restorable_esz = |u: Value| -> Option<u8> {
+                    if !is_loop || has_multi_pred_post_merge || !def_in_loop[u.0 as usize] {
+                        return None;
+                    }
+                    match root[u.0 as usize]? {
+                        (0, x) => loop_saved[x as usize],
+                        (esz, x)
+                            if invariant_xmm[x as usize] || loop_saved[x as usize] == Some(esz) =>
+                        {
+                            Some(esz)
+                        }
+                        _ => None,
+                    }
+                };
+                dem.clear();
+                dem.resize(n, LANE_NONE);
+                post_restore.fill(false);
+                // Seed non-reconstructible ExitState entries.
+                for (bi, b) in f.blocks.iter().enumerate() {
+                    let is_be = self.loop_info.as_ref().is_some_and(|li| li.is_backedge[bi]);
+                    let blk_in_loop = self.loop_info.as_ref().is_none_or(|li| li.in_loop[bi]);
+                    if let Some(Term::Exit { state, .. }) = &b.term {
+                        for &v in state.ymm_hi.iter().flatten() {
+                            dem[v.0 as usize] = LANE_FULL;
+                        }
+                        for (dst, &opt_v) in state.xmm.iter().enumerate() {
+                            let Some(v) = opt_v else { continue };
+                            if is_be {
+                                let back_ok = match is_eligible_root(root[v.0 as usize]) {
+                                    Some((esz, x))
+                                        if x as usize == dst && loop_saved[dst] == Some(esz) =>
+                                    {
+                                        true
+                                    }
+                                    Some((_, x))
+                                        if invariant_xmm[x as usize]
+                                            && get_xmm_val[dst].is_none()
+                                            && !has_none_exit[dst] =>
+                                    {
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                if !back_ok {
+                                    dem[v.0 as usize] = LANE_FULL;
+                                }
+                            } else if !blk_in_loop {
+                                if let Some(esz) = post_restorable_esz(v) {
+                                    dem[v.0 as usize] = dem[v.0 as usize].max(esz_lane(esz));
+                                    post_restore[v.0 as usize] = true;
+                                } else if is_eligible_root(root[v.0 as usize]).is_none() {
+                                    dem[v.0 as usize] = LANE_FULL;
+                                }
+                            } else if is_eligible_root(root[v.0 as usize]).is_none() {
+                                dem[v.0 as usize] = LANE_FULL;
+                            }
+                        }
+                    }
                 }
-                if invariant_xmm[x as usize]
-                    || loop_saved[x as usize] == Some(esz)
-                    || non_loop_defer(x)
-                {
-                    Some((esz, x))
-                } else {
-                    None
-                }
-            };
-            dem.clear();
-            dem.resize(n, LANE_NONE);
-            // Seed non-reconstructible ExitState entries.
-            for (bi, b) in f.blocks.iter().enumerate() {
-                let is_be = self.loop_info.as_ref().is_some_and(|li| li.is_backedge[bi]);
-                if let Some(Term::Exit { state, .. }) = &b.term {
-                    for &v in state.ymm_hi.iter().flatten() {
+                for (pc, snap) in &f.snapshots {
+                    let snap_in_loop = !is_loop || in_loop_pcs.contains(pc);
+                    for &v in snap.ymm_hi.iter().flatten() {
                         dem[v.0 as usize] = LANE_FULL;
                     }
-                    for (dst, &opt_v) in state.xmm.iter().enumerate() {
-                        let Some(v) = opt_v else { continue };
-                        if is_be {
-                            // Back-edge `state.xmm[dst] = Some(v)`:
-                            // - Safe to defer if `dst == x` in `loop_saved` (handled on None & Some), OR
-                            // - Safe to defer if `invariant_xmm[x]`, `GetXmm(dst)` is never read, AND
-                            //   no exit/snapshot leaves `xmm[dst] == None` (so iter > 0 can never expose it).
-                            let back_ok = match is_eligible_root(root[v.0 as usize]) {
-                                Some((esz, x))
-                                    if x as usize == dst && loop_saved[dst] == Some(esz) =>
-                                {
-                                    true
-                                }
-                                Some((_, x))
-                                    if invariant_xmm[x as usize]
-                                        && get_xmm_val[dst].is_none()
-                                        && !has_none_exit[dst] =>
-                                {
-                                    true
-                                }
-                                _ => false,
-                            };
-                            if !back_ok {
+                    for &v in snap.xmm.iter().flatten() {
+                        if !snap_in_loop {
+                            if let Some(esz) = post_restorable_esz(v) {
+                                dem[v.0 as usize] = dem[v.0 as usize].max(esz_lane(esz));
+                                post_restore[v.0 as usize] = true;
+                            } else if is_eligible_root(root[v.0 as usize]).is_none() {
                                 dem[v.0 as usize] = LANE_FULL;
                             }
                         } else if is_eligible_root(root[v.0 as usize]).is_none() {
@@ -2660,58 +2804,83 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
-            }
-            for (_, snap) in &f.snapshots {
-                for &v in snap.ymm_hi.iter().flatten() {
-                    dem[v.0 as usize] = LANE_FULL;
-                }
-                for &v in snap.xmm.iter().flatten() {
-                    if is_eligible_root(root[v.0 as usize]).is_none() {
-                        dem[v.0 as usize] = LANE_FULL;
-                    }
-                }
-            }
 
-            // Fixed-point backward sweep (converges in <= 2 rounds; 3 for safety).
-            let rounds = if is_loop { 3 } else { 1 };
-            for _ in 0..rounds {
-                if let Some(li) = &self.loop_info {
-                    for (bi, b) in f.blocks.iter().enumerate() {
-                        if !li.is_backedge[bi] {
-                            continue;
-                        }
-                        if let Some(Term::Exit { state, .. }) = &b.term {
-                            for (dst, &opt_v) in state.xmm.iter().enumerate() {
-                                if let Some(v) = opt_v
-                                    && let Some(gd) = get_xmm_val[dst]
-                                {
-                                    let gd_dem = dem[gd.0 as usize];
-                                    dem[v.0 as usize] = dem[v.0 as usize].max(gd_dem);
+                // Fixed-point backward sweep (converges in <= 2 rounds; 3 for safety).
+                let rounds = if is_loop { 3 } else { 1 };
+                for _ in 0..rounds {
+                    if let Some(li) = &self.loop_info {
+                        for (bi, b) in f.blocks.iter().enumerate() {
+                            if !li.is_backedge[bi] {
+                                continue;
+                            }
+                            if let Some(Term::Exit { state, .. }) = &b.term {
+                                for (dst, &opt_v) in state.xmm.iter().enumerate() {
+                                    if let Some(v) = opt_v
+                                        && let Some(gd) = get_xmm_val[dst]
+                                    {
+                                        let gd_dem = dem[gd.0 as usize];
+                                        dem[v.0 as usize] = dem[v.0 as usize].max(gd_dem);
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                for bi in (0..nb).rev() {
-                    let b = &f.blocks[bi];
-                    if let Some(Term::Br(t, args)) = &b.term {
-                        for (pi, &a) in args.iter().enumerate() {
-                            if f.ty(a) == Ty::V128 {
-                                let pd = dem[f.blocks[t.0 as usize].params[pi].0 as usize];
-                                dem[a.0 as usize] = dem[a.0 as usize].max(pd);
+                    for bi in (0..nb).rev() {
+                        let b = &f.blocks[bi];
+                        let blk_in_loop = self.loop_info.as_ref().is_none_or(|li| li.in_loop[bi]);
+                        if let Some(Term::Br(t, args)) = &b.term {
+                            for (pi, &a) in args.iter().enumerate() {
+                                if f.ty(a) == Ty::V128 {
+                                    let pd = dem[f.blocks[t.0 as usize].params[pi].0 as usize];
+                                    if !blk_in_loop
+                                        && let Some(esz) = post_restorable_esz(a)
+                                        && pd > esz_lane(esz)
+                                    {
+                                        dem[a.0 as usize] = dem[a.0 as usize].max(esz_lane(esz));
+                                        post_restore[a.0 as usize] = true;
+                                    } else {
+                                        dem[a.0 as usize] = dem[a.0 as usize].max(pd);
+                                    }
+                                }
+                            }
+                        }
+                        for &v in b.insts.iter().rev() {
+                            let d = dem[v.0 as usize];
+                            let skip_base = is_eligible_root(root[v.0 as usize]).is_some();
+                            if !blk_in_loop {
+                                // Capture cross-boundary demands onto `def_in_loop` scalar operands:
+                                // cap their in-loop demand at `esz_lane(esz)` and mark for one-shot
+                                // restoration in `leave_loop_to_post()`.
+                                let mut saved_in = [(Value(0), 0u8); 4];
+                                let mut n_saved = 0usize;
+                                f.op(v).for_each_arg(|u| {
+                                    if n_saved < 4
+                                        && post_restorable_esz(u).is_some()
+                                        && !saved_in[..n_saved].iter().any(|&(su, _)| su == u)
+                                    {
+                                        saved_in[n_saved] = (u, dem[u.0 as usize]);
+                                        n_saved += 1;
+                                    }
+                                });
+                                propagate_op(v, d, dem, skip_base);
+                                for &(u, prev_d) in &saved_in[..n_saved] {
+                                    if let Some(esz) = post_restorable_esz(u) {
+                                        let lim = esz_lane(esz);
+                                        if dem[u.0 as usize] > lim {
+                                            post_restore[u.0 as usize] = true;
+                                            dem[u.0 as usize] = prev_d.max(lim);
+                                        }
+                                    }
+                                }
+                            } else {
+                                propagate_op(v, d, dem, skip_base);
                             }
                         }
                     }
-                    for &v in b.insts.iter().rev() {
-                        let d = dem[v.0 as usize];
-                        let skip_base = is_eligible_root(root[v.0 as usize]).is_some();
-                        propagate_op(v, d, dem, skip_base);
-                    }
                 }
-            }
-        };
+            };
 
-        run_pass_b(&loop_cand, &mut dem);
+        run_pass_b(&loop_cand, &mut dem, &mut post_restore);
 
         // Filter `loop_cand` to those actually scalar-only inside the loop & within NEON reg budget.
         let mut loop_saved = [None; 16];
@@ -2758,16 +2927,59 @@ impl<'a> Lower<'a> {
             }
         }
         if changed {
-            run_pass_b(&loop_saved, &mut dem);
+            run_pass_b(&loop_saved, &mut dem, &mut post_restore);
+        }
+        let mut post_restore_entries: Vec<(Value, u8, UpperSrc)> = Vec::new();
+        if is_loop {
+            for (vi, &need) in post_restore.iter().enumerate() {
+                if !need || !def_in_loop[vi] {
+                    continue;
+                }
+                let v = Value(vi as u32);
+                match root[vi] {
+                    Some((0, x)) if let Some(esz) = loop_saved[x as usize] => {
+                        post_restore_entries.push((v, esz, UpperSrc::SavedLoopXmm(x)));
+                    }
+                    Some((esz, x)) if esz != 0 && dem[vi] <= esz_lane(esz) => {
+                        if invariant_xmm[x as usize] {
+                            post_restore_entries.push((v, esz, UpperSrc::InvariantXmm(x)));
+                        } else if loop_saved[x as usize] == Some(esz) {
+                            post_restore_entries.push((v, esz, UpperSrc::SavedLoopXmm(x)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         if let Some(li) = &mut self.loop_info {
             li.saved_scalar_xmm = saved_entries;
+            li.post_restore_upper = post_restore_entries;
         }
 
-        // Populate `deferred_upper[v]` for scalar ops whose upper lanes are dead in hot
-        // instructions (`dem <= esz_lane`) yet needed in cold exits/snapshots.
+        // Populate `deferred_upper[v]` for scalar ops (and `Ty::V128` block params) whose
+        // upper lanes are dead in hot instructions (`dem <= esz_lane`) yet needed in cold exits/snapshots.
         self.deferred_upper.fill(None);
         for b in &f.blocks {
+            for &p in &b.params {
+                if f.ty(p) != Ty::V128 {
+                    continue;
+                }
+                if let Some((esz, x)) = root[p.0 as usize]
+                    && esz != 0
+                    && self.lane_demand[p.0 as usize] > esz_lane(esz)
+                    && dem[p.0 as usize] <= esz_lane(esz)
+                {
+                    if invariant_xmm[x as usize] {
+                        self.deferred_upper[p.0 as usize] = Some((esz, UpperSrc::InvariantXmm(x)));
+                    } else if loop_saved[x as usize] == Some(esz) {
+                        self.deferred_upper[p.0 as usize] = Some((esz, UpperSrc::SavedLoopXmm(x)));
+                    } else if non_loop_defer(x)
+                        && let Some(gx) = get_xmm_val[x as usize]
+                    {
+                        self.deferred_upper[p.0 as usize] = Some((esz, UpperSrc::Value(gx)));
+                    }
+                }
+            }
             for &v in &b.insts {
                 let Some((esz, base)) = scalar_base(f.op(v)) else {
                     continue;
@@ -2847,7 +3059,7 @@ impl<'a> Lower<'a> {
         self.hot_live[v.0 as usize] || self.cold_live[v.0 as usize]
     }
 
-    fn is_exit_only(&self, b: Block) -> bool {
+    pub(super) fn is_exit_only(&self, b: Block) -> bool {
         let d = self.f.block(b);
         d.insts.is_empty() && matches!(d.term, Some(Term::Exit { .. }))
     }
@@ -4252,6 +4464,11 @@ impl<'a> Lower<'a> {
             } => {
                 self.sync_sp_for_snap(snap)?;
                 self.vmask_store(addr, mask, data, esz, ord, snap)
+            }
+            Op::Load { .. }
+                if self.vreg[v.0 as usize].is_some() || self.x87_dreg[v.0 as usize].is_some() =>
+            {
+                Ok(())
             }
             Op::Load { addr, ord, .. } if self.f.ty(v) == Ty::V128 => {
                 if self.vreg[v.0 as usize].is_some() {
@@ -10249,13 +10466,26 @@ impl<'a> Lower<'a> {
                     return Ok(());
                 }
                 let r = self.val(a)?;
-                self.set(
-                    v,
-                    r,
-                    r == ZR
-                        || (ty == Ty::I32
-                            && (self.narrow32[a.0 as usize] || self.below4g[a.0 as usize])),
-                );
+                let a_zx = self.zx[a.0 as usize];
+                let trunc_zx = r == ZR
+                    || (ty == Ty::I32
+                        && (self.narrow32[a.0 as usize] || self.below4g[a.0 as usize]))
+                    || (a_zx
+                        && match self.f.op(a) {
+                            Op::Cast(Cast::Zext, inner) => self.f.ty(inner).bits() <= ty.bits(),
+                            Op::Bin(BinOp::And, x, y) => self
+                                .konst(x)
+                                .or_else(|| self.konst(y))
+                                .is_some_and(|c| c <= ty.mask()),
+                            Op::Bin(BinOp::Lshr, _, k) if matches!(from, Ty::I32 | Ty::I64) => {
+                                self.konst(k).is_some_and(|s| {
+                                    s < from.bits() as u64
+                                        && from.bits() as u64 - s <= ty.bits() as u64
+                                })
+                            }
+                            _ => false,
+                        });
+                self.set(v, r, trunc_zx);
             }
             Cast::Zext => {
                 if from == Ty::B1 && self.vreg[a.0 as usize].is_none() {
@@ -10516,15 +10746,14 @@ impl<'a> Lower<'a> {
                     if let Some(i) = imm12(c) {
                         return Some((i, sub, sub));
                     }
-                    // Flip add/sub for a negative constant when flags aren't read,
-                    // OR emit `cmn ra, #k` (`AddOp::Adds` with `Form::Sub`) for
-                    // `cmp ra, -k` (`only_flags && sub && c != 0 && pre.is_none()`).
+                    // Flip add/sub for a negative constant: exact for both non-flag ops
+                    // and 32/64-bit flag-setting ops (`adds rd, ra, -k` == `subs rd, ra, #k`
+                    // in Form::Add; `subs rd, ra, -k` == `adds rd, ra, #k` in Form::Sub,
+                    // exact N/Z/C/V for all `1 <= k <= 0xfff000 < 2^(bits-1)`).
                     let neg = sext(c, bits).wrapping_neg()
                         & if bits == 64 { u64::MAX } else { 0xffff_ffff };
-                    if fl.is_none() {
-                        imm12(neg).map(|i| (i, !sub, !sub))
-                    } else if sub && only_flags && c != 0 && pre.is_none() {
-                        imm12(neg).map(|i| (i, false, true))
+                    if fl.is_none() || (full && c != 0) {
+                        imm12(neg).map(|i| (i, !sub, sub))
                     } else {
                         None
                     }
@@ -11681,7 +11910,9 @@ impl<'a> Lower<'a> {
         for (i, &x) in state.xmm.iter().enumerate() {
             match x {
                 Some(x) => {
-                    if let Some((esz, src)) = self.deferred_upper[x.0 as usize] {
+                    if !self.is_post_restored_upper(x)
+                        && let Some((esz, src)) = self.deferred_upper[x.0 as usize]
+                    {
                         let rx = self.val(x)?;
                         let rs = self.upper_src_reg(src);
                         let d = self.new_q();

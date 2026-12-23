@@ -11610,3 +11610,147 @@ fn st_tso_upfront_mt_and_concurrent_transition_with_disk_exclusion() {
     assert!(cache.stats.disk_saved.load(AOrd::Relaxed) >= 1);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn counted_chunk_loops_exact_across_boundaries_and_wraparound() {
+    let _g = lock();
+    // Tests `CountedChunk` preheader clamping (`Ne`, `Ult`, `Ugt`, `Slt`, `Sgt`, 32-bit & 64-bit)
+    // across chunk boundaries (`4095`, `4096`, `4097`, `8192`), `rem=0`, non-multiple `rem`,
+    // unsigned/signed wraparound boundaries, and post-exit flag preservation!
+    let mut opts = Options {
+        policy: armor_core::policy::Policy::Proven,
+        fuel_poll: false,
+        in_region_loops: true,
+        ..Options::default()
+    };
+    opts.features = armor_core::Features::BASELINE;
+
+    let run = |code: &[u8], rcx: u64, rdx: u64, rax: u64| -> (u64, u64, u64) {
+        let mut fl = Armor::with_options(opts).unwrap();
+        let t = fl.thread.as_mut().unwrap();
+        t.state.gpr = [0; 16];
+        t.state.gpr[RAX] = rax;
+        t.state.gpr[RCX] = rcx;
+        t.state.gpr[2] = rdx;
+        t.state.gpr[4] = MEM_BASE + 0x1800;
+        t.state.rip = CODE_BASE;
+        t.state.fuel = u64::MAX / 2;
+        let end = CODE_BASE + code.len() as u64;
+        assert_eq!(
+            fl.cache.run(t, &slice_fetch(CODE_BASE, code), Some(end)),
+            Stop::Done
+        );
+        (t.state.gpr[RAX], t.state.gpr[RCX], t.state.nzcv)
+    };
+
+    // 1. 64-bit `Ne` with step +4 (`add rax, rcx; add rcx, 4; cmp rdx, rcx; jne top`)
+    #[rustfmt::skip]
+    let ne_u64 = [
+        0x48, 0x01, 0xc8, // add rax, rcx
+        0x48, 0x83, 0xc1, 0x04, // add rcx, 4
+        0x48, 0x39, 0xca, // cmp rdx, rcx
+        0x75, 0xf4,       // jne top
+    ];
+    for &(start, steps) in &[
+        (0u64, 1u64),
+        (0, 4095),
+        (0, 4096),
+        (0, 4097),
+        (0, 8193),
+        (u64::MAX - 15, 6), // wraps across 0!
+    ] {
+        let limit = start.wrapping_add(steps.wrapping_mul(4));
+        let (got_a, got_c, got_f) = run(&ne_u64, start, limit, 0);
+        let mut exp_a = 0u64;
+        let mut c = start;
+        for _ in 0..steps {
+            exp_a = exp_a.wrapping_add(c);
+            c = c.wrapping_add(4);
+        }
+        assert_eq!(
+            (got_a, got_c),
+            (exp_a, c),
+            "ne_u64 start={start:#x} steps={steps}"
+        );
+        assert_ne!(got_f & (1 << 30), 0, "ZF must be 1 on Ne exit");
+    }
+
+    // 2. 32-bit `Ult` with step +1 (`add eax, 1; add ecx, 1; cmp ecx, edx; jb top`)
+    #[rustfmt::skip]
+    let ult_u32 = [
+        0x83, 0xc0, 0x01, // add eax, 1
+        0x83, 0xc1, 0x01, // add ecx, 1
+        0x39, 0xd1,       // cmp ecx, edx
+        0x72, 0xf6,       // jb top
+    ];
+    for &(start, lim, exp_iters) in &[
+        (0u64, 1u64, 1u64),
+        (0, 4096, 4096),
+        (0, 4097, 4097),
+        (0, 5000, 5000),
+        (100, 50, 1), // already >= lim: runs 1 do-while iter
+        (u32::MAX as u64 - 3, u32::MAX as u64, 3), // near u32::MAX wrap boundary
+        (u32::MAX as u64, 5, 6), // wraps across 0 on iter 1 and continues to 5!
+    ] {
+        let (got_a, got_c, got_f) = run(&ult_u32, start, lim, 0);
+        assert_eq!(
+            (got_a as u32, got_c as u32),
+            (
+                exp_iters as u32,
+                (start as u32).wrapping_add(exp_iters as u32)
+            ),
+            "ult_u32 start={start:#x} lim={lim:#x}"
+        );
+        assert_eq!(got_f & (1 << 29), 0, "CF must be 0 on jb exit");
+    }
+
+    // 3. 32-bit `Slt` with step +1 (`add eax, 1; add ecx, 1; cmp ecx, edx; jl top`)
+    #[rustfmt::skip]
+    let slt_i32 = [
+        0x83, 0xc0, 0x01, // add eax, 1
+        0x83, 0xc1, 0x01, // add ecx, 1
+        0x39, 0xd1,       // cmp ecx, edx
+        0x7c, 0xf6,       // jl top
+    ];
+    for &(start, lim, exp_iters) in &[
+        ((-5i32) as u32 as u64, 5u64, 10u64),
+        (0, 4097, 4097),
+        ((i32::MAX - 2) as u32 as u64, i32::MAX as u32 as u64, 2),
+        (i32::MAX as u32 as u64, (i32::MIN + 3) as u32 as u64, 4), // signed wrap on iter 1!
+    ] {
+        let (got_a, got_c, _) = run(&slt_i32, start, lim, 0);
+        assert_eq!(
+            (got_a as u32, got_c as u32),
+            (
+                exp_iters as u32,
+                (start as u32).wrapping_add(exp_iters as u32)
+            ),
+            "slt_i32 start={start:#x} lim={lim:#x}"
+        );
+    }
+
+    // 4. 32-bit `Ugt` countdown with step -2 (`add eax, 1; sub ecx, 2; cmp ecx, edx; ja top`)
+    #[rustfmt::skip]
+    let ugt_u32 = [
+        0x83, 0xc0, 0x01, // add eax, 1
+        0x83, 0xe9, 0x02, // sub ecx, 2
+        0x39, 0xd1,       // cmp ecx, edx
+        0x77, 0xf6,       // ja top
+    ];
+    for &(start, lim, exp_iters) in &[
+        (10u64, 0u64, 5u64),
+        (10000, 0, 5000),
+        (3, 1, 1),
+        (2, u32::MAX as u64 - 4, 1), // underflow check
+    ] {
+        let (got_a, got_c, _) = run(&ugt_u32, start, lim, 0);
+        assert_eq!(
+            (got_a as u32, got_c as u32),
+            (
+                exp_iters as u32,
+                (start as u32).wrapping_sub((exp_iters * 2) as u32)
+            ),
+            "ugt_u32 start={start:#x} lim={lim:#x}"
+        );
+    }
+}

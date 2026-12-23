@@ -1713,11 +1713,7 @@ impl Process {
                 };
                 if r.is_ok() {
                     if prot == NONE {
-                        super::host::host_maps_changed(
-                            lo,
-                            rx_hi,
-                            MapChange::Protect(hprot as u32),
-                        );
+                        super::host::host_maps_changed(lo, rx_hi, MapChange::Protect(hprot as u32));
                     }
                     super::vdso_fast::on_map_change(lo, rx_hi);
                     self.maps
@@ -1742,11 +1738,7 @@ impl Process {
                             super::host::invalidate_host_maps();
                             return false;
                         }
-                        super::host::host_maps_changed(
-                            rlo,
-                            rhi,
-                            MapChange::Protect(hprot as u32),
-                        );
+                        super::host::host_maps_changed(rlo, rhi, MapChange::Protect(hprot as u32));
                     }
                     super::vdso_fast::on_map_change(lo, rx_hi);
                     self.maps
@@ -1774,11 +1766,7 @@ impl Process {
                             super::host::invalidate_host_maps();
                             return false;
                         }
-                        super::host::host_maps_changed(
-                            rlo,
-                            rhi,
-                            MapChange::Protect(hprot as u32),
-                        );
+                        super::host::host_maps_changed(rlo, rhi, MapChange::Protect(hprot as u32));
                     }
                     super::vdso_fast::on_map_change(lo, rx_hi);
                     self.maps

@@ -644,7 +644,9 @@ pub fn translate_probed_with(
                 allow_superblock = false;
             }
             Err(Error::Backend(_))
-                if allow_superblock && !f.extra_spans.is_empty() && s.0.backend.superblock_too_big =>
+                if allow_superblock
+                    && !f.extra_spans.is_empty()
+                    && s.0.backend.superblock_too_big =>
             {
                 allow_superblock = false;
             }

@@ -7,7 +7,10 @@
 //! or explicit metadata/user ranges, recording the [`Provenance`] of every
 //! relaxed access in `f.provenance` (docs/ARCHITECTURE.md, "Memory ordering").
 
-use crate::ir::{BinOp, Cast, ExitKind, Fence, Func, Gpr, HostReg, Op, Ordering, Term, Ty, Value};
+use crate::ir::{
+    BinOp, Cast, Cc, ExitKind, Fence, Flag, FlagOp, Func, Gpr, HostReg, IntCc, Op, Ordering, Term,
+    Ty, Value,
+};
 use alloc::vec::Vec;
 
 /// Proof id: non-atomic access lies strictly inside stack space freshly
@@ -250,11 +253,14 @@ pub fn apply_with_relax(f: &mut Func, p: Policy, hints: &PolicyHints<'_>, relax:
     apply_with_opts_in(f, p, hints, relax, &mut Scratch::default());
 }
 
+type BlockBounds = [Option<(Value, u64, u64)>; 2];
+
 /// Buffers the policy pass reuses across compiles (part of [`crate::Scratch`]).
 #[derive(Default)]
 pub struct Scratch {
     const_val: Vec<Option<u64>>,
     addr_range: Vec<Option<(u64, u64)>>,
+    block_bound: Vec<BlockBounds>,
     sp_track: Vec<Option<SpTrack>>,
     teb_off: Vec<Option<i64>>,
     rsp_taint: Vec<bool>,
@@ -396,6 +402,11 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
     } else {
         core::mem::take(&mut s.addr_range)
     };
+    let mut block_bound: Vec<BlockBounds> = if track_ro {
+        filled(&mut s.block_bound, nb, [None, None])
+    } else {
+        core::mem::take(&mut s.block_bound)
+    };
     let mut sp_track: Vec<Option<SpTrack>> = filled(&mut s.sp_track, n, None);
     let mut teb_off: Vec<Option<i64>> = if relax.immutable_teb {
         filled(&mut s.teb_off, n, None)
@@ -428,9 +439,70 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
         _ => None,
     };
 
+    let intersect_range = |base: Option<(u64, u64)>, lo: u64, hi: u64| -> Option<(u64, u64)> {
+        match base {
+            Some((bl, bh)) => {
+                let nl = bl.max(lo);
+                let nh = bh.min(hi);
+                (nl <= nh).then_some((nl, nh))
+            }
+            None => Some((lo, hi)),
+        }
+    };
+    let range_in_block = |v: Value, bi: usize, ar: &[Option<(u64, u64)>], bb: &[BlockBounds]| {
+        let mut r = ar[v.0 as usize];
+        for slot in bb[bi].into_iter().flatten() {
+            if slot.0 == v {
+                r = intersect_range(r, slot.1, slot.2);
+            }
+        }
+        r
+    };
+    let unwrap_flag_src = |mut fl: Value, flag: Flag| -> Value {
+        for _ in 0..8 {
+            match f.insts[fl.0 as usize].op {
+                Op::FlagsMerge { mask, new, old } => {
+                    fl = if mask.has(flag) { new } else { old };
+                }
+                _ => break,
+            }
+        }
+        fl
+    };
+
     // Pass 1 (pure SSA): compute known constants, exact entry stack offsets,
     // and conservative SP taint across all instructions before escape/order pass.
     for bi in 0..nb {
+        // Union incoming `Term::Br` ranges for block parameters (forward DAG in RPO).
+        if track_ro && !f.blocks[bi].params.is_empty() {
+            for (pi, &p) in f.blocks[bi].params.iter().enumerate() {
+                let mut acc: Option<(u64, u64)> = None;
+                let mut ok = false;
+                for pred in 0..bi {
+                    if let Some(Term::Br(t, args)) = &f.blocks[pred].term
+                        && t.0 as usize == bi
+                    {
+                        let Some(&a) = args.get(pi) else {
+                            ok = false;
+                            break;
+                        };
+                        let Some((la, ha)) = range_in_block(a, pred, &addr_range, &block_bound)
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        acc = Some(match acc {
+                            None => (la, ha),
+                            Some((cl, ch)) => (cl.min(la), ch.max(ha)),
+                        });
+                        ok = true;
+                    }
+                }
+                if ok {
+                    addr_range[p.0 as usize] = acc;
+                }
+            }
+        }
         for k in 0..f.blocks[bi].insts.len() {
             let v = f.blocks[bi].insts[k];
             let vi = v.0 as usize;
@@ -460,7 +532,10 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                         const_val[vi] = Some(ca.wrapping_add(cb) & ty.mask());
                     }
                     if track_ro
-                        && let (Some((la, ha)), Some((lb, hb))) = (addr_range[ai], addr_range[bi_])
+                        && let (Some((la, ha)), Some((lb, hb))) = (
+                            range_in_block(a, bi, &addr_range, &block_bound),
+                            range_in_block(b, bi, &addr_range, &block_bound),
+                        )
                         && let Some(hi) = ha.checked_add(hb)
                         && hi <= ty.mask()
                     {
@@ -541,8 +616,16 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                     if let (Some(ca), Some(cb)) = (const_val[ai], const_val[bi_]) {
                         const_val[vi] = Some(ca.wrapping_sub(cb) & ty.mask());
                     }
-                    if track_ro && let Some(c) = const_val[vi] {
-                        addr_range[vi] = Some((c, c));
+                    if track_ro {
+                        if let Some(c) = const_val[vi] {
+                            addr_range[vi] = Some((c, c));
+                        } else if let (Some((la, ha)), Some((lb, hb))) = (
+                            range_in_block(a, bi, &addr_range, &block_bound),
+                            range_in_block(b, bi, &addr_range, &block_bound),
+                        ) && la >= hb
+                        {
+                            addr_range[vi] = Some((la - hb, ha - lb));
+                        }
                     }
                     if !x86 {
                         if ty == Ty::I64
@@ -573,12 +656,9 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                         const_val[vi] = Some((ca & cb) & ty.mask());
                     }
                     if track_ro {
-                        let bound = match (
-                            const_val[ai],
-                            const_val[bi_],
-                            addr_range[ai],
-                            addr_range[bi_],
-                        ) {
+                        let ra = range_in_block(a, bi, &addr_range, &block_bound);
+                        let rb = range_in_block(b, bi, &addr_range, &block_bound);
+                        let bound = match (const_val[ai], const_val[bi_], ra, rb) {
                             (Some(ca), Some(cb), _, _) => {
                                 Some(((ca & cb) & ty.mask(), (ca & cb) & ty.mask()))
                             }
@@ -594,7 +674,10 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                 Op::Bin(BinOp::Shl, a, b) => {
                     let (ai, bi_) = (a.0 as usize, b.0 as usize);
                     if track_ro
-                        && let (Some((la, ha)), Some(sh)) = (addr_range[ai], const_val[bi_])
+                        && let (Some((la, ha)), Some(sh)) = (
+                            range_in_block(a, bi, &addr_range, &block_bound),
+                            const_val[bi_],
+                        )
                         && sh < u64::from(ty.bits())
                         && ha <= (ty.mask() >> sh)
                     {
@@ -605,7 +688,10 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                 Op::Bin(BinOp::Lshr, a, b) => {
                     let (ai, bi_) = (a.0 as usize, b.0 as usize);
                     if track_ro
-                        && let (Some((la, ha)), Some(sh)) = (addr_range[ai], const_val[bi_])
+                        && let (Some((la, ha)), Some(sh)) = (
+                            range_in_block(a, bi, &addr_range, &block_bound),
+                            const_val[bi_],
+                        )
                         && sh < u64::from(ty.bits())
                     {
                         addr_range[vi] = Some((la >> sh, ha >> sh));
@@ -623,12 +709,13 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                         });
                     }
                     if track_ro {
+                        let ra = range_in_block(a, bi, &addr_range, &block_bound);
                         addr_range[vi] = match c {
-                            Cast::Zext if from.bits() <= 32 => match addr_range[ai] {
+                            Cast::Zext if from.bits() <= 32 => match ra {
                                 Some((la, ha)) if ha <= from.mask() => Some((la, ha)),
                                 _ => Some((0, from.mask())),
                             },
-                            Cast::Trunc => match addr_range[ai] {
+                            Cast::Trunc => match ra {
                                 Some((la, ha)) if ha <= ty.mask() => Some((la, ha)),
                                 _ if ty.bits() <= 32 => Some((0, ty.mask())),
                                 _ => None,
@@ -690,6 +777,131 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                 _ => {
                     rsp_taint[vi] = op.args().any(|a| rsp_taint[a.0 as usize]);
                 }
+            }
+        }
+        // Refine unsigned bounds on single-predecessor `BrIf` edges (e.g. switch jump tables).
+        if track_ro {
+            let cur_bb = block_bound[bi];
+            let expand_pair = |v: Value, lo: u64, hi: u64| -> BlockBounds {
+                let extra = match f.insts[v.0 as usize].op {
+                    Op::Cast(Cast::Zext, inner) => Some((inner, lo, hi)),
+                    Op::Cast(Cast::Trunc, inner) => {
+                        let mut r = addr_range[inner.0 as usize];
+                        for slot in cur_bb.into_iter().flatten() {
+                            if slot.0 == inner {
+                                r = intersect_range(r, slot.1, slot.2);
+                            }
+                        }
+                        r.is_some_and(|(_, h)| h <= f.insts[v.0 as usize].ty.mask())
+                            .then_some((inner, lo, hi))
+                    }
+                    _ => None,
+                };
+                [Some((v, lo, hi)), extra]
+            };
+            match &f.blocks[bi].term {
+                Some(Term::Br(t, args)) => {
+                    let ti = t.0 as usize;
+                    if ti > bi && ti < nb && preds[ti] == 1 && args.is_empty() {
+                        block_bound[ti] = cur_bb;
+                    }
+                }
+                Some(Term::BrIf { cond, then, els }) => {
+                    let (ti, ei) = (then.0 as usize, els.0 as usize);
+                    if ti > bi && ti < nb && preds[ti] == 1 {
+                        block_bound[ti] = cur_bb;
+                    }
+                    if ei > bi && ei < nb && preds[ei] == 1 {
+                        block_bound[ei] = cur_bb;
+                    }
+                    // Extract `(a, b, cmp_cc)` for unsigned/equality comparisons (`IntCc`).
+                    let cmp_info: Option<(Value, Value, IntCc)> = match f.insts[cond.0 as usize].op
+                    {
+                        Op::Icmp(
+                            icc @ (IntCc::Eq
+                            | IntCc::Ne
+                            | IntCc::Ult
+                            | IntCc::Ule
+                            | IntCc::Ugt
+                            | IntCc::Uge),
+                            a,
+                            b,
+                        ) => Some((a, b, icc)),
+                        Op::Cond(fl, cc) => {
+                            let icc = match cc {
+                                Cc::E => Some(IntCc::Eq),
+                                Cc::Ne => Some(IntCc::Ne),
+                                Cc::B => Some(IntCc::Ult),
+                                Cc::Be => Some(IntCc::Ule),
+                                Cc::A => Some(IntCc::Ugt),
+                                Cc::Ae => Some(IntCc::Uge),
+                                _ => None,
+                            };
+                            icc.and_then(|icc| {
+                                let s = match cc {
+                                    Cc::E | Cc::Ne => unwrap_flag_src(fl, Flag::Zf),
+                                    Cc::B | Cc::Ae => unwrap_flag_src(fl, Flag::Cf),
+                                    _ => {
+                                        let sc = unwrap_flag_src(fl, Flag::Cf);
+                                        let sz = unwrap_flag_src(fl, Flag::Zf);
+                                        if sc != sz {
+                                            return None;
+                                        }
+                                        sc
+                                    }
+                                };
+                                match f.insts[s.0 as usize].op {
+                                    Op::Flags {
+                                        op: FlagOp::Sub,
+                                        a,
+                                        b,
+                                        ..
+                                    } => Some((a, b, icc)),
+                                    _ => None,
+                                }
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some((a, b, icc)) = cmp_info {
+                        let mask = f.insts[a.0 as usize].ty.mask();
+                        let ca = const_val[a.0 as usize].map(|c| c & mask);
+                        let cb = const_val[b.0 as usize].map(|c| c & mask);
+                        let mut apply_edge = |target_bi: usize, want_true: bool| {
+                            if target_bi <= bi || target_bi >= nb || preds[target_bi] != 1 {
+                                return;
+                            }
+                            let eff = if want_true {
+                                icc
+                            } else {
+                                match icc {
+                                    IntCc::Eq => IntCc::Ne,
+                                    IntCc::Ne => IntCc::Eq,
+                                    IntCc::Ult => IntCc::Uge,
+                                    IntCc::Ule => IntCc::Ugt,
+                                    IntCc::Ugt => IntCc::Ule,
+                                    IntCc::Uge => IntCc::Ult,
+                                    _ => return,
+                                }
+                            };
+                            let refined = match (eff, ca, cb) {
+                                (IntCc::Eq, None, Some(k)) => Some((a, k, k)),
+                                (IntCc::Eq, Some(k), None) => Some((b, k, k)),
+                                (IntCc::Ule, None, Some(k)) => Some((a, 0, k)),
+                                (IntCc::Ult, None, Some(k)) if k > 0 => Some((a, 0, k - 1)),
+                                (IntCc::Uge, Some(k), None) => Some((b, 0, k)),
+                                (IntCc::Ugt, Some(k), None) if k > 0 => Some((b, 0, k - 1)),
+                                _ => None,
+                            };
+                            if let Some((rv, lo, hi)) = refined {
+                                block_bound[target_bi] = expand_pair(rv, lo, hi);
+                            }
+                        };
+                        apply_edge(ti, true);
+                        apply_edge(ei, false);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -796,7 +1008,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                             })
                     });
                 let readonly_span = if track_ro && is_load && size > 0 {
-                    addr_range[addr.0 as usize].and_then(|(lo, hi)| {
+                    range_in_block(addr, bi, &addr_range, &block_bound).and_then(|(lo, hi)| {
                         let glo = lo.checked_sub(guest_base)?;
                         let ghi = hi.checked_sub(guest_base)?;
                         let span = (ghi - glo).checked_add(size as u64)?;
@@ -964,6 +1176,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
     *s = Scratch {
         const_val,
         addr_range,
+        block_bound,
         sp_track,
         teb_off,
         rsp_taint,
@@ -3569,6 +3782,50 @@ mod tests {
         // With `immutable_teb: false` (default / Linux), all stay Tso.
         let mut f32_off = crate::frontend::build_cfg(&code32, 0x401000, 64, cfg32).unwrap();
         apply_with_hints(&mut f32_off, Policy::Proven, &PolicyHints::EMPTY);
-        assert!(access_ords(&f32_off).iter().all(|&(_, o)| o == Ordering::Tso));
+        assert!(
+            access_ords(&f32_off)
+                .iter()
+                .all(|&(_, o)| o == Ordering::Tso)
+        );
+    }
+
+    #[test]
+    fn brif_unsigned_bounds_prove_switch_jump_table_readonly() {
+        // cmp rax, 7; ja default; mov ecx, [0x410000 + rax*4]
+        #[rustfmt::skip]
+        let code = [
+            0x48, 0x83, 0xf8, 0x07,                   // 0x401000: cmp rax, 7
+            0x77, 0x08,                               // 0x401004: ja +8 (0x40100e)
+            0x8b, 0x0c, 0x85, 0x00, 0x00, 0x41, 0x00, // 0x401006: mov ecx, [rax*4 + 0x410000]
+            0x90,                                     // 0x40100d: nop
+            0x31, 0xc9,                               // 0x40100e: xor ecx, ecx
+        ];
+        let ro_fit = [AddrRange::new(0x410000, 0x410020)]; // exactly 8 * 4 = 32 bytes
+        let ro_short = [AddrRange::new(0x410000, 0x41001c)]; // 28 bytes: too short for idx=7!
+        let mut f_fit =
+            crate::frontend::build_cfg(&code, 0x401000, 64, crate::frontend::Cfg::default())
+                .unwrap();
+        apply_with_hints(
+            &mut f_fit,
+            Policy::Proven,
+            &PolicyHints {
+                readonly_ranges: &ro_fit,
+                ..PolicyHints::EMPTY
+            },
+        );
+        assert_eq!(access_ords(&f_fit), [(0x401006, Ordering::Plain)]);
+
+        let mut f_short =
+            crate::frontend::build_cfg(&code, 0x401000, 64, crate::frontend::Cfg::default())
+                .unwrap();
+        apply_with_hints(
+            &mut f_short,
+            Policy::Proven,
+            &PolicyHints {
+                readonly_ranges: &ro_short,
+                ..PolicyHints::EMPTY
+            },
+        );
+        assert_eq!(access_ords(&f_short), [(0x401006, Ordering::Tso)]);
     }
 }

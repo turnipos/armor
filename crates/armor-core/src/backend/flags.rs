@@ -235,9 +235,24 @@ impl Lower<'_> {
         let op = if sub { AluOp::Subs } else { AluOp::Adds };
         if bits >= 32 {
             let sz = sz_of(ty);
-            if let Some((i, lsl12)) = self.konst(b).and_then(imm12).filter(|_| ra != ZR) {
+            let k_eff = self.konst(b).map(|c| c & ty.mask());
+            if let Some((i, lsl12)) = k_eff.and_then(imm12).filter(|_| ra != ZR) {
                 self.emit(Inst::AddImm {
                     op: if sub { AddOp::Subs } else { AddOp::Adds },
+                    sz,
+                    rd: ZR,
+                    rn: ra,
+                    imm12: i,
+                    lsl12,
+                });
+            } else if let Some(c) = k_eff.filter(|&c| c != 0 && ra != ZR)
+                && let Some((i, lsl12)) = imm12(c.wrapping_neg() & ty.mask())
+            {
+                // `adds zr, ra, -k` == `subs zr, ra, #k` (Form::Add) and
+                // `subs zr, ra, -k` == `adds zr, ra, #k` (Form::Sub): exact N/Z/C/V
+                // for all `1 <= k <= 0xfff000 < 2^(bits-1)`.
+                self.emit(Inst::AddImm {
+                    op: if sub { AddOp::Adds } else { AddOp::Subs },
                     sz,
                     rd: ZR,
                     rn: ra,
@@ -329,6 +344,57 @@ impl Lower<'_> {
             && all_same
             && self.direct(s)
         {
+            // Fast path for narrow (`I8`/`I16`) unsigned/equality compares (`je/jne/jb/jae/jbe/ja`)
+            // when both operands are zero-extended or fit `imm12`: single `cmp wa, #imm/wb`
+            // without shifting to bit 31 (sets `self.nzcv = None` so `SF`/`OF` aren't misread).
+            if matches!(pos, Cc::E | Cc::B | Cc::Be)
+                && self.nzcv.map(|(x, _)| x) != Some(s)
+                && let Op::Flags {
+                    op: FlagOp::Sub,
+                    a,
+                    b,
+                    ..
+                } = self.f.op(s)
+                && self.f.ty(a).bits() < 32
+            {
+                let ty = self.f.ty(a);
+                let mask = ty.mask();
+                let a_zx = self.zx[a.0 as usize] || self.konst(a).is_some_and(|c| c <= mask);
+                if a_zx {
+                    if let Some(kb) = self.konst(b).map(|c| c & mask)
+                        && let Some((i, lsl12)) = imm12(kb)
+                    {
+                        let ra = self.val(a)?;
+                        if ra != ZR {
+                            self.emit(Inst::AddImm {
+                                op: AddOp::Subs,
+                                sz: Sz::W,
+                                rd: ZR,
+                                rn: ra,
+                                imm12: i,
+                                lsl12,
+                            });
+                            self.nzcv = None;
+                            let c = match pos {
+                                Cc::E => Cond::Eq,
+                                Cc::B => Cond::Lo,
+                                _ => Cond::Ls,
+                            };
+                            return Ok(fin(c));
+                        }
+                    } else if self.zx[b.0 as usize] || self.konst(b).is_some_and(|c| c <= mask) {
+                        let (ra, rb) = (self.val(a)?, self.val(b)?);
+                        self.alu_to(AluOp::Subs, Sz::W, ZR, ra, rb, Shift::Lsl, 0);
+                        self.nzcv = None;
+                        let c = match pos {
+                            Cc::E => Cond::Eq,
+                            Cc::B => Cond::Lo,
+                            _ => Cond::Ls,
+                        };
+                        return Ok(fin(c));
+                    }
+                }
+            }
             let mut form = self.ensure_nzcv(s)?;
             if form == Form::Fcmp {
                 // CF = less or unordered (N != V); CF|ZF adds equal.

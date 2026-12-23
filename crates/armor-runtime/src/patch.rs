@@ -301,9 +301,7 @@ pub unsafe fn run(p: &PatchStore, ea: u64, regs: &mut [u64; 32]) -> ([u8; 16], [
             old_b[..8].copy_from_slice(&old.to_le_bytes());
             new_b[..8].copy_from_slice(&new.to_le_bytes());
         }
-        PatchStore::Pair {
-            is64, rt, rt2, ..
-        } => {
+        PatchStore::Pair { is64, rt, rt2, .. } => {
             let v1 = if rt == 31 { 0 } else { regs[rt] };
             let v2 = if rt2 == 31 { 0 } else { regs[rt2] };
             if is64 {

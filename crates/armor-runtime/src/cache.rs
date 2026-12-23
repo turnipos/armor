@@ -3170,12 +3170,10 @@ impl<H: Host> Cache<H> {
         const BR_X30: u32 = 0xd61f_03c0;
         let ldr_ras_push: u32 =
             0xf940_0000 | ((crate::rt::off(W_GLUE_RAS_PUSH) / 8) << 10) | (28 << 5) | 16;
-        let ldr_ret: u32 =
-            0xf940_0000 | ((crate::rt::off(W_GLUE_RET) / 8) << 10) | (28 << 5) | 30;
+        let ldr_ret: u32 = 0xf940_0000 | ((crate::rt::off(W_GLUE_RET) / 8) << 10) | (28 << 5) | 30;
         let hot = c.hot();
-        let word = |code: &[u8], o: usize| {
-            u32::from_le_bytes(code[o..o + 4].try_into().unwrap_or([0; 4]))
-        };
+        let word =
+            |code: &[u8], o: usize| u32::from_le_bytes(code[o..o + 4].try_into().unwrap_or([0; 4]));
         for x in &c.exits {
             let o = x.offset as usize;
             if o >= 8 && o < hot {
@@ -3203,8 +3201,7 @@ impl<H: Host> Cache<H> {
         while o + 8 <= hot {
             if word(&c.code, o) == ldr_ret && word(&c.code, o + 4) == BR_X30 {
                 let site = entry + o as u64;
-                let target =
-                    self.glue_or_island(k, block, site, self.glue.ret, ISLAND_RET_OFF);
+                let target = self.glue_or_island(k, block, site, self.glue.ret, ISLAND_RET_OFF);
                 if let Some(b) = glue::branch(site, target) {
                     c.code[o..o + 4].copy_from_slice(&b.to_le_bytes());
                     o += 8;
@@ -5325,16 +5322,12 @@ impl<H: Host> Cache<H> {
             ix.store(ix_n, block);
             ix_n += 1;
             let win = ((block - arena_base) as usize) / WINDOW;
-            let wr = win_ranges
-                .entry(win)
-                .or_insert((u64::MAX, 0, u64::MAX, 0));
+            let wr = win_ranges.entry(win).or_insert((u64::MAX, 0, u64::MAX, 0));
             wr.0 = wr.0.min(block);
             wr.1 = wr.1.max(block + len as u64);
             if cold_len > 0 {
                 let cwin = ((place.cold - arena_base) as usize) / WINDOW;
-                let cwr = win_ranges
-                    .entry(cwin)
-                    .or_insert((u64::MAX, 0, u64::MAX, 0));
+                let cwr = win_ranges.entry(cwin).or_insert((u64::MAX, 0, u64::MAX, 0));
                 cwr.2 = cwr.2.min(place.cold);
                 cwr.3 = cwr.3.max(place.cold + cold_len as u64);
             }
@@ -7302,7 +7295,10 @@ impl<H: Host> Cache<H> {
             {
                 return None;
             }
-            ((rec.code_lines & buckets) != 0, (rec.patched_lines & buckets) != 0)
+            (
+                (rec.code_lines & buckets) != 0,
+                (rec.patched_lines & buckets) != 0,
+            )
         };
         let overlaps_live = if !code_hit {
             false
@@ -7314,9 +7310,10 @@ impl<H: Host> Cache<H> {
             g.by_guest
                 .range((ea.saturating_sub(MAX_GUEST), 0)..(end, 0))
                 .any(|&(_, slot)| {
-                    g.arenas[k].metas.get(slot as usize).is_some_and(|m| {
-                        !m.is_dead() && m.info().overlaps_guest(ea, end)
-                    })
+                    g.arenas[k]
+                        .metas
+                        .get(slot as usize)
+                        .is_some_and(|m| !m.is_dead() && m.info().overlaps_guest(ea, end))
                 })
         };
         let generation = {
