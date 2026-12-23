@@ -625,6 +625,10 @@ fn defer_join_flags(f: &mut Func, s: &mut Scratch) -> bool {
         }
     }
 
+    let has_set_mxcsr = f
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|&v| matches!(f.op(v), Op::SetMxcsr(_))));
     let mut changed = false;
     for (j, pj) in preds[..nb].iter().enumerate().skip(1) {
         let Some(pi) = f.blocks[j]
@@ -664,10 +668,10 @@ fn defer_join_flags(f: &mut Func, s: &mut Scratch) -> bool {
         let avail = |v: Value| def(v) < nb && dominates(def(v), j);
         let mut seen: Vec<Value> = Vec::new();
         let mut leaves: Vec<Value> = Vec::new();
-        if !args
-            .iter()
-            .all(|&a| clonable(f, a, &avail, &mut seen, &mut leaves) && seen.len() <= DEFER_CLONES)
-            || leaves.iter().any(|&l| def(l) >= nb)
+        if !args.iter().all(|&a| {
+            clonable(f, a, !has_set_mxcsr, &avail, &mut seen, &mut leaves)
+                && seen.len() <= DEFER_CLONES
+        }) || leaves.iter().any(|&l| def(l) >= nb)
             || f.blocks[j].params.len() + leaves.len() > max_params
         {
             continue;
@@ -796,7 +800,7 @@ fn edge_flag_cost(f: &Func, v: Value) -> u32 {
     }
     let pf = match kind(flag_src(f, v, Flag::Pf)) {
         Some(FlagOp::Mul) | None => 0,
-        Some(FlagOp::FCmp { .. }) => 3,
+        Some(FlagOp::FCmp { .. }) => 5,
         Some(_) => 1,
     };
     let af = match kind(flag_src(f, v, Flag::Af)) {
@@ -849,8 +853,12 @@ fn pure_int(op: Op) -> bool {
 }
 
 /// Flags producers whose flags are a pure function of `(a, b, r)`.
-fn pure_flags(op: FlagOp) -> bool {
-    !matches!(op, FlagOp::Adc | FlagOp::Sbb | FlagOp::FCmp { .. })
+fn pure_flags(op: FlagOp, allow_fcmp: bool) -> bool {
+    match op {
+        FlagOp::Adc | FlagOp::Sbb => false,
+        FlagOp::FCmp { .. } => allow_fcmp,
+        _ => true,
+    }
 }
 
 /// `v` can be rebuilt from values `avail` accepts and up to [`DEFER_LEAVES`]
@@ -858,6 +866,7 @@ fn pure_flags(op: FlagOp) -> bool {
 fn clonable(
     f: &Func,
     v: Value,
+    allow_fcmp: bool,
     avail: &dyn Fn(Value) -> bool,
     seen: &mut Vec<Value>,
     leaves: &mut Vec<Value>,
@@ -868,7 +877,22 @@ fn clonable(
     let ty = f.ty(v);
     let op = f.op(v);
     let ok = match op {
-        Op::Flags { op, .. } => pure_flags(op),
+        Op::Flags {
+            op: FlagOp::FCmp { .. } | FlagOp::PTest,
+            a,
+            b,
+            ..
+        } => {
+            pure_flags(
+                match op {
+                    Op::Flags { op, .. } => op,
+                    _ => unreachable!(),
+                },
+                allow_fcmp,
+            ) && avail(a)
+                && avail(b)
+        }
+        Op::Flags { op, .. } => pure_flags(op, allow_fcmp),
         Op::FlagsMerge { .. } | Op::FlagsSel { .. } => true,
         _ => ty.is_int() && pure_int(op) && op.args().all(|a| f.ty(a).is_int()),
     };
@@ -883,7 +907,8 @@ fn clonable(
         return false;
     }
     seen.push(v);
-    op.args().all(|a| clonable(f, a, avail, seen, leaves))
+    op.args()
+        .all(|a| clonable(f, a, allow_fcmp, avail, seen, leaves))
 }
 
 /// A copy of `v` built from available values (after [`clonable`] said yes).
@@ -1788,6 +1813,13 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
             if (0..n as usize).all(|i| sel[i] == n + i as u8) {
                 return Simp::Replace(b);
             }
+            // Fuse SSE2 4×i32 multiply idiom (`pmuludq` even + `pmuludq` odd + shuffle merge)
+            // into a single native NEON `VOp::MulLo(2)` (`mul v.4s`).
+            if esz == 2
+                && let Some((lhs, rhs)) = match_sse2_pmulld(f, a, b, &sel)
+            {
+                return Simp::SetOp(Op::VBin(VOp::MulLo(2), lhs, rhs));
+            }
             let single = |v: Value| match f.insts[v.0 as usize].op {
                 Op::VShuffle {
                     esz: e2,
@@ -1832,6 +1864,87 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
 }
 
 /// True if `VShuffle` lowers to a single NEON permute (`DUP`/`EXT`/`ZIP`/`UZP`/`TRN`).
+/// Recognize the SSE2 4×32-bit vector multiply idiom (`pmuludq` on even lanes +
+/// `pmuludq` on odd lanes + shuffle interleave `[0, 4, 2, 6]` or `pshufd 0xD8` over
+/// `shufps 0x88`) and return `(lhs, rhs)` for a single native `VOp::MulLo(2)`.
+fn match_sse2_pmulld(f: &Func, a: Value, b: Value, sel: &[u8; 8]) -> Option<(Value, Value)> {
+    let odd32_src = |v: Value| -> Option<Value> {
+        match f.insts[v.0 as usize].op {
+            Op::VShuffle {
+                esz: 2,
+                a: x,
+                b: y,
+                sel: s,
+            } if x == y && (s[0] & 3) == 1 && (s[2] & 3) == 3 => Some(x),
+            Op::VShiftImm {
+                kind: crate::ir::VShift::Lshr,
+                esz: 3,
+                a: x,
+                amt: 32,
+            } => Some(x),
+            Op::VByteShift {
+                left: false,
+                a: x,
+                amt: 4,
+            } => Some(x),
+            _ => None,
+        }
+    };
+    let is_uniform_i32 = |v: Value| -> bool {
+        match f.insts[v.0 as usize].op {
+            Op::VBroadcast { esz: 2, .. } => true,
+            Op::VShuffle {
+                esz: 2,
+                a: x,
+                b: y,
+                sel: s,
+            } if x == y => {
+                let l0 = s[0] & 3;
+                (1..4).all(|i| (s[i] & 3) == l0)
+            }
+            _ => false,
+        }
+    };
+    let pair_matches = |ev: Value, ov: Value| -> Option<(Value, Value)> {
+        let (Op::VBin(VOp::MulUDq, ea, eb), Op::VBin(VOp::MulUDq, oa, ob)) =
+            (f.insts[ev.0 as usize].op, f.insts[ov.0 as usize].op)
+        else {
+            return None;
+        };
+        let match_side =
+            |o: Value, e: Value| odd32_src(o) == Some(e) || (o == e && is_uniform_i32(e));
+        if (match_side(oa, ea) && match_side(ob, eb)) || (match_side(oa, eb) && match_side(ob, ea))
+        {
+            return Some((ea, eb));
+        }
+        None
+    };
+
+    // Form A (already composed by `UnpackLo(2)` rewrite): `VShuffle(m_e, m_o, [0, 4, 2, 6])`
+    // or commuted `VShuffle(m_o, m_e, [4, 0, 6, 2])`.
+    if sel[0..4] == [0, 4, 2, 6] {
+        return pair_matches(a, b);
+    }
+    if sel[0..4] == [4, 0, 6, 2] {
+        return pair_matches(b, a);
+    }
+    // Form B (`pshufd 0xD8` over `shufps 0x88`): `VShuffle(sh, sh, [0, 2, 1, 3])` where
+    // `sh = VShuffle(m_e, m_o, [0, 2, 4, 6])`.
+    if a == b
+        && (sel[0..4] == [0, 2, 1, 3] || sel[0..4] == [0, 2, 5, 7])
+        && let Op::VShuffle {
+            esz: 2,
+            a: m_e,
+            b: m_o,
+            sel: sh_sel,
+        } = f.insts[a.0 as usize].op
+        && sh_sel[0..4] == [0, 2, 4, 6]
+    {
+        return pair_matches(m_e, m_o);
+    }
+    None
+}
+
 fn is_fast_vshuffle(esz: u8, same: bool, sel: &[u8; 8]) -> bool {
     let n = 16u8 >> esz;
     let mut s = [0u8; 8];

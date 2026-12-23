@@ -1784,6 +1784,12 @@ fn kill_dead_exit_flags(
     }
 }
 
+/// Conservative 1-hop status-flag liveness on raw guest bytes at `pc` (cold-target lookahead).
+/// Returns `FlagSet::ALL` on any ambiguity, memory access before overwrite, or branch/invalid op.
+pub fn quick_entry_flags_live(code: &[u8], pc: u64, bitness: u32, avx: bool) -> FlagSet {
+    target_live_flags(code, pc, code.len() as u64, pc, bitness, avx, &[])
+}
+
 fn target_live_flags(
     code: &[u8],
     region_pc: u64,

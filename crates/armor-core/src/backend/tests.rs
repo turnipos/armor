@@ -181,15 +181,16 @@ fn features_pick_fallbacks_or_unsupported() {
     // Non-AFP scalar add preserves upper lanes via lane-0 insert (`mov v.s[0], v.s[0]`).
     let l = listing_with(&[0xf3, 0x0f, 0x58, 0xc1], Features::BASELINE).unwrap();
     assert!(l.contains("fadd s") && l.contains(".s[0]"), "{l}");
-    // Non-AFP scalar min/max uses `fcmpe` + `fcsel` + lane-0 insert.
+    // Non-AFP scalar min/max with live exit flags uses `fcmgt s/d` + `bsl` + lane-0 insert
+    // (avoiding `fcmpe`'s `mrs`/`msr nzcv` round-trip while keeping IEEE-754 `#I`/`#D`).
     let l = listing_with(&[0xf3, 0x0f, 0x5d, 0xc1], Features::BASELINE).unwrap();
     assert!(
-        l.contains("fcmpe s") && l.contains("fcsel s") && l.contains(", mi"),
+        l.contains("fcmgt s") && l.contains("bsl v") && !l.contains("fmin") && !l.contains("mrs"),
         "{l}"
     );
     let l = listing_with(&[0xf2, 0x0f, 0x5f, 0xc1], Features::BASELINE).unwrap();
     assert!(
-        l.contains("fcmpe d") && l.contains("fcsel d") && l.contains(", gt"),
+        l.contains("fcmgt d") && l.contains("bsl v") && !l.contains("fmax") && !l.contains("mrs"),
         "{l}"
     );
     // Non-AFP packed min/max uses `fcmgt` + `bif`/`bit`/`bsl` (no `fmin`/`fmax`, 0 extra `mov`).
@@ -3370,5 +3371,112 @@ fn int_flags_rep_and_dispatch_perf_patterns() {
     assert!(
         cl.contains("ldp x9, x30") && cl.contains("br x30"),
         "cold ic L1:\n{cl}"
+    );
+}
+
+#[test]
+fn wave2_simd_ptest_pmulld_store_group_and_rep_cmp_codegen() {
+    use crate::Features;
+    let Some(_) = super::a64::tests::llvm_mc() else {
+        return;
+    };
+
+    // 1. PTEST + JZ / JC uses 3-insn `umaxv` + `fmov` + `cbz`/`cbnz` (0 `mrs`, 0 `NZCV`).
+    let ptest_jz: &[u8] = &[
+        0x66, 0x0f, 0x38, 0x17, 0xc1, // ptest xmm0, xmm1
+        0x74, 0x04, // jz +4
+        0x48, 0xff, 0xc0, // inc rax
+        0xc3, // ret
+        0x48, 0xff, 0xc8, // dec rax
+        0xc3, // ret
+    ];
+    let l = listing(ptest_jz).unwrap();
+    assert!(
+        l.contains("umaxv") && (l.contains("cbz ") || l.contains("cbnz ")),
+        "ptest+jz:\n{l}"
+    );
+
+    // 2. SSE2 `pmuludq`x2 emulation of `pmulld` fuses into a single `mul v.4s` (0 `umull`).
+    #[rustfmt::skip]
+    let sse2_pmulld: &[u8] = &[
+        0x66, 0x0f, 0x6f, 0xd0,       // movdqa xmm2, xmm0
+        0x66, 0x0f, 0x73, 0xd2, 0x20, // psrlq xmm2, 32
+        0x66, 0x0f, 0x6f, 0xd9,       // movdqa xmm3, xmm1
+        0x66, 0x0f, 0x73, 0xd3, 0x20, // psrlq xmm3, 32
+        0x66, 0x0f, 0xf4, 0xc1,       // pmuludq xmm0, xmm1
+        0x66, 0x0f, 0xf4, 0xd3,       // pmuludq xmm2, xmm3
+        0x66, 0x0f, 0x70, 0xc0, 0x08, // pshufd xmm0, xmm0, 0x08
+        0x66, 0x0f, 0x70, 0xd2, 0x08, // pshufd xmm2, xmm2, 0x08
+        0x66, 0x0f, 0x62, 0xc2,       // punpckldq xmm0, xmm2
+        0x66, 0x0f, 0xef, 0xd2,       // pxor xmm2, xmm2 (temp dead)
+        0x66, 0x0f, 0xef, 0xdb,       // pxor xmm3, xmm3 (temp dead)
+    ];
+    let l = listing(sse2_pmulld).unwrap();
+    assert!(
+        l.contains("mul v") && l.contains(".4s") && !l.contains("umull"),
+        "sse2 pmulld fusion:\n{l}"
+    );
+
+    // 3. 4x contiguous unaligned `movups [rdi+0..48]` TSO stores share ONE `#0xf` check.
+    #[rustfmt::skip]
+    let four_stores: &[u8] = &[
+        0x0f, 0x11, 0x07,       // movups [rdi], xmm0
+        0x0f, 0x11, 0x4f, 0x10, // movups [rdi+16], xmm1
+        0x0f, 0x11, 0x57, 0x20, // movups [rdi+32], xmm2
+        0x0f, 0x11, 0x5f, 0x30, // movups [rdi+48], xmm3
+    ];
+    let l = listing(four_stores).unwrap();
+    let align_checks = l.lines().filter(|line| line.contains("#0xf")).count();
+    let dmbs = l.lines().filter(|line| line.contains("dmb ishst")).count();
+    assert_eq!(align_checks, 1, "expected 1 shared align check:\n{l}");
+    assert_eq!(dmbs, 1, "expected 1 shared cold dmb ishst:\n{l}");
+
+    // 4. 3D cross-product `shufps xmm0, xmm0, 0xC9` uses `ext v.16b, v.16b, v.16b, #4` (<= 3 insns).
+    let l = listing(&[0x0f, 0xc6, 0xc0, 0xc9]).unwrap();
+    assert!(l.contains("ext v"), "shufps 0xC9:\n{l}");
+
+    // 5. `movmskps eax, xmm0; cmp eax, 0xf; je` collapses to `uminv` + `tbz`/`tbnz #31`.
+    #[rustfmt::skip]
+    let movmsk_all: &[u8] = &[
+        0x0f, 0x50, 0xc0,       // movmskps eax, xmm0
+        0x83, 0xf8, 0x0f,       // cmp eax, 15
+        0x74, 0x07,             // je +7
+        0x31, 0xc0,             // xor eax, eax (eax + flags dead)
+        0x48, 0x83, 0xc3, 0x01, // add rbx, 1
+        0xc3,                   // ret
+        0x31, 0xc0,             // xor eax, eax (eax + flags dead)
+        0x48, 0x83, 0xeb, 0x01, // sub rbx, 1
+        0xc3,                   // ret
+    ];
+    let l = listing(movmsk_all).unwrap();
+    assert!(
+        l.contains("uminv") && (l.contains("#0x1f") || l.contains("#31")),
+        "movmskps==0xf:\n{l}"
+    );
+
+    // 6. `!afp` scalar `minss` across live integer flags uses `fcmgt s` + `bsl` with 0 `mrs nzcv`.
+    let minss_live_flags: &[u8] = &[
+        0x48, 0x39, 0xd8, // cmp rax, rbx
+        0xf3, 0x0f, 0x5d, 0xc1, // minss xmm0, xmm1
+        0x74, 0x03, // je +3
+        0x48, 0xff, 0xc0, // inc rax
+        0xc3, // ret
+    ];
+    let l = listing_with(minss_live_flags, Features::BASELINE).unwrap();
+    assert!(
+        l.contains("fcmgt s") && l.contains("bsl v") && !l.contains("mrs"),
+        "minss across live flags:\n{l}"
+    );
+
+    // 7. `repe cmpsb` and `repne scasb` emit 16B NEON `cmeq` + `uminv`/`umaxv`.
+    let l_cmps = listing(&[0xf3, 0xa6]).unwrap();
+    assert!(
+        l_cmps.contains("cmeq v") && l_cmps.contains("uminv"),
+        "repe cmpsb:\n{l_cmps}"
+    );
+    let l_scas = listing(&[0xf2, 0xae]).unwrap();
+    assert!(
+        l_scas.contains("cmeq v") && l_scas.contains("umaxv"),
+        "repne scasb:\n{l_scas}"
     );
 }

@@ -305,7 +305,7 @@ impl Lower<'_> {
                 return Ok(fin(Cond::Vs));
             }
             if let Op::Flags { op, r, .. } = self.f.op(s)
-                && !matches!(op, FlagOp::Raw | FlagOp::Mul)
+                && !matches!(op, FlagOp::Raw | FlagOp::Mul | FlagOp::PTest)
             {
                 let rr = self.val(r)?;
                 let t = self.parity_odd(rr);
@@ -323,6 +323,42 @@ impl Lower<'_> {
             }
             let b = self.bit(f, Flag::Pf)?;
             return self.test_bit(b, neg);
+        }
+        // Fast path for `FlagOp::PTest` on `E`/`Ne` (ZF) or `B`/`Ae` (CF): evaluate ONLY the
+        // queried vector via `umaxv.4s; fmov w; cmp w, #0` (3 insns; other vector is DCE'd!).
+        if matches!(pos, Cc::E | Cc::B) {
+            let fl_kind = if pos == Cc::E { Flag::Zf } else { Flag::Cf };
+            let s = self.src(f, fl_kind);
+            if let Op::Flags {
+                op: FlagOp::PTest,
+                a,
+                b,
+                ..
+            } = self.f.op(s)
+            {
+                let vec = if pos == Cc::E { a } else { b };
+                if self.is_zero_v128(vec) {
+                    return self.const_cond(true, neg);
+                }
+                let rv = self.val(vec)?;
+                let red = self.v2(super::a64::V2Op::Umaxv, 2, true, rv);
+                let w = self.new_v();
+                self.emit(Inst::FmovFromV {
+                    sz: Sz::W,
+                    rd: w,
+                    rn: red,
+                });
+                self.emit(Inst::AddImm {
+                    op: AddOp::Subs,
+                    sz: Sz::W,
+                    rd: ZR,
+                    rn: w,
+                    imm12: 0,
+                    lsl12: false,
+                });
+                self.nzcv = None;
+                return Ok(fin(Cond::Eq));
+            }
         }
         let need = pos.reads();
         let mut first: Option<Value> = None;
@@ -589,6 +625,31 @@ impl Lower<'_> {
             }
             (F::Mul, Cf | Of) => self.val(a)?,
             (F::Mul, _) => ZR,
+            (F::PTest, Zf | Cf) => {
+                let vec = if flag == Zf { a } else { b };
+                if self.is_zero_v128(vec) {
+                    self.mov_const(1, Sz::W)
+                } else {
+                    let rv = self.val(vec)?;
+                    let red = self.v2(super::a64::V2Op::Umaxv, 2, true, rv);
+                    let w = self.new_v();
+                    self.emit(Inst::FmovFromV {
+                        sz: Sz::W,
+                        rd: w,
+                        rn: red,
+                    });
+                    self.emit(Inst::AddImm {
+                        op: AddOp::Subs,
+                        sz: Sz::W,
+                        rd: ZR,
+                        rn: w,
+                        imm12: 0,
+                        lsl12: false,
+                    });
+                    self.cset(Cond::Eq)
+                }
+            }
+            (F::PTest, _) => ZR,
             (F::Adc | F::Sbb, Zf | Sf | Cf | Of) if self.held(s).is_some() => {
                 let form = self.held(s).unwrap_or(Form::Add);
                 self.cset(match (flag, form) {
@@ -901,6 +962,13 @@ impl Lower<'_> {
                 };
                 self.store_byte(t, state::PF);
             }
+            Op::Flags {
+                op: FlagOp::PTest, ..
+            } => {
+                // PTEST clears PF -> store odd-parity byte 1.
+                let one = self.mov_const(1, Sz::W);
+                self.store_byte(one, state::PF);
+            }
             Op::Flags { r, .. } => {
                 let rr = self.val(r)?;
                 self.store_byte(rr, state::PF);
@@ -956,7 +1024,7 @@ impl Lower<'_> {
                 self.store_byte(t, state::AF);
             }
             Op::Flags {
-                op: FlagOp::FCmp { .. },
+                op: FlagOp::FCmp { .. } | FlagOp::PTest,
                 ..
             } => self.store_byte(ZR, state::AF),
             _ => {}
@@ -1117,7 +1185,10 @@ impl Lower<'_> {
         Ok(match self.f.op(s) {
             Op::GetFlags | Op::Param(..) => self.load_byte(state::PF),
             Op::Flags { op, r, .. }
-                if !matches!(op, FlagOp::Raw | FlagOp::Mul | FlagOp::FCmp { .. }) =>
+                if !matches!(
+                    op,
+                    FlagOp::Raw | FlagOp::Mul | FlagOp::FCmp { .. } | FlagOp::PTest
+                ) =>
             {
                 self.val(r)?
             }

@@ -641,6 +641,17 @@ fn check_types(f: &Func, v: Value) -> Result<(), String> {
             }
             lane(esz)?;
         }
+        Op::Flags {
+            op: FlagOp::PTest,
+            a,
+            b,
+            r,
+        } => {
+            same_ty(ty, Ty::Flags)?;
+            for x in [a, b, r] {
+                same(x, Ty::V128)?;
+            }
+        }
         Op::Flags { op, a, b, r } => {
             same_ty(ty, Ty::Flags)?;
             let t = int(a)?;

@@ -2230,20 +2230,26 @@ impl Tr {
                 let a_lo = self.xmm_val(s0);
                 let a_hi = is256.then(|| self.ymm_hi_val(s0));
                 let (b_lo, b_hi) = self.read_vec(i, 1, is256, false)?;
-                let mut and = self.push(Op::VBin(VOp::And, a_lo, b_lo), Ty::V128);
-                let mut andn = self.push(Op::VBin(VOp::AndNot, a_lo, b_lo), Ty::V128);
+                let (mut and, mut andn) = if a_lo == b_lo {
+                    let z = self.push(Op::VBin(VOp::Xor, a_lo, a_lo), Ty::V128);
+                    (a_lo, z)
+                } else {
+                    (
+                        self.push(Op::VBin(VOp::And, a_lo, b_lo), Ty::V128),
+                        self.push(Op::VBin(VOp::AndNot, a_lo, b_lo), Ty::V128),
+                    )
+                };
                 if let (Some(ah), Some(bh)) = (a_hi, b_hi) {
-                    let and_h = self.push(Op::VBin(VOp::And, ah, bh), Ty::V128);
-                    let andn_h = self.push(Op::VBin(VOp::AndNot, ah, bh), Ty::V128);
-                    and = self.push(Op::VBin(VOp::Or, and, and_h), Ty::V128);
-                    andn = self.push(Op::VBin(VOp::Or, andn, andn_h), Ty::V128);
+                    if ah == bh {
+                        and = self.push(Op::VBin(VOp::Or, and, ah), Ty::V128);
+                    } else {
+                        let and_h = self.push(Op::VBin(VOp::And, ah, bh), Ty::V128);
+                        let andn_h = self.push(Op::VBin(VOp::AndNot, ah, bh), Ty::V128);
+                        and = self.push(Op::VBin(VOp::Or, and, and_h), Ty::V128);
+                        andn = self.push(Op::VBin(VOp::Or, andn, andn_h), Ty::V128);
+                    }
                 }
-                let zf = self.v_is_zero(and);
-                let cf = self.v_is_zero(andn);
-                let six = self.konst(Ty::I64, 6);
-                let zf = self.bin(BinOp::Shl, zf, six);
-                let bits = self.bin(BinOp::Or, zf, cf);
-                self.flags = Some(self.flags_op(FlagOp::Raw, bits, bits, bits));
+                self.flags = Some(self.flags_op(FlagOp::PTest, and, andn, and));
             }
             _ => return Ok(false),
         }
