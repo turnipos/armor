@@ -119,13 +119,13 @@ fn sets_pc_reg(i: &Inst<PReg>) -> bool {
     only && def && target_label(i).is_none()
 }
 
-/// Registers no glue reads after a stub: `x6`, `x7`, `x9`–`x17`, `x30`,
-/// `v16`–`v31` (`x23` = pinned `RAS_SP` saved by `glue::save`, `x24` = pinned
-/// `L1_PTR`); in [`crate::Mode::X86`] also the homes of the guest registers
-/// that mode lacks (`super::dead_gpr`: `x2`–`x5`, `x20`–`x22`). `v8`–`v15`
-/// hold the x87 slots there.
+/// Registers no glue reads after a stub: `x6`, `x7`, `x9`–`x17`, `x24`, `x30`,
+/// `v16`–`v31` (`x23` = pinned `RAS_SP` saved by `glue::save`); in
+/// [`crate::Mode::X86`] also the homes of the dead guest registers that mode
+/// lacks (`x2`–`x5`, `x21`–`x22`; `x20` is pinned `FS_BASE_REG`, and `v8`–`v15`
+/// hold the x87 slots there).
 fn scratch(r: PReg, x86: bool) -> bool {
-    matches!(r.0, 6 | 7 | 9..=17 | 30 | 80..=95) || x86 && matches!(r.0, 2..=5 | 20..=22)
+    matches!(r.0, 6 | 7 | 9..=17 | 24 | 30 | 80..=95) || x86 && matches!(r.0, 2..=5 | 21..=22)
 }
 
 /// Append the canonical body `code[from..to]` to `out`; `None` (and `out`

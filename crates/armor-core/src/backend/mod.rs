@@ -55,8 +55,9 @@ pub(crate) fn dead_xmm(f: &Func, x: usize) -> bool {
 pub const STATE: PReg = PReg(28);
 /// Pinned return-address-stack pointer (`CpuState.rt[W_RAS_SP]`) in translated code.
 pub const RAS_SP_REG: PReg = PReg(23);
-/// Pinned per-thread 2-way L1 lookup table pointer (`CpuState.rt[W_L1]`) in translated code.
-pub const L1_PTR_REG: PReg = PReg(24);
+/// Pinned 32-bit `FS` segment base (`CpuState.seg_base[0]`, TEB32 on WoW64 / GDT TLS
+/// on i386 Linux) in [`crate::Mode::X86`] translated code (reuses dead R13 home `x20`).
+pub const FS_BASE_REG: PReg = PReg(20);
 pub const SCRATCH0: PReg = PReg(16);
 pub const SCRATCH1: PReg = PReg(17);
 

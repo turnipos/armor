@@ -97,16 +97,22 @@ const PERSIST_EC_BYTES: usize = 256 << 10;
 /// Fixed glue-trampoline header at the start of every island:
 ///   +0:   16-byte `arm_fp` trampoline (`ldr x16, .+8; br x16; .quad glue.arm_fp`)
 ///   +16:  16-byte `indirect_exit` / `l2_probe` trampoline (`ldr x30, .+8; br x30; .quad ...`)
-///   +32:  16-byte `ec_slow` trampoline (`ldr x30, .+8; br x30; .quad armor_ec_fast_exit`)
-///   +48:  16-byte `ec_late` trampoline (`ldr x17, .+8; br x17; .quad armor_ec_late`)
-///   +64:  80-byte shared `ec_disarm_sse` leaf helper
-const ISLAND_HDR: usize = 64 + glue::EC_DISARM_SSE;
-const ISLAND_CORE_HDR: usize = 32;
+///   +32:  16-byte `arm_x87` trampoline (`ldr x16, .+8; br x16; .quad glue.arm_x87`)
+///   +48:  16-byte `ras_push` trampoline (`ldr x16, .+8; br x16; .quad glue.ras_push`)
+///   +64:  16-byte `ret` trampoline (`ldr x30, .+8; br x30; .quad glue.ret`)
+///   +80:  16-byte `ec_slow` trampoline (`ldr x30, .+8; br x30; .quad armor_ec_fast_exit`)
+///   +96:  16-byte `ec_late` trampoline (`ldr x17, .+8; br x17; .quad armor_ec_late`)
+///   +112: 80-byte shared `ec_disarm_sse` leaf helper
+const ISLAND_CORE_HDR: usize = 80;
+const ISLAND_HDR: usize = 112 + glue::EC_DISARM_SSE;
 const ISLAND_ARM_FP_OFF: u64 = 0;
 const ISLAND_INDIRECT_EXIT_OFF: u64 = 16;
-const ISLAND_EC_SLOW_OFF: u64 = 32;
-const ISLAND_EC_LATE_OFF: u64 = 48;
-const ISLAND_EC_DISARM_SSE_OFF: u64 = 64;
+const ISLAND_ARM_X87_OFF: u64 = 32;
+const ISLAND_RAS_PUSH_OFF: u64 = 48;
+const ISLAND_RET_OFF: u64 = 64;
+const ISLAND_EC_SLOW_OFF: u64 = 80;
+const ISLAND_EC_LATE_OFF: u64 = 96;
+const ISLAND_EC_DISARM_SSE_OFF: u64 = 112;
 
 fn island_count(arena_size: usize) -> usize {
     if arena_size < (128 << 20) {
@@ -2318,12 +2324,15 @@ impl<H: Host> Cache<H> {
             pub_seq: AtomicU64::new(0),
             has_reused: AtomicBool::new(false),
         });
+        let lrcpc = cfg.opts.features.lrcpc && host.features().lrcpc;
         let g = glue::build_full(
             afp,
             cfg.check_fuel,
             cfg.opts.mode == Mode::X86,
             &*shared as *const SharedLookup as u64,
             host.has_xpwl(),
+            cfg.live_fpsr,
+            lrcpc,
         )?;
         if g.code.len() > GLUE_AREA {
             return Err(Error::Internal("glue too big".into()));
@@ -2982,6 +2991,18 @@ impl<H: Host> Cache<H> {
         buf[16..20].copy_from_slice(&0x5800_005eu32.to_le_bytes());
         buf[20..24].copy_from_slice(&0xd61f_03c0u32.to_le_bytes());
         buf[24..32].copy_from_slice(&ic_slow_target.to_le_bytes());
+        // +32: arm_x87 trampoline: ldr x16, .+8; br x16; .quad glue.arm_x87 (preserves lr & NZCV)
+        buf[32..36].copy_from_slice(&0x5800_0050u32.to_le_bytes());
+        buf[36..40].copy_from_slice(&0xd61f_0200u32.to_le_bytes());
+        buf[40..48].copy_from_slice(&self.glue.arm_x87.to_le_bytes());
+        // +48: ras_push trampoline: ldr x16, .+8; br x16; .quad glue.ras_push (preserves lr, x15 & NZCV)
+        buf[48..52].copy_from_slice(&0x5800_0050u32.to_le_bytes());
+        buf[52..56].copy_from_slice(&0xd61f_0200u32.to_le_bytes());
+        buf[56..64].copy_from_slice(&self.glue.ras_push.to_le_bytes());
+        // +64: ret trampoline: ldr x30, .+8; br x30; .quad glue.ret (preserves x16 & NZCV)
+        buf[64..68].copy_from_slice(&0x5800_005eu32.to_le_bytes());
+        buf[68..72].copy_from_slice(&0xd61f_03c0u32.to_le_bytes());
+        buf[72..80].copy_from_slice(&self.glue.ret.to_le_bytes());
         let arena_base = self.arena_base(k);
         let (start, _) = island_range(idx, self.cfg.arena_size);
         let addr = arena_base + start as u64;
@@ -3079,7 +3100,11 @@ impl<H: Host> Cache<H> {
             let (start, _) = island_range(idx, self.cfg.arena_size);
             if off >= start && off < start + PERSIST_EC_BYTES {
                 let in_band = off - start;
-                let stub_off = (in_band / glue::DIRECT_EC_STUB) * glue::DIRECT_EC_STUB;
+                if in_band < ISLAND_HDR {
+                    return None;
+                }
+                let stub_off = ISLAND_HDR
+                    + ((in_band - ISLAND_HDR) / glue::DIRECT_EC_STUB) * glue::DIRECT_EC_STUB;
                 let stub_base = self.arena_base(k) + (start + stub_off) as u64;
                 // SAFETY: `stub_base` is a committed 160-byte persistent EC stub;
                 // `.Llit_guest_rip` sits at `+144`.
@@ -3090,12 +3115,18 @@ impl<H: Host> Cache<H> {
         None
     }
 
-    /// Return `self.glue.arm_fp` if within ±128 MiB of `block`'s `ARM_FP_STUB`,
-    /// else the arena island's `arm_fp` trampoline (always within ±127 MiB).
-    fn arm_fp_for(&self, k: usize, block: u64) -> u64 {
-        let call_site = block + HEADER as u64 + glue::ARM_FP_STUB as u64;
-        if glue::branch_like(0x9400_0000, call_site, self.glue.arm_fp).is_some() {
-            return self.glue.arm_fp;
+    /// Return `glue_target` if within ±128 MiB of `call_site`, else the arena
+    /// island's trampoline at `island_off` (always within ±127 MiB).
+    fn glue_or_island(
+        &self,
+        k: usize,
+        block: u64,
+        call_site: u64,
+        glue_target: u64,
+        island_off: u64,
+    ) -> u64 {
+        if glue::branch_like(0x9400_0000, call_site, glue_target).is_some() {
+            return glue_target;
         }
         let base = self.arena_base(k);
         if let Some(off) = block.checked_sub(base).map(|d| d as usize)
@@ -3103,9 +3134,85 @@ impl<H: Host> Cache<H> {
         {
             self.ensure_island(k, idx);
             let (start, _) = island_range(idx, self.cfg.arena_size);
-            return base + start as u64 + ISLAND_ARM_FP_OFF;
+            return base + start as u64 + island_off;
         }
-        self.glue.arm_fp
+        glue_target
+    }
+
+    /// Return `self.glue.arm_fp` if within ±128 MiB of `block`'s `ARM_FP_STUB`,
+    /// else the arena island's `arm_fp` trampoline (always within ±127 MiB).
+    fn arm_fp_for(&self, k: usize, block: u64) -> u64 {
+        let call_site = block + HEADER as u64 + glue::ARM_FP_STUB as u64;
+        self.glue_or_island(k, block, call_site, self.glue.arm_fp, ISLAND_ARM_FP_OFF)
+    }
+
+    /// Return `self.glue.arm_x87` if within ±128 MiB of `block`'s `ARM_FP_STUB`,
+    /// else the arena island's `arm_x87` trampoline.
+    fn arm_x87_for(&self, k: usize, block: u64) -> u64 {
+        let call_site = block + HEADER as u64 + glue::ARM_FP_STUB as u64;
+        self.glue_or_island(k, block, call_site, self.glue.arm_x87, ISLAND_ARM_X87_OFF)
+    }
+
+    /// For non-Checked, all-masked regions without `inline_ras` (e.g. 32-bit
+    /// `Mode::X86`), replace indirect `ldr x16, [x28, GLUE_RAS_PUSH]; blr x16`
+    /// with `nop; bl glue.ras_push/island` and `ldr x30, [x28, GLUE_RET]; br x30`
+    /// with `b glue.ret/island` (0 hot bytes added, eliminates 2 loads + 2 BTB
+    /// indirect branches per CALL/RET pair).
+    fn patch_direct_ras(
+        &self,
+        k: usize,
+        block: u64,
+        entry: u64,
+        c: &mut armor_core::backend::Compiled,
+    ) {
+        const NOP: u32 = 0xd503_201f;
+        const BLR_X16: u32 = 0xd63f_0200;
+        const BR_X30: u32 = 0xd61f_03c0;
+        let ldr_ras_push: u32 =
+            0xf940_0000 | ((crate::rt::off(W_GLUE_RAS_PUSH) / 8) << 10) | (28 << 5) | 16;
+        let ldr_ret: u32 =
+            0xf940_0000 | ((crate::rt::off(W_GLUE_RET) / 8) << 10) | (28 << 5) | 30;
+        let hot = c.hot();
+        let word = |code: &[u8], o: usize| {
+            u32::from_le_bytes(code[o..o + 4].try_into().unwrap_or([0; 4]))
+        };
+        for x in &c.exits {
+            let o = x.offset as usize;
+            if o >= 8 && o < hot {
+                let w = word(&c.code, o);
+                if (w & 0xfc00_0000) == 0x9400_0000
+                    && word(&c.code, o - 8) == ldr_ras_push
+                    && word(&c.code, o - 4) == BLR_X16
+                {
+                    let site = entry + (o - 4) as u64;
+                    let target = self.glue_or_island(
+                        k,
+                        block,
+                        site,
+                        self.glue.ras_push,
+                        ISLAND_RAS_PUSH_OFF,
+                    );
+                    if let Some(bl) = glue::branch_like(0x9400_0000, site, target) {
+                        c.code[o - 8..o - 4].copy_from_slice(&NOP.to_le_bytes());
+                        c.code[o - 4..o].copy_from_slice(&bl.to_le_bytes());
+                    }
+                }
+            }
+        }
+        let mut o = 0usize;
+        while o + 8 <= hot {
+            if word(&c.code, o) == ldr_ret && word(&c.code, o + 4) == BR_X30 {
+                let site = entry + o as u64;
+                let target =
+                    self.glue_or_island(k, block, site, self.glue.ret, ISLAND_RET_OFF);
+                if let Some(b) = glue::branch(site, target) {
+                    c.code[o..o + 4].copy_from_slice(&b.to_le_bytes());
+                    o += 8;
+                    continue;
+                }
+            }
+            o += 4;
+        }
     }
 
     /// Allocate `size` bytes inside the island covering `site` (for arenas ≥ 128 MiB),
@@ -5112,7 +5219,11 @@ impl<H: Host> Cache<H> {
             } else {
                 FpPrologue::None
             };
-            let arm_fp = (self.cfg.live_fpsr && !pure_x87).then(|| self.arm_fp_for(k, block));
+            let arm_fp = match fp_mode {
+                FpPrologue::Sse => Some(self.arm_fp_for(k, block)),
+                FpPrologue::X87 => Some(self.arm_x87_for(k, block)),
+                FpPrologue::None => None,
+            };
             let Some(pro) =
                 glue::prologue_for_mode(block + HEADER as u64, slow, fp_mode, arm_fp, has_xpwl)
             else {
@@ -5179,6 +5290,9 @@ impl<H: Host> Cache<H> {
             let mut hdr = [0u8; HEADER];
             hdr[..8].copy_from_slice(&(seq | (reused as u64) << 63).to_le_bytes());
             hdr[8..16].copy_from_slice(&(info_ptr as u64).to_le_bytes());
+            if !self.cfg.opts.inline_ras && !sets_mxcsr {
+                self.patch_direct_ras(k, block, entry, &mut c);
+            }
             // SAFETY: freshly allocated arena space not yet visible in L2 or CodeIndex.
             unsafe { self.write_region(block, &hdr, pro.bytes(), &c.code, hot, place.cold) };
             self.note_bytes(len, cold_len);
@@ -6128,9 +6242,15 @@ impl<H: Host> Cache<H> {
         } else {
             FpPrologue::None
         };
-        let arm_fp =
-            (self.cfg.live_fpsr && !pure_x87 && mxcsr_masks == MXCSR_ALL_MASKED && !checked)
-                .then(|| self.arm_fp_for(k, block));
+        let arm_fp = if !checked && mxcsr_masks == MXCSR_ALL_MASKED {
+            match fp_mode {
+                FpPrologue::Sse => Some(self.arm_fp_for(k, block)),
+                FpPrologue::X87 => Some(self.arm_x87_for(k, block)),
+                FpPrologue::None => None,
+            }
+        } else {
+            None
+        };
         let Some(pro) =
             glue::prologue_for_mode(block + HEADER as u64, slow, fp_mode, arm_fp, has_xpwl)
         else {
@@ -6179,6 +6299,9 @@ impl<H: Host> Cache<H> {
         let mut hdr = [0u8; HEADER];
         hdr[..8].copy_from_slice(&(seq | (reused as u64) << 63).to_le_bytes());
         hdr[8..16].copy_from_slice(&(info_ptr as u64).to_le_bytes());
+        if !self.cfg.opts.inline_ras && !checked && !sets_mxcsr && mxcsr_masks == MXCSR_ALL_MASKED {
+            self.patch_direct_ras(k, block, entry, &mut c);
+        }
         // SAFETY: `block..block+len` and the cold part were just allocated in
         // the active arena; nothing executes them before they are published below.
         unsafe {
