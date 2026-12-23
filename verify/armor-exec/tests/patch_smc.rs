@@ -413,10 +413,10 @@ fn unsupported_patch_stores_take_the_page_path() {
     ret_imm32(&page, 0x1a5, 2);
     ret_imm32(&page, PS as u64 - 10, 3);
     ret_imm32(&page, 0x1bf, 4);
-    // `mov byte [rip+1], cl; mov eax, 0x12345600; ret`
-    let inl = [
-        0x88u8, 0x0d, 0x01, 0, 0, 0, 0xb8, 0x00, 0x56, 0x34, 0x12, 0xc3,
-    ];
+    // `mov byte [rdi], cl; mov eax, 0x12345600; ret` (register-indirect store
+    // into its own region so `rip_rel_self_modifies_ahead` keeps both
+    // instructions in one region and exercises `writer.overlaps_guest`).
+    let inl = [0x88u8, 0x0f, 0xb8, 0x00, 0x56, 0x34, 0x12, 0xc3];
     page.put(0x300, &inl);
     for (k, (name, store, at, stub)) in cases.into_iter().enumerate() {
         // Translate the stub: holds its page(s) read-only.
@@ -446,10 +446,11 @@ fn unsupported_patch_stores_take_the_page_path() {
     // and rerun it alone, `mark_single`; this harness only retries it).
     let f = fetcher(&page, DRIVER, &[]);
     t.state.gpr[1] = 1;
+    t.state.gpr[7] = page.base + 0x303;
     call(&cache, &mut t, &f, &mut stack, page.base + 0x300);
     assert!(cache.stats.smc_faults.load(Relaxed) > faults, "inline SMC");
     assert_eq!(
-        page.read_u32(0x307) & 0xff,
+        page.read_u32(0x303) & 0xff,
         1,
         "inline SMC: the store landed"
     );
@@ -636,6 +637,9 @@ fn race(patch_smc: bool, steps: u32) {
             let mut t = cache.attach().unwrap();
             let mut stack = Stack::new();
             let f = fetcher(&page, DRIVER, &driver);
+            while entries_a.load(Acquire) == 0 {
+                std::thread::yield_now();
+            }
             for s in 1..=steps {
                 t.state.gpr[7] = page.base + fo + 1; // rdi = &f.imm
                 t.state.gpr[6] = v(s) as u64; // esi

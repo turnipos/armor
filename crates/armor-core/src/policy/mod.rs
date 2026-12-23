@@ -281,6 +281,7 @@ pub fn apply_with_opts_in(
     relax: Relax,
     s: &mut Scratch,
 ) {
+    f.ro_ranges.clear();
     match p {
         Policy::Strict => {
             set_uniform(f, Ordering::Tso, None);
@@ -749,21 +750,17 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                                 off >= cur && off.checked_add(size).is_some_and(|end| end <= 0)
                             })
                     });
-                let readonly_proven = track_ro
-                    && is_load
-                    && size > 0
-                    && addr_range[addr.0 as usize].is_some_and(|(lo, hi)| {
-                        let Some(glo) = lo.checked_sub(guest_base) else {
-                            return false;
-                        };
-                        let Some(ghi) = hi.checked_sub(guest_base) else {
-                            return false;
-                        };
-                        let Some(span) = (ghi - glo).checked_add(size as u64) else {
-                            return false;
-                        };
-                        find_range(hints.readonly_ranges, glo, span).is_some()
-                    });
+                let readonly_span = if track_ro && is_load && size > 0 {
+                    addr_range[addr.0 as usize].and_then(|(lo, hi)| {
+                        let glo = lo.checked_sub(guest_base)?;
+                        let ghi = hi.checked_sub(guest_base)?;
+                        let span = (ghi - glo).checked_add(size as u64)?;
+                        find_range(hints.readonly_ranges, glo, span)?;
+                        Some(AddrRange::new(glo, glo.saturating_add(span)))
+                    })
+                } else {
+                    None
+                };
                 let listed = !hints.volatile_ranges.is_empty()
                     && find_range(hints.volatile_ranges, pc, 1).is_some();
                 // Windows `KUSER_SHARED_DATA` (`0x7ffe_0000..0x7ffe_1000`) is
@@ -773,7 +770,10 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                 let is_kuser_shared = const_val[addr.0 as usize]
                     .and_then(|c| c.checked_sub(guest_base))
                     .is_some_and(|ga| (0x7ffe_0000..0x7ffe_1000).contains(&ga));
-                let why = if readonly_proven {
+                let why = if let Some(ro_span) = readonly_span {
+                    if !f.ro_ranges.contains(&ro_span) {
+                        f.ro_ranges.push(ro_span);
+                    }
                     Some(Provenance::Proof(PROOF_READONLY_PAGE))
                 } else if relax.single_thread && !is_kuser_shared {
                     Some(Provenance::Proof(PROOF_SINGLE_THREAD))

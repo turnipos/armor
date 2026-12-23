@@ -281,6 +281,9 @@ const RI_WIDE_TABLES: u8 = 1 << 4;
 const RI_CHECK_OR_SKIP: u8 = 1 << 5;
 const RI_NO_XPWL: u8 = 1 << 6;
 const RI_PURE_X87: u8 = 1 << 7;
+/// Every guest page covered by this region was non-writable `ReadExec` at
+/// compile time (safe for cross-region `entry_flags_live` propagation).
+const RI2_IMMUTABLE: u8 = 1 << 0;
 
 /// What a published region looks like; immutable until its arena is reused.
 ///
@@ -311,7 +314,8 @@ pub struct RegionInfo {
     entry_flags_live: u8,
     /// Number of non-contiguous extra guest spans `(guest_pc, guest_len)` in `tail`.
     extra_spans_len: u8,
-    _pad: [u8; 6],
+    flags2: u8,
+    _pad: [u8; 5],
 }
 
 // SAFETY: `RegionInfo` and the slab tail addressed by `tail` are immutable once
@@ -414,6 +418,12 @@ impl RegionInfo {
     /// Pure x87 FP region using runtime-managed lazy x87 FPCR/FPSR mode (`OFF_X87_ARMED`).
     pub fn pure_x87(&self) -> bool {
         self.flags & RI_PURE_X87 != 0
+    }
+
+    /// True when every source page of this region was non-writable `ReadExec`
+    /// at compile time (safe to propagate `entry_flags_live` to callers).
+    pub fn immutable(&self) -> bool {
+        self.flags2 & RI2_IMMUTABLE != 0
     }
 
     /// Writes FPCR (`LDMXCSR` / `FXRSTOR`): never direct-linked out so the
@@ -641,6 +651,7 @@ struct RegionSpec<'a> {
     skip_l1_poll: bool,
     has_xpwl: bool,
     sets_mxcsr: bool,
+    immutable: bool,
     mxcsr_masks: u8,
     entry_flags_live: u8,
     extra_spans: &'a [(u64, u16)],
@@ -786,7 +797,8 @@ impl MetaSlab {
                 mxcsr_masks: spec.mxcsr_masks,
                 entry_flags_live: spec.entry_flags_live & 0x3f,
                 extra_spans_len: extra_spans_len as u8,
-                _pad: [0; 6],
+                flags2: u8::from(spec.immutable) * RI2_IMMUTABLE,
+                _pad: [0; 5],
             });
             info_ptr as *const RegionInfo
         }
@@ -1131,15 +1143,18 @@ struct Inner {
     /// Live regions as `(guest start, slot)` in `arenas[active].metas`
     /// (including extra spans of superblocks).
     by_guest: BTreeSet<(u64, u32)>,
-    /// Reverse index for cross-region `entry_flags_live` dependencies: maps a
-    /// target page address to active-arena source slots whose exit narrowed
-    /// flags using a target on that page. Drained atomically in `invalidate_hit`.
-    flag_deps_by_page: BTreeMap<u64, Vec<u32>>,
-    /// Active-arena slots whose translation relied on `PROOF_READONLY_PAGE`
-    /// (both freshly compiled and loaded from `.armorcache`); selectively
-    /// unlinked when `invalidate_readonly_hints` splits `.rdata`, avoiding a
-    /// full cache flush. Dead entries are skipped on drain.
-    ro_blocks: Vec<u32>,
+    /// Reverse index for cross-region `entry_flags_live` dependencies: maps an
+    /// exact target `guest` RIP to active-arena source slots whose exit
+    /// narrowed flags using that target. Drained atomically on unlink / exact
+    /// byte invalidation.
+    flag_deps_by_target: BTreeMap<u64, Vec<u32>>,
+    /// Per-page reverse index for `PROOF_READONLY_PAGE` dependencies: maps a
+    /// proved read-only host page address to active-arena slots that relied on
+    /// that page being read-only.
+    ro_deps_by_page: BTreeMap<u64, Vec<u32>>,
+    /// Fallback slot list for `.armorcache`-loaded regions whose `used_ro_hint`
+    /// predates per-page RO range tracking.
+    ro_blocks_legacy: Vec<u32>,
     /// Live regions compiled with unmasked `#XM` exception masks (`masks != 0x3f`),
     /// kept out of L2/L1/RAS so the all-masked (`0x3f`) fast path stays untouched.
     unmasked: BTreeMap<(u64, u8), u64>,
@@ -1812,6 +1827,16 @@ const CHECKED_DEMOTE_HITS: u32 = 64;
 /// A demoted page that then stays clean in `Protected` this long forgets its
 /// demotion history at its next write fault (see [`PageRec::demotions`]).
 const DEMOTION_DECAY_NS: u64 = 30_000_000_000;
+/// Cost-weighted leaky-bucket promotion parameters for dense code pages whose
+/// periodic unpatchable writers fault slower than `CHECKED_WINDOW_NS`.
+const HEAT_HALF_LIFE_NS: u64 = 2_000_000_000;
+const HEAT_PROMOTE_THRESHOLD: u32 = 256;
+const HEAT_MIN_UNLINKED: usize = 16;
+/// Window and thresholds distinguishing a streaming JIT bump allocator from
+/// repeating co-located data writes on a `Protected` code page.
+const FRESH_WRITE_WINDOW_NS: u64 = 10_000_000;
+const FRESH_JIT_MAX_BUCKETS: u32 = 4;
+const FRESH_JIT_MAX_WRITES: u16 = 16;
 
 /// A guest page the SMC tracker has seen (spec §4.1).
 #[derive(Clone, Copy, Debug, Default)]
@@ -1833,6 +1858,13 @@ struct PageRec {
     /// Window start and write-fault score toward Checked promotion.
     fault_window_ns: u64,
     fault_count: u32,
+    /// Cost-weighted leaky-bucket recompile heat (2 s half-life) for dense
+    /// pages hit by periodic unpatchable writers slower than `CHECKED_WINDOW_NS`.
+    recompiles_heat: u32,
+    recompiles_heat_ns: u64,
+    /// Whole-page CRC-32C sampled on Checked promotion / cooldown check so
+    /// co-located data writes keep the page Checked instead of falsely demoting.
+    checked_page_crc: Option<u32>,
     /// Last `now_ns` when this Checked page promoted, observed a byte change
     /// or demoted (so after a demotion it times the clean `Protected` spell).
     checked_last_change_ns: u64,
@@ -1852,6 +1884,13 @@ struct PageRec {
     /// plain-`mov` patches to the same site stay on the patch path while fresh
     /// JIT bump-allocator writes fall through to `on_write_fault`.
     patched_lines: u64,
+    /// Conservative union of 1/64-page buckets on this page containing live
+    /// translated code (cleared on full page release/flush/write-fault).
+    code_lines: u64,
+    /// Streaming JIT bump-allocator detector for non-code writes in `on_patch_fault`.
+    fresh_window_ns: u64,
+    fresh_buckets: u64,
+    fresh_count: u16,
     /// An Armor `protect` of this page runs outside `PageLock` (`track_pages`
     /// holding it read-only, `on_write_fault` giving it back). The claimant
     /// owns `guest` until it clears this under `PageLock`: every path that
@@ -1880,6 +1919,20 @@ impl PageRec {
         self.fault_count >= CHECKED_FAULTS
     }
 
+    /// Decay and add `unlinked` regions to the leaky-bucket heat score. True
+    /// when a dense page (`unlinked >= HEAT_MIN_UNLINKED`) crosses the budget.
+    fn score_heat(&mut self, now: u64, unlinked: usize) -> bool {
+        if self.recompiles_heat != 0 && now > self.recompiles_heat_ns {
+            let shift = ((now - self.recompiles_heat_ns) / HEAT_HALF_LIFE_NS).min(31) as u32;
+            self.recompiles_heat >>= shift;
+        }
+        self.recompiles_heat_ns = now;
+        self.recompiles_heat = self
+            .recompiles_heat
+            .saturating_add(u32::try_from(unlinked).unwrap_or(u32::MAX));
+        unlinked >= HEAT_MIN_UNLINKED && self.recompiles_heat >= HEAT_PROMOTE_THRESHOLD
+    }
+
     /// Enter Checked (T2) at `now`.
     fn promote(&mut self, now: u64) {
         self.checked = true;
@@ -1888,12 +1941,32 @@ impl PageRec {
     }
 }
 
+/// 64-bit mask of 1/64-page buckets overlapping `[lo, hi)` inside page `p` of size `ps`.
+fn page_bucket_mask(p: u64, ps: u64, lo: u64, hi: u64) -> u64 {
+    let a = lo.max(p);
+    let b = hi.min(p.saturating_add(ps));
+    if a >= b {
+        return 0;
+    }
+    let shift = ps.trailing_zeros().saturating_sub(6);
+    let b0 = ((a - p) >> shift).min(63) as u32;
+    let b1 = ((b - 1 - p) >> shift).min(63) as u32;
+    let span = b1 - b0 + 1;
+    let bits = if span >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << span) - 1
+    };
+    bits << b0
+}
+
 /// Snapshot returned by `track_spans`: up to 6 unique source pages across Span 0
 /// and up to `MAX_EXTRA_SPANS` superblock spans.
 struct TrackedPages {
     pages: [(u64, u64); 6],
     len: usize,
     checked: bool,
+    immutable: bool,
 }
 
 /// Page state sampled by `prescan` before fetch #1 of a compile.
@@ -2282,8 +2355,9 @@ impl<H: Host> Cache<H> {
             free: (1..cfg.arenas).rev().collect(),
             retired: Vec::new(),
             by_guest: BTreeSet::new(),
-            flag_deps_by_page: BTreeMap::new(),
-            ro_blocks: Vec::new(),
+            flag_deps_by_target: BTreeMap::new(),
+            ro_deps_by_page: BTreeMap::new(),
+            ro_blocks_legacy: Vec::new(),
             unmasked: BTreeMap::new(),
             native_stubs: BTreeMap::new(),
             direct_ec_stubs: BTreeMap::new(),
@@ -2537,12 +2611,31 @@ impl<H: Host> Cache<H> {
         if !needs_unlink {
             return 0;
         }
+        let ps = self.host.page_size() as u64;
+        let page_lo = lo & !(ps - 1);
+        let page_hi = hi.saturating_add(ps - 1) & !(ps - 1);
         let mut g = self.lock_code(None);
-        if g.ro_blocks.is_empty() {
+        let mut slots = core::mem::take(&mut g.ro_blocks_legacy);
+        if !g.ro_deps_by_page.is_empty() && page_lo < page_hi {
+            let pages: Vec<u64> = g
+                .ro_deps_by_page
+                .range(page_lo..page_hi)
+                .map(|(&p, _)| p)
+                .collect();
+            for p in pages {
+                if let Some(s) = g.ro_deps_by_page.remove(&p) {
+                    slots.extend(s);
+                }
+            }
+        }
+        if slots.is_empty() {
             return 0;
         }
-        let ro_blocks = core::mem::take(&mut g.ro_blocks);
-        self.unlink_batch(&mut g, &ro_blocks)
+        if slots.len() > 1 {
+            slots.sort_unstable();
+            slots.dedup();
+        }
+        self.unlink_batch(&mut g, &slots)
     }
 
     /// Persist all dirty per-module `.armorcache` staging tables atomically via
@@ -4932,7 +5025,6 @@ impl<H: Host> Cache<H> {
         let ix = &self.index.arenas[k];
         let mut ix_n = ix.len.load(Ordering::Relaxed);
         debug_assert_eq!(g.arenas[k].metas.len(), ix_n);
-        let page_mask = !(self.host.page_size() as u64 - 1);
         // Range the batch wrote (hot blocks and cold parts), flushed once.
         let mut first_block = u64::MAX;
         let mut last_end = 0u64;
@@ -5052,6 +5144,7 @@ impl<H: Host> Cache<H> {
                 skip_l1_poll: c.skip_l1_poll,
                 has_xpwl,
                 sets_mxcsr,
+                immutable: true,
                 mxcsr_masks: MXCSR_ALL_MASKED,
                 entry_flags_live: c.entry_flags_live,
                 extra_spans: c.extra_spans.as_slice(),
@@ -5083,12 +5176,12 @@ impl<H: Host> Cache<H> {
                 g.by_guest.insert((epc, slot));
             }
             if rf.used_ro_hint {
-                g.ro_blocks.push(slot);
+                g.ro_blocks_legacy.push(slot);
             }
             if rf.used_ext_flags {
                 for x in &c.exits {
-                    g.flag_deps_by_page
-                        .entry(x.target & page_mask)
+                    g.flag_deps_by_target
+                        .entry(x.target)
                         .or_default()
                         .push(slot);
                 }
@@ -5456,7 +5549,10 @@ impl<H: Host> Cache<H> {
                         };
                         // SAFETY: `e` is live in L2 while this thread is in simulation.
                         let info = unsafe { info_at(e) };
-                        if !info.checked() && info.mxcsr_masks == MXCSR_ALL_MASKED {
+                        if info.immutable()
+                            && !info.checked()
+                            && info.mxcsr_masks == MXCSR_ALL_MASKED
+                        {
                             armor_core::ir::FlagSet(info.entry_flags_live())
                         } else {
                             armor_core::ir::FlagSet::ALL
@@ -5711,6 +5807,7 @@ impl<H: Host> Cache<H> {
                     pages: [(0, 0); 6],
                     len: 0,
                     checked: false,
+                    immutable: true,
                 }
             };
             let checked = tracked.checked;
@@ -5760,7 +5857,8 @@ impl<H: Host> Cache<H> {
                 self.lookup(dep_rip).is_some_and(|e| {
                     // SAFETY: `e` is live under `CodeLock`.
                     let info = unsafe { info_at(e) };
-                    !info.checked()
+                    info.immutable()
+                        && !info.checked()
                         && info.mxcsr_masks == MXCSR_ALL_MASKED
                         && (info.entry_flags_live() & !used_live) == 0
                 })
@@ -5863,6 +5961,7 @@ impl<H: Host> Cache<H> {
                 rip,
                 c,
                 checked,
+                tracked.immutable,
                 has_call,
                 uses_fp,
                 sets_mxcsr,
@@ -5928,6 +6027,7 @@ impl<H: Host> Cache<H> {
         rip: u64,
         mut c: armor_core::backend::Compiled,
         checked: bool,
+        immutable: bool,
         has_call: bool,
         uses_fp: bool,
         sets_mxcsr: bool,
@@ -6007,6 +6107,7 @@ impl<H: Host> Cache<H> {
             skip_l1_poll: c.skip_l1_poll,
             has_xpwl,
             sets_mxcsr,
+            immutable,
             mxcsr_masks,
             entry_flags_live: c.entry_flags_live,
             extra_spans: c.extra_spans.as_slice(),
@@ -6041,16 +6142,42 @@ impl<H: Host> Cache<H> {
         for &(epc, _) in c.extra_spans.as_slice() {
             g.by_guest.insert((epc, slot));
         }
+        if self.cfg.smc {
+            let ps = self.host.page_size() as u64;
+            let mask = !(ps - 1);
+            let mut pg = self.pages.lock_with(|| {});
+            let mut mark_span = |lo: u64, hi: u64| {
+                let mut p = lo & mask;
+                while p < hi {
+                    if let Some(rec) = pg.get_mut(&p) {
+                        rec.code_lines |= page_bucket_mask(p, ps, lo, hi);
+                    }
+                    p = p.saturating_add(ps);
+                }
+            };
+            mark_span(rip, rip.saturating_add(c.guest_len.max(1)));
+            for &(epc, elen) in c.extra_spans.as_slice() {
+                mark_span(epc, epc.saturating_add(u64::from(elen).max(1)));
+            }
+        }
         if used_ro_hint {
-            g.ro_blocks.push(slot);
+            if !c.ro_ranges.is_empty() {
+                let ps = self.host.page_size() as u64;
+                let mask = !(ps - 1);
+                for r in &c.ro_ranges {
+                    let mut p = r.start & mask;
+                    while p < r.end {
+                        g.ro_deps_by_page.entry(p).or_default().push(slot);
+                        p = p.saturating_add(ps);
+                    }
+                }
+            } else {
+                g.ro_blocks_legacy.push(slot);
+            }
         }
         if !c.flag_dep_targets.is_empty() {
-            let page_mask = !(self.host.page_size() as u64 - 1);
             for &(dep_rip, _) in &c.flag_dep_targets {
-                g.flag_deps_by_page
-                    .entry(dep_rip & page_mask)
-                    .or_default()
-                    .push(slot);
+                g.flag_deps_by_target.entry(dep_rip).or_default().push(slot);
             }
         }
         let ix = &self.index.arenas[k];
@@ -6461,10 +6588,32 @@ impl<H: Host> Cache<H> {
         }
     }
 
+    /// Compute the hardware CRC-32C of one guest page in 256-byte stack chunks
+    /// (zero `__chkstk`). Returns `None` if the host does not support
+    /// `read_checked` (e.g. synthetic clock hosts) or the read fails.
+    fn hash_checked_page(&self, p: u64, ps: u64) -> Option<u32> {
+        let mut crc = !0u32;
+        let mut chunk = [0u8; 256];
+        let mut off = 0u64;
+        while off < ps {
+            let n = (ps - off).min(chunk.len() as u64) as usize;
+            // SAFETY: caller holds `PageLock` and verified `p` is committed,
+            // readable, and has no protect/free in flight.
+            if !unsafe { self.host.read_checked(p + off, &mut chunk[..n]) } {
+                return None;
+            }
+            crc = crate::crc32c::update(crc, &chunk[..n]);
+            off += n as u64;
+        }
+        Some(!crc)
+    }
+
     /// Demote quiet Checked page(s) covering `[lo, hi)` back to Untracked and
     /// unlink their Checked regions so the next compile re-protects them and
     /// restores direct links, L1, and RAS (e.g. CoreCLR/Mono JIT code pages
-    /// after code emission finishes).
+    /// after code emission finishes). Pages whose co-located data bytes are
+    /// still mutating (detected via whole-page CRC-32C) stay Checked instead
+    /// of thrashing promote <-> demote.
     fn demote_checked(&self, st: *mut CpuState, lo: u64, hi: u64) {
         let (first, ps) = self.page_of(lo);
         let now = self.host.now_ns();
@@ -6480,8 +6629,20 @@ impl<H: Host> Cache<H> {
                     && now >= rec.xproc_write_until
                     && now.saturating_sub(rec.checked_last_change_ns) >= rec.cooldown_ns()
                 {
+                    let cur_crc = self.hash_checked_page(p, ps);
+                    if let (Some(cur), Some(prev)) = (cur_crc, rec.checked_page_crc)
+                        && cur != prev
+                    {
+                        rec.checked_page_crc = Some(cur);
+                        rec.checked_last_change_ns = now;
+                        rec.checked_hits = 0;
+                        p += ps;
+                        continue;
+                    }
                     rec.checked = false;
+                    rec.checked_page_crc = None;
                     rec.fault_count = 0;
+                    rec.recompiles_heat = 0;
                     rec.checked_hits = 0;
                     rec.demotions = rec.demotions.saturating_add(1);
                     rec.checked_last_change_ns = now;
@@ -6496,7 +6657,7 @@ impl<H: Host> Cache<H> {
             }
         }
         for &p in &demoted[..len] {
-            self.invalidate_st(Some(st), p, p + ps);
+            self.invalidate_hit_ex(Some(st), p, p + ps, None, false);
         }
     }
 
@@ -6620,6 +6781,7 @@ impl<H: Host> Cache<H> {
             let mut snap = [(0u64, 0u64); MAX_TRACKED];
             let mut snap_len = 0usize;
             let mut any_checked = false;
+            let mut all_immutable = true;
             {
                 let g = self.pages.lock_with(|| {});
                 for &p in &unique[..ulen] {
@@ -6632,6 +6794,7 @@ impl<H: Host> Cache<H> {
                         && rec.protect_pending == 0
                     {
                         any_checked = true;
+                        all_immutable = false;
                         snap[snap_len] = (p, rec.generation);
                         snap_len += 1;
                     } else {
@@ -6666,6 +6829,7 @@ impl<H: Host> Cache<H> {
                 }
                 for (i, &(p, _)) in ask[..ask_len].iter().enumerate() {
                     let Some(info) = info[i] else {
+                        all_immutable = false;
                         continue;
                     };
                     let rec = g.entry(p).or_insert_with(|| {
@@ -6681,7 +6845,9 @@ impl<H: Host> Cache<H> {
                     }
                     if rec.checked {
                         any_checked = true;
+                        all_immutable = false;
                     } else if writable(info.prot) {
+                        all_immutable = false;
                         if rec.guest.take().is_some() {
                             rec.generation += 1;
                             if dirty_len < dirty.len() {
@@ -6702,6 +6868,11 @@ impl<H: Host> Cache<H> {
                         } else {
                             any_checked = true;
                         }
+                    } else if rec.guest.is_some()
+                        || info.prot != Prot::ReadExec
+                        || now < rec.xproc_write_until
+                    {
+                        all_immutable = false;
                     }
                     if snap_len < snap.len() {
                         snap[snap_len] = (p, rec.generation);
@@ -6742,6 +6913,7 @@ impl<H: Host> Cache<H> {
                 pages: snap,
                 len: snap_len,
                 checked: any_checked,
+                immutable: all_immutable,
             });
         }
         None
@@ -6812,10 +6984,14 @@ impl<H: Host> Cache<H> {
                     }
                     if rec.score_fault(now, 1) && !rec.checked {
                         rec.promote(now);
+                        rec.checked_page_crc = self.hash_checked_page(p, ps);
                         self.stats.checked_pages.fetch_add(1, Ordering::Relaxed);
                     }
                     rec.busy = true;
                     rec.patched_lines = 0;
+                    rec.code_lines = 0;
+                    rec.fresh_buckets = 0;
+                    rec.fresh_count = 0;
                     break (rec.generation, prot);
                 }
                 // Another thread's fault (or a protect or free) got here first.
@@ -6841,44 +7017,40 @@ impl<H: Host> Cache<H> {
         if self.cfg.disk_cache {
             self.disk_invalidate(p, p + ps, |d| d.taint_writable_range(p, p + ps));
         }
-        let (_, overwrote) = self.invalidate_hit(None, p, p + ps, Some(addr));
+        let (unlinked, overwrote) = self.invalidate_hit(None, p, p + ps, Some(addr));
         if overwrote {
             self.stats
                 .smc_overwrite_faults
                 .fetch_add(1, Ordering::Relaxed);
         }
-        if overwrote && self.score_overwrite(p, generation, now) {
+        if (overwrote || unlinked >= HEAT_MIN_UNLINKED)
+            && self.score_overwrite_or_heat(p, ps, generation, now, overwrote, unlinked)
+        {
             // Promoted after a gap: drop anything compiled in between.
-            self.invalidate_st(None, p, p + ps);
+            self.invalidate_hit_ex(None, p, p + ps, None, false);
         }
         true
     }
 
     /// A store at host `pc` (translated code) faulted writing `addr` (§4.2a).
-    /// If it is a guest GPR store of at most 8 bytes ([`crate::patch::decode`]),
+    /// If it is a supported guest GPR store ([`crate::patch::decode`]),
     /// single-copy atomic ([`crate::patch::fits`]), on one page Armor holds
     /// read-only (not Checked, no protect or cross-process hold in flight),
     /// and not into the writing region's own bytes, finish it here and keep
     /// the page protected:
     ///
-    /// 1. `PageLock`: raise `protect_pending` (compiles on the page wait and
-    ///    in-flight ones fail their `pages_unchanged` check) and bump `generation`.
-    /// 2. Drop only the regions overlapping the written bytes, *before* they
-    ///    change, so no thread enters a stale translation once the store is
-    ///    visible (as the page path, which drops before the retried store).
+    /// 1. `PageLock`: classify code-line overlap via `PageRec::code_lines` (O(1)
+    ///    zero-invalidation path for co-located data writes; streaming JIT
+    ///    bump-allocators touching >4 distinct fresh buckets or >16 writes in
+    ///    10 ms escape to `on_write_fault`), raise `protect_pending`, and bump
+    ///    `generation`.
+    /// 2. If `[ea, end)` overlaps live translated code, drop only the regions
+    ///    overlapping `[ea, end)` *before* the bytes change.
     /// 3. `PageLock` again, unless anything touched the page since 1
     ///    (generation): snapshot the page, make it writable, run the store as
-    ///    one host atomic, protect it read-only again, and compare. Other
-    ///    threads' stores to the page in that window don't fault; once the
-    ///    read-only protect returns they are complete, so any change beyond
-    ///    the store shows in the compare and drops the whole page.
-    ///
-    /// The fault never scores toward `Checked` (weight 0): a JIT patching
-    /// call sites keeps its page Protected with direct links, L1, RAS and
-    /// loops. Past `Config::patch_burst` patches in 250 ms the page's writes
-    /// take the page path again (hot SMC belongs in `Checked`). Returns the written range when the store ran (the caller
-    /// writes `regs` back and resumes at `pc + 4`); `None`: take
-    /// [`Cache::on_write_fault`], which handles every other write.
+    ///    host atomic(s), protect it read-only again, and compare. On a race,
+    ///    diff `before` vs `after` by 64-byte chunks and invalidate only the
+    ///    exact changed sub-ranges.
     ///
     /// # Safety
     /// `regs` holds the faulting thread's x0–x30 and SP (index 31) at `pc`,
@@ -6898,53 +7070,49 @@ impl<H: Host> Cache<H> {
         }
         let writer = self.index.region_at(pc)?;
         // SAFETY: `pc` lies in the code cache, which stays mapped readable.
-        let a = crate::patch::decode(unsafe { (pc as *const u32).read() })?;
-        let ea = regs[a.rn].wrapping_add(a.offset as u64);
-        let end = ea.checked_add(crate::patch::len(&a))?;
+        let store = crate::patch::decode(unsafe { (pc as *const u32).read() })?;
+        let ea = crate::patch::ea(&store, regs);
+        let store_len = crate::patch::len(&store);
+        let end = ea.checked_add(store_len)?;
         let (p, ps) = self.page_of(ea);
         if !(ea..end).contains(&addr)
             || (end - 1) & !(ps - 1) != p
-            || !crate::patch::fits(&a, ea)
+            || !crate::patch::fits(&store, ea)
             // The store rewrites its own region: the page path cuts it (§4.2 step 4).
             || writer.overlaps_guest(ea, end)
         {
             return None;
         }
-        let bucket = 1u64 << (((ea - p) >> (ps.trailing_zeros().saturating_sub(6))) & 63);
-        let is_plain_store = a.kind == crate::unaligned::Kind::Store;
-        // Fast exit for JIT bump-allocators writing plain stores into fresh
-        // untranslated bytes on a page holding older regions: fall through to
-        // `on_write_fault`, which unlocks the page in 1 fault instead of taking
-        // 2× `mprotect` + 2× page copies per store. Atomic patches (`xchg`,
-        // `cmpxchg`, RMW) and plain stores into live/previously-patched code
-        // stay on the patch path.
-        let need_live_check = is_plain_store && {
+        let buckets = page_bucket_mask(p, ps, ea, end);
+        let is_plain_store = crate::patch::is_plain(&store);
+        let (code_hit, patched_hit) = {
             let g = self.pages.lock_with(|| {});
-            match g.get(&p) {
-                Some(rec) if rec.patched_lines & bucket != 0 => false,
-                Some(_) => true,
-                None => return None,
+            let rec = g.get(&p)?;
+            if rec.guest.is_none()
+                || rec.busy
+                || rec.checked
+                || rec.protect_pending != 0
+                || rec.xproc_write_until != 0
+            {
+                return None;
             }
+            ((rec.code_lines & buckets) != 0, (rec.patched_lines & buckets) != 0)
         };
-        if need_live_check {
+        let overlaps_live = if !code_hit {
+            false
+        } else if !is_plain_store || patched_hit {
+            true
+        } else {
             let g = self.lock_code(None);
             let k = g.active;
-            let overlaps_live = g
-                .by_guest
+            g.by_guest
                 .range((ea.saturating_sub(MAX_GUEST), 0)..(end, 0))
                 .any(|&(_, slot)| {
                     g.arenas[k].metas.get(slot as usize).is_some_and(|m| {
-                        if m.is_dead() {
-                            return false;
-                        }
-                        let info = m.info();
-                        info.overlaps_guest(ea, end)
+                        !m.is_dead() && m.info().overlaps_guest(ea, end)
                     })
-                });
-            if !overlaps_live {
-                return None;
-            }
-        }
+                })
+        };
         let generation = {
             let mut g = self.pages.lock_with(|| {});
             let rec = g.get_mut(&p)?;
@@ -6956,9 +7124,27 @@ impl<H: Host> Cache<H> {
             {
                 return None;
             }
-            // Hot SMC (a stub rewritten in a loop), not call-site patching:
-            // the page path scores it toward `Checked`.
             let now = self.host.now_ns();
+            if !overlaps_live && is_plain_store && (rec.patched_lines & buckets) == 0 {
+                // Distinguish a streaming JIT bump-allocator (>4 distinct fresh
+                // buckets or >16 writes in 10 ms -> escape to `on_write_fault`)
+                // from repeating co-located data writes on a code page (0
+                // invalidations, page stays Protected).
+                if now.saturating_sub(rec.fresh_window_ns) >= FRESH_WRITE_WINDOW_NS {
+                    rec.fresh_window_ns = now;
+                    rec.fresh_buckets = 0;
+                    rec.fresh_count = 0;
+                }
+                rec.fresh_buckets |= buckets;
+                rec.fresh_count = rec.fresh_count.saturating_add(1);
+                if rec.fresh_buckets.count_ones() > FRESH_JIT_MAX_BUCKETS
+                    || rec.fresh_count > FRESH_JIT_MAX_WRITES
+                {
+                    return None;
+                }
+            }
+            // Hot SMC (a stub or hot data field rewritten in a tight loop):
+            // past `patch_burst` in 250 ms, fall back to the page path (`Checked`).
             if now.saturating_sub(rec.patch_window_ns) >= CHECKED_WINDOW_NS {
                 rec.patch_window_ns = now;
                 rec.patch_count = 0;
@@ -6967,7 +7153,9 @@ impl<H: Host> Cache<H> {
                 return None;
             }
             rec.patch_count += 1;
-            rec.patched_lines |= bucket;
+            if overlaps_live {
+                rec.patched_lines |= buckets;
+            }
             rec.protect_pending += 1;
             rec.generation += 1;
             rec.generation
@@ -6975,7 +7163,11 @@ impl<H: Host> Cache<H> {
         if self.cfg.disk_cache {
             self.disk_invalidate(ea, end, |d| d.taint_writable_range(ea, end));
         }
-        self.invalidate_st(None, ea, end);
+        if overlaps_live {
+            self.invalidate_st(None, ea, end);
+        }
+        let mut race_chunks = [(0u64, 0u64); 64];
+        let mut race_len = 0usize;
         let clean = {
             let mut g = self.pages.lock_with(|| {});
             let mut snap = self.patch_buf.lock_with(|| {});
@@ -7004,7 +7196,7 @@ impl<H: Host> Cache<H> {
             }
             // SAFETY: the page is writable now, `fits` holds, and `regs` is
             // the faulting thread's register file (caller).
-            let (old, new) = unsafe { crate::patch::run(&a, ea, regs) };
+            let (old_b, new_b) = unsafe { crate::patch::run(&store, ea, regs) };
             if self.host.protect(p, ps as usize, ro).is_err() {
                 // Leave it writable, as the page path would: the next
                 // compile on the page re-protects it and drops its regions.
@@ -7017,35 +7209,215 @@ impl<H: Host> Cache<H> {
             unsafe {
                 core::ptr::copy_nonoverlapping(p as *const u8, after.as_mut_ptr(), ps as usize)
             };
-            let (o, n) = ((ea - p) as usize, crate::patch::len(&a) as usize);
-            before[..o] == after[..o]
+            let (o, n) = ((ea - p) as usize, store_len as usize);
+            let exact = before[..o] == after[..o]
                 && before[o + n..] == after[o + n..]
-                && before[o..o + n] == old.to_le_bytes()[..n]
-                && after[o..o + n] == new.to_le_bytes()[..n]
+                && before[o..o + n] == old_b[..n]
+                && after[o..o + n] == new_b[..n];
+            if !exact {
+                // Compute changed sub-ranges in `ps/64`-byte chunks so a
+                // concurrent writer only invalidates the bytes it actually touched.
+                let chunk = (ps as usize / 64).max(1);
+                let mut i = 0usize;
+                while i < ps as usize {
+                    let c_end = (i + chunk).min(ps as usize);
+                    let mut diff = false;
+                    for j in i..c_end {
+                        if j >= o && j < o + n {
+                            if before[j] != old_b[j - o] || after[j] != new_b[j - o] {
+                                diff = true;
+                                break;
+                            }
+                        } else if before[j] != after[j] {
+                            diff = true;
+                            break;
+                        }
+                    }
+                    if diff {
+                        let rlo = p + i as u64;
+                        let rhi = p + c_end as u64;
+                        if race_len > 0 && race_chunks[race_len - 1].1 == rlo {
+                            race_chunks[race_len - 1].1 = rhi;
+                        } else if race_len < race_chunks.len() {
+                            race_chunks[race_len] = (rlo, rhi);
+                            race_len += 1;
+                        }
+                    }
+                    i = c_end;
+                }
+            }
+            exact
         };
         self.stats.smc_patches.fetch_add(1, Ordering::Relaxed);
         if !clean {
             // Another thread wrote the page during the window.
             self.stats.smc_patch_races.fetch_add(1, Ordering::Relaxed);
-            if self.cfg.disk_cache {
-                self.disk_invalidate(p, p + ps, |d| d.taint_writable_range(p, p + ps));
+            if race_len == 0 {
+                if self.cfg.disk_cache {
+                    self.disk_invalidate(p, p + ps, |d| d.taint_writable_range(p, p + ps));
+                }
+                self.invalidate_st(None, p, p + ps);
+            } else {
+                for &(rlo, rhi) in &race_chunks[..race_len] {
+                    if self.cfg.disk_cache {
+                        self.disk_invalidate(rlo, rhi, |d| d.taint_writable_range(rlo, rhi));
+                    }
+                    self.invalidate_st(None, rlo, rhi);
+                }
             }
-            self.invalidate_st(None, p, p + ps);
         }
         Some(ea..end)
     }
 
-    /// Second half of `on_write_fault` for a write into live translated code:
-    /// add the overwrite bonus to page `p`'s score and promote it when that
-    /// reaches `CHECKED_FAULTS` and nothing touched the page since the fault
-    /// (`generation`). True when it promoted.
-    fn score_overwrite(&self, p: u64, generation: u64, now: u64) -> bool {
+    /// Sub-page patch write for kernel-write syscalls (`read`/`pread64`/etc.)
+    /// targeting SMC-held page(s) when `data.len() <= page_size`. Keeps the
+    /// page(s) Protected and unlinks only live regions overlapping
+    /// `[addr, addr + data.len())`. Returns `false` if any touched page is not
+    /// currently SMC-held (caller falls back to `on_write_fault`).
+    pub fn patch_bytes(&self, addr: u64, data: &[u8]) -> bool {
+        if !self.cfg.patch_smc || !self.cfg.smc || self.cfg.opts.guest_base != 0 || data.is_empty()
+        {
+            return false;
+        }
+        let ps = self.host.page_size() as u64;
+        if data.len() as u64 > ps {
+            return false;
+        }
+        let Some(total_end) = addr.checked_add(data.len() as u64) else {
+            return false;
+        };
+        // Pre-verify every touched page is SMC-held before writing any prefix.
+        {
+            let g = self.pages.lock_with(|| {});
+            let mut p = addr & !(ps - 1);
+            while p < total_end {
+                let Some(rec) = g.get(&p) else {
+                    return false;
+                };
+                if rec.guest.is_none()
+                    || rec.busy
+                    || rec.checked
+                    || rec.protect_pending != 0
+                    || rec.xproc_write_until != 0
+                {
+                    return false;
+                }
+                p = p.saturating_add(ps);
+            }
+        }
+        let mut off = 0usize;
+        while off < data.len() {
+            let cur = addr + off as u64;
+            let p = cur & !(ps - 1);
+            let seg_len = ((p + ps - cur) as usize).min(data.len() - off);
+            let seg_end = cur + seg_len as u64;
+            let src = &data[off..off + seg_len];
+            let buckets = page_bucket_mask(p, ps, cur, seg_end);
+            let (generation, code_hit) = {
+                let mut g = self.pages.lock_with(|| {});
+                let Some(rec) = g.get_mut(&p) else {
+                    return false;
+                };
+                if rec.guest.is_none()
+                    || rec.busy
+                    || rec.checked
+                    || rec.protect_pending != 0
+                    || rec.xproc_write_until != 0
+                {
+                    return false;
+                }
+                let hit = (rec.code_lines & buckets) != 0;
+                rec.protect_pending += 1;
+                rec.generation += 1;
+                (rec.generation, hit)
+            };
+            if self.cfg.disk_cache {
+                self.disk_invalidate(cur, seg_end, |d| d.taint_writable_range(cur, seg_end));
+            }
+            if code_hit {
+                self.invalidate_st(None, cur, seg_end);
+            }
+            let clean = {
+                let mut g = self.pages.lock_with(|| {});
+                let mut snap = self.patch_buf.lock_with(|| {});
+                let (before, after) = snap[..2 * ps as usize].split_at_mut(ps as usize);
+                let Some(rec) = g.get_mut(&p) else {
+                    return false;
+                };
+                rec.protect_pending = rec.protect_pending.saturating_sub(1);
+                rec.generation += 1;
+                let guest = rec
+                    .guest
+                    .filter(|_| rec.generation == generation + 1 && !rec.busy);
+                let ro = match guest {
+                    Some(Prot::ReadWrite) => Prot::Read,
+                    _ => Prot::ReadExec,
+                };
+                let Some(prot) = guest else {
+                    return false;
+                };
+                // SAFETY: Armor holds `p` read-only and committed under `PageLock`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(p as *const u8, before.as_mut_ptr(), ps as usize)
+                };
+                if self.host.protect(p, ps as usize, Prot::ReadWrite).is_err() {
+                    return false;
+                }
+                let _ = prot;
+                // SAFETY: `p` is writable and `[cur, seg_end)` lies inside `p`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src.as_ptr(), cur as *mut u8, seg_len);
+                }
+                if self.host.protect(p, ps as usize, ro).is_err() {
+                    rec.guest = None;
+                    drop(g);
+                    self.invalidate_st(None, p, p + ps);
+                    off += seg_len;
+                    continue;
+                }
+                // SAFETY: as above.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(p as *const u8, after.as_mut_ptr(), ps as usize)
+                };
+                let o = (cur - p) as usize;
+                before[..o] == after[..o]
+                    && before[o + seg_len..] == after[o + seg_len..]
+                    && after[o..o + seg_len] == *src
+            };
+            self.stats.smc_patches.fetch_add(1, Ordering::Relaxed);
+            if !clean {
+                self.stats.smc_patch_races.fetch_add(1, Ordering::Relaxed);
+                if self.cfg.disk_cache {
+                    self.disk_invalidate(p, p + ps, |d| d.taint_writable_range(p, p + ps));
+                }
+                self.invalidate_st(None, p, p + ps);
+            }
+            off += seg_len;
+        }
+        true
+    }
+
+    /// Second half of `on_write_fault`: add the overwrite bonus (when live
+    /// translated code was hit) and/or decay-weighted recompile heat (for dense
+    /// pages hit by periodic unpatchable writers slower than 250 ms), promoting
+    /// to Checked if nothing touched page `p` since `generation`.
+    fn score_overwrite_or_heat(
+        &self,
+        p: u64,
+        ps: u64,
+        generation: u64,
+        now: u64,
+        overwrote: bool,
+        unlinked: usize,
+    ) -> bool {
         let mut g = self.pages.lock_with(|| {});
         // A protect, free, flush or demotion since the fault: its own reset wins.
         let Some(rec) = g.get_mut(&p).filter(|r| r.generation == generation) else {
             return false;
         };
-        if !rec.score_fault(now, CHECKED_OVERWRITE_WEIGHT - 1)
+        let by_overwrite = overwrote && rec.score_fault(now, CHECKED_OVERWRITE_WEIGHT - 1);
+        let by_heat = rec.score_heat(now, unlinked);
+        if (!by_overwrite && !by_heat)
             || rec.checked
             || rec.guest.is_some()
             || rec.busy
@@ -7056,6 +7428,7 @@ impl<H: Host> Cache<H> {
         // Discard compiles whose `track_pages` saw the page unChecked.
         rec.generation += 1;
         rec.promote(now);
+        rec.checked_page_crc = self.hash_checked_page(p, ps);
         self.stats.checked_pages.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -7146,8 +7519,14 @@ impl<H: Host> Cache<H> {
                     let _ = self.host.protect(p, ps as usize, prot);
                 }
                 rec.checked = false;
+                rec.checked_page_crc = None;
                 rec.fault_count = 0;
+                rec.recompiles_heat = 0;
                 rec.demotions = 0;
+                rec.code_lines = 0;
+                rec.patched_lines = 0;
+                rec.fresh_buckets = 0;
+                rec.fresh_count = 0;
                 rec.generation += 1;
                 if rec.protect_pending == 0 && !rec.busy {
                     evict.push(p);
@@ -7160,6 +7539,322 @@ impl<H: Host> Cache<H> {
         if had_tracked || !self.cfg.smc || (self.cfg.disk_cache && mod_hit) {
             self.invalidate_st(None, lo, hi);
         }
+    }
+
+    /// True if every page covering `[lo, hi)` is currently SMC-held read-only
+    /// (not Checked, not busy, no protect or cross-process write hold in flight).
+    pub fn all_held_smc(&self, lo: u64, hi: u64) -> bool {
+        if !self.cfg.patch_smc || !self.cfg.smc || lo >= hi {
+            return false;
+        }
+        let (first, ps) = self.page_of(lo);
+        let g = self.pages.lock_with(|| {});
+        let mut p = first;
+        while p < hi {
+            let Some(rec) = g.get(&p) else {
+                return false;
+            };
+            if rec.guest.is_none()
+                || rec.busy
+                || rec.checked
+                || rec.protect_pending != 0
+                || rec.xproc_write_until != 0
+            {
+                return false;
+            }
+            p = p.saturating_add(ps);
+        }
+        true
+    }
+
+    /// Lazy `RX -> RWX` upgrade on private non-shared mappings: keeps pages
+    /// with live compiled code read-only on the host (`rec.guest = Some(RWX)`),
+    /// calling `apply(&writable_runs)` only for untracked/Checked sub-ranges
+    /// that have no live SMC hold. Invalidates 0 regions; returns `false` if
+    /// SMC is off or any page has a concurrent protect in flight (caller falls
+    /// back to `begin_protect` + `end_protect`).
+    pub fn upgrade_ro_to_rwx(
+        &self,
+        lo: u64,
+        hi: u64,
+        apply: impl FnOnce(&[(u64, u64)]) -> bool,
+    ) -> bool {
+        if !self.cfg.smc || lo >= hi {
+            return false;
+        }
+        let (first, ps) = self.page_of(lo);
+        let hi_aligned = hi.saturating_add(ps - 1) & !(ps - 1);
+        if first >= hi_aligned {
+            return false;
+        }
+        {
+            let mut pp = self.pending_protects.lock_with(|| {});
+            pp.push((first, hi_aligned));
+            self.has_pending_protects.store(true, Ordering::Release);
+        }
+        let pop_pending = || {
+            let mut pp = self.pending_protects.lock_with(|| {});
+            if let Some(pos) = pp.iter().rposition(|&r| r == (first, hi_aligned)) {
+                pp.swap_remove(pos);
+            }
+            if pp.is_empty() {
+                self.has_pending_protects.store(false, Ordering::Release);
+            }
+        };
+        // Snapshot every page in `[first, hi_aligned)` with live compiled code
+        // (including `.armorcache`-loaded regions not yet in `self.pages`).
+        let mut live_pages: BTreeMap<u64, u64> = BTreeMap::new();
+        {
+            let g = self.lock_code(None);
+            let k = g.active;
+            let mask = !(ps - 1);
+            let mut add_span = |slo: u64, shi: u64| {
+                let a = slo.max(first);
+                let b = shi.min(hi_aligned);
+                if a >= b {
+                    return;
+                }
+                let mut p = a & mask;
+                while p < b {
+                    *live_pages.entry(p).or_insert(0) |= page_bucket_mask(p, ps, a, b);
+                    p = p.saturating_add(ps);
+                }
+            };
+            for &(_, slot) in g
+                .by_guest
+                .range((first.saturating_sub(MAX_GUEST), 0)..(hi_aligned, 0))
+            {
+                let Some(m) = g.arenas[k].metas.get(slot as usize) else {
+                    continue;
+                };
+                if m.is_dead() {
+                    continue;
+                }
+                let info = m.info();
+                add_span(info.guest, info.guest.saturating_add(info.guest_len.max(1)));
+                for &(epc, elen) in info.extra_spans() {
+                    add_span(epc, epc.saturating_add(elen.max(1)));
+                }
+            }
+        }
+        // Hold live pages read-only with `guest = Some(ReadWriteExec)` and
+        // collect untracked/Checked pages into contiguous host-mprotect runs.
+        let mut writable_runs: Vec<(u64, u64)> = Vec::new();
+        let mut armed: Vec<(u64, Option<Prot>, bool)> = Vec::new();
+        {
+            let mut pg = self.lock_pages_quiet(first, hi_aligned);
+            if pg
+                .range(first..hi_aligned)
+                .any(|(_, r)| r.protect_pending != 0)
+            {
+                drop(pg);
+                pop_pending();
+                return false;
+            }
+            let mut p = first;
+            while p < hi_aligned {
+                if let Some(&mask) = live_pages.get(&p) {
+                    let existed = pg.contains_key(&p);
+                    let rec = pg.entry(p).or_insert_with(|| {
+                        Self::bloom_mark(&self.page_bloom, p, p.saturating_add(ps));
+                        PageRec {
+                            generation: self.page_gen_seed.fetch_add(1, Ordering::Relaxed),
+                            ..PageRec::default()
+                        }
+                    });
+                    rec.code_lines |= mask;
+                    if !rec.checked && rec.xproc_write_until == 0 {
+                        let prev = rec.guest;
+                        rec.guest = Some(Prot::ReadWriteExec);
+                        rec.protect_pending += 1;
+                        rec.generation += 1;
+                        armed.push((p, prev, !existed));
+                    } else if let Some(last) = writable_runs.last_mut()
+                        && last.1 == p
+                    {
+                        last.1 = p + ps;
+                    } else {
+                        writable_runs.push((p, p + ps));
+                    }
+                } else if pg
+                    .get(&p)
+                    .is_some_and(|r| r.guest.is_some() && !r.checked && r.xproc_write_until == 0)
+                {
+                    let rec = pg.get_mut(&p).unwrap();
+                    let prev = rec.guest;
+                    rec.guest = Some(Prot::ReadWriteExec);
+                    rec.protect_pending += 1;
+                    rec.generation += 1;
+                    armed.push((p, prev, false));
+                } else if let Some(last) = writable_runs.last_mut()
+                    && last.1 == p
+                {
+                    last.1 = p + ps;
+                } else {
+                    writable_runs.push((p, p + ps));
+                }
+                p = p.saturating_add(ps);
+            }
+        }
+        let ok = apply(&writable_runs);
+        {
+            let mut pg = self.pages.lock_with(|| {});
+            for &(p, prev, inserted) in &armed {
+                if let Some(rec) = pg.get_mut(&p) {
+                    rec.protect_pending = rec.protect_pending.saturating_sub(1);
+                    if !ok {
+                        rec.guest = prev;
+                        rec.generation += 1;
+                    }
+                }
+                if !ok
+                    && inserted
+                    && pg
+                        .get(&p)
+                        .is_some_and(|r| r.protect_pending == 0 && !r.busy)
+                {
+                    pg.remove(&p);
+                }
+            }
+        }
+        if ok && self.cfg.disk_cache {
+            for &(rlo, rhi) in &writable_runs {
+                self.disk_invalidate(rlo, rhi, |d| d.taint_writable_range(rlo, rhi));
+            }
+        }
+        pop_pending();
+        ok
+    }
+
+    /// Clean `RWX -> RX` downgrade on private non-shared mappings: pages still
+    /// held read-only by Armor (`rec.guest.is_some() && !rec.checked`) were
+    /// never written, so they drop `rec.guest` with 0 host `mprotect` syscalls
+    /// and 0 invalidations. Only pages that actually became writable/Checked
+    /// (or untracked) are passed to `apply(&need_ro_runs)` for host `PROT_READ`
+    /// and selectively invalidated. Returns `false` if SMC is off or a protect
+    /// is already in flight (caller falls back to `begin_protect`/`end_protect`).
+    pub fn downgrade_rwx_to_rx(
+        &self,
+        lo: u64,
+        hi: u64,
+        apply: impl FnOnce(&[(u64, u64)]) -> bool,
+    ) -> bool {
+        if !self.cfg.smc || lo >= hi {
+            return false;
+        }
+        let (first, ps) = self.page_of(lo);
+        let hi_aligned = hi.saturating_add(ps - 1) & !(ps - 1);
+        if first >= hi_aligned {
+            return false;
+        }
+        {
+            let mut pp = self.pending_protects.lock_with(|| {});
+            pp.push((first, hi_aligned));
+            self.has_pending_protects.store(true, Ordering::Release);
+        }
+        let pop_pending = || {
+            let mut pp = self.pending_protects.lock_with(|| {});
+            if let Some(pos) = pp.iter().rposition(|&r| r == (first, hi_aligned)) {
+                pp.swap_remove(pos);
+            }
+            if pp.is_empty() {
+                self.has_pending_protects.store(false, Ordering::Release);
+            }
+        };
+        let mut need_ro_runs: Vec<(u64, u64)> = Vec::new();
+        let mut held_pages: Vec<u64> = Vec::new();
+        let mut checked_pages: Vec<u64> = Vec::new();
+        let mut unheld_pages: Vec<u64> = Vec::new();
+        {
+            let mut pg = self.lock_pages_quiet(first, hi_aligned);
+            if pg
+                .range(first..hi_aligned)
+                .any(|(_, r)| r.protect_pending != 0)
+            {
+                drop(pg);
+                pop_pending();
+                return false;
+            }
+            let mut p = first;
+            while p < hi_aligned {
+                if let Some(rec) = pg.get_mut(&p) {
+                    rec.protect_pending += 1;
+                    rec.busy = true;
+                    if rec.guest.is_some() && !rec.checked {
+                        held_pages.push(p);
+                    } else {
+                        if rec.checked {
+                            checked_pages.push(p);
+                        } else {
+                            unheld_pages.push(p);
+                        }
+                        if let Some(last) = need_ro_runs.last_mut()
+                            && last.1 == p
+                        {
+                            last.1 = p + ps;
+                        } else {
+                            need_ro_runs.push((p, p + ps));
+                        }
+                    }
+                } else if let Some(last) = need_ro_runs.last_mut()
+                    && last.1 == p
+                {
+                    last.1 = p + ps;
+                } else {
+                    need_ro_runs.push((p, p + ps));
+                }
+                p = p.saturating_add(ps);
+            }
+        }
+        let ok = apply(&need_ro_runs);
+        {
+            let mut pg = self.pages.lock_with(|| {});
+            for &p in &held_pages {
+                if let Some(rec) = pg.get_mut(&p) {
+                    rec.protect_pending = rec.protect_pending.saturating_sub(1);
+                    rec.busy = false;
+                    if ok {
+                        rec.guest = None;
+                        rec.patched_lines = 0;
+                        rec.fresh_buckets = 0;
+                        rec.fresh_count = 0;
+                        rec.xproc_write_until = 0;
+                        rec.generation += 1;
+                    }
+                }
+            }
+            for &p in checked_pages.iter().chain(unheld_pages.iter()) {
+                if let Some(rec) = pg.get_mut(&p) {
+                    rec.protect_pending = rec.protect_pending.saturating_sub(1);
+                    rec.busy = false;
+                    if ok {
+                        rec.guest = None;
+                        rec.checked = false;
+                        rec.checked_page_crc = None;
+                        rec.fault_count = 0;
+                        rec.recompiles_heat = 0;
+                        rec.xproc_write_until = 0;
+                        rec.generation += 1;
+                    }
+                }
+            }
+        }
+        pop_pending();
+        if ok {
+            for &p in &checked_pages {
+                self.invalidate_hit_ex(None, p, p + ps, None, false);
+            }
+            for &p in &unheld_pages {
+                self.invalidate_hit_ex(None, p, p + ps, None, true);
+            }
+        }
+        ok
+    }
+
+    /// Drop translations covering `[lo, hi)` because guest execute permission
+    /// was removed (`RX -> R` / `RX -> NONE`) without modifying guest bytes.
+    pub fn invalidate_nx(&self, lo: u64, hi: u64) -> usize {
+        self.invalidate_hit_ex(None, lo, hi, None, false).0
     }
 
     /// `NotifyMemoryProtect(after = 0)` (§4.3): for in-process calls, track
@@ -7424,8 +8119,14 @@ impl<H: Host> Cache<H> {
                 rec.guest = None;
                 rec.xproc_write_until = 0;
                 rec.checked = false;
+                rec.checked_page_crc = None;
                 rec.fault_count = 0;
+                rec.recompiles_heat = 0;
                 rec.demotions = 0;
+                rec.code_lines = 0;
+                rec.patched_lines = 0;
+                rec.fresh_buckets = 0;
+                rec.fresh_count = 0;
                 rec.generation += 1;
                 if rec.protect_pending == 0 && !rec.busy {
                     evict.push(p);
@@ -7478,7 +8179,23 @@ impl<H: Host> Cache<H> {
         hi: u64,
         hit: Option<u64>,
     ) -> (usize, bool) {
-        if self.cfg.disk_cache {
+        self.invalidate_hit_ex(st, lo, hi, hit, true)
+    }
+
+    /// Internal invalidation entry point with `bytes_changed`: when `false`
+    /// (e.g. `demote_checked` or pure-NX `RX -> R/NONE`), skips staging removal
+    /// and range-based `flag_deps_by_target` scans while `unlink_batch` still
+    /// cleanly drains exact `flag_deps_by_target[guest]` for any unlinked live
+    /// region.
+    fn invalidate_hit_ex(
+        &self,
+        st: Option<*mut CpuState>,
+        lo: u64,
+        hi: u64,
+        hit: Option<u64>,
+        bytes_changed: bool,
+    ) -> (usize, bool) {
+        if bytes_changed && self.cfg.disk_cache {
             self.disk_invalidate(lo, hi, |d| d.remove_staged_range(lo, hi));
         }
         let mut g = self.lock_code(st);
@@ -7501,32 +8218,19 @@ impl<H: Host> Cache<H> {
                 })
             })
             .collect();
-        if !g.flag_deps_by_page.is_empty() && lo < hi {
-            let ps = self.host.page_size() as u64;
-            let page_mask = !(ps - 1);
-            let page_lo = lo & page_mask;
-            let page_hi = hi.saturating_add(ps - 1) & page_mask;
-            let mut dep_pages: Vec<u64> = g
-                .flag_deps_by_page
-                .range(page_lo..page_hi)
-                .map(|(&p, _)| p)
+        if bytes_changed && !g.flag_deps_by_target.is_empty() && lo < hi {
+            // Exact byte range (never page-rounded): catches callers targeting
+            // an address inside `[lo, hi)` even if the target was previously
+            // unlinked; `unlink_batch` also drains `flag_deps_by_target[guest]`
+            // for every live region unlinked above (covering multi-page /
+            // superblock targets whose trailing span overlapped `[lo, hi)`).
+            let exact_targets: Vec<u64> = g
+                .flag_deps_by_target
+                .range(lo..hi)
+                .map(|(&rip, _)| rip)
                 .collect();
-            // Also invalidate callers whose target region's *entry* page lies
-            // outside `[lo, hi)` (e.g. a multi-page or superblock target whose
-            // trailing bytes were modified by SMC, potentially widening its
-            // `entry_flags_live` on recompile).
-            for &slot in &slots {
-                if let Some(m) = g.arenas[k].metas.get(slot as usize) {
-                    let entry_page = m.info().guest & page_mask;
-                    if g.flag_deps_by_page.contains_key(&entry_page) {
-                        dep_pages.push(entry_page);
-                    }
-                }
-            }
-            dep_pages.sort_unstable();
-            dep_pages.dedup();
-            for p in dep_pages {
-                if let Some(deps) = g.flag_deps_by_page.remove(&p) {
+            for t in exact_targets {
+                if let Some(deps) = g.flag_deps_by_target.remove(&t) {
                     slots.extend(deps);
                 }
             }
@@ -7626,7 +8330,15 @@ impl<H: Host> Cache<H> {
         let mut clear_l1: Vec<(u64, u64)> = Vec::new();
         let mut bump_ras = false;
         let mut unlinked = 0usize;
-        for &slot in slots {
+        let mut extra: Vec<u32> = Vec::new();
+        let mut idx = 0usize;
+        while idx < slots.len() + extra.len() {
+            let slot = if idx < slots.len() {
+                slots[idx]
+            } else {
+                extra[idx - slots.len()]
+            };
+            idx += 1;
             let Some(m) = g.arenas[k].metas.get_mut(slot as usize) else {
                 continue;
             };
@@ -7677,6 +8389,11 @@ impl<H: Host> Cache<H> {
                 for &(epc, _) in m.info().extra_spans() {
                     g.by_guest.remove(&(epc, slot));
                 }
+            }
+            if !g.flag_deps_by_target.is_empty()
+                && let Some(deps) = g.flag_deps_by_target.remove(&guest)
+            {
+                extra.extend(deps);
             }
             unlinked += 1;
         }
@@ -7799,8 +8516,18 @@ impl<H: Host> Cache<H> {
             }
             a.ever_used = true;
             g.by_guest.clear();
-            g.flag_deps_by_page.clear();
-            g.ro_blocks.clear();
+            g.flag_deps_by_target.clear();
+            g.ro_deps_by_page.clear();
+            g.ro_blocks_legacy.clear();
+            if self.cfg.smc {
+                let mut pg = self.pages.lock_with(|| {});
+                for rec in pg.values_mut() {
+                    rec.code_lines = 0;
+                    rec.patched_lines = 0;
+                    rec.fresh_buckets = 0;
+                    rec.fresh_count = 0;
+                }
+            }
             g.unmasked.clear();
             g.native_stubs.clear();
             for stub in g.direct_ec_stubs.values_mut() {
@@ -8125,6 +8852,7 @@ mod tests {
             skip_l1_poll: false,
             has_xpwl: true,
             sets_mxcsr: false,
+            immutable: true,
             mxcsr_masks: MXCSR_ALL_MASKED,
             entry_flags_live: 0x3f,
             extra_spans: &[],
@@ -8165,6 +8893,7 @@ mod tests {
             skip_l1_poll: false,
             has_xpwl: true,
             sets_mxcsr: false,
+            immutable: true,
             mxcsr_masks: MXCSR_ALL_MASKED,
             entry_flags_live: 0x3f,
             extra_spans: &[],
@@ -8206,6 +8935,7 @@ mod tests {
             skip_l1_poll: false,
             has_xpwl: true,
             sets_mxcsr: true,
+            immutable: true,
             mxcsr_masks: 0x15,
             entry_flags_live: 0x3f,
             extra_spans: &[],
@@ -8253,6 +8983,7 @@ mod tests {
                 skip_l1_poll: false,
                 has_xpwl: true,
                 sets_mxcsr: false,
+                immutable: true,
                 mxcsr_masks: MXCSR_ALL_MASKED,
                 entry_flags_live: 0x3f,
                 extra_spans: &[],
@@ -8294,6 +9025,7 @@ mod tests {
                         pc,
                         tr,
                         false,
+                        true,
                         false,
                         false,
                         false,
@@ -8592,6 +9324,7 @@ mod tests {
                 0x1000 + off,
                 c,
                 false,
+                true,
                 false,
                 false,
                 false,
@@ -8947,10 +9680,10 @@ mod tests {
             CHECKED_FAULTS - CHECKED_OVERWRITE_WEIGHT + 1;
         // Another thread re-holds the page before the bonus lands.
         assert!(c.track_pages(st, p, p + 16).is_some());
-        assert!(!c.score_overwrite(p, generation, 0));
+        assert!(!c.score_overwrite_or_heat(p, 4096, generation, 0, true, 1));
         assert!(!page_checked(&c, p));
         // A stale generation is ignored entirely.
-        assert!(!c.score_overwrite(p, generation - 1, 0));
+        assert!(!c.score_overwrite_or_heat(p, 4096, generation - 1, 0, true, 1));
         assert_eq!(
             c.pages.lock_with(|| {}).get(&p).unwrap().fault_count,
             CHECKED_FAULTS
@@ -9411,6 +10144,7 @@ mod tests {
             0x1000,
             tr,
             false,
+            true,
             false,
             false,
             false,
@@ -9574,6 +10308,7 @@ mod tests {
                     pc,
                     tr,
                     false,
+                    true,
                     false,
                     false,
                     false,

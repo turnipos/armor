@@ -308,6 +308,16 @@ impl PolicyHintTable {
             }
         }
         if changed {
+            self.modules.retain(|m| {
+                !m.hints.exec_ranges.is_empty()
+                    || !m.hints.code_ranges.is_empty()
+                    || !m.hints.readonly_ranges.is_empty()
+                    || !m.hints.metadata_ranges.is_empty()
+                    || !m.hints.volatile_ranges.is_empty()
+                    || !m.hints.frame_ranges.is_empty()
+                    || !m.hints.frame_derived_ranges.is_empty()
+                    || m.hints.unwind_ranges.is_some()
+            });
             self.rebuild_snapshot();
         }
         (changed, needs_flush)

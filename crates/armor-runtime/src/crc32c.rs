@@ -29,7 +29,7 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
 }
 
 /// Raw register update (no init or final XOR), hardware when compiled in.
-fn update(crc: u32, bytes: &[u8]) -> u32 {
+pub fn update(crc: u32, bytes: &[u8]) -> u32 {
     #[cfg(all(
         any(target_arch = "aarch64", target_arch = "arm64ec"),
         target_feature = "crc"

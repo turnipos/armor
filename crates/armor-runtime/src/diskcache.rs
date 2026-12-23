@@ -583,6 +583,7 @@ impl DiskRegion {
             guest_insts: self.guest_insts as usize,
             spills: 0,
             relaxed: Vec::new(),
+            ro_ranges: Vec::new(),
             faults: self.faults.clone(),
             sets_mxcsr: self.sets_mxcsr,
             pure_x87: self.pure_x87,
@@ -1907,6 +1908,7 @@ pub(crate) fn decode_record_to_compiled(
         guest_insts: usize::from(guest_insts),
         spills: 0,
         relaxed: Vec::new(),
+        ro_ranges: Vec::new(),
         faults,
         sets_mxcsr: (flags & FLAG_SETS_MXCSR) != 0,
         pure_x87: (flags & FLAG_PURE_X87) != 0,
@@ -3527,6 +3529,7 @@ mod tests {
             guest_insts: 2,
             spills: 0,
             relaxed: Vec::new(),
+            ro_ranges: Vec::new(),
             faults: vec![(0, 12)],
             sets_mxcsr: false,
             pure_x87: false,
@@ -4019,6 +4022,7 @@ mod tests {
             flag_dep_targets: Vec::new(),
             extra_spans: ExtraSpans::default(),
             relaxed: Vec::new(),
+            ro_ranges: Vec::new(),
             spills: 0,
         };
         tbl.record_compiled(
@@ -4102,6 +4106,7 @@ mod tests {
             flag_dep_targets: Vec::new(),
             extra_spans: ExtraSpans::default(),
             relaxed: Vec::new(),
+            ro_ranges: Vec::new(),
             spills: 0,
         }
     }
