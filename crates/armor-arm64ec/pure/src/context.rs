@@ -247,15 +247,14 @@ pub unsafe fn is_ec_code_raw(map: *const u8, rip: u64) -> bool {
     unsafe { is_ec_code_raw_bounded(map, 1u64 << 47, rip) }
 }
 
-/// Compute the conservative shift `S` (`<= 47`) such that `rip >> S == 0`
-/// guarantees `(rip >> 15) < mapped_bytes` (flag-free bitmap guard in asm).
-pub const fn ec_bitmap_va_shift(mapped_bytes: u64) -> u32 {
-    if mapped_bytes == 0 {
-        return 0;
-    }
-    let byte_shift = 63 - mapped_bytes.leading_zeros();
-    let va_shift = byte_shift + 15;
-    if va_shift > 47 { 47 } else { va_shift }
+/// Flag-free exact VA bound check matching `armor_route` / `armor_ec_fast_exit`:
+/// for any `va_limit <= (1 << 47)`, returns `true` iff `rip < va_limit`.
+///
+/// Unlike a power-of-two shift guard, this does not floor non-power-of-two
+/// bitmap mappings (e.g. `0xFFFF_F000` bytes on 48-bit VA or `0x00FF_F000` on
+/// 39-bit VA, which cover high system DLLs above `1 << 46` or `1 << 38`).
+pub const fn ec_bitmap_in_bounds(rip: u64, va_limit: u64) -> bool {
+    (rip >> 47) == 0 && (rip.wrapping_sub(va_limit) >> 63) == 1
 }
 
 /// Reference model of `armor_reset_entry`'s stack selection: always keeps
@@ -736,11 +735,26 @@ mod tests {
     }
 
     #[test]
-    fn ec_bitmap_va_bound_guards_39bit_hosts() {
-        // 16 MiB bitmap covers 39-bit VA (`0..0x80_0000_0000`).
-        assert_eq!(ec_bitmap_va_shift(16 << 20), 39);
-        assert_eq!(ec_bitmap_va_shift(4u64 << 30), 47);
-        assert_eq!(ec_bitmap_va_shift(0), 0);
+    fn ec_bitmap_va_bound_guards_39bit_and_48bit_hosts() {
+        // Non-power-of-two 48-bit bitmap (4 GiB - 4 KiB) must cover DLLs above 1<<46.
+        let lim48 = 0xFFFF_F000u64 << 15;
+        assert!(ec_bitmap_in_bounds(0x0000_6fff_ff34_8d80, lim48));
+        assert!(ec_bitmap_in_bounds(lim48 - 1, lim48));
+        assert!(!ec_bitmap_in_bounds(lim48, lim48));
+        assert!(!ec_bitmap_in_bounds(1u64 << 47, lim48));
+        assert!(!ec_bitmap_in_bounds(u64::MAX, lim48));
+        // Non-power-of-two 39-bit bitmap (16 MiB - 4 KiB) must cover DLLs above 1<<38
+        // while rejecting OOB addresses >= 0x80_0000_0000.
+        let lim39 = 0x00FF_F000u64 << 15;
+        assert!(ec_bitmap_in_bounds(0x0000_006f_ffff_0000, lim39));
+        assert!(ec_bitmap_in_bounds(lim39 - 1, lim39));
+        assert!(!ec_bitmap_in_bounds(lim39, lim39));
+        assert!(!ec_bitmap_in_bounds(0x80_0000_0000, lim39));
+        // Full 2^47 ceiling.
+        let lim_max = 1u64 << 47;
+        assert!(ec_bitmap_in_bounds(lim_max - 1, lim_max));
+        assert!(!ec_bitmap_in_bounds(lim_max, lim_max));
+        assert!(!ec_bitmap_in_bounds(0, 0));
         let buf = [0xffu8; 64];
         let lim = 64u64 << 15;
         // SAFETY: `buf` covers `[0, lim >> 15)` (64 bytes).
