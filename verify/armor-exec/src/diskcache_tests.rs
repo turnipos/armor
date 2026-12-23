@@ -1233,6 +1233,7 @@ fn bench_region(base: u64, i: u32) -> armor_runtime::diskcache::DiskRegion {
         extra_spans: [(0, 0); armor_core::ir::MAX_EXTRA_SPANS],
         extra_spans_len: 0,
         used_ext_flags: false,
+        uses_fp: None,
     }
 }
 

@@ -326,10 +326,13 @@ pub struct Scratch {
     asm: Asm,
     labels: Vec<Label>,
     points: Vec<(u32, Label)>,
+    pinned: Vec<Label>,
     /// Per IR value: still in a block (`assemble`'s `relaxed` filter).
     placed: Vec<bool>,
     /// The last [`compile_probed`] emitted an in-region loop.
     pub(crate) looped: bool,
+    /// Pre-RA hot-size bail for an oversized multi-span superblock.
+    pub(crate) superblock_too_big: bool,
 }
 
 impl core::fmt::Debug for Scratch {
@@ -349,6 +352,7 @@ pub fn compile_probed(
     s: &mut Scratch,
 ) -> Result<Compiled, Error> {
     s.looped = false;
+    s.superblock_too_big = false;
     if opts.in_region_loops {
         let low = lower::lower(f, feat, opts, probe, &mut s.lower)?;
         if low.is_loop {
@@ -408,10 +412,68 @@ pub fn compile_probed(
             let low = lower::lower(f, feat, plain, probe, &mut s.lower)?;
             return allocate_assemble(f, low, probe, s);
         }
+        if superblock_exceeds_hot_cap(f, &low) {
+            s.superblock_too_big = true;
+            s.lower.recycle(low);
+            return Err(Error::Backend(alloc::string::String::from(
+                "superblock hot cap",
+            )));
+        }
         return allocate_assemble(f, low, probe, s);
     }
     let low = lower::lower(f, feat, opts, probe, &mut s.lower)?;
+    if superblock_exceeds_hot_cap(f, &low) {
+        s.superblock_too_big = true;
+        s.lower.recycle(low);
+        return Err(Error::Backend(alloc::string::String::from(
+            "superblock hot cap",
+        )));
+    }
     allocate_assemble(f, low, probe, s)
+}
+
+/// Conservative pre-RA hot-size check for multi-span superblocks: counts only
+/// hot instructions outside cold stub/fault/trap blocks that are guaranteed to
+/// emit at least 1 AArch64 word (4 B). If even that strict lower bound exceeds
+/// `MAX_SUPERBLOCK_HOT_BYTES`, skip RA+Emit and retry Span 0 alone.
+fn superblock_exceeds_hot_cap(f: &Func, low: &lower::Lowered) -> bool {
+    if f.extra_spans.is_empty() {
+        return false;
+    }
+    let max_words = crate::ir::MAX_SUPERBLOCK_HOT_BYTES / 4;
+    if low.cold_at <= max_words {
+        return false;
+    }
+    let mut min_words = 0usize;
+    let mut cold_depth = 0u32;
+    for mi in &low.code[..low.cold_at] {
+        match mi {
+            MInst::FaultBegin | MInst::SideExitBegin | MInst::TrapBegin => cold_depth += 1,
+            MInst::FaultEnd | MInst::SideExitEnd | MInst::TrapEnd => {
+                cold_depth = cold_depth.saturating_sub(1);
+            }
+            MInst::I(inst)
+                if cold_depth == 0
+                    && !matches!(
+                        inst,
+                        a64::Inst::Alu {
+                            op: a64::AluOp::Orr,
+                            ..
+                        } | a64::Inst::VLogic {
+                            op: a64::VLog::Orr,
+                            ..
+                        } | a64::Inst::B(_)
+                    ) =>
+            {
+                min_words += 1;
+                if min_words > max_words {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn allocate_assemble(
@@ -439,13 +501,16 @@ fn assemble(
     s: &mut Scratch,
 ) -> Result<Compiled, Error> {
     let mut nlabels = low.labels;
-    let mut pinned: Vec<Label> = low.exits.iter().map(|&(l, _)| l).collect();
+    let mut pinned = core::mem::take(&mut s.pinned);
+    pinned.clear();
+    pinned.extend(low.exits.iter().map(|&(l, _)| l));
     for &(a, b, c, _) in &low.ic_sites {
         pinned.extend([a, b, c]);
     }
     pinned.extend(low.unaligned_fallback);
     let shared =
         stubs::share_fault_stubs(code, hot_end, &mut nlabels, f.x86, &pinned, &mut s.stubs);
+    s.pinned = pinned;
     let code = if shared { &s.stubs.out[..] } else { code };
     let asm = &mut s.asm;
     asm.clear();
