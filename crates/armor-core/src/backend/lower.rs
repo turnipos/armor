@@ -4693,7 +4693,8 @@ impl<'a> Lower<'a> {
                 self.out.push(MInst::GuestPc(pc));
             }
             Op::GetMxcsr => {
-                // CpuState.mxcsr | the FPSR flags raised since entry (fpenv::fpsr_to_mxcsr).
+                // CpuState.mxcsr | the FPSR flags raised since entry (including
+                // FPSR.IDC bit 7 -> MXCSR.DE bit 1 for live-FPSR EC interoperability).
                 let mx = self.new_v();
                 self.emit(Inst::Ld {
                     sz: MSz::W,
@@ -4709,11 +4710,22 @@ impl<'a> Lower<'a> {
                 });
                 let ioc = self.and_imm(fpsr, 1);
                 let rest = self.and_imm(fpsr, 0x1e);
+                let idc = self.new_v();
+                self.emit(Inst::Bitfield {
+                    op: BfOp::Ubfm,
+                    sz: Sz::W,
+                    rd: idc,
+                    rn: fpsr,
+                    immr: 7,
+                    imms: 7,
+                });
                 let m1 = self.new_v();
                 self.alu_to(AluOp::Orr, Sz::W, m1, mx, ioc, Shift::Lsl, 0);
                 let m2 = self.new_v();
                 self.alu_to(AluOp::Orr, Sz::W, m2, m1, rest, Shift::Lsl, 1);
-                self.set(v, m2, true);
+                let m3 = self.new_v();
+                self.alu_to(AluOp::Orr, Sz::W, m3, m2, idc, Shift::Lsl, 1);
+                self.set(v, m3, true);
             }
             Op::SetMxcsr(a) => {
                 // New status flags replace the old: clear FPSR, which the exit glue folds in.

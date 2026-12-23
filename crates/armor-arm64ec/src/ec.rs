@@ -113,8 +113,9 @@ pub fn data_counts() -> [u64; 4] {
     out
 }
 
-/// Read-only-after-init flags consulted by `armor_ec_fast_enter`:
-/// bit 0 = trace active, bit 1 = barrier fence mode.
+/// Read-only-after-init flags consulted by `armor_ec_fast_enter` / `armor_ec_fast_exit`:
+/// bit 0 = trace active, bit 1 = barrier fence mode, bit 2 = `!afp` zero-ping-pong
+/// live-FPSR mode, bit 3 = per-thread stats counters enabled.
 #[unsafe(no_mangle)]
 static ARMOR_FAST_FLAGS: AtomicU32 = AtomicU32::new(0);
 #[unsafe(no_mangle)]
@@ -735,6 +736,7 @@ pub fn process_init(host: WineHost) -> Result<Entries, &'static str> {
             avx,
             tso_forward: k.tso_forward,
             hw_tso: k.hw_tso && host.features.hw_tso,
+            immutable_teb: true,
             cpu_count: crate::host_cpu_count(),
             ..armor_core::Options::default()
         },
@@ -753,8 +755,12 @@ pub fn process_init(host: WineHost) -> Result<Entries, &'static str> {
         st_tso: false,
         ..Config::default()
     };
+    let no_afp = !(cfg.opts.features.afp && host.features.afp);
     let cache = Box::leak(Box::new(Cache::new(host, cfg).map_err(|_| "code cache")?));
-    let fast_flags = u32::from(TRACE.load(Ordering::Relaxed) != 0) | (u32::from(fence_mode) << 1);
+    let fast_flags = u32::from(TRACE.load(Ordering::Relaxed) != 0)
+        | (u32::from(fence_mode) << 1)
+        | (u32::from(no_afp) << 2)
+        | (u32::from(k.stats || tracing) << 3);
     ARMOR_FAST_FLAGS.store(fast_flags, Ordering::Release);
     ARMOR_HAS_REUSED_PTR.store(cache.has_reused_ptr() as usize, Ordering::Release);
     ARMOR_PUB_SEQ_PTR.store(cache.pub_seq_ptr() as usize, Ordering::Release);
@@ -1553,6 +1559,9 @@ global_asm!(
     ".balign 16",
     "armor_ExitToX64:",
     "  str lr, [sp, #-8]!",
+    "  adrp x16, ARMOR_FAST_FLAGS",
+    "  ldr w16, [x16, :lo12:ARMOR_FAST_FLAGS]",
+    "  tbz w16, #3, 10f",
     "  ldr x17, [x18, #{teb_area}]",
     "  ldr x16, [x17, #{area_thread}]",
     "  cbz x16, 10f",
@@ -1560,12 +1569,15 @@ global_asm!(
     "  add x15, x15, #1",
     "  str x15, [x16, #{wt_exit}]",
     "10:",
-    "  mov x10, #0",
+    "  mov x10, #2",
     "  b armor_ec_fast_enter",
     // DispatchJump: jump to x9 as if called from lr.
     ".balign 16",
     "armor_DispatchJump:",
     "  str lr, [sp, #-8]!",
+    "  adrp x16, ARMOR_FAST_FLAGS",
+    "  ldr w16, [x16, :lo12:ARMOR_FAST_FLAGS]",
+    "  tbz w16, #3, 11f",
     "  ldr x17, [x18, #{teb_area}]",
     "  ldr x16, [x17, #{area_thread}]",
     "  cbz x16, 11f",
@@ -1578,6 +1590,9 @@ global_asm!(
     // RetToEntryThunk: an entry thunk returning to its x64 caller at lr.
     ".balign 16",
     "armor_RetToEntryThunk:",
+    "  adrp x16, ARMOR_FAST_FLAGS",
+    "  ldr w16, [x16, :lo12:ARMOR_FAST_FLAGS]",
+    "  tbz w16, #3, 12f",
     "  ldr x17, [x18, #{teb_area}]",
     "  ldr x16, [x17, #{area_thread}]",
     "  cbz x16, 12f",
@@ -1602,7 +1617,7 @@ global_asm!(
     "  lsr w16, w16, w17",
     "  tbnz w16, #0, armor_ec_call",
     // Fast inline EC -> x64 entry (100% flag-free: preserves guest NZCV!).
-    // x9 = x64 target, x10 = entry_kind (0 = call/jump, 1 = ret).
+    // x9 = x64 target, x10 = entry_kind (0 = dispatch jump, 1 = ret, 2 = exit-thunk callback).
     "armor_ec_fast_enter:",
     "  ldr x17, [x18, #{teb_area}]",
     "  mov w16, #1",
@@ -1611,9 +1626,9 @@ global_asm!(
     "  mov x11, #1",
     "  str x11, [x28, #{w_in_sim}]",
     "  adrp x11, ARMOR_FAST_FLAGS",
-    "  ldr w11, [x11, :lo12:ARMOR_FAST_FLAGS]",
-    "  cbz w11, 21f",
-    "  tbnz w11, #0, 28f",
+    "  ldr w16, [x11, :lo12:ARMOR_FAST_FLAGS]",
+    "  tbnz w16, #0, 28f",
+    "  tbz w16, #1, 21f",
     "  dmb ish",
     "21:",
     "  adrp x11, ARMOR_HAS_REUSED_PTR",
@@ -1636,10 +1651,23 @@ global_asm!(
     "  orr x11, x11, x12",
     "  cbnz x11, 28f",
     "  ldr w11, [x28, #{mxcsr}]",
+    // Zero-ping-pong `!afp` live-FPSR fast path: when `!afp` (w16 bit 2),
+    // `mxcsr == 0x1f80`, and hardware `fpcr == 0`, skip `mrs fpsr` and the
+    // 25-insn unpack completely and arm `OFF_FP_ARMED = 2` directly!
+    "  tbz w16, #2, 220f",
+    "  eor w12, w11, #0x1f80",
+    "  cbnz w12, 220f",
+    "  mrs x12, fpcr",
+    "  cbnz x12, 221f",
+    "  mov x14, #2",
+    "  lsl x14, x14, #32",
+    "  b 23f",
+    "220:",
     "  and w12, w11, #0x1f80",
     "  eor w12, w12, #0x1f80",
     "  cbnz w12, 28f",
     "  mrs x12, fpcr",
+    "221:",
     "  mrs x13, fpsr",
     "  orr x14, x12, x13",
     "  cbnz x14, 290f",
@@ -1666,18 +1694,20 @@ global_asm!(
     "  orr w14, w14, w15, lsl #6",
     "29:",
     "  eor w15, w11, w14",
-    "  cbz w15, 23f",
+    "  cbz w15, 291f",
     "  str w14, [x28, #{mxcsr}]",
+    "291:",
+    "  mov x14, #0",
     "23:",
     "  ldr x11, [x17, #{area_stack}]",
     "  sub x11, x11, #{fast_frame_off}",
     "  str x11, [x28, #{host_sp}]",
     "  str xzr, [x28, #{exit_site}]",
-    "  str xzr, [x28, #{w_inexact}]",
+    "  str x14, [x28, #{w_inexact}]",
     "  ldr x11, [x28, #{w_ack_epoch}]",
     "  str x11, [x28, #{w_entered_epoch}]",
     "  ldr x23, [x28, #{w_ras_sp}]",
-    "  cbz x10, 24f",
+    "  tbz x10, #0, 24f",
     "  ldp x13, x30, [x23, #-16]",
     "  cbz x30, 24f",
     "  ldr x14, [x28, #{w_ras_epoch}]",
@@ -1693,17 +1723,26 @@ global_asm!(
     "  and x12, x12, #{l1_set_mask}",
     "  add x11, x11, x12",
     "  ldp x13, x30, [x11]",
-    "  ldp x14, x12, [x11, #16]",
     "  eor x13, x13, x9",
     "  cbz x13, 25f",
+    "  ldp x14, x30, [x11, #16]",
     "  eor x14, x14, x9",
     "  cbnz x14, 28f",
-    "  mov x30, x12",
     "25:",
     "  adrp x14, armor_ec_fast_exit",
     "  add x14, x14, :lo12:armor_ec_fast_exit",
     "  eor x14, x30, x14",
     "  cbz x14, 28f",
+    "  tbz x10, #1, 26f",
+    "  ldr x13, [sp]",
+    "  ldr x14, [x28, #{w_ras_epoch}]",
+    "  eor x13, x13, x14, lsl #48",
+    "  adrp x14, armor_ec_ret_fast",
+    "  add x14, x14, :lo12:armor_ec_ret_fast",
+    ".globl armor_ec_ras_push_site",
+    "armor_ec_ras_push_site:",
+    "  stp x13, x14, [x23], #16",
+    "26:",
     "  mov x16, x9",
     "  br x30",
     "28:",
@@ -1763,6 +1802,29 @@ global_asm!(
     "  ldr x0, [x17, #{area_state}]",
     "  bl {dispatch_after_fast}",
     "  brk #0xf125",
+    // Fast inline x64 callback return to an ARM64EC exit thunk via RAS hit:
+    // x16 = EC exit-thunk return PC (right after `blr x16`), x23 = popped RAS_SP,
+    // x28 = CpuState*, sp = 16B-aligned guest RSP, all homes & NZCV live.
+    ".balign 16",
+    "armor_ec_ret_fast:",
+    "  adrp x15, ARMOR_FAST_FLAGS",
+    "  ldr w15, [x15, :lo12:ARMOR_FAST_FLAGS]",
+    "  tbz w15, #2, armor_ec_fast_exit",
+    "  ldr w14, [x28, #{off_fp_armed}]",
+    "  ldr w11, [x28, #{mxcsr}]",
+    "  eor w12, w11, #0x1f80",
+    "  orr w12, w12, w14, lsr #8",
+    "  cbnz w12, armor_ec_fast_exit",
+    "  str wzr, [x28, #{off_fp_armed}]",
+    "  str x23, [x28, #{w_ras_sp}]",
+    "  add x15, x28, #{w_in_sim}",
+    "  stlr xzr, [x15]",
+    "  ldr x17, [x18, #{teb_area}]",
+    "  stlrb wzr, [x17]",
+    "  ldr x17, [x17, #{area_doorbell}]",
+    "  ldar w17, [x17]",
+    "  cbnz w17, armor_ec_late",
+    "  br x16",
     // Fast inline x64 -> EC exit from L1 hit in `glue::exit`:
     // x16 = EC target rip, x28 = CpuState*, sp = guest RSP, all homes live.
     ".balign 16",
@@ -1786,6 +1848,16 @@ global_asm!(
     // `glue::save` folds x87 FPSR.IOC into `x87_fsw.IE` and restores SSE FPSR.
     "  tbnz w14, #8, 39f",
     "  ldr w11, [x28, #{mxcsr}]",
+    // Zero-ping-pong `!afp` fast exit: hardware FPCR is already 0 and FPSR
+    // holds all sticky bits when `mxcsr == 0x1f80`, so skip `mrs`/`msr`.
+    "  adrp x15, ARMOR_FAST_FLAGS",
+    "  ldr w15, [x15, :lo12:ARMOR_FAST_FLAGS]",
+    "  tbz w15, #2, 305f",
+    "  eor w12, w11, #0x1f80",
+    "  cbnz w12, 305f",
+    "  str wzr, [x28, #{off_fp_armed}]",
+    "  b 38f",
+    "305:",
     "  cbnz w14, 31f",
     "  and w12, w11, #0xffc0",
     "  eor w12, w12, #0x1f80",
@@ -3347,7 +3419,9 @@ unsafe extern "C" fn armor_reset_inner(rec: PVOID, x64: PVOID, arm: PVOID) -> NT
     }
     let (lo, hi) = cache().code_range();
     // Guard-page RAS overflow/underflow (`x23 = RAS_SP`): check BEFORE SMC.
-    if code == 0xC000_0005 && (lo..hi).contains(&pc) {
+    if code == 0xC000_0005
+        && ((lo..hi).contains(&pc) || pc == label!("armor_ec_ras_push_site") as u64)
+    {
         // SAFETY: `arm` is Wine's native context; `x28` is this thread's `CpuState`.
         let st_ptr =
             unsafe { (arm.add(ARM_X0 + 8 * 28) as *const u64).read_unaligned() } as *mut CpuState;

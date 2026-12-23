@@ -283,24 +283,32 @@ pub fn expand_tag(abridged: u8) -> u16 {
 /// FNSAVE's tag word: per physical register `11` empty, else classified
 /// from its 80-bit value (`01` zero, `10` special, `00` valid).
 pub fn fnsave_tag_word(st: &CpuState) -> u16 {
+    if st.x87_ftw == 0xffff {
+        return 0xffff;
+    }
     let mut tw = 0u16;
     for p in 0..8 {
         let tag = if (st.x87_ftw >> (2 * p)) & 3 == 3 {
             3
         } else {
             let (m, se) = f64_to_f80(st.x87_st[p]);
-            let exp = se & 0x7fff;
-            if exp == 0 && m == 0 {
-                1
-            } else if exp == 0x7fff || exp == 0 || m >> 63 == 0 {
-                2
-            } else {
-                0
-            }
+            classify_f80_tag(m, se)
         };
         tw |= tag << (2 * p);
     }
     tw
+}
+
+#[inline]
+fn classify_f80_tag(m: u64, se: u16) -> u16 {
+    let exp = se & 0x7fff;
+    if exp == 0 && m == 0 {
+        1
+    } else if exp == 0x7fff || exp == 0 || m >> 63 == 0 {
+        2
+    } else {
+        0
+    }
 }
 
 /// `WOW64_CONTEXT` → `CpuState` for the groups in `which` (a `ContextFlags`
@@ -375,11 +383,13 @@ pub fn store(st: &CpuState, x: &X86Extra, which: u32, ctx: &mut Wow64Context) {
     if has(flags::DEBUG_REGISTERS) {
         [ctx.dr0, ctx.dr1, ctx.dr2, ctx.dr3, ctx.dr6, ctx.dr7] = x.dr;
     }
-    if has(flags::FLOATING_POINT) {
-        store_fnsave(st, x, &mut ctx.float_save);
-    }
-    if has(flags::EXTENDED_REGISTERS) {
-        store_fxsave(st, x, &mut ctx.extended_registers);
+    match (has(flags::FLOATING_POINT), has(flags::EXTENDED_REGISTERS)) {
+        (true, true) => {
+            store_fpu_both(st, x, &mut ctx.float_save, &mut ctx.extended_registers);
+        }
+        (true, false) => store_fnsave(st, x, &mut ctx.float_save),
+        (false, true) => store_fxsave(st, x, &mut ctx.extended_registers),
+        (false, false) => {}
     }
 }
 
@@ -574,6 +584,64 @@ pub fn store_fxsave(st: &CpuState, x: &X86Extra, b: &mut [u8; 512]) {
                 b[o + 10..o + 16].fill(0);
             }
         }
+    }
+    for (i, r) in st.xmm.iter().take(8).enumerate() {
+        let o = fx::XMM0 + 16 * i;
+        b[o..o + 16].copy_from_slice(&r.to_le_bytes());
+    }
+}
+
+/// Write both `WOW64_FLOATING_SAVE_AREA` and `FXSAVE` in a single pass,
+/// converting each non-empty x87 slot via `f64_to_f80` once instead of 3×.
+fn store_fpu_both(st: &CpuState, x: &X86Extra, fs: &mut FloatingSaveArea, b: &mut [u8; 512]) {
+    fs.control_word = st.x87_fcw as u32 | 0xffff_0000;
+    fs.status_word = st.x87_fsw as u32 | 0xffff_0000;
+    fs.error_offset = x.fpu_ip;
+    fs.error_selector = x.fpu_cs as u32 | (x.fpu_op as u32) << 16;
+    fs.data_offset = x.fpu_dp;
+    fs.data_selector = x.fpu_ds as u32 | 0xffff_0000;
+    fs.cr0_npx_state = x.cr0_npx;
+
+    wr16(b, fx::FCW, st.x87_fcw);
+    wr16(b, fx::FSW, st.x87_fsw);
+    b[fx::FTW] = abridged_tag(st.x87_ftw);
+    b[fx::FTW + 1] = 0;
+    wr16(b, fx::FOP, x.fpu_op);
+    wr32(b, fx::FIP, x.fpu_ip);
+    wr16(b, fx::FCS, x.fpu_cs);
+    wr16(b, fx::FCS + 2, 0);
+    wr32(b, fx::FDP, x.fpu_dp);
+    wr16(b, fx::FDS, x.fpu_ds);
+    wr16(b, fx::FDS + 2, 0);
+    wr32(b, fx::MXCSR, st.mxcsr);
+    wr32(b, fx::MXCSR_MASK, x.mxcsr_mask);
+
+    if st.x87_ftw == 0xffff {
+        fs.tag_word = 0xffff_ffff;
+        fs.register_area.fill(0);
+        b[fx::ST0..fx::ST0 + 128].fill(0);
+    } else {
+        let mut tw = 0u16;
+        for i in 0..8 {
+            let p = phys(st.x87_fsw, i);
+            let fs_slot = &mut fs.register_area[i * 10..i * 10 + 10];
+            let fx_off = fx::ST0 + 16 * i;
+            if (st.x87_ftw >> (2 * p)) & 3 == 3 {
+                tw |= 3 << (2 * p);
+                fs_slot.fill(0);
+                b[fx_off..fx_off + 16].fill(0);
+            } else {
+                let (m, se) = f64_to_f80(st.x87_st[p]);
+                tw |= classify_f80_tag(m, se) << (2 * p);
+                let mut f80 = [0u8; 10];
+                f80[..8].copy_from_slice(&m.to_le_bytes());
+                f80[8..].copy_from_slice(&se.to_le_bytes());
+                fs_slot.copy_from_slice(&f80);
+                b[fx_off..fx_off + 10].copy_from_slice(&f80);
+                b[fx_off + 10..fx_off + 16].fill(0);
+            }
+        }
+        fs.tag_word = tw as u32 | 0xffff_0000;
     }
     for (i, r) in st.xmm.iter().take(8).enumerate() {
         let o = fx::XMM0 + 16 * i;
@@ -915,5 +983,25 @@ mod tests {
             assert_eq!(back.ymm_hi[8..], [0u128; 8]);
             assert_eq!(back.ymm_clean, 0, "load_area must mark ymm_hi dirty");
         }
+    }
+
+    #[test]
+    fn store_fpu_both_matches_separate_fnsave_and_fxsave() {
+        let (st, x) = sample();
+        let mut both = Wow64Context::zeroed();
+        store(
+            &st,
+            &x,
+            flags::FLOATING_POINT | flags::EXTENDED_REGISTERS,
+            &mut both,
+        );
+        let mut sep = Wow64Context::zeroed();
+        store_fnsave(&st, &x, &mut sep.float_save);
+        store_fxsave(&st, &x, &mut sep.extended_registers);
+        assert_eq!(both.float_save.control_word, sep.float_save.control_word);
+        assert_eq!(both.float_save.status_word, sep.float_save.status_word);
+        assert_eq!(both.float_save.tag_word, sep.float_save.tag_word);
+        assert_eq!(both.float_save.register_area, sep.float_save.register_area);
+        assert_eq!(both.extended_registers, sep.extended_registers);
     }
 }
