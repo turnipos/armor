@@ -357,11 +357,20 @@ fn resolve_host_vdso(ehdr: u64, want: &[u8]) -> Option<u64> {
     if ehdr == 0 {
         return None;
     }
-    // SAFETY: `ehdr` is the kernel-mapped read-only host ELF64 vDSO header.
     let base = ehdr as *const u8;
-    let rd16 = |o: usize| unsafe { core::ptr::read_unaligned(base.add(o) as *const u16) };
-    let rd32 = |o: usize| unsafe { core::ptr::read_unaligned(base.add(o) as *const u32) };
-    let rd64 = |o: usize| unsafe { core::ptr::read_unaligned(base.add(o) as *const u64) };
+    let rd16 = |o: usize| {
+        // SAFETY: `ehdr` is the kernel-mapped read-only host ELF64 vDSO; header/phdr/dynamic offsets lie within it.
+        unsafe { core::ptr::read_unaligned(base.add(o) as *const u16) }
+    };
+    let rd32 = |o: usize| {
+        // SAFETY: `ehdr` is the kernel-mapped read-only host ELF64 vDSO; header/phdr/dynamic offsets lie within it.
+        unsafe { core::ptr::read_unaligned(base.add(o) as *const u32) }
+    };
+    let rd64 = |o: usize| {
+        // SAFETY: `ehdr` is the kernel-mapped read-only host ELF64 vDSO; header/phdr/dynamic offsets lie within it.
+        unsafe { core::ptr::read_unaligned(base.add(o) as *const u64) }
+    };
+    // SAFETY: `ehdr` is a mapped ELF64 vDSO header of at least 64 bytes.
     if unsafe { core::slice::from_raw_parts(base, 5) } != [0x7f, b'E', b'L', b'F', 2] {
         return None;
     }
@@ -410,24 +419,31 @@ fn resolve_host_vdso(ehdr: u64, want: &[u8]) -> Option<u64> {
     // SAFETY: `DT_HASH` begins with `[nbucket, nchain]`.
     let nsym = unsafe { core::ptr::read_unaligned(hash_p.add(1)) } as usize;
     for i in 1..nsym.min(256) {
-        // SAFETY: `i < nsym` inside the kernel vDSO's `.dynsym`.
-        let s = unsafe { sym_p.add(i * syment) };
-        let st_name = unsafe { core::ptr::read_unaligned(s as *const u32) } as usize;
-        let st_shndx = unsafe { core::ptr::read_unaligned(s.add(6) as *const u16) };
-        let st_value = unsafe { core::ptr::read_unaligned(s.add(8) as *const u64) };
+        // SAFETY: `i < nsym` inside the kernel vDSO's `.dynsym` (`syment >= 24`).
+        let (st_name, st_shndx, st_value) = unsafe {
+            let s = sym_p.add(i * syment);
+            (
+                core::ptr::read_unaligned(s as *const u32) as usize,
+                core::ptr::read_unaligned(s.add(6) as *const u16),
+                core::ptr::read_unaligned(s.add(8) as *const u64),
+            )
+        };
         if st_shndx == 0 || st_value == 0 {
             continue;
         }
         // SAFETY: `st_name` is a NUL-terminated string inside the kernel vDSO `.dynstr`.
-        let name_ptr = unsafe { str_p.add(st_name) };
-        let mut matched = true;
-        for (k, &b) in want.iter().enumerate() {
-            if unsafe { *name_ptr.add(k) } != b {
-                matched = false;
-                break;
+        let matched = unsafe {
+            let name_ptr = str_p.add(st_name);
+            let mut ok = true;
+            for (k, &b) in want.iter().enumerate() {
+                if *name_ptr.add(k) != b {
+                    ok = false;
+                    break;
+                }
             }
-        }
-        if matched && unsafe { *name_ptr.add(want.len()) } == 0 {
+            ok && *name_ptr.add(want.len()) == 0
+        };
+        if matched {
             return Some(bias.wrapping_add(st_value));
         }
     }
