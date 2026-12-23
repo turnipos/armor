@@ -1999,3 +1999,159 @@ fn b5_direct_ec_stub_persist_and_invalidate() {
 
     c.detach(t);
 }
+
+/// Regression test for hybrid ARM64EC PE `.text` superblock chaining (`ucrtbase.dll`):
+/// An x86-64 fast-forward export thunk (`jmp rel32` < 1 MiB) sharing `.text`
+/// (`exec_ranges`) with a host-native ARM64EC page (`Host::is_native == true`,
+/// containing `sub sp, sp, #0x20; stp x29, x30, [sp, #0x10]` = `ff 83 00 d1 fd 7b 01 a9`,
+/// which decodes as x86-64 `inc dword ptr [rbx + 0x7bfdd100]`) MUST stop with
+/// `Stop::Native { rip: native_target }` instead of chaining native bytes into a
+/// superblock — both on cold compile (`disk_cache: true`) and on warm `.armorcache v9`
+/// reload!
+#[test]
+fn hybrid_arm64ec_superblock_never_chains_native_page() {
+    use armor_core::Options;
+    use armor_core::policy::Policy;
+    use armor_runtime::{Cache, Prot, Stop, slice_fetch};
+
+    fault::install().expect("install fault handler");
+    let dir = TempDir::new("hybrid-ec-sb");
+    // Map a 64 KiB backing PE64 image at a 16 KiB-aligned base so `smc: true`
+    // exercises the exact `self.disk.exec_span_cap` path on macOS 16 KiB pages:
+    // - `.text` spans `0x4000..0xc000` (32 KiB, RX immutable)
+    // - `0x4000` (x64 FFS thunk): `nop * 5; jmp +0x4000` -> `base + 0x8000`
+    // - `0x8000` (host-native ARM64EC page inside `.text`):
+    //     `sub sp, sp, #0x20; stp x29, x30, [sp, #0x10]` (`ff 83 00 d1 fd 7b 01 a9`),
+    //     which decodes as x86-64 `inc dword ptr [rbx + 0x7bfdd100]`.
+    let base = 0x83_0000_0000u64;
+    let mut map = crate::host::Mapping::new(base, 0x1_0000).expect("map hybrid image");
+    let img = map.bytes_mut();
+    img[0] = b'M';
+    img[1] = b'Z';
+    let lfanew = 0x80usize;
+    put_u32(img, 0x3c, lfanew as u32);
+    img[lfanew..lfanew + 4].copy_from_slice(b"PE\0\0");
+    put_u16(img, lfanew + 4, 0x8664);
+    put_u16(img, lfanew + 6, 1);
+    put_u32(img, lfanew + 8, 0x6700_ec01);
+    put_u16(img, lfanew + 20, 0xf0);
+    let opt = lfanew + 24;
+    put_u16(img, opt, 0x20b);
+    put_u32(img, opt + 32, 0x1000);
+    put_u32(img, opt + 56, 0x1_0000);
+    put_u32(img, opt + 64, 0x2468_1357);
+    put_u32(img, opt + 108, 16);
+    let sec = opt + 0xf0;
+    img[sec..sec + 5].copy_from_slice(b".text");
+    put_u32(img, sec + 8, 0x8000);
+    put_u32(img, sec + 12, 0x4000);
+    put_u32(img, sec + 16, 0x8000);
+    put_u32(img, sec + 36, 0x6000_0020); // CODE | EXECUTE | READ
+
+    let thunk_rip = base + 0x4000;
+    let native_rip = base + 0x8000;
+    let rel = (native_rip as i64 - (thunk_rip as i64 + 10)) as i32;
+    img[0x4000..0x4005].copy_from_slice(&[0x90, 0x90, 0x90, 0x90, 0x90]);
+    img[0x4005] = 0xe9;
+    img[0x4006..0x400a].copy_from_slice(&rel.to_le_bytes());
+    img[0x8000..0x8008].copy_from_slice(&[0xff, 0x83, 0x00, 0xd1, 0xfd, 0x7b, 0x01, 0xa9]);
+
+    let img_snap = img.to_vec();
+    let hints = parse_pe_hints(base, |addr, dst| {
+        let Some(off) = addr.checked_sub(base) else {
+            return false;
+        };
+        let off = off as usize;
+        if off + dst.len() > img_snap.len() {
+            return false;
+        }
+        dst.copy_from_slice(&img_snap[off..off + dst.len()]);
+        true
+    })
+    .expect("valid hybrid PE64");
+
+    // Protect `.text` (`0x4000..0xc000`) as RX so `smc: true` verifies ReadExec pages.
+    MacHost::new()
+        .protect(base + 0x4000, 0x8000, Prot::ReadExec)
+        .expect("protect .text RX");
+
+    let opts = Options {
+        policy: Policy::Proven,
+        fuel_poll: false,
+        ..Options::default()
+    };
+    let mk_host = || {
+        let mut h = MacHost::with_cache_dir(&dir.0);
+        h.native_range = Some((native_rip, base + 0xc000));
+        h
+    };
+    let fetch = slice_fetch(base, &img_snap);
+
+    for smc in [true, false] {
+        let mut cfg = cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG);
+        cfg.smc = smc;
+
+        // 1. Cold run with `disk_cache: true`: must stop at `Stop::Native { rip: native_rip }`
+        //    with ZERO extra superblock spans, then persist `.armorcache v9`.
+        let c1 = Cache::new(mk_host(), cfg).expect("cold cache");
+        c1.add_pe_hints(hints.clone());
+        let mut t1 = c1.attach().expect("attach1");
+        t1.state.rip = thunk_rip;
+        t1.state.gpr[3] = 0; // rbx = 0
+        t1.state.fuel = 100_000;
+        t1.state.mxcsr = 0x1f80;
+        let (jit_lo, jit_hi) = c1.code_range();
+        let _armed1 = fault::arm(fault::Ctx {
+            jit_lo,
+            jit_hi,
+            trap_glue: c1.glue().trap,
+            index: c1.index(),
+            mem_lo: 0,
+            mem_hi: 0,
+            smc: core::ptr::null(),
+        });
+        assert_eq!(
+            c1.run(&mut t1, &fetch, None),
+            Stop::Native { rip: native_rip },
+            "smc={smc}: x64 FFS thunk jumping to native ARM64EC page must exit with Stop::Native"
+        );
+        let e1 = c1.lookup(thunk_rip).expect("thunk compiled");
+        let info1 = c1.index().region_at(e1).expect("thunk info");
+        assert!(
+            info1.extra_spans().is_empty(),
+            "smc={smc}: superblock must never chain into host-native page"
+        );
+        drop(_armed1);
+        c1.detach(t1);
+        assert!(c1.save_disk_caches() >= 1);
+
+        // 2. Warm v9 mmap reload: 0 compiles, still exits cleanly with `Stop::Native`.
+        let c2 = Cache::new(mk_host(), cfg).expect("warm cache");
+        c2.add_pe_hints(hints.clone());
+        let mut t2 = c2.attach().expect("attach2");
+        t2.state.rip = thunk_rip;
+        t2.state.gpr[3] = 0;
+        t2.state.fuel = 100_000;
+        t2.state.mxcsr = 0x1f80;
+        let (jit_lo2, jit_hi2) = c2.code_range();
+        let _armed2 = fault::arm(fault::Ctx {
+            jit_lo: jit_lo2,
+            jit_hi: jit_hi2,
+            trap_glue: c2.glue().trap,
+            index: c2.index(),
+            mem_lo: 0,
+            mem_hi: 0,
+            smc: core::ptr::null(),
+        });
+        assert_eq!(
+            c2.run(&mut t2, &fetch, None),
+            Stop::Native { rip: native_rip },
+            "smc={smc}: warm-loaded FFS thunk must still exit with Stop::Native"
+        );
+        assert_eq!(c2.stats.compiles.load(Ordering::Relaxed), 0);
+        assert!(c2.stats.disk_loaded.load(Ordering::Relaxed) >= 1);
+        drop(_armed2);
+        c2.detach(t2);
+    }
+    drop(map);
+}
