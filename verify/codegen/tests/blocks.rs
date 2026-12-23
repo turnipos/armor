@@ -5,7 +5,8 @@
 //! - Total lower than the budget: `ARMOR_BLESS=1` lowers it (and rewrites `blocks.txt`).
 //! - Total higher: `ARMOR_BLESS=1 ARMOR_BLESS_REASON="why"` raises it and logs why.
 
-use armor_codegen::{BLOCKS, blocks_snapshot};
+use armor_codegen::{BLOCKS, blocks_snapshot, blocks_snapshot_with_target_flags};
+use armor_core::ir::FlagSet;
 
 fn budget_of(s: &str) -> usize {
     s.lines()
@@ -67,5 +68,14 @@ fn realistic_blocks_budget() {
         heads(&text),
         heads(&want),
         "per-block sizes moved (ARMOR_BLESS=1)"
+    );
+}
+
+#[test]
+fn cross_region_dead_flags_budget() {
+    let (text, total) = blocks_snapshot_with_target_flags(BLOCKS, &|_| FlagSet(0));
+    assert!(
+        total <= 240,
+        "cross-region dead-flag propagation should reach <= 240 host insts, got {total}\n{text}"
     );
 }

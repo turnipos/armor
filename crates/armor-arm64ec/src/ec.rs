@@ -2606,8 +2606,7 @@ unsafe fn resume_smc_restore_guard(
     if (lo..hi).contains(&pc)
         && let Some(r) = cache().index().region_at(pc)
         && r.inst_count() > 1
-        && r.guest < smc_addr.saturating_add(16)
-        && r.guest + r.guest_len > smc_addr
+        && r.overlaps_guest(smc_addr, smc_addr.saturating_add(16))
         && let (Some(stub), Some(rip)) = (r.fault_stub(pc), r.guest_pc_at(pc))
     {
         cache().mark_single(rip);
@@ -3179,8 +3178,7 @@ unsafe extern "C" fn armor_reset_inner(rec: PVOID, x64: PVOID, arm: PVOID) -> NT
             if (lo..hi).contains(&pc)
                 && let Some(r) = cache().index().region_at(pc)
                 && r.inst_count() > 1
-                && r.guest < addr.saturating_add(16)
-                && r.guest + r.guest_len > addr
+                && r.overlaps_guest(addr, addr.saturating_add(16))
                 && let (Some(stub), Some(rip)) = (r.fault_stub(pc), r.guest_pc_at(pc))
             {
                 cache().mark_single(rip);
@@ -3362,8 +3360,7 @@ unsafe fn handle_unaligned(a: *mut CpuArea, arm: *mut u8, pc: u64, prev: u8) -> 
         if (smc0 || smc1)
             && let Some(reg) = cache().index().region_at(pc)
             && reg.inst_count() > 1
-            && reg.guest < end
-            && reg.guest + reg.guest_len > at
+            && reg.overlaps_guest(at, end)
             && let (Some(stub), Some(rip)) = (reg.fault_stub(pc), reg.guest_pc_at(pc))
         {
             cache().mark_single(rip);

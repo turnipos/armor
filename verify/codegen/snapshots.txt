@@ -193,15 +193,13 @@ pop rax | 3 insts | 12 bytes
     mov x9, sp
     ldapur x8, [x9]
     add sp, x9, #8
-cmp rax,rbx; je short 0000008000000005h | 8 insts | 32 bytes
+cmp rax,rbx; je short 0000008000000005h | 6 insts | 24 bytes
     eor x9, x8, x27
     subs x10, x8, x27
     strb w10, [x28, #200]
     eor x9, x9, x10
     strb w9, [x28, #201]
     cfinv
-    b.ne #8
-    b #8
 lock add [rbx],rax | 6 insts | 24 bytes
     ldaddal x8, x9, [x27]
     eor x10, x9, x8
@@ -272,14 +270,10 @@ comiss xmm0,xmm1 | 5 insts | 20 bytes
     strh w9, [x28, #200]
     axflag
     cfinv
-ucomisd xmm0,xmm1; jp short 0000008000000006h | 9 insts | 36 bytes
+ucomisd xmm0,xmm1; jp short 0000008000000006h | 5 insts | 20 bytes
     fcmp d0, d1
     cset w9, vc
     strh w9, [x28, #200]
-    b.vc #16
-    axflag
-    cfinv
-    b #16
     axflag
     cfinv
 cmpltss xmm0,xmm1 | 1 insts | 4 bytes
@@ -341,4 +335,4 @@ pmovmskb eax,xmm0 | 7 insts | 28 bytes
 movhlps xmm0,xmm1 | 1 insts | 4 bytes
     mov v0.d[0], v1.d[1]
 
-total 266 insts over 73 guest instructions
+total 260 insts over 73 guest instructions

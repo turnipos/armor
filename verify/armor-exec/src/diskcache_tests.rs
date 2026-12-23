@@ -1229,6 +1229,10 @@ fn bench_region(base: u64, i: u32) -> armor_runtime::diskcache::DiskRegion {
         hot_len: 640,
         relocs: (0..6).map(|k| 100 + 4 * k).collect(),
         verify: None,
+        entry_flags_live: 0x3f,
+        extra_spans: [(0, 0); armor_core::ir::MAX_EXTRA_SPANS],
+        extra_spans_len: 0,
+        used_ext_flags: false,
     }
 }
 
@@ -1528,5 +1532,213 @@ fn verified_record_cost_bench() {
         "file: {} KiB",
         std::fs::metadata(&file).map_or(0, |m| m.len() >> 10)
     );
+    drop(mem);
+}
+
+/// End-to-end B4 verification on `MacHost`:
+/// 1. Cross-region `entry_flags_live` propagates from Target B (`xor eax,eax`)
+///    into Region A (`sub rcx, 1; jmp B`), shrinking Region A; SMC invalidating
+///    Target B atomically unlinks Region A via `flag_deps_by_page` so recompiling
+///    Target B with `adc` produces exact RFLAGS!
+/// 2. Forward + backward non-contiguous superblock executes with exact
+///    backward `guest_pc_at`, invalidates when its distant extra span is
+///    invalidated, round-trips through `.armorcache` v9 via zero-copy `mmap`,
+///    and cleanly ignores stale v8 files.
+#[test]
+fn b4_v9_mmap_entry_flags_live_and_superblock_smc() {
+    use armor_core::Options;
+    use armor_core::policy::{AddrRange, Policy};
+    use armor_runtime::hints::{ModuleHints, PeIdentity};
+    use armor_runtime::{Cache, Host, Stop, slice_fetch};
+
+    let dir = TempDir::new("b4_v9_e2e");
+    let base = 0x1_4200_0000u64;
+    let size = 0x10_000usize;
+    let pc_a = base + 0x2000;
+    let pc_b = base + 0x5000;
+    let pc_sb = base + 0x6000;
+    let pc_fwd = base + 0x8000;
+    let pc_bwd = base + 0x3000;
+    let stop = base + 0x0800;
+
+    let mut img = vec![0xccu8; size];
+    // Region A at pc_a: `sub rcx, 1; call pc_b; ret` (sets CF when rcx == 0;
+    // `CallDirect` stays a separate region so cross-region `entry_flags_live`
+    // + `flag_deps_by_page` are exercised directly).
+    let rel_ab = (pc_b as i64 - (pc_a as i64 + 9)) as i32;
+    img[0x2000..0x2004].copy_from_slice(&[0x48, 0x83, 0xe9, 0x01]);
+    img[0x2004] = 0xe8;
+    img[0x2005..0x2009].copy_from_slice(&rel_ab.to_le_bytes());
+    img[0x2009] = 0xc3;
+
+    // Target B v1 at pc_b: `xor eax, eax; add eax, 7; ret` (`entry_flags_live == 0`).
+    img[0x5000..0x5006].copy_from_slice(&[0x31, 0xc0, 0x83, 0xc0, 0x07, 0xc3]);
+
+    // Superblock at pc_sb: `mov eax, 10; jmp pc_fwd` -> `add eax, 20; jmp pc_bwd` -> `add eax, 12; ret`.
+    let rel1 = (pc_fwd as i64 - (pc_sb as i64 + 10)) as i32;
+    img[0x6000..0x6006].copy_from_slice(&[0xb8, 10, 0, 0, 0, 0xe9]);
+    img[0x6006..0x600a].copy_from_slice(&rel1.to_le_bytes());
+    let rel2 = (pc_bwd as i64 - (pc_fwd as i64 + 8)) as i32;
+    img[0x8000..0x8004].copy_from_slice(&[0x83, 0xc0, 20, 0xe9]);
+    img[0x8004..0x8008].copy_from_slice(&rel2.to_le_bytes());
+    img[0x3000..0x3004].copy_from_slice(&[0x83, 0xc0, 12, 0xc3]);
+
+    let hints = ModuleHints {
+        base,
+        end: base + size as u64,
+        identity: PeIdentity {
+            image_base: base,
+            time_date_stamp: 0x6700_b409,
+            size_of_image: size as u32,
+            checksum: 0x9999,
+            header_hash: 0xb409_cafe_beef_0001,
+        },
+        exec_ranges: vec![AddrRange::new(base + 0x1000, base + size as u64)],
+        code_ranges: vec![AddrRange::new(base + 0x1000, base + size as u64)],
+        ..ModuleHints::default()
+    };
+    let opts = Options {
+        policy: Policy::Proven,
+        fuel_poll: false,
+        ..Options::default()
+    };
+    let mut mem = vec![0u64; 0x1000];
+    let stack_top = (mem.as_mut_ptr() as u64 + 0x4000) & !15;
+    let run_fn =
+        |c: &Cache<MacHost>, t: &mut armor_runtime::Thread, img: &[u8], rip: u64, rcx: u64| {
+            // SAFETY: `stack_top` lies inside `mem`.
+            unsafe { *(stack_top as *mut u64) = stop };
+            t.state.rip = rip;
+            t.state.gpr[0] = 0;
+            t.state.gpr[1] = rcx;
+            t.state.gpr[4] = stack_top;
+            t.state.fuel = 1_000_000;
+            t.state.mxcsr = 0x1f80;
+            let fetch = slice_fetch(base, img);
+            assert_eq!(c.run(t, &fetch, Some(stop)), Stop::Done);
+            t.state.gpr[0]
+        };
+
+    // --- Part 1: Cold compile, cross-region entry_flags_live, superblock, save v9 ---
+    let cfg = cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG);
+    let c = Cache::new(MacHost::with_cache_dir(&dir.0), cfg).expect("cache");
+    c.add_pe_hints(hints.clone());
+    let mut t = c.attach().expect("attach");
+    // Compile Target B first so `entry_flags_live == 0` is visible to Region A.
+    assert_eq!(run_fn(&c, &mut t, &img, pc_b, 0), 7);
+    let b_entry = c.lookup(pc_b).expect("B compiled");
+    let b_info = c.index().region_at(b_entry).expect("B info");
+    assert_eq!(b_info.entry_flags_live(), 0);
+
+    // Compile Region A: uses B's `entry_flags_live == 0`.
+    assert_eq!(run_fn(&c, &mut t, &img, pc_a, 0), 7);
+    let a_entry_v1 = c.lookup(pc_a).expect("A compiled");
+    let a_len_v1 = {
+        let ai = c.index().region_at(a_entry_v1).unwrap();
+        ai.end - ai.entry
+    };
+
+    // Compile & run forward+backward superblock.
+    assert_eq!(run_fn(&c, &mut t, &img, pc_sb, 0), 42);
+    let sb_entry = c.lookup(pc_sb).expect("superblock compiled");
+    let sb_info = c.index().region_at(sb_entry).expect("sb info");
+    assert_eq!(sb_info.extra_spans().len(), 2);
+    assert_eq!(sb_info.extra_spans()[0], (pc_fwd, 8));
+    assert_eq!(sb_info.extra_spans()[1], (pc_bwd, 4));
+    assert!(sb_info.overlaps_guest(pc_bwd + 1, pc_bwd + 2));
+    // Verify backward extra span `guest_pc_at` returns exact PC (not +4 GiB).
+    let mut found_bwd_pc = false;
+    let mut p = sb_info.entry;
+    while p < sb_info.end {
+        if sb_info.guest_pc_at(p) == Some(pc_bwd) {
+            found_bwd_pc = true;
+            break;
+        }
+        p += 4;
+    }
+    assert!(
+        found_bwd_pc,
+        "backward extra span PC must round-trip via signed i32 pcs"
+    );
+
+    c.detach(t);
+    let saved = c.save_disk_caches();
+    assert!(saved >= 3, "saved {saved}");
+
+    // --- Part 2: Verify `MacHost::cache_map` returns an OS-mapped zero-copy view ---
+    let fname = c.disk_file_name(&hints.identity);
+    let mapped = MacHost::with_cache_dir(&dir.0)
+        .cache_map(&fname, armor_runtime::diskcache::MAX_MODULE_CACHE_BYTES)
+        .expect("mapped v9 file");
+    assert!(mapped.is_mapped(), "MacHost::cache_map must use mmap");
+    drop(mapped);
+
+    // --- Part 3: Warm load from v9 mmap (0 compiles!), then test SMC reverse invalidation ---
+    let c2 = Cache::new(
+        MacHost::with_cache_dir(&dir.0),
+        cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+    )
+    .expect("cache2");
+    c2.add_pe_hints(hints.clone());
+    let mut t2 = c2.attach().expect("attach2");
+    assert_eq!(run_fn(&c2, &mut t2, &img, pc_sb, 0), 42);
+    assert_eq!(run_fn(&c2, &mut t2, &img, pc_a, 0), 7);
+    assert_eq!(
+        stat(&c2.stats.translations),
+        0,
+        "warm v9 mmap load must do 0 compiles"
+    );
+    assert!(stat(&c2.stats.disk_loaded) >= 3);
+
+    // Mutate Target B to `mov eax, 10; adc eax, 0; ret` (now READS CF from Region A's `sub rcx, 1`!).
+    // Invalidate Target B -> `flag_deps_by_page` must atomically unlink Region A!
+    img[0x5000..0x5009].copy_from_slice(&[0xb8, 10, 0, 0, 0, 0x83, 0xd0, 0x00, 0xc3]);
+    c2.invalidate(Some(&mut t2), pc_b, pc_b + 9);
+    assert!(
+        c2.lookup(pc_a).is_none(),
+        "invalidating Target B must unlink flag-dependent Region A via flag_deps_by_page"
+    );
+    // Running A with rcx=0 -> `sub 0, 1` sets CF=1 -> B computes `10 + CF = 11`!
+    assert_eq!(run_fn(&c2, &mut t2, &img, pc_a, 0), 11);
+    let a_entry_v2 = c2.lookup(pc_a).expect("A recompiled");
+    let a_len_v2 = {
+        let ai = c2.index().region_at(a_entry_v2).unwrap();
+        ai.end - ai.entry
+    };
+    assert!(
+        a_len_v1 < a_len_v2,
+        "dead-flag A ({a_len_v1} B) must be smaller than live-CF A ({a_len_v2} B)"
+    );
+
+    // Mutating the distant backward extra span of the superblock must invalidate `pc_sb`!
+    img[0x3000..0x3004].copy_from_slice(&[0x83, 0xc0, 50, 0xc3]); // +50 instead of +12
+    c2.invalidate(Some(&mut t2), pc_bwd, pc_bwd + 4);
+    assert!(
+        c2.lookup(pc_sb).is_none(),
+        "invalidating extra span must unlink superblock"
+    );
+    assert_eq!(run_fn(&c2, &mut t2, &img, pc_sb, 0), 80); // 10 + 20 + 50
+    c2.detach(t2);
+
+    // --- Part 4: Tamper header version 9 -> 8 and confirm graceful miss & JIT fallback ---
+    let path = dir.0.join(&fname);
+    let mut raw = std::fs::read(&path).unwrap();
+    raw[8..12].copy_from_slice(&8u32.to_le_bytes());
+    std::fs::write(&path, &raw).unwrap();
+    let c3 = Cache::new(
+        MacHost::with_cache_dir(&dir.0),
+        cache_cfg(opts, armor_runtime::diskcache::DEFAULT_BUILD_TAG),
+    )
+    .expect("cache3");
+    c3.add_pe_hints(hints);
+    let mut t3 = c3.attach().expect("attach3");
+    assert_eq!(run_fn(&c3, &mut t3, &img, pc_sb, 0), 80);
+    assert_eq!(
+        stat(&c3.stats.disk_loaded),
+        0,
+        "v8 file must be cleanly ignored"
+    );
+    assert!(stat(&c3.stats.translations) >= 1);
+    c3.detach(t3);
     drop(mem);
 }

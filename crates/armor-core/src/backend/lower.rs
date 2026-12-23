@@ -3669,6 +3669,9 @@ impl<'a> Lower<'a> {
     /// `Direct`, `Call*`, `Indirect`, or `RepString` exits). Entering via L1
     /// at `fp_entry()` instead of `poll_entry()` cannot form an unpolled cycle.
     fn is_skip_l1_poll(f: &Func) -> bool {
+        if !f.extra_spans.is_empty() {
+            return false;
+        }
         let mut any_exit = false;
         for b in &f.blocks {
             if let Some(Term::Exit { kind, .. }) = &b.term {

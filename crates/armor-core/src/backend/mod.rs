@@ -245,6 +245,13 @@ pub struct Compiled {
     /// unpolled cycle, so L1 / indirect IC entries can enter `fp_entry()`
     /// directly without paying `poll_entry()` twice per dispatch.
     pub skip_l1_poll: bool,
+    /// 1-hop local status-flag demand at region entry (6-bit `FlagSet` mask).
+    pub entry_flags_live: u8,
+    /// External `(target_pc, used_live_mask)` dependencies where cross-region
+    /// `target_flags` narrowed an exit's live flags.
+    pub flag_dep_targets: Vec<(u64, u8)>,
+    /// Non-contiguous extra guest spans chained into this superblock.
+    pub extra_spans: crate::ir::ExtraSpans,
 }
 
 impl Compiled {
@@ -600,6 +607,9 @@ fn assemble(
         pure_x87: low.pure_x87,
         x87_sync: low.x87_sync,
         skip_l1_poll: low.skip_l1_poll,
+        entry_flags_live: f.entry_flags_live,
+        flag_dep_targets: f.flag_dep_targets.clone(),
+        extra_spans: f.extra_spans,
     })
 }
 

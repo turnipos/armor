@@ -641,6 +641,55 @@ impl Host for LinuxHost {
         std::fs::read(p).ok()
     }
 
+    fn cache_map(&self, name: &str, max_bytes: usize) -> Option<armor_runtime::CacheBuf> {
+        use std::os::unix::io::AsRawFd;
+        unsafe fn unmap_linux_cache(ptr: *const u8, len: usize) {
+            // SAFETY: sysconf has no memory preconditions; page size >= 4096.
+            let pg = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize).max(4096);
+            let mapped = len.saturating_add(pg - 1) & !(pg - 1);
+            let lo = ptr as u64;
+            // SAFETY: `ptr..ptr+len` was returned by `libc::mmap` in `cache_map`.
+            unsafe { libc::munmap(ptr.cast_mut().cast(), len) };
+            host_maps_changed(lo, lo.saturating_add(mapped as u64), MapChange::Unmap);
+        }
+        let p = self.cache_dir.as_ref()?.join(name);
+        let file = std::fs::File::open(&p).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() as usize > max_bytes {
+            return None;
+        }
+        let len = meta.len() as usize;
+        // SAFETY: mapping an open regular file read-only `MAP_PRIVATE`.
+        let ptr = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        drop(file);
+        if ptr == libc::MAP_FAILED {
+            return self
+                .cache_read(name, max_bytes)
+                .map(armor_runtime::CacheBuf::from_vec);
+        }
+        // SAFETY: valid mapped range; advisory hint only.
+        unsafe { libc::madvise(ptr, len, libc::MADV_SEQUENTIAL) };
+        let pg = self.page.max(4096);
+        let mapped = len.saturating_add(pg - 1) & !(pg - 1);
+        let lo = ptr as u64;
+        host_maps_changed(
+            lo,
+            lo.saturating_add(mapped as u64),
+            MapChange::Map(libc::PROT_READ as u32),
+        );
+        // SAFETY: `ptr..ptr+len` is a valid `PROT_READ|MAP_PRIVATE` mapping released by `unmap_linux_cache`.
+        Some(unsafe { armor_runtime::CacheBuf::from_mapped(ptr.cast(), len, unmap_linux_cache) })
+    }
+
     fn cache_write_atomic(&self, name: &str, data: &[u8]) -> bool {
         let Some(dir) = &self.cache_dir else {
             return false;

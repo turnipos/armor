@@ -566,7 +566,7 @@ impl Tr {
         match i.op0_kind() {
             OpKind::NearBranch32 => {
                 let target = i.near_branch_target();
-                if target >= i.next_ip() && self.is_internal_target(target) {
+                if self.is_internal_jump(i.next_ip(), target) {
                     return Ok(Flow::Jump { target });
                 }
                 self.exit(ExitKind::Direct {

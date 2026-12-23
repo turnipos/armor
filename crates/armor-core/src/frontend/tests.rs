@@ -1670,3 +1670,119 @@ fn x87_pinned_back_edge_that_moves_top_is_flagged() {
     let f = ir32_pinned(&[0xd9, 0xe8, 0xdd, 0xd8, 0x49, 0x75, 0xf9], 0);
     assert!(!f.x87_top_moves, "{f}");
 }
+
+#[test]
+fn entry_flags_live_is_one_hop_and_fault_safe() {
+    use crate::ir::FlagSet;
+    // 1. Overwrites all 6 flags before any read or memory access: `entry_flags_live == 0`.
+    let f = ir(&[0x31, 0xc0, 0xc3]); // xor eax, eax; ret
+    assert_eq!(f.entry_flags_live, 0);
+
+    // 2. Partial flag write (`inc rax`) preserves CF on exit -> `CF` stays live (`0x01`).
+    let f = ir(&[0x48, 0xff, 0xc0, 0xc3]); // inc rax; ret
+    assert_eq!(f.entry_flags_live, FlagSet::CF.0);
+
+    // 3. Faulting load before `xor eax, eax` requires full pre-instruction RFLAGS (I3).
+    let f = ir(&[0x8b, 0x01, 0x31, 0xc0, 0xc3]); // mov eax, [rcx]; xor eax, eax; ret
+    assert_eq!(f.entry_flags_live, FlagSet::ALL.0);
+
+    // 4. 1-hop purity: even when external `target_flags` narrows an exit to `0`,
+    //    a region that does NOT overwrite flags itself (`mov eax, 1; jmp target`)
+    //    must still report `entry_flags_live == 0x3f` (zero 2-hop transitive chains).
+    let mut s = super::Scratch::default();
+    let cfg = super::Cfg {
+        mxcsr_masks: crate::MXCSR_ALL_MASKED,
+        cpu_count: 1,
+        ..super::Cfg::default()
+    };
+    let ctx = super::BuildCtx {
+        target_flags: &|_| FlagSet(0),
+        fetch_span: None,
+    };
+    // mov eax, 1; jmp +0x2000
+    let code = [0xb8, 0x01, 0x00, 0x00, 0x00, 0xe9, 0x00, 0x20, 0x00, 0x00];
+    let f = super::build_cfg_with_in(&mut s, &code, PC, 64, cfg, &ctx).unwrap();
+    assert_eq!(f.entry_flags_live, FlagSet::ALL.0);
+    assert_eq!(f.flag_dep_targets, alloc::vec![(PC + 10 + 0x2000, 0)]);
+}
+
+#[test]
+fn superblock_chains_forward_and_backward_jmps_with_guardrails() {
+    use crate::ir::FlagSet;
+    let base = 0x1_0000_0000u64;
+    let pc0 = base + 0x4000;
+    let pc_fwd = base + 0x6000; // +0x2000 (> MAX_FORWARD_SPAN)
+    let pc_bwd = base + 0x2000; // -0x2000 (< pc0!)
+
+    // Span 0 at pc0: mov eax, 10; jmp pc_fwd
+    let rel1 = (pc_fwd as i64 - (pc0 as i64 + 10)) as i32;
+    let mut span0 = alloc::vec![0xb8, 10, 0, 0, 0, 0xe9];
+    span0.extend_from_slice(&rel1.to_le_bytes());
+
+    // Span 1 at pc_fwd: add eax, 20; jmp pc_bwd
+    let rel2 = (pc_bwd as i64 - (pc_fwd as i64 + 8)) as i32;
+    let mut span1 = alloc::vec![0x83, 0xc0, 20, 0xe9];
+    span1.extend_from_slice(&rel2.to_le_bytes());
+
+    // Span 2 at pc_bwd: add eax, 12; ret
+    let span2 = [0x83u8, 0xc0, 12, 0xc3];
+
+    let fetch = |target: u64, dst: &mut [u8]| -> usize {
+        let src: &[u8] = if target == pc_fwd {
+            &span1
+        } else if target == pc_bwd {
+            &span2
+        } else {
+            return 0;
+        };
+        let n = src.len().min(dst.len());
+        dst[..n].copy_from_slice(&src[..n]);
+        n
+    };
+    let mut scratch = crate::Scratch::new();
+    let ctx = crate::CompileCtx {
+        target_flags: &|_| FlagSet::ALL,
+        fetch_span: Some(&fetch),
+    };
+    let opts_no_fuel = crate::Options {
+        fuel_poll: false,
+        ..crate::Options::default()
+    };
+    let c = crate::translate_probed_with(
+        &mut scratch,
+        &span0,
+        pc0,
+        &opts_no_fuel,
+        &|_| false,
+        &crate::policy::PolicyHints::EMPTY,
+        &ctx,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(c.guest_len, span0.len() as u64);
+    assert_eq!(c.extra_spans.len, 2);
+    assert_eq!(c.extra_spans.as_slice()[0], (pc_fwd, span1.len() as u16));
+    assert_eq!(c.extra_spans.as_slice()[1], (pc_bwd, span2.len() as u16));
+    assert_eq!(c.guest_insts, 6);
+    assert!(!c.skip_l1_poll, "superblocks never set skip_l1_poll");
+    assert!(c.pcs.iter().any(|&(_, p)| p == pc_bwd));
+
+    // With `fuel_poll: true`, forward extra spans still chain while backward
+    // `JMP`s remain explicit back-edge exits so fuel cannot be bypassed.
+    let c_fuel = crate::translate_probed_with(
+        &mut scratch,
+        &span0,
+        pc0,
+        &crate::Options::default(),
+        &|_| false,
+        &crate::policy::PolicyHints::EMPTY,
+        &ctx,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(c_fuel.extra_spans.len, 1);
+    assert_eq!(
+        c_fuel.extra_spans.as_slice()[0],
+        (pc_fwd, span1.len() as u16)
+    );
+}

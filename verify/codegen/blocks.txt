@@ -190,7 +190,7 @@ SSE dot product: movaps xmm0,[rcx]; mulps xmm0,[rdx]; movaps xmm1,xmm0; shufps x
     movk x16, #128, lsl #32
     mov x17, #5
     b #-20
-scalar float compare: cvtsi2ss xmm0,eax; mulss xmm0,[800000010Ch]; addss xmm0,xmm1; comiss xmm0,xmm2; jbe short 0000008000000015h | 5 guest → 23 host insts (+5 in fault stubs) | 0 spill accesses
+scalar float compare: cvtsi2ss xmm0,eax; mulss xmm0,[800000010Ch]; addss xmm0,xmm1; comiss xmm0,xmm2; jbe short 0000008000000015h | 5 guest → 18 host insts (+5 in fault stubs) | 0 spill accesses
     scvtf s0, w8
     mov x9, #268
     movk x9, #128, lsl #32
@@ -202,14 +202,9 @@ scalar float compare: cvtsi2ss xmm0,eax; mulss xmm0,[800000010Ch]; addss xmm0,xm
     cset w9, vc
     strh w9, [x28, #200]
     axflag
-    b.hi #12
     cfinv
-    b #12
-    cfinv
-    b #12
-    adr x17, #-12
-    b #8
-    adr x17, #-12
+    b #4
+    adr x17, #-4
     mov x16, #21
     movk x16, #128, lsl #32
     ldr x30, [x28, #184]
@@ -263,7 +258,7 @@ vector push_back: mov eax,[rcx+10h]; cmp eax,[rcx+14h]; jae short 00000080000000
     ldr x30, [x28, #184]
     br x30
     b #-28
-refcount release: mov eax,0FFFFFFFFh; lock xadd [rcx+8],eax; cmp eax,1; jne short 000000800000000Fh | 4 guest → 19 host insts (+7 in fault stubs) | 0 spill accesses
+refcount release: mov eax,0FFFFFFFFh; lock xadd [rcx+8],eax; cmp eax,1; jne short 000000800000000Fh | 4 guest → 15 host insts (+7 in fault stubs) | 0 spill accesses
     add x9, x0, #8
     mov w10, #-1
     ldaddal w10, w8, [x9]
@@ -273,15 +268,11 @@ refcount release: mov eax,0FFFFFFFFh; lock xadd [rcx+8],eax; cmp eax,1; jne shor
     eor x9, x9, x10
     strb w9, [x28, #201]
     cfinv
-    b.eq #8
-    b #8
-    b #12
-    adr x17, #-8
-    b #8
-    adr x17, #-12
+    b #4
+    adr x17, #-4
     mov x16, #15
     movk x16, #128, lsl #32
     ldr x30, [x28, #184]
     br x30
 
-total 271 host insts over 11 blocks
+total 262 host insts over 11 blocks

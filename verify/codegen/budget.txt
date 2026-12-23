@@ -1,6 +1,6 @@
 Realistic-block code-size budget (verify/codegen/tests/blocks.rs). It may only go down.
 
-budget 271
+budget 262
 
 History:
 - 0 → 287: first budget
@@ -12,3 +12,4 @@ History:
 - 288 → 273: direct-to-home faulting loads/atomics (-5), shared per-target exit/trap stubs (-7), on-demand constants & Tier-0.5 opt (-3); V128 loads keep `ldr q; dmb ishld` (42% faster & -13 insts vs `2×ldapur+fmov+ins`)
 - 273 → 272: Wave 4 lowering (indexed loads/stores, sign-extending loads, `cbz`/`tbz`, `madd`/`msub`, cold non-backedge side exits, per-exit flag liveness, GPR copy coalescing)
 - 272 → 271: RA fault-home reuse over dying same-GPR (-1 in vector push_back)
+- 271 → 262: fold identical empty Direct Exit arms in BrIf (B4)

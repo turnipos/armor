@@ -425,6 +425,32 @@ pub enum Stage {
     Emit,
 }
 
+/// Extra runtime context for [`translate_probed_with`]: cross-region
+/// `entry_flags_live` lookup and non-contiguous superblock span fetching.
+pub struct CompileCtx<'a> {
+    /// External cross-region `entry_flags_live` callback (`target_pc -> FlagSet`).
+    pub target_flags: &'a dyn Fn(u64) -> ir::FlagSet,
+    /// Optional non-contiguous extra-span fetcher for unconditional direct `JMP`s.
+    pub fetch_span: Option<frontend::FetchSpanFn<'a>>,
+}
+
+impl core::fmt::Debug for CompileCtx<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CompileCtx")
+            .field("has_fetch_span", &self.fetch_span.is_some())
+            .finish()
+    }
+}
+
+impl Default for CompileCtx<'static> {
+    fn default() -> Self {
+        CompileCtx {
+            target_flags: &|_| ir::FlagSet::ALL,
+            fetch_span: None,
+        }
+    }
+}
+
 /// [`translate_with_scratch`], calling `probe` at the end of every [`Stage`].
 pub fn translate_probed(
     s: &mut Scratch,
@@ -433,6 +459,31 @@ pub fn translate_probed(
     opts: &Options,
     split: &dyn Fn(u64) -> bool,
     hints: &policy::PolicyHints<'_>,
+    probe: &mut dyn FnMut(Stage),
+) -> Result<backend::Compiled, Error> {
+    translate_probed_with(
+        s,
+        code,
+        pc,
+        opts,
+        split,
+        hints,
+        &CompileCtx::default(),
+        probe,
+    )
+}
+
+/// [`translate_probed`] with external cross-region flag liveness and optional
+/// non-contiguous superblock span fetching ([`CompileCtx`]).
+#[allow(clippy::too_many_arguments)]
+pub fn translate_probed_with(
+    s: &mut Scratch,
+    code: &[u8],
+    pc: u64,
+    opts: &Options,
+    split: &dyn Fn(u64) -> bool,
+    hints: &policy::PolicyHints<'_>,
+    ctx: &CompileCtx<'_>,
     probe: &mut dyn FnMut(Stage),
 ) -> Result<backend::Compiled, Error> {
     if !opts.features.flagm {
@@ -468,8 +519,12 @@ pub fn translate_probed(
     } else {
         None
     };
+    let build_ctx = frontend::BuildCtx {
+        target_flags: ctx.target_flags,
+        fetch_span: ctx.fetch_span,
+    };
     loop {
-        let built = frontend::build_cfg_in(
+        let built = frontend::build_cfg_with_in(
             &mut s.0.frontend,
             code,
             pc,
@@ -489,7 +544,9 @@ pub fn translate_probed(
                 },
                 x87_top,
                 cpu_count: opts.cpu_count.max(1),
+                fuel_poll: opts.fuel_poll,
             },
+            &build_ctx,
         );
         if x87_top.is_some() && s.0.frontend.x87_pin_failed {
             x87_top = None;
@@ -569,12 +626,22 @@ pub fn translate_probed(
                 max = f.guest_insts / 2
             }
             // A later instruction needs a host feature: end the region before it.
-            Err(Error::Unsupported { pc: bad, .. }) if bad != pc => {
-                max = f
+            // Scan in trace order (not `p < bad`) so backward superblock spans work.
+            Err(Error::Unsupported { pc: bad, .. }) if bad != pc && f.guest_insts > 1 => {
+                let before = f
                     .insts
                     .iter()
-                    .filter(|i| matches!(i.op, ir::Op::GuestPc(p) if p < bad))
-                    .count()
+                    .filter_map(|i| match i.op {
+                        ir::Op::GuestPc(p) => Some(p),
+                        _ => None,
+                    })
+                    .take_while(|&p| p != bad)
+                    .count();
+                max = if before > 0 && before < f.guest_insts {
+                    before
+                } else {
+                    (f.guest_insts - 1).max(1)
+                };
             }
             r => {
                 s.0.frontend.recycle(f);
