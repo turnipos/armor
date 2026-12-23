@@ -89,12 +89,24 @@ const ISLAND_SPAN: usize = 250 << 20;
 const ISLAND_MID: usize = 125 << 20;
 /// Reserved size of each island (2 MiB, window-aligned).
 const ISLAND_SIZE: usize = 2 << 20;
+/// Persistent non-discarded prefix of every 2 MiB island (256 KiB, page-aligned):
+/// holds the 144-byte island header plus persistent 160-byte direct ARM64EC
+/// entry-thunk stubs (never discarded by `flush_st`, safe across `W_IN_SIM = 0`
+/// and SEH unwind).
+const PERSIST_EC_BYTES: usize = 256 << 10;
 /// Fixed glue-trampoline header at the start of every island:
-///   +0:  16-byte `arm_fp` trampoline (`ldr x16, .+8; br x16; .quad glue.arm_fp`)
-///   +16: 16-byte `indirect_exit` trampoline (`ldr x30, .+8; br x30; .quad glue.indirect_exit`)
-const ISLAND_HDR: usize = 32;
+///   +0:   16-byte `arm_fp` trampoline (`ldr x16, .+8; br x16; .quad glue.arm_fp`)
+///   +16:  16-byte `indirect_exit` / `l2_probe` trampoline (`ldr x30, .+8; br x30; .quad ...`)
+///   +32:  16-byte `ec_slow` trampoline (`ldr x30, .+8; br x30; .quad armor_ec_fast_exit`)
+///   +48:  16-byte `ec_late` trampoline (`ldr x17, .+8; br x17; .quad armor_ec_late`)
+///   +64:  80-byte shared `ec_disarm_sse` leaf helper
+const ISLAND_HDR: usize = 64 + glue::EC_DISARM_SSE;
+const ISLAND_CORE_HDR: usize = 32;
 const ISLAND_ARM_FP_OFF: u64 = 0;
 const ISLAND_INDIRECT_EXIT_OFF: u64 = 16;
+const ISLAND_EC_SLOW_OFF: u64 = 32;
+const ISLAND_EC_LATE_OFF: u64 = 48;
+const ISLAND_EC_DISARM_SSE_OFF: u64 = 64;
 
 fn island_count(arena_size: usize) -> usize {
     if arena_size < (128 << 20) {
@@ -939,8 +951,12 @@ struct Arena {
     incoming_free: u32,
     /// Bump slab owning immutable `RegionInfo` + compact `pcs`/`faults`/`guest_bytes`.
     slab: MetaSlab,
-    /// Per-island bump offset (relative to each island's start, starting at [`ISLAND_HDR`]).
+    /// Per-island ephemeral bump offset (relative to each island's start, starting at
+    /// [`PERSIST_EC_BYTES`]; reset on arena restart and discarded by `flush_st`).
     islands: Vec<usize>,
+    /// Per-island persistent direct-EC stub bump offset (starting at [`ISLAND_HDR`],
+    /// bounded by [`PERSIST_EC_BYTES`]; NEVER reset on restart or discarded on flush).
+    persist_ec: Vec<usize>,
 }
 
 impl Default for Arena {
@@ -957,6 +973,7 @@ impl Default for Arena {
             incoming_free: NO_INCOMING,
             slab: MetaSlab::default(),
             islands: Vec::new(),
+            persist_ec: Vec::new(),
         }
     }
 }
@@ -974,7 +991,11 @@ impl Arena {
     fn restart(&mut self, size: usize) {
         self.used = 0;
         self.cold_top = WINDOW.min(size);
-        self.islands = alloc::vec![ISLAND_HDR; island_count(size)];
+        let n = island_count(size);
+        self.islands = alloc::vec![PERSIST_EC_BYTES; n];
+        if self.persist_ec.len() != n {
+            self.persist_ec = alloc::vec![ISLAND_HDR; n];
+        }
     }
 
     /// Reserve `hot` bytes (header, prologue, hot code; 16-aligned start) and
@@ -1084,6 +1105,23 @@ impl Arena {
     }
 }
 
+/// Lookup key for persistent direct ARM64EC stubs: `(arena_k, island_idx, guest_rip)`.
+type DirectEcKey = (u16, u16, u64);
+
+/// Active persistent direct ARM64EC entry-thunk stub in an island's
+/// non-discarded `[ISLAND_HDR, PERSIST_EC_BYTES)` band.
+#[derive(Debug)]
+struct DirectEcStub {
+    arena: u16,
+    stub_addr: u64,
+    pub_seq: u64,
+    guest_rip: u64,
+    ec_target: u64,
+    entry_thunk_pc: u64,
+    /// Patched incoming sites in the current active arena (cleared on arena flush).
+    incoming: Vec<Incoming>,
+}
+
 #[derive(Debug)]
 struct Inner {
     arenas: Vec<Arena>,
@@ -1109,6 +1147,10 @@ struct Inner {
     /// maps to `(stub_addr, pub_seq)` so direct exits (`JMP`/`CALL` into ARM64EC
     /// fast-forward sequences) bypass the Rust dispatcher even in >128 MiB arenas.
     native_stubs: BTreeMap<(usize, u64, u64), (u64, u64)>,
+    /// Persistent direct ARM64EC entry-thunk stubs keyed by `(arena_k, island_idx, guest_rip)`.
+    /// Survive full flushes (with `incoming` cleared on arena retirement); invalidated
+    /// via CMODX `nop -> b .Lfallback` on any overlapping protect/free/unmap/dirty/flush.
+    direct_ec_stubs: BTreeMap<DirectEcKey, DirectEcStub>,
     /// Long-range branch veneers in the active arena's islands, keyed by
     /// `(island_idx, target_host)` -> `(veneer_addr, pub_seq)` for links spanning >±128 MiB.
     branch_veneers: BTreeMap<(usize, u64), (u64, u64)>,
@@ -1607,8 +1649,16 @@ pub struct Cache<H: Host> {
     each_thread_readers: AtomicUsize,
     /// Pool of detached, unreferenced [`Thread`]s ready for reuse by [`Self::attach`].
     free_threads: SpinLock<Vec<Thread>>,
-    /// Per-arena bitmask of lazily initialized branch-veneer island headers.
+    /// Per-arena bitmask of lazily initialized branch-veneer island headers (`+0..32`).
     island_inited: Box<[AtomicU32]>,
+    /// Per-arena bitmask of islands whose persistent direct-EC band (`+32..PERSIST_EC_BYTES`)
+    /// has been initialized (never cleared; skipped by `flush_st::discard_code`).
+    island_ec_inited: Box<[AtomicU32]>,
+    /// Lock-free 256-bit 64 KiB-granularity bloom filter of `guest_rip`,
+    /// `ec_target - 4`, and `entry_thunk_pc` covered by active `direct_ec_stubs`.
+    direct_ec_bloom: [AtomicU64; 4],
+    /// Sticky/live flag indicating at least one persistent direct-EC stub was created.
+    has_direct_ec: AtomicBool,
     /// In-flight in-process `begin_protect` ranges covering pages not yet in `pages`,
     /// so data-page `mprotect`/`VirtualProtect` calls never leak permanent `PageRec`s.
     pending_protects: SpinLock<Vec<(u64, u64)>>,
@@ -2236,6 +2286,7 @@ impl<H: Host> Cache<H> {
             ro_blocks: Vec::new(),
             unmasked: BTreeMap::new(),
             native_stubs: BTreeMap::new(),
+            direct_ec_stubs: BTreeMap::new(),
             branch_veneers: BTreeMap::new(),
             mxcsr_veneers: BTreeMap::new(),
             limbo_l2: Vec::new(),
@@ -2265,6 +2316,9 @@ impl<H: Host> Cache<H> {
             each_thread_readers: AtomicUsize::new(0),
             free_threads: SpinLock::new(Vec::new()),
             island_inited: (0..cfg.arenas).map(|_| AtomicU32::new(0)).collect(),
+            island_ec_inited: (0..cfg.arenas).map(|_| AtomicU32::new(0)).collect(),
+            direct_ec_bloom: core::array::from_fn(|_| AtomicU64::new(0)),
+            has_direct_ec: AtomicBool::new(false),
             pending_protects: SpinLock::new(Vec::new()),
             has_pending_protects: AtomicBool::new(false),
             epoch: AtomicU64::new(1),
@@ -2341,6 +2395,42 @@ impl<H: Host> Cache<H> {
         }
         for g in first..=last {
             let bit = (g & 511) as usize;
+            if (bloom[bit >> 6].load(Ordering::Acquire) >> (bit & 63)) & 1 != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn bloom64k_mark(bloom: &[AtomicU64; 4], lo: u64, hi: u64) {
+        if lo >= hi {
+            return;
+        }
+        let first = lo >> 16;
+        let last = hi.saturating_sub(1) >> 16;
+        if last.saturating_sub(first) >= 256 {
+            for w in bloom {
+                w.store(u64::MAX, Ordering::Release);
+            }
+            return;
+        }
+        for g in first..=last {
+            let bit = (g & 255) as usize;
+            bloom[bit >> 6].fetch_or(1u64 << (bit & 63), Ordering::Release);
+        }
+    }
+
+    fn bloom64k_may_hit(bloom: &[AtomicU64; 4], lo: u64, hi: u64) -> bool {
+        if lo >= hi {
+            return false;
+        }
+        let first = lo >> 16;
+        let last = hi.saturating_sub(1) >> 16;
+        if last.saturating_sub(first) >= 256 {
+            return bloom.iter().any(|w| w.load(Ordering::Acquire) != 0);
+        }
+        for g in first..=last {
+            let bit = (g & 255) as usize;
             if (bloom[bit >> 6].load(Ordering::Acquire) >> (bit & 63)) & 1 != 0 {
                 return true;
             }
@@ -2778,7 +2868,7 @@ impl<H: Host> Cache<H> {
         if self.island_inited[k].load(Ordering::Acquire) & bit != 0 {
             return;
         }
-        let mut buf = [0u8; ISLAND_HDR];
+        let mut buf = [0u8; ISLAND_CORE_HDR];
         // +0:  arm_fp trampoline: ldr x16, .+8; br x16; .quad glue.arm_fp (preserves lr & NZCV)
         buf[0..4].copy_from_slice(&0x5800_0050u32.to_le_bytes());
         buf[4..8].copy_from_slice(&0xd61f_0200u32.to_le_bytes());
@@ -2800,9 +2890,72 @@ impl<H: Host> Cache<H> {
         // SAFETY: reserved island header in arena `k`, written before any region branches to it.
         unsafe {
             self.host.write_code(addr as *const u8, &buf);
-            self.host.flush_icache(addr as *const u8, ISLAND_HDR);
+            self.host.flush_icache(addr as *const u8, ISLAND_CORE_HDR);
         }
         self.island_inited[k].fetch_or(bit, Ordering::Release);
+    }
+
+    /// Lazily write the persistent ARM64EC section of island `idx` (`+32..+144`:
+    /// `ec_slow`, `ec_late`, and shared `ec_disarm_sse`) once per `(k, idx)`.
+    /// Never discarded by `flush_st` once set.
+    #[inline(never)]
+    fn ensure_island_ec(&self, k: usize, idx: usize, fast_exit: u64, ec_late: u64) {
+        if idx >= 32 {
+            return;
+        }
+        let bit = 1u32 << idx;
+        if self.island_ec_inited[k].load(Ordering::Acquire) & bit != 0 {
+            return;
+        }
+        let mut buf = [0u8; ISLAND_HDR - ISLAND_CORE_HDR];
+        // +32 (buf+0): ec_slow trampoline: ldr x30, .+8; br x30; .quad fast_exit
+        buf[0..4].copy_from_slice(&0x5800_005eu32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0xd61f_03c0u32.to_le_bytes());
+        buf[8..16].copy_from_slice(&fast_exit.to_le_bytes());
+        // +48 (buf+16): ec_late trampoline: ldr x17, .+8; br x17; .quad ec_late
+        buf[16..20].copy_from_slice(&0x5800_0051u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&0xd61f_0220u32.to_le_bytes());
+        buf[24..32].copy_from_slice(&ec_late.to_le_bytes());
+        // +64 (buf+32..112): shared `ec_disarm_sse` leaf helper
+        let afp = self.cfg.opts.features.afp && self.host.features().afp;
+        buf[32..32 + glue::EC_DISARM_SSE].copy_from_slice(&glue::ec_disarm_sse(afp));
+        let arena_base = self.arena_base(k);
+        let (start, _) = island_range(idx, self.cfg.arena_size);
+        let addr = arena_base + start as u64 + ISLAND_EC_SLOW_OFF;
+        // SAFETY: reserved persistent island header in arena `k`, written before any stub jumps to it.
+        unsafe {
+            self.host.write_code(addr as *const u8, &buf);
+            self.host.flush_icache(addr as *const u8, buf.len());
+        }
+        self.island_ec_inited[k].fetch_or(bit, Ordering::Release);
+    }
+
+    /// Lock-free check (safe inside SEH/fault handlers) whether `pc` lies in a
+    /// persistent non-discarded direct-EC island band.
+    pub fn is_persistent_ec_stub(&self, pc: u64) -> bool {
+        if !self.has_direct_ec.load(Ordering::Acquire) || pc < self.index.lo {
+            return false;
+        }
+        let rel = pc - self.index.lo;
+        let k = (rel / self.index.arena_size) as usize;
+        if k >= self.cfg.arenas {
+            return false;
+        }
+        let ec_mask = self.island_ec_inited[k].load(Ordering::Acquire);
+        if ec_mask == 0 {
+            return false;
+        }
+        let off = (rel % self.index.arena_size) as usize;
+        for idx in 0..island_count(self.cfg.arena_size).min(32) {
+            if ec_mask & (1u32 << idx) == 0 {
+                continue;
+            }
+            let (start, _) = island_range(idx, self.cfg.arena_size);
+            if off >= start && off < start + PERSIST_EC_BYTES {
+                return true;
+            }
+        }
+        false
     }
 
     /// Return `self.glue.arm_fp` if within ±128 MiB of `block`'s `ARM_FP_STUB`,
@@ -2958,6 +3111,360 @@ impl<H: Host> Cache<H> {
         }
         g.native_stubs.insert((idx, ec_rip, handler), (addr, seq));
         Some((addr, seq, reused))
+    }
+
+    /// Allocate or reuse a 160-byte persistent direct ARM64EC entry-thunk stub
+    /// inside `site`'s island's non-discarded `[ISLAND_HDR, PERSIST_EC_BYTES)`
+    /// band. Returns `None` on `< 128 MiB` arenas (no islands) or if the band
+    /// is full (caller falls back seamlessly to [`Self::alloc_native_stub`]).
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_direct_ec_stub(
+        &self,
+        g: &mut Inner,
+        site: u64,
+        guest_rip: u64,
+        ec_target: u64,
+        entry_thunk_pc: u64,
+        armor_x64_ret: u64,
+        fast_exit: u64,
+        ec_late: u64,
+    ) -> Option<(DirectEcKey, u64, u64, bool)> {
+        let k = g.active;
+        let reused = g.arenas[k].reused;
+        let base = self.arena_base(k);
+        let off = site.checked_sub(base)? as usize;
+        let idx = island_for_off(off, self.cfg.arena_size)?;
+        let key = (k as u16, idx as u16, guest_rip);
+        if let Some(existing) = g.direct_ec_stubs.get(&key) {
+            if existing.ec_target == ec_target && existing.entry_thunk_pc == entry_thunk_pc {
+                return Some((key, existing.stub_addr, existing.pub_seq, reused));
+            }
+            // Defense in depth: target/thunk changed without prior invalidation.
+            if let Some(old) = g.direct_ec_stubs.remove(&key) {
+                self.retire_direct_ec_stub(g, old);
+            }
+        }
+        let used = g.arenas[k].persist_ec[idx];
+        let next = used.checked_add(glue::DIRECT_EC_STUB)?;
+        if next > PERSIST_EC_BYTES {
+            return None;
+        }
+        let (island_start, _) = island_range(idx, self.cfg.arena_size);
+        let island_base = base + island_start as u64;
+        let stub_addr = island_base + used as u64;
+        let buf = glue::direct_ec_stub(
+            stub_addr,
+            island_base + ISLAND_EC_SLOW_OFF,
+            island_base + ISLAND_EC_LATE_OFF,
+            island_base + ISLAND_EC_DISARM_SSE_OFF,
+            guest_rip,
+            ec_target,
+            entry_thunk_pc,
+            armor_x64_ret,
+        )?;
+        self.ensure_island_ec(k, idx, fast_exit, ec_late);
+        g.arenas[k].persist_ec[idx] = next;
+        let seq = self.shared.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        // SAFETY: freshly allocated 160-byte persistent slot in arena `k`'s island.
+        unsafe {
+            self.host.write_code(stub_addr as *const u8, &buf);
+            self.host.flush_icache(stub_addr as *const u8, buf.len());
+        }
+        Self::bloom64k_mark(
+            &self.direct_ec_bloom,
+            guest_rip,
+            guest_rip.saturating_add(24),
+        );
+        Self::bloom64k_mark(
+            &self.direct_ec_bloom,
+            ec_target.saturating_sub(4),
+            ec_target.saturating_add(4),
+        );
+        Self::bloom64k_mark(
+            &self.direct_ec_bloom,
+            entry_thunk_pc,
+            entry_thunk_pc.saturating_add(4),
+        );
+        self.has_direct_ec.store(true, Ordering::Release);
+        g.direct_ec_stubs.insert(
+            key,
+            DirectEcStub {
+                arena: k as u16,
+                stub_addr,
+                pub_seq: seq,
+                guest_rip,
+                ec_target,
+                entry_thunk_pc,
+                incoming: Vec::new(),
+            },
+        );
+        Some((key, stub_addr, seq, reused))
+    }
+
+    /// Retire one persistent direct EC stub under `CodeLock`: patch its `+0`
+    /// gate from `nop` to `b .Lfallback` (CMODX-safe) and unpatch all incoming
+    /// sites in the active arena.
+    fn retire_direct_ec_stub(&self, g: &mut Inner, stub: DirectEcStub) {
+        // SAFETY: persistent stub `+0` is `nop`; patching `NOP -> B` is CMODX-safe.
+        unsafe {
+            self.host.write_code(
+                stub.stub_addr as *const u8,
+                &glue::DIRECT_EC_FALLBACK_PATCH.to_le_bytes(),
+            );
+            self.host.flush_icache(stub.stub_addr as *const u8, 4);
+        }
+        if stub.arena == g.active as u16 {
+            let k = g.active;
+            for inc in stub.incoming {
+                self.unpatch_incoming(g, k, inc);
+            }
+        }
+    }
+
+    /// Invalidate any persistent direct ARM64EC entry-thunk stub whose
+    /// `guest_rip`, `[ec_target - 4, ec_target + 4)`, or `entry_thunk_pc`
+    /// overlaps `[lo, hi)`. Lock-free bloom filter skips non-EC heap mutations
+    /// in ~3 ns without taking `CodeLock`.
+    pub fn invalidate_native_range(&self, lo: u64, hi: u64) {
+        if lo >= hi
+            || !self.has_direct_ec.load(Ordering::Acquire)
+            || !Self::bloom64k_may_hit(&self.direct_ec_bloom, lo, hi)
+        {
+            return;
+        }
+        let mut g = self.lock_code(None);
+        let doomed: Vec<DirectEcKey> = g
+            .direct_ec_stubs
+            .iter()
+            .filter_map(|(&key, s)| {
+                let g_hit = s.guest_rip < hi && s.guest_rip.saturating_add(24) > lo;
+                let t_hit =
+                    s.ec_target.saturating_sub(4) < hi && s.ec_target.saturating_add(4) > lo;
+                let e_hit = s.entry_thunk_pc < hi && s.entry_thunk_pc.saturating_add(4) > lo;
+                (g_hit || t_hit || e_hit).then_some(key)
+            })
+            .collect();
+        for key in doomed {
+            if let Some(stub) = g.direct_ec_stubs.remove(&key) {
+                self.retire_direct_ec_stub(&mut g, stub);
+            }
+        }
+    }
+
+    /// Invalidate every persistent direct ARM64EC entry-thunk stub (used on
+    /// whole-process icache flushes or zero-length memory notifications).
+    pub fn invalidate_all_native(&self) {
+        if !self.has_direct_ec.load(Ordering::Acquire) {
+            return;
+        }
+        let mut g = self.lock_code(None);
+        let all = core::mem::take(&mut g.direct_ec_stubs);
+        for (_, stub) in all {
+            self.retire_direct_ec_stub(&mut g, stub);
+        }
+    }
+
+    /// Link a direct exit `site` targeting validated ARM64EC code (`guest_rip`,
+    /// `ec_target`, `entry_thunk_pc`) straight to a persistent 160-byte entry-thunk
+    /// stub (bypassing `armor_ec_fast_exit`'s EC bitmap & `[x9, #-4]` walk).
+    /// Falls back seamlessly to [`Self::alloc_native_stub`] on `< 128 MiB` arenas
+    /// or when the persistent island band is full.
+    ///
+    /// # Safety
+    /// `st` is the calling thread's registered state (not currently in simulation).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn link_native_direct(
+        &self,
+        st: *mut CpuState,
+        site: u64,
+        guest_rip: u64,
+        ec_target: u64,
+        entry_thunk_pc: u64,
+        armor_x64_ret: u64,
+        fast_exit: u64,
+        ec_late: u64,
+    ) {
+        let mut g = self.lock_code(None);
+        // SAFETY: the calling thread's own state; epochs change only under CodeLock.
+        if unsafe { (*st).rt[W_ENTERED_EPOCH] } != self.epoch() {
+            self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let Some(src_slot) = self.active_slot_at(&g, site) else {
+            return;
+        };
+        let k = g.active;
+        let src = &g.arenas[k].metas[src_slot];
+        let src_info = src.info();
+        let off = src_info.offset_of(site, 4);
+        if src.is_dead() || !links_out(src_info) || off.is_none() {
+            self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let off = off.unwrap_or(0);
+        let Some(orig) = g.arenas[k].sites_pool[src.sites_range()]
+            .iter()
+            .find(|s| s.off == off)
+            .map(|s| s.orig)
+        else {
+            return;
+        };
+        let (direct_key, stub, stub_seq, reused) = match self.alloc_direct_ec_stub(
+            &mut g,
+            site,
+            guest_rip,
+            ec_target,
+            entry_thunk_pc,
+            armor_x64_ret,
+            fast_exit,
+            ec_late,
+        ) {
+            Some((key, s, seq, r)) => (Some(key), s, seq, r),
+            None => {
+                let Some((s, seq, r)) = self.alloc_native_stub(&mut g, site, guest_rip, fast_exit)
+                else {
+                    return;
+                };
+                (None, s, seq, r)
+            }
+        };
+        if reused && self.request_isb_if_behind(st, stub_seq) {
+            return;
+        }
+        let Some(patched) = glue::branch_like(orig, site, stub) else {
+            return;
+        };
+        // SAFETY: `site` is a patchable `b` or `bl` inside a live region of this epoch.
+        unsafe {
+            self.host
+                .write_code(site as *const u8, &patched.to_le_bytes());
+            self.host.flush_icache(site as *const u8, 4);
+        }
+        if let Some(key) = direct_key
+            && let Some(entry) = g.direct_ec_stubs.get_mut(&key)
+        {
+            entry
+                .incoming
+                .push(Incoming::direct(src_slot as u32, off, orig));
+        }
+        self.stats.links.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Patch an indirect-branch/call `IcSite` targeting validated ARM64EC code
+    /// (`guest_rip`, `ec_target`, `entry_thunk_pc`) directly to a persistent
+    /// 160-byte entry-thunk stub. Falls back seamlessly to [`Self::alloc_native_stub`].
+    ///
+    /// # Safety
+    /// `st` is the calling thread's registered state (not currently in simulation).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn patch_ic_native_direct(
+        &self,
+        st: *mut CpuState,
+        branch: u64,
+        guest_rip: u64,
+        ec_target: u64,
+        entry_thunk_pc: u64,
+        armor_x64_ret: u64,
+        fast_exit: u64,
+        ec_late: u64,
+    ) {
+        let mut g = self.lock_code(None);
+        // SAFETY: the calling thread's own state; epochs change only under CodeLock.
+        if unsafe { (*st).rt[W_ENTERED_EPOCH] } != self.epoch() {
+            self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let Some(src_slot) = self.active_slot_at(&g, branch) else {
+            return;
+        };
+        let k = g.active;
+        let src = &g.arenas[k].metas[src_slot];
+        let src_info = src.info();
+        let Some(off) = src_info.offset_of(branch, 4).filter(|_| {
+            !(src.is_dead()
+                || src_info.checked()
+                || src_info.sets_mxcsr()
+                || src_info.mxcsr_masks != MXCSR_ALL_MASKED)
+        }) else {
+            self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let ic_range = src.ic_range();
+        let Some((ic_idx, lit_off, lit_addr, slow_site, orig_branch, patched_rip, repatch_seq)) =
+            g.arenas[k].ic_pool[ic_range.clone()]
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.branch_off == off)
+                .map(|(i, s)| {
+                    (
+                        ic_range.start + i,
+                        s.lit_off,
+                        src_info.addr_of(s.lit_off),
+                        src_info.addr_of(s.slow_site_off),
+                        s.orig_branch,
+                        s.patched_rip,
+                        s.repatch_isb_seq,
+                    )
+                })
+        else {
+            return;
+        };
+        if patched_rip != 0 {
+            return;
+        }
+        let (direct_key, stub, stub_seq, reused) = match self.alloc_direct_ec_stub(
+            &mut g,
+            branch,
+            guest_rip,
+            ec_target,
+            entry_thunk_pc,
+            armor_x64_ret,
+            fast_exit,
+            ec_late,
+        ) {
+            Some((key, s, seq, r)) => (Some(key), s, seq, r),
+            None => {
+                let Some((s, seq, r)) =
+                    self.alloc_native_stub(&mut g, branch, guest_rip, fast_exit)
+                else {
+                    return;
+                };
+                (None, s, seq, r)
+            }
+        };
+        let need_isb = repatch_seq.max(if reused { stub_seq } else { 0 });
+        if self.request_isb_if_behind(st, need_isb) {
+            return;
+        }
+        let Some(b_word) = glue::branch_like(orig_branch, branch, stub) else {
+            // SAFETY: 8-byte aligned literal in a live region of this epoch.
+            unsafe {
+                self.host
+                    .write_code(lit_addr as *const u8, &IC_DISABLED.to_le_bytes());
+            }
+            self.route_ic_slow_to_l1(slow_site);
+            g.arenas[k].ic_pool[ic_idx].patched_rip = IC_DISABLED;
+            return;
+        };
+        // SAFETY: `branch` and 8-byte aligned `lit_addr` lie inside live region `src_slot`.
+        unsafe {
+            self.host
+                .write_code(branch as *const u8, &b_word.to_le_bytes());
+            self.host.flush_icache(branch as *const u8, 4);
+            fence(Ordering::Release);
+            self.host
+                .write_code(lit_addr as *const u8, &guest_rip.to_le_bytes());
+        }
+        self.route_ic_slow_to_l1(slow_site);
+        g.arenas[k].ic_pool[ic_idx].patched_rip = guest_rip;
+        if let Some(key) = direct_key
+            && let Some(entry) = g.direct_ec_stubs.get_mut(&key)
+        {
+            entry
+                .incoming
+                .push(Incoming::ic(src_slot as u32, off, orig_branch, lit_off));
+        }
+        self.stats.ic_patched.fetch_add(1, Ordering::Relaxed);
     }
 
     /// If any in-simulation thread's `W_ISB_SEQ` is below `need`, set `ISB_REQ`
@@ -6925,6 +7432,73 @@ impl<H: Host> Cache<H> {
         }
     }
 
+    /// Unpatch one recorded incoming link (direct branch or `IcSite`) inside
+    /// arena `k` under `CodeLock`. Shared between region unlinking and direct
+    /// EC stub invalidation.
+    fn unpatch_incoming(&self, g: &mut Inner, k: usize, inc: Incoming) {
+        let src_slot = inc.src_slot as usize;
+        let Some((src_info, ic_range)) = g.arenas[k]
+            .metas
+            .get(src_slot)
+            .map(|s| (s.info, s.ic_range()))
+        else {
+            return;
+        };
+        // SAFETY: `src_info` lives in the active arena's slab while `g` is held.
+        let src_info = unsafe { &*src_info };
+        let site = src_info.addr_of(inc.site_off);
+        if let Some(lit_off) = inc.ic_lit_offset() {
+            let lit = src_info.addr_of(lit_off);
+            let off = inc.site_off;
+            let ic_slice = &mut g.arenas[k].ic_pool[ic_range];
+            let disable = ic_slice
+                .iter()
+                .find(|x| x.branch_off == off)
+                .is_some_and(|x| x.unpatches >= 1);
+            let next_lit = if disable { IC_DISABLED } else { 0u64 };
+            // Lock-free IC unpatch order:
+            // 1. Update 8-byte literal (`0` for one-time SMC re-patch, or
+            //    `IC_DISABLED` for repeated SMC/JIT churn) so no new reader takes `branch`.
+            // 2. Restore `b slow_offset` at `branch` + flush I-cache.
+            // 3. If re-patchable, restore `b ic_miss_stub` at `slow_site` and record
+            //    `repatch_isb_seq`; if disabled, keep `slow_site` on direct `b glue.indirect_exit`.
+            // SAFETY: 8-byte aligned `lit` and 4-byte `site` lie in live `src_slot`.
+            unsafe {
+                self.host
+                    .write_code(lit as *const u8, &next_lit.to_le_bytes());
+                fence(Ordering::Release);
+                self.host
+                    .write_code(site as *const u8, &inc.orig.to_le_bytes());
+                self.host.flush_icache(site as *const u8, 4);
+            }
+            if let Some(ic_slot) = ic_slice.iter_mut().find(|x| x.branch_off == off) {
+                ic_slot.unpatches = ic_slot.unpatches.saturating_add(1);
+                ic_slot.patched_rip = next_lit;
+                let slow_site = src_info.addr_of(ic_slot.slow_site_off);
+                let b_miss_stub = ic_slot.b_miss_stub;
+                if disable {
+                    self.route_ic_slow_to_l1(slow_site);
+                } else {
+                    // SAFETY: `slow_site` is a 4-byte `b` instruction in live `src_slot`.
+                    unsafe {
+                        self.host
+                            .write_code(slow_site as *const u8, &b_miss_stub.to_le_bytes());
+                        self.host.flush_icache(slow_site as *const u8, 4);
+                    }
+                    ic_slot.repatch_isb_seq =
+                        self.shared.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                }
+            }
+        } else {
+            // SAFETY: a patchable site in a live region of this epoch.
+            unsafe {
+                self.host
+                    .write_code(site as *const u8, &inc.orig.to_le_bytes());
+                self.host.flush_icache(site as *const u8, 4);
+            }
+        }
+    }
+
     /// Batched §3.3 `unlink(R)` under `CodeLock`: restores all incoming sites
     /// and removes L2 entries first, then broadcasts a single `SeqCst` fence,
     /// L1 invalidation pass, and `W_RAS_EPOCH` bump across live threads.
@@ -6964,68 +7538,7 @@ impl<H: Host> Cache<H> {
                 g.arenas[k].incoming_pool[cur as usize].next = g.arenas[k].incoming_free;
                 g.arenas[k].incoming_free = cur;
                 cur = node.next;
-                let inc = node.inc;
-                let src_slot = inc.src_slot as usize;
-                let Some((src_info, ic_range)) = g.arenas[k]
-                    .metas
-                    .get(src_slot)
-                    .map(|s| (s.info, s.ic_range()))
-                else {
-                    continue;
-                };
-                // SAFETY: `src_info` lives in the active arena's slab while `g` is held.
-                let src_info = unsafe { &*src_info };
-                let site = src_info.addr_of(inc.site_off);
-                if let Some(lit_off) = inc.ic_lit_offset() {
-                    let lit = src_info.addr_of(lit_off);
-                    let off = inc.site_off;
-                    let ic_slice = &mut g.arenas[k].ic_pool[ic_range];
-                    let disable = ic_slice
-                        .iter()
-                        .find(|x| x.branch_off == off)
-                        .is_some_and(|x| x.unpatches >= 1);
-                    let next_lit = if disable { IC_DISABLED } else { 0u64 };
-                    // Lock-free IC unpatch order:
-                    // 1. Update 8-byte literal (`0` for one-time SMC re-patch, or
-                    //    `IC_DISABLED` for repeated SMC/JIT churn) so no new reader takes `branch`.
-                    // 2. Restore `b slow_offset` at `branch` + flush I-cache.
-                    // 3. If re-patchable, restore `b ic_miss_stub` at `slow_site` and record
-                    //    `repatch_isb_seq`; if disabled, keep `slow_site` on direct `b glue.indirect_exit`.
-                    // SAFETY: 8-byte aligned `lit` and 4-byte `site` lie in live `src_slot`.
-                    unsafe {
-                        self.host
-                            .write_code(lit as *const u8, &next_lit.to_le_bytes());
-                        fence(Ordering::Release);
-                        self.host
-                            .write_code(site as *const u8, &inc.orig.to_le_bytes());
-                        self.host.flush_icache(site as *const u8, 4);
-                    }
-                    if let Some(ic_slot) = ic_slice.iter_mut().find(|x| x.branch_off == off) {
-                        ic_slot.unpatches = ic_slot.unpatches.saturating_add(1);
-                        ic_slot.patched_rip = next_lit;
-                        let slow_site = src_info.addr_of(ic_slot.slow_site_off);
-                        let b_miss_stub = ic_slot.b_miss_stub;
-                        if disable {
-                            self.route_ic_slow_to_l1(slow_site);
-                        } else {
-                            // SAFETY: `slow_site` is a 4-byte `b` instruction in live `src_slot`.
-                            unsafe {
-                                self.host
-                                    .write_code(slow_site as *const u8, &b_miss_stub.to_le_bytes());
-                                self.host.flush_icache(slow_site as *const u8, 4);
-                            }
-                            ic_slot.repatch_isb_seq =
-                                self.shared.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                        }
-                    }
-                } else {
-                    // SAFETY: a patchable site in a live region of this epoch.
-                    unsafe {
-                        self.host
-                            .write_code(site as *const u8, &inc.orig.to_le_bytes());
-                        self.host.flush_icache(site as *const u8, 4);
-                    }
-                }
+                self.unpatch_incoming(g, k, node.inc);
             }
             // 2. L2 (or unmasked side map), only while it still maps to this region.
             //    Batch L2 tombstones without per-entry fences; the single SeqCst
@@ -7174,6 +7687,11 @@ impl<H: Host> Cache<H> {
             g.ro_blocks.clear();
             g.unmasked.clear();
             g.native_stubs.clear();
+            for stub in g.direct_ec_stubs.values_mut() {
+                if stub.arena == old as u16 {
+                    stub.incoming.clear();
+                }
+            }
             g.branch_veneers.clear();
             g.mxcsr_veneers.clear();
             let fresh = Box::into_raw(Box::new(Table::new(self.cfg.l2_log2)));
@@ -7223,8 +7741,12 @@ impl<H: Host> Cache<H> {
                     // Chunks stay allocated for the arena's next round; late
                     // readers see an empty index, never freed memory.
                     self.index.arenas[k].publish(0);
-                    self.island_inited[k].store(0, Ordering::Release);
-                    to_discard.push((k, self.arena_base(k)));
+                    let ec_mask = self.island_ec_inited[k].load(Ordering::Acquire);
+                    // Preserve `island_inited` bits for islands whose persistent EC
+                    // header prefix `[island_start, island_start + PERSIST_EC_BYTES)`
+                    // is kept mapped across flushes.
+                    self.island_inited[k].fetch_and(ec_mask, Ordering::Release);
+                    to_discard.push((k, self.arena_base(k), ec_mask));
                 }
             }
             // Drop physical pages of retired arenas before handing them back to
@@ -7234,17 +7756,46 @@ impl<H: Host> Cache<H> {
                 // SAFETY: all threads acked past the flush epoch; `lt` is unreferenced.
                 unsafe { lt.free_ras(&self.host) };
             }
-            for &(_, base) in &to_discard {
-                // SAFETY: all threads acked past the flush epoch; arena `k` is not
-                // yet in `g.free` so no thread can execute or allocate from it.
-                unsafe {
-                    self.host
-                        .discard_code(base as *const u8, self.cfg.arena_size)
-                };
+            for &(_, base, ec_mask) in &to_discard {
+                if ec_mask == 0 {
+                    // SAFETY: all threads acked past the flush epoch; arena `k` is not
+                    // yet in `g.free` so no thread can execute or allocate from it.
+                    unsafe {
+                        self.host
+                            .discard_code(base as *const u8, self.cfg.arena_size)
+                    };
+                } else {
+                    // Skip each EC-initialized island's persistent 256 KiB prefix so
+                    // direct EC stubs stay mapped across `W_IN_SIM = 0` and SEH unwind.
+                    let mut pos = 0usize;
+                    for idx in 0..island_count(self.cfg.arena_size).min(32) {
+                        if ec_mask & (1u32 << idx) == 0 {
+                            continue;
+                        }
+                        let (start, _) = island_range(idx, self.cfg.arena_size);
+                        if start > pos {
+                            // SAFETY: retired arena segment outside persistent EC band.
+                            unsafe {
+                                self.host
+                                    .discard_code((base + pos as u64) as *const u8, start - pos)
+                            };
+                        }
+                        pos = (start + PERSIST_EC_BYTES).min(self.cfg.arena_size);
+                    }
+                    if pos < self.cfg.arena_size {
+                        // SAFETY: trailing retired arena segment outside persistent EC bands.
+                        unsafe {
+                            self.host.discard_code(
+                                (base + pos as u64) as *const u8,
+                                self.cfg.arena_size - pos,
+                            )
+                        };
+                    }
+                }
             }
             if !to_discard.is_empty() {
                 let mut g = self.lock_code(st);
-                for (k, _) in to_discard {
+                for (k, _, _) in to_discard {
                     g.free.push(k);
                 }
             }

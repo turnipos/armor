@@ -380,6 +380,20 @@ pub extern "system" fn BTCpuNotifyMemoryDirty(a: PVOID, s: usize) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn BTCpuNotifyMemoryWrite(a: PVOID, s: usize) {
+    if sim::active() {
+        host::vm_invalidate_range_or_all(a as u64, s as u64);
+        return sim::release(a as u64, s as u64);
+    }
+    forward!(
+        "BTCpuNotifyMemoryWrite",
+        unsafe extern "system" fn(PVOID, usize),
+        (a, s),
+        ()
+    )
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn BTCpuNotifyMapViewOfSection(
     u1: PVOID,
     a: PVOID,
@@ -472,7 +486,7 @@ pub extern "system" fn BTCpuNotifyProcessExecuteFlagsChange(flags: u32) {
 #[unsafe(no_mangle)]
 pub extern "system" fn BTCpuIsProcessorFeaturePresent(feature: u32) -> u8 {
     if sim::active() {
-        return cpu::feature_present(feature) as u8;
+        return cpu::feature_present_for(feature, sim::avx_enabled()) as u8;
     }
     forward!(
         "BTCpuIsProcessorFeaturePresent",
@@ -485,7 +499,7 @@ pub extern "system" fn BTCpuIsProcessorFeaturePresent(feature: u32) -> u8 {
 #[unsafe(no_mangle)]
 pub extern "system" fn BTCpuUpdateProcessorInformation(info: PVOID) {
     if sim::active() {
-        let i = cpu::cpu_info();
+        let i = cpu::cpu_info_for(sim::avx_enabled());
         let p = info as *mut u8;
         // SAFETY: Wine's SYSTEM_CPU_INFORMATION: architecture, level, revision,
         // (MaximumProcessors kept), feature bits.

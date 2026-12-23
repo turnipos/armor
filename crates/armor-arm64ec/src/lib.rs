@@ -593,7 +593,7 @@ unsafe fn redirect(base: usize, p: usize) -> usize {
 // ---------------------------------------------------------------------------------------------------------------
 // counters and FEX entry points
 
-const N: usize = 16;
+const N: usize = 17;
 #[derive(Clone, Copy)]
 #[repr(usize)]
 enum F {
@@ -610,6 +610,7 @@ enum F {
     FlushInstructionCacheHeavy,
     BTCpu64FlushInstructionCache,
     BTCpu64NotifyMemoryDirty,
+    BTCpu64NotifyMemoryWrite,
     BTCpu64NotifyReadFile,
     BTCpu64IsProcessorFeaturePresent,
     UpdateProcessorInformation,
@@ -628,6 +629,7 @@ const NAMES: [&str; N] = [
     "FlushInstructionCacheHeavy",
     "BTCpu64FlushInstructionCache",
     "BTCpu64NotifyMemoryDirty",
+    "BTCpu64NotifyMemoryWrite",
     "BTCpu64NotifyReadFile",
     "BTCpu64IsProcessorFeaturePresent",
     "UpdateProcessorInformation",
@@ -853,6 +855,9 @@ fn fex_forward(quiet: bool) -> NTSTATUS {
     for (i, n) in NAMES.iter().enumerate() {
         let p = unsafe { find_export(base, n) };
         if p == 0 || p == usize::MAX {
+            if *n == "BTCpu64NotifyMemoryWrite" {
+                continue;
+            }
             line("target lacks export ").s(n).out();
             return STATUS_ENTRYPOINT_NOT_FOUND;
         }
@@ -1349,6 +1354,23 @@ pub unsafe extern "system" fn BTCpu64NotifyMemoryDirty(a: PVOID, s: usize) {
         // A write Armor didn't see (Wine unprotected the page in a syscall):
         // the page's generation moves too.
         ec::release(a as u64, s);
+    }
+    if f != 0 {
+        let f: unsafe extern "system" fn(PVOID, usize) = unsafe { core::mem::transmute(f) };
+        unsafe { f(a, s) }
+    }
+}
+
+/// Optional memory-write hook (self-process `NtWriteVirtualMemory` and Wine
+/// write-notification patches): releases SMC holds and invalidates cached
+/// translations and direct EC stubs for `[a, a + s)` without an extra fault.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn BTCpu64NotifyMemoryWrite(a: PVOID, s: usize) {
+    let f = hit(F::BTCpu64NotifyMemoryWrite);
+    if ARMOR.load(Relaxed) {
+        syscall::vm_cache_invalidate_range_or_all(a as u64, s);
+        ec::release(a as u64, s);
+        return;
     }
     if f != 0 {
         let f: unsafe extern "system" fn(PVOID, usize) = unsafe { core::mem::transmute(f) };

@@ -1315,6 +1315,8 @@ unsafe fn armor_run_loop(
             // SAFETY: `st` holds the exact guest state; rip is EC code or an ntdll syscall stub.
             Stop::Native { rip } => {
                 let fast_exit = label!("armor_ec_fast_exit") as u64;
+                let ec_late = label!("armor_ec_late") as u64;
+                let x64_ret = ARMOR_X64_RET.load(Ordering::Acquire) as u64;
                 unsafe {
                     let site = core::mem::replace(&mut (*st).exit_site, 0);
                     if let Some(dst) = crate::syscall::redirect_ntdll_syscall(rip) {
@@ -1322,7 +1324,34 @@ unsafe fn armor_run_loop(
                             && TRACE.load(Ordering::Relaxed) == 0
                             && ntdll_redir_insert(rip, dst)
                         {
-                            if site & 1 != 0 {
+                            if site != 0
+                                && x64_ret != 0
+                                && let Some(entry_thunk) = resolve_direct_ec_entry_thunk(dst)
+                            {
+                                if site & 1 != 0 {
+                                    cache().patch_ic_native_direct(
+                                        st,
+                                        site & !1,
+                                        rip,
+                                        dst,
+                                        entry_thunk,
+                                        x64_ret,
+                                        fast_exit,
+                                        ec_late,
+                                    );
+                                } else {
+                                    cache().link_native_direct(
+                                        st,
+                                        site,
+                                        rip,
+                                        dst,
+                                        entry_thunk,
+                                        x64_ret,
+                                        fast_exit,
+                                        ec_late,
+                                    );
+                                }
+                            } else if site & 1 != 0 {
                                 cache().patch_ic_native(st, site & !1, rip, fast_exit);
                             } else if site != 0 {
                                 cache().link_native(st, site, rip, fast_exit);
@@ -1337,7 +1366,34 @@ unsafe fn armor_run_loop(
                         && mxcsr_masks_of((*st).mxcsr) == MXCSR_ALL_MASKED
                         && TRACE.load(Ordering::Relaxed) == 0
                     {
-                        if site & 1 != 0 {
+                        if site != 0
+                            && x64_ret != 0
+                            && let Some(entry_thunk) = resolve_direct_ec_entry_thunk(rip)
+                        {
+                            if site & 1 != 0 {
+                                cache().patch_ic_native_direct(
+                                    st,
+                                    site & !1,
+                                    rip,
+                                    rip,
+                                    entry_thunk,
+                                    x64_ret,
+                                    fast_exit,
+                                    ec_late,
+                                );
+                            } else {
+                                cache().link_native_direct(
+                                    st,
+                                    site,
+                                    rip,
+                                    rip,
+                                    entry_thunk,
+                                    x64_ret,
+                                    fast_exit,
+                                    ec_late,
+                                );
+                            }
+                        } else if site & 1 != 0 {
                             cache().patch_ic_native(st, site & !1, rip, fast_exit);
                         } else if site != 0 {
                             cache().link_native(st, site, rip, fast_exit);
@@ -1887,10 +1943,51 @@ global_asm!(
     reset_inner = sym armor_reset_inner,
 );
 
+/// Validate that `ec_target` has a committed, non-guard, readable+executable
+/// entry-thunk offset at `[ec_target - 4]` (rejecting exit-thunk return word
+/// `0xd63f0200`) and that the resolved `entry_thunk_pc` is executable EC code.
+fn resolve_direct_ec_entry_thunk(ec_target: u64) -> Option<u64> {
+    if ec_target < 4 || ec_target & 3 != 0 || !is_ec_code(ec_target) {
+        return None;
+    }
+    let (_, _, st0, prot0) = crate::syscall::query(ec_target - 4)?;
+    if st0 != MEM_COMMIT
+        || !is_exec_prot(prot0)
+        || !is_readable_prot(prot0)
+        || prot0 & PAGE_GUARD != 0
+    {
+        return None;
+    }
+    // SAFETY: `[ec_target - 4, ec_target)` is committed, non-guard, readable+exec EC code.
+    let w = unsafe { ((ec_target - 4) as *const u32).read_unaligned() };
+    // Exit-thunk return (`blr x16` at `[x9, #-4]`): not a function entry thunk.
+    if w == 0xd63f_0200 {
+        return None;
+    }
+    let off = ((w as i32) & !3) as i64 as u64;
+    let entry_thunk_pc = ec_target.wrapping_add(off);
+    if entry_thunk_pc == 0 || entry_thunk_pc & 3 != 0 || !is_ec_code(entry_thunk_pc) {
+        return None;
+    }
+    let (_, _, st1, prot1) = crate::syscall::query(entry_thunk_pc)?;
+    if st1 != MEM_COMMIT
+        || !is_exec_prot(prot1)
+        || !is_readable_prot(prot1)
+        || prot1 & PAGE_GUARD != 0
+    {
+        return None;
+    }
+    Some(entry_thunk_pc)
+}
+
 /// Drop translations of guest code in `[a, a + len)` (frees, icache flushes,
 /// file reads into code). Wine calls these outside the simulation.
 pub fn invalidate(a: u64, len: usize) {
-    if len == 0 || CACHE.load(Ordering::Acquire).is_null() {
+    if CACHE.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    if len == 0 {
+        cache().invalidate_all_native();
         return;
     }
     let hi = a.saturating_add(len as u64);
@@ -1900,6 +1997,7 @@ pub fn invalidate(a: u64, len: usize) {
         return;
     }
     ntdll_redir_clear_if_overlaps(a, hi);
+    cache().invalidate_native_range(a, hi);
     cache().invalidate(None, a, hi);
 }
 
@@ -1909,6 +2007,7 @@ pub fn flush_all() {
     if CACHE.load(Ordering::Acquire).is_null() {
         return;
     }
+    cache().invalidate_all_native();
     // Pass this thread's registered state when present so a full flush called
     // inside `drain()` while in simulation acks itself instead of waiting on
     // its own `W_IN_SIM`.
@@ -1931,7 +2030,11 @@ pub fn flush_all() {
 /// into `[a, a + len)` (§4.3): give back pages the SMC tracker holds and drop
 /// their translations.
 pub fn release(a: u64, len: usize) {
-    if len == 0 || CACHE.load(Ordering::Acquire).is_null() {
+    if CACHE.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    if len == 0 {
+        cache().invalidate_all_native();
         return;
     }
     let hi = a.saturating_add(len as u64);
@@ -1941,6 +2044,7 @@ pub fn release(a: u64, len: usize) {
     }
     ntdll_redir_clear_if_overlaps(a, hi);
     pdata_bytes_changed(a, hi);
+    cache().invalidate_native_range(a, hi);
     if in_drain() {
         cache().drop_pages(a, hi);
     } else {
@@ -2462,7 +2566,11 @@ pub fn unregister_module_hints_free(addr: u64, len: usize) {
 
 /// `NotifyMemoryProtect(after = 0)` (§4.3).
 pub fn begin_protect(a: u64, len: usize, prot: u32) {
-    if len == 0 || CACHE.load(Ordering::Acquire).is_null() {
+    if CACHE.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    if len == 0 {
+        cache().invalidate_all_native();
         return;
     }
     let hi = a.saturating_add(len as u64);
@@ -2472,6 +2580,7 @@ pub fn begin_protect(a: u64, len: usize, prot: u32) {
     }
     ntdll_redir_clear_if_overlaps(a, hi);
     pdata_on_protect(a, hi, prot);
+    cache().invalidate_native_range(a, hi);
     let writable_new = matches!(prot & 0xff, 0x04 | 0x08 | 0x40 | 0x80);
     if writable_new {
         cache().invalidate_readonly_hints(a, hi);
@@ -2481,7 +2590,13 @@ pub fn begin_protect(a: u64, len: usize, prot: u32) {
 
 /// `NotifyMemoryProtect(after = 1)` (§4.3).
 pub fn end_protect(a: u64, len: usize, ok: bool, prot: u32) {
-    if len == 0 || CACHE.load(Ordering::Acquire).is_null() {
+    if CACHE.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    if len == 0 {
+        if ok {
+            cache().invalidate_all_native();
+        }
         return;
     }
     let hi = a.saturating_add(len as u64);
@@ -2493,6 +2608,7 @@ pub fn end_protect(a: u64, len: usize, ok: bool, prot: u32) {
     if ok {
         ntdll_redir_clear_if_overlaps(a, hi);
         pdata_on_protect(a, hi, prot);
+        cache().invalidate_native_range(a, hi);
         if writable_new {
             cache().invalidate_readonly_hints(a, hi);
         }
@@ -2504,7 +2620,11 @@ pub fn end_protect(a: u64, len: usize, ok: bool, prot: u32) {
 /// (§4.3): a protect over pages that may already hold code (V8 flips its JIT
 /// pages W^X this way).
 pub fn begin_commit(a: u64, len: usize) {
-    if len == 0 || CACHE.load(Ordering::Acquire).is_null() {
+    if CACHE.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    if len == 0 {
+        cache().invalidate_all_native();
         return;
     }
     let hi = a.saturating_add(len as u64);
@@ -2512,12 +2632,19 @@ pub fn begin_commit(a: u64, len: usize) {
     if a < end && hi > lo {
         return;
     }
+    cache().invalidate_native_range(a, hi);
     cache().begin_commit(a, hi);
 }
 
 /// `NotifyMemoryAlloc(after = 1)` for that commit (also on failure).
 pub fn end_commit(a: u64, len: usize, ok: bool, prot: u32) {
-    if len == 0 || CACHE.load(Ordering::Acquire).is_null() {
+    if CACHE.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    if len == 0 {
+        if ok {
+            cache().invalidate_all_native();
+        }
         return;
     }
     let hi = a.saturating_add(len as u64);
@@ -2529,6 +2656,7 @@ pub fn end_commit(a: u64, len: usize, ok: bool, prot: u32) {
     if ok {
         ntdll_redir_clear_if_overlaps(a, hi);
         pdata_on_protect(a, hi, prot);
+        cache().invalidate_native_range(a, hi);
         if writable_new {
             cache().invalidate_readonly_hints(a, hi);
         }
@@ -2539,7 +2667,11 @@ pub fn end_commit(a: u64, len: usize, ok: bool, prot: u32) {
 /// `BTCpu64FlushInstructionCache` / `FlushInstructionCacheHeavy` for a non-zero
 /// range (§4.3): clear any cross-process write hold and drop translations.
 pub fn flush_icache_range(a: u64, len: usize) {
-    if len == 0 || CACHE.load(Ordering::Acquire).is_null() {
+    if CACHE.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    if len == 0 {
+        cache().invalidate_all_native();
         return;
     }
     let hi = a.saturating_add(len as u64);
@@ -2551,6 +2683,7 @@ pub fn flush_icache_range(a: u64, len: usize) {
     // stale `.pdata` proofs go here, `.rdata`/metadata ones in the cache.
     ntdll_redir_clear_if_overlaps(a, hi);
     pdata_bytes_changed(a, hi);
+    cache().invalidate_native_range(a, hi);
     cache().flush_icache_range(a, hi);
 }
 
@@ -3203,8 +3336,8 @@ unsafe extern "C" fn armor_reset_inner(rec: PVOID, x64: PVOID, arm: PVOID) -> NT
         // triggered by Wine's exception frame on small fiber/thread stacks.
         unsafe { try_recover_smc_stack_overflow(a, rec as *const u8, arm, addr, pc, lo, hi) };
     }
-    if !(lo..hi).contains(&pc) {
-        if code == STATUS_DATATYPE_MISALIGNMENT {
+    if !(lo..hi).contains(&pc) || cache().is_persistent_ec_stub(pc) {
+        if code == STATUS_DATATYPE_MISALIGNMENT && !(lo..hi).contains(&pc) {
             // SAFETY: `arm` is the faulting native context at `pc`.
             unsafe { native_unaligned(a, arm, pc) };
         }

@@ -36,7 +36,9 @@
 //! `CpuState` first ([`AreaSync::complete`]), so `NtGetContextThread`, user
 //! callbacks (`Wow64KiUserCallbackDispatcher`) and SEH still see exact state.
 
-use crate::context::{Wow64Context, X86Extra, fast_words, flags, gpr, load, store, store_fast};
+use crate::context::{
+    Wow64Context, X86Extra, fast_words, flags, gpr, load_area, store_area, store_fast,
+};
 use armor_core::state::{CpuState, Reason, WOW64_BOP_CODE, WOW64_UNIX_OPCODE};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -163,6 +165,8 @@ pub struct FastToken {
 /// suspended thread touches them.
 #[derive(Debug, Default)]
 pub struct AreaSync {
+    /// Whether this thread's CPU area carries a validated `WOW64_CONTEXT_XSTATE`.
+    avx: bool,
     /// The area holds only the fast subset of the live state.
     stale: AtomicBool,
     /// Bumped by every `BTCpuSetContext` aimed at this thread.
@@ -171,11 +175,30 @@ pub struct AreaSync {
 }
 
 impl AreaSync {
+    pub fn new(avx: bool) -> Self {
+        Self {
+            avx,
+            ..Self::default()
+        }
+    }
+
+    pub fn avx(&self) -> bool {
+        self.avx
+    }
+
+    fn full_flags(&self) -> u32 {
+        if self.avx {
+            flags::ALL_XSTATE
+        } else {
+            flags::ALL
+        }
+    }
+
     pub fn is_stale(&self) -> bool {
         self.stale.load(Relaxed)
     }
 
-    /// Unix call: store the fast subset only.
+    /// Unix call: store the fast subset only (zero XSTATE overhead).
     pub fn enter_fast(&self, st: &CpuState, ctx: &mut Wow64Context) -> FastToken {
         store_fast(st, ctx);
         self.stale.store(true, Relaxed);
@@ -189,41 +212,63 @@ impl AreaSync {
     /// Back from a unix call. Reloads the whole state when the area was set
     /// meanwhile (a user callback's restore, a `BTCpuSetContext`, or an
     /// integer register rewritten behind our back); returns whether it did.
-    pub fn leave_fast(
+    ///
+    /// # Safety
+    /// `ctx` must point to a readable `WOW64_CONTEXT` (plus `CONTEXT_EX`/`XSTATE`
+    /// when `self.avx` is true).
+    pub unsafe fn leave_fast(
         &self,
         tok: FastToken,
         st: &mut CpuState,
         x: &mut X86Extra,
-        ctx: &Wow64Context,
+        ctx: *const Wow64Context,
     ) -> bool {
-        if self.set_gen.load(Relaxed) == tok.set_gen && fast_words(ctx) == tok.words {
+        // SAFETY: `ctx` points to a readable `WOW64_CONTEXT`.
+        let cur_words = fast_words(unsafe { &*ctx });
+        if self.set_gen.load(Relaxed) == tok.set_gen && cur_words == tok.words {
             return false;
         }
-        self.reload(st, x, ctx);
+        // SAFETY: forwarded to `reload`.
+        unsafe { self.reload(st, x, ctx) };
         true
     }
 
-    /// Syscall, exception, suspend: the area gets everything.
-    pub fn flush_full(&self, st: &CpuState, x: &X86Extra, ctx: &mut Wow64Context) {
-        store(st, x, flags::ALL, ctx);
+    /// Syscall, exception, suspend: the area gets everything (including XSTATE when enabled).
+    ///
+    /// # Safety
+    /// `ctx` must point to a writable `WOW64_CONTEXT` (plus `CONTEXT_EX`/`XSTATE`
+    /// when `self.avx` is true).
+    pub unsafe fn flush_full(&self, st: &CpuState, x: &X86Extra, ctx: *mut Wow64Context) {
+        // SAFETY: forwarded to `store_area`.
+        unsafe { store_area(st, x, self.full_flags(), self.avx, ctx) };
         self.stale.store(false, Relaxed);
         self.stats.full.fetch_add(1, Relaxed);
     }
 
     /// The area is the truth again (Simulate entry, after a syscall or a raise).
-    pub fn reload(&self, st: &mut CpuState, x: &mut X86Extra, ctx: &Wow64Context) {
-        load(ctx, flags::ALL, st, x);
+    ///
+    /// # Safety
+    /// `ctx` must point to a readable `WOW64_CONTEXT` (plus `CONTEXT_EX`/`XSTATE`
+    /// when `self.avx` is true).
+    pub unsafe fn reload(&self, st: &mut CpuState, x: &mut X86Extra, ctx: *const Wow64Context) {
+        // SAFETY: forwarded to `load_area`.
+        unsafe { load_area(ctx, self.full_flags(), self.avx, st, x) };
         self.stale.store(false, Relaxed);
         self.stats.reloads.fetch_add(1, Relaxed);
     }
 
     /// Before Wine reads or merges into the area: finish a fast store.
     /// Returns whether there was anything to finish.
-    pub fn complete(&self, st: &CpuState, x: &X86Extra, ctx: &mut Wow64Context) -> bool {
+    ///
+    /// # Safety
+    /// `ctx` must point to a writable `WOW64_CONTEXT` (plus `CONTEXT_EX`/`XSTATE`
+    /// when `self.avx` is true).
+    pub unsafe fn complete(&self, st: &CpuState, x: &X86Extra, ctx: *mut Wow64Context) -> bool {
         if !self.stale.swap(false, Relaxed) {
             return false;
         }
-        store(st, x, flags::ALL, ctx);
+        // SAFETY: forwarded to `store_area`.
+        unsafe { store_area(st, x, self.full_flags(), self.avx, ctx) };
         self.stats.completed.fetch_add(1, Relaxed);
         true
     }
@@ -547,11 +592,14 @@ mod tests {
         assert!(area.extended_registers.iter().all(|&b| b == 0));
         // Nobody looked: no reload, area still stale.
         let (mut st2, mut x2) = (st, x);
-        assert!(!s.leave_fast(tok, &mut st2, &mut x2, &area));
+        // SAFETY: `area` is a live local `Wow64Context` (`avx == false`).
+        assert!(!unsafe { s.leave_fast(tok, &mut st2, &mut x2, &area) });
         assert!(s.is_stale());
         // A GetContext completes it.
-        assert!(s.complete(&st, &x, &mut area));
-        assert!(!s.complete(&st, &x, &mut area));
+        // SAFETY: `area` is a live local `Wow64Context` (`avx == false`).
+        assert!(unsafe { s.complete(&st, &x, &mut area) });
+        // SAFETY: `area` is a live local `Wow64Context` (`avx == false`).
+        assert!(!unsafe { s.complete(&st, &x, &mut area) });
         assert_eq!(area.seg_cs, 0x23);
         assert_eq!(area.eflags & 0x202, 0x202);
         assert_eq!(area.extended_registers[fx::XMM0 + 48], 0xcd);
@@ -570,18 +618,22 @@ mod tests {
         let mut x = ox;
         st.rip = 0x7720_0000; // popped to the return address before the call
         let tok = s.enter_fast(&st, &mut area);
-        s.complete(&st, &x, &mut area);
+        // SAFETY: `area` is a live local `Wow64Context` (`avx == false`).
+        unsafe { s.complete(&st, &x, &mut area) };
         let saved = area;
         // Callback: new context, nested run clobbers the live state.
         area.eip = 0x7730_0000;
         s.note_set();
-        s.reload(&mut st, &mut x, &area);
+        // SAFETY: `area` is a live local `Wow64Context` (`avx == false`).
+        unsafe { s.reload(&mut st, &mut x, &area) };
         st.gpr[gpr::EBX] = 0xbad;
-        s.flush_full(&st, &x, &mut area); // NtCallbackReturn is a syscall
+        // SAFETY: `area` is a live local `Wow64Context` (`avx == false`).
+        unsafe { s.flush_full(&st, &x, &mut area) }; // NtCallbackReturn is a syscall
         // Restore.
         area = saved;
         s.note_set();
-        assert!(s.leave_fast(tok, &mut st, &mut x, &area));
+        // SAFETY: `area` is a live local `Wow64Context` (`avx == false`).
+        assert!(unsafe { s.leave_fast(tok, &mut st, &mut x, &area) });
         assert_eq!(st.rip, 0x7720_0000);
         assert_eq!(st.gpr[gpr::EBX], 0x103);
         assert_eq!(st.xmm[3], 0xabcd);
@@ -593,9 +645,11 @@ mod tests {
         let s = AreaSync::default();
         let mut area = Wow64Context::zeroed();
         let tok = s.enter_fast(&st, &mut area);
-        s.complete(&st, &x, &mut area);
+        // SAFETY: `area` is a live local `Wow64Context` (`avx == false`).
+        unsafe { s.complete(&st, &x, &mut area) };
         area.esi = 0x1234; // written behind our back (unix side, another process)
-        assert!(s.leave_fast(tok, &mut st, &mut x, &area));
+        // SAFETY: `area` is a live local `Wow64Context` (`avx == false`).
+        assert!(unsafe { s.leave_fast(tok, &mut st, &mut x, &area) });
         assert_eq!(st.gpr[gpr::ESI], 0x1234);
     }
 
@@ -605,7 +659,8 @@ mod tests {
         let s = AreaSync::default();
         let mut area = Wow64Context::zeroed();
         s.enter_fast(&st, &mut area);
-        s.flush_full(&st, &x, &mut area);
+        // SAFETY: `area` is a live local `Wow64Context` (`avx == false`).
+        unsafe { s.flush_full(&st, &x, &mut area) };
         assert!(!s.is_stale());
         assert_eq!(area.seg_cs, 0x23);
         assert_eq!(area.ebx, 0x103);

@@ -33,9 +33,9 @@ pub fn wrap_guard_wanted(get: RawGetter<'_>) -> bool {
 }
 
 /// Translator options for 32-bit WoW64 guest code. `base` carries the host
-/// features. The guest is mapped 1:1 in the low 4 GiB (`guest_base` 0). AVX
-/// stays off: `WOW64_CONTEXT` carries FXSAVE only (no XSTATE yet) and the
-/// guest CPU advertises none (`cpu.rs`).
+/// features. The guest is mapped 1:1 in the low 4 GiB (`guest_base` 0). AVX /
+/// AVX2 / FMA3 / BMI2 follow `k.avx` (default on) and are intersected by
+/// `sim::process_init` with the runtime `WOW64_CONTEXT_XSTATE` probe.
 pub fn x86_options(base: Options, k: Knobs) -> Option<Options> {
     let mut features = base.features;
     if k.no_afp {
@@ -61,7 +61,8 @@ pub fn x86_options(base: Options, k: Knobs) -> Option<Options> {
         inline_ras: k.inline_ras_for(Mode::X86),
         // `sim::process_init` keeps it only once the 4 GiB guard is reserved.
         wrap_guard: k.wrap_guard,
-        avx: false,
+        // `sim::process_init` keeps it only once `WOW64_CONTEXT_XSTATE` is verified.
+        avx: k.avx,
         tso_forward: k.tso_forward,
         ..base
     })
@@ -160,8 +161,8 @@ pub const STATE_CONVENTIONS: &[(&str, &str)] = &[
         "the x87 stack in f64 (physical slots), FCW/FSW/FTW; binary80 only at context boundaries",
     ),
     (
-        "mxcsr, xmm[0..8]",
-        "SSE state; xmm[8..16] and ymm_hi unused",
+        "mxcsr, xmm[0..8], ymm_hi[0..8]",
+        "SSE/AVX state (ymm_hi[0..8] bridged via WOW64_CONTEXT_XSTATE when available; xmm/ymm_hi[8..16] unused)",
     ),
     ("rt[W_POLL] low 32 bits", "the CPU area's SuspendDoorbell"),
 ];
@@ -180,7 +181,16 @@ mod tests {
         assert_eq!(o.mode, Mode::X86);
         assert_eq!(o.guest_base, 0);
         assert_eq!(o.policy, Policy::Proven);
-        assert!(!o.fuel_poll && !o.avx);
+        assert!(!o.fuel_poll);
+        assert!(
+            o.avx,
+            "32-bit default: AVX/AVX2 on (process_init gates on WOW64_CONTEXT_XSTATE)"
+        );
+        let no_avx = Knobs {
+            avx: false,
+            ..Knobs::default()
+        };
+        assert!(!x86_options(base, no_avx).unwrap().avx, "ARMOR_AVX=0");
         assert!(o.in_region_loops && o.indirect_ic && o.inline_l1_indirect);
         assert!(o.inline_ras, "32-bit default: pinned-x23 inline RAS on");
         let no_ras = Knobs {

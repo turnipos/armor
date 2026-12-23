@@ -1742,3 +1742,215 @@ fn b4_v9_mmap_entry_flags_live_and_superblock_smc() {
     c3.detach(t3);
     drop(mem);
 }
+
+/// End-to-end B5 verification on `MacHost` (2 × 128 MiB demand-paged arenas):
+/// 1. `link_native_direct` emits a 160-byte persistent stub in the island's
+///    non-discarded 256 KiB band and patches the source direct exit site.
+/// 2. `is_persistent_ec_stub` distinguishes persistent stubs from regular JIT code.
+/// 3. Full cache flushes keep the persistent stub mapped (not discarded by
+///    `discard_code`) and reuse the exact same slot when the arena becomes active again.
+/// 4. Non-overlapping `invalidate_native_range` skips `CodeLock` via the 64 KiB
+///    bloom filter; overlapping `invalidate_native_range` on `entry_thunk_pc`
+///    patches stub `+0` from `nop -> b .Lfallback` and restores the source exit site.
+/// 5. `patch_ic_native_direct` + `invalidate_all_native` retires the stub and
+///    unpatches the `IcSite`.
+#[test]
+fn b5_direct_ec_stub_persist_and_invalidate() {
+    use armor_core::Options;
+    use armor_runtime::{Cache, Config, Stop, slice_fetch};
+
+    let base = 0x1_5000_0000u64;
+    let ec_target = 0x7ff7_1234_0000u64;
+    let entry_thunk = 0x7ff7_1234_2000u64;
+    let ec_target2 = 0x7ff7_2234_0000u64;
+    let entry_thunk2 = 0x7ff7_2234_2000u64;
+    let x64_ret = 0x7ff7_9999_0000u64;
+    let fast_exit = 0x7ff7_aaaa_0000u64;
+    let ec_late = 0x7ff7_bbbb_0000u64;
+
+    let mut img = vec![0xccu8; 0x4000];
+    // Region 1 at base + 0x1000: `jmp base + 0x10000` (direct exit targeting
+    // outside `img`, matching a real jump into an ARM64EC native DLL).
+    let ec_rip1 = base + 0x1_0000;
+    let ec_rip2 = base + 0x2_0000;
+    let rel = (ec_rip1 as i64 - (base as i64 + 0x1005)) as i32;
+    img[0x1000] = 0xe9;
+    img[0x1001..0x1005].copy_from_slice(&rel.to_le_bytes());
+    // Region 2 at base + 0x3000: `jmp rax` (indirect exit with an IcSite).
+    img[0x3000..0x3002].copy_from_slice(&[0xff, 0xe0]);
+
+    let cfg = Config {
+        arena_size: 128 << 20,
+        arenas: 2,
+        l2_log2: 12,
+        max_threads: 4,
+        opts: Options {
+            indirect_ic: true,
+            ..Options::default()
+        },
+        smc: false,
+        ..Config::default()
+    };
+    let c = Cache::new(MacHost::new(), cfg).expect("128 MiB cache");
+    let mut t = c.attach().expect("attach");
+    let st_ptr = &mut *t.state as *mut armor_core::state::CpuState;
+
+    // Compile Region 1 by running until `stop = ec_rip1`.
+    let fetch = slice_fetch(base, &img);
+    t.state.rip = base + 0x1000;
+    t.state.fuel = 10_000;
+    t.state.mxcsr = 0x1f80;
+    assert_eq!(c.run(&mut t, &fetch, Some(ec_rip1)), Stop::Done);
+    let r1_entry = c.lookup(base + 0x1000).expect("Region 1 compiled");
+    assert!(!c.is_persistent_ec_stub(r1_entry));
+
+    // Find Region 1's direct exit `site` (recorded in `t.state.exit_site` on exit!).
+    let site1 = t.state.exit_site;
+    assert_ne!(site1, 0, "direct exit must populate exit_site");
+    // SAFETY: `site1` is a 4-byte branch instruction in live Region 1.
+    let orig_word = unsafe { (site1 as *const u32).read() };
+
+    // 1. Link Region 1's direct exit to a persistent direct EC stub.
+    // SAFETY: `st_ptr` is this thread's registered state (outside simulation).
+    unsafe {
+        c.link_native_direct(
+            st_ptr,
+            site1,
+            ec_rip1,
+            ec_target,
+            entry_thunk,
+            x64_ret,
+            fast_exit,
+            ec_late,
+        );
+    }
+    // SAFETY: `site1` now holds `b stub_addr`.
+    let patched_word = unsafe { (site1 as *const u32).read() };
+    assert_ne!(patched_word, orig_word, "direct site must be patched");
+    assert_eq!(
+        patched_word >> 26,
+        0b000101,
+        "patched direct exit must be `b`"
+    );
+    let imm26 = ((patched_word & 0x03ff_ffff) as i32) << 6 >> 6;
+    let stub1 = site1.wrapping_add((imm26 as i64 * 4) as u64);
+    assert!(
+        c.is_persistent_ec_stub(stub1),
+        "stub1 must lie in persistent EC band"
+    );
+    // SAFETY: `stub1` is mapped in our arena's persistent EC band.
+    let w_stub1 = unsafe { (stub1 as *const u32).read() };
+    assert_eq!(w_stub1, 0xd503_201f, "+0 must be nop");
+
+    // 2. Two full flushes cycle Arena 0 -> Arena 1 -> Arena 0: `stub1` must NOT
+    //    be discarded (still `nop`) and must be reused on Arena 0!
+    c.flush(Some(&mut t));
+    c.flush(Some(&mut t));
+    // SAFETY: `stub1` is persistent and never discarded by `flush_st`.
+    let w_after_flush = unsafe { (stub1 as *const u32).read() };
+    assert_eq!(
+        w_after_flush, 0xd503_201f,
+        "persistent stub must survive arena flush + discard_code"
+    );
+
+    // Recompile Region 1 in Arena 0 and re-link: must reuse `stub1`!
+    t.state.rip = base + 0x1000;
+    t.state.fuel = 10_000;
+    assert_eq!(c.run(&mut t, &fetch, Some(ec_rip1)), Stop::Done);
+    let site1b = t.state.exit_site;
+    // SAFETY: `site1b` is a live branch instruction in Region 1.
+    let orig_word_b = unsafe { (site1b as *const u32).read() };
+    // SAFETY: `st_ptr` is this thread's registered state.
+    unsafe {
+        c.link_native_direct(
+            st_ptr,
+            site1b,
+            ec_rip1,
+            ec_target,
+            entry_thunk,
+            x64_ret,
+            fast_exit,
+            ec_late,
+        );
+    }
+    // SAFETY: `site1b` now holds `b stub`.
+    let patched_b = unsafe { (site1b as *const u32).read() };
+    let imm26_b = ((patched_b & 0x03ff_ffff) as i32) << 6 >> 6;
+    let stub1_reused = site1b.wrapping_add((imm26_b as i64 * 4) as u64);
+    assert_eq!(
+        stub1_reused, stub1,
+        "persistent stub must be reused in Arena 0"
+    );
+
+    // 3. Non-overlapping `invalidate_native_range` misses bloom and keeps `stub1` live.
+    c.invalidate_native_range(0x0000_0002_0000_0000, 0x0000_0002_0001_0000);
+    // SAFETY: `stub1` is mapped.
+    let w_bloom_miss = unsafe { (stub1 as *const u32).read() };
+    assert_eq!(w_bloom_miss, 0xd503_201f);
+
+    // 4. Invalidating `entry_thunk` patches `stub1 + 0` to `b .Lfallback` AND
+    //    restores `site1b` back to `orig_word_b`!
+    c.invalidate_native_range(entry_thunk, entry_thunk + 4);
+    // SAFETY: `stub1` and `site1b` are mapped.
+    let (w_stub1_inval, w_site1b_restored) =
+        unsafe { ((stub1 as *const u32).read(), (site1b as *const u32).read()) };
+    assert_eq!(
+        w_stub1_inval,
+        armor_runtime::glue::DIRECT_EC_FALLBACK_PATCH,
+        "invalidated stub +0 must be patched to b .Lfallback"
+    );
+    assert_eq!(
+        w_site1b_restored, orig_word_b,
+        "incoming direct exit site must be restored on stub invalidation"
+    );
+
+    // 5. Indirect IC path (`patch_ic_native_direct`) + `invalidate_all_native`.
+    t.state.rip = base + 0x3000;
+    t.state.gpr[0] = ec_rip2; // stop target
+    t.state.fuel = 10_000;
+    assert_eq!(c.run(&mut t, &fetch, Some(ec_rip2)), Stop::Done);
+    let ic_site = t.state.exit_site;
+    assert_ne!(
+        ic_site & 1,
+        0,
+        "indirect exit must report IC site with bit 0 set"
+    );
+    let ic_branch = ic_site & !1;
+    // SAFETY: `ic_branch` is a live branch instruction in Region 2.
+    let orig_ic_branch = unsafe { (ic_branch as *const u32).read() };
+    // SAFETY: `st_ptr` is this thread's registered state.
+    unsafe {
+        c.patch_ic_native_direct(
+            st_ptr,
+            ic_branch,
+            ec_rip2,
+            ec_target2,
+            entry_thunk2,
+            x64_ret,
+            fast_exit,
+            ec_late,
+        );
+    }
+    // SAFETY: `ic_branch` now holds `b stub2`.
+    let patched_ic = unsafe { (ic_branch as *const u32).read() };
+    assert_ne!(patched_ic, orig_ic_branch);
+    let imm26_ic = ((patched_ic & 0x03ff_ffff) as i32) << 6 >> 6;
+    let stub2 = ic_branch.wrapping_add((imm26_ic as i64 * 4) as u64);
+    assert!(c.is_persistent_ec_stub(stub2));
+    assert_ne!(stub2, stub1, "invalidated stub1 slot must never be reused");
+    c.invalidate_all_native();
+    // SAFETY: `stub2` and `ic_branch` are mapped.
+    let (w_stub2_inval, w_ic_restored) = unsafe {
+        (
+            (stub2 as *const u32).read(),
+            (ic_branch as *const u32).read(),
+        )
+    };
+    assert_eq!(w_stub2_inval, armor_runtime::glue::DIRECT_EC_FALLBACK_PATCH);
+    assert_eq!(
+        w_ic_restored, orig_ic_branch,
+        "IC branch must be restored on invalidate_all_native"
+    );
+
+    c.detach(t);
+}

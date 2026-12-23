@@ -34,6 +34,7 @@ pub mod flags {
     pub const XSTATE: u32 = I386 | 0x40;
     pub const FULL: u32 = CONTROL | INTEGER | SEGMENTS;
     pub const ALL: u32 = FULL | FLOATING_POINT | DEBUG_REGISTERS | EXTENDED_REGISTERS;
+    pub const ALL_XSTATE: u32 = ALL | XSTATE;
 }
 
 /// `WOW64_FLOATING_SAVE_AREA` (FNSAVE image, 112 bytes).
@@ -379,6 +380,61 @@ pub fn store(st: &CpuState, x: &X86Extra, which: u32, ctx: &mut Wow64Context) {
     }
     if has(flags::EXTENDED_REGISTERS) {
         store_fxsave(st, x, &mut ctx.extended_registers);
+    }
+}
+
+/// Raw-pointer `WOW64_CONTEXT` (+ optional trailing `CONTEXT_EX` / `XSTATE`)
+/// → `CpuState`. Takes a raw pointer rather than `&Wow64Context` so Rust
+/// provenance covers the `CONTEXT_EX` and `XSTATE` chunks immediately after
+/// `ctx + 0x2cc`.
+///
+/// # Safety
+/// `ctx` must point to a readable `WOW64_CONTEXT`; when `avx` is true and
+/// `which` includes `flags::XSTATE` and `ctx.context_flags` includes
+/// `flags::XSTATE`, the trailing `CONTEXT_EX` and its `All` buffer must also be
+/// readable.
+pub unsafe fn load_area(
+    ctx: *const Wow64Context,
+    which: u32,
+    avx: bool,
+    st: &mut CpuState,
+    x: &mut X86Extra,
+) {
+    // SAFETY: caller guarantees `ctx` points to a readable `WOW64_CONTEXT`.
+    load(unsafe { &*ctx }, which, st, x);
+    if avx && (which & flags::XSTATE) == flags::XSTATE {
+        // SAFETY: raw `ctx` provenance extends past `0x2cc` into `CONTEXT_EX`/`XSTATE`.
+        let hi = unsafe { armor_runtime::xstate::load_wow64_xstate_ymm_hi(ctx as *const u8, true) };
+        st.ymm_hi[..8].copy_from_slice(&hi);
+        st.ymm_hi[8..].fill(0);
+        // Mark YMM upper halves dirty so lazy `zero_ymm_hi` (`vzeroupper`) does not skip zeroing.
+        st.ymm_dirty();
+    }
+}
+
+/// `CpuState` → raw-pointer `WOW64_CONTEXT` (+ optional trailing `CONTEXT_EX` /
+/// `XSTATE`). Uses a raw pointer so writes to `XSTATE` past `ctx + 0x2cc` keep
+/// valid provenance.
+///
+/// # Safety
+/// `ctx` must point to a writable `WOW64_CONTEXT`; when `avx` is true and
+/// `which` includes `flags::XSTATE` and `ctx.context_flags` includes
+/// `flags::XSTATE`, the trailing `CONTEXT_EX` and its `XSTATE` chunk must also
+/// be writable.
+pub unsafe fn store_area(
+    st: &CpuState,
+    x: &X86Extra,
+    which: u32,
+    avx: bool,
+    ctx: *mut Wow64Context,
+) {
+    // SAFETY: caller guarantees `ctx` points to a writable `WOW64_CONTEXT`.
+    store(st, x, which, unsafe { &mut *ctx });
+    if avx && (which & flags::XSTATE) == flags::XSTATE {
+        let mut hi = [0u128; 8];
+        hi.copy_from_slice(&st.ymm_hi[..8]);
+        // SAFETY: raw `ctx` provenance extends past `0x2cc` into `CONTEXT_EX`/`XSTATE`.
+        unsafe { armor_runtime::xstate::store_wow64_xstate_ymm_hi(ctx as *mut u8, &hi) };
     }
 }
 
@@ -794,5 +850,70 @@ mod tests {
         assert_eq!(ctx.seg_cs, before.seg_cs);
         assert_eq!(ctx.float_save, before.float_save);
         assert_eq!(ctx.extended_registers, before.extended_registers);
+    }
+
+    #[test]
+    fn area_xstate_roundtrips_ymm0_to_7_and_marks_dirty() {
+        use armor_runtime::xstate::{
+            CONTEXT_WOW64_XSTATE, CTX_WOW64_SIZE, XSTATE_HEADER_SIZE, YMM_HI_SIZE,
+        };
+        #[repr(C)]
+        struct Chunk {
+            offset: i32,
+            length: u32,
+        }
+        #[repr(C)]
+        struct Ex {
+            all: Chunk,
+            legacy: Chunk,
+            xstate: Chunk,
+        }
+        let mut buf = [0u8; 4 + CTX_WOW64_SIZE + 0x40 + XSTATE_HEADER_SIZE + YMM_HI_SIZE];
+        // SAFETY: `+4` stays well within `buf` to test 4-byte (non-8-byte) alignment.
+        let ctx_ptr = unsafe { buf.as_mut_ptr().add(4) } as *mut Wow64Context;
+        let xs_off = 0x34usize;
+        let xs_len = (XSTATE_HEADER_SIZE + YMM_HI_SIZE) as u32;
+        // SAFETY: `buf` holds a 4-byte-aligned `WOW64_CONTEXT` + `CONTEXT_EX` + `XSTATE`.
+        unsafe {
+            (ctx_ptr as *mut u32).write_unaligned(flags::ALL_XSTATE | CONTEXT_WOW64_XSTATE);
+            let ex_ptr = (ctx_ptr as *mut u8).add(CTX_WOW64_SIZE);
+            (ex_ptr as *mut Ex).write_unaligned(Ex {
+                all: Chunk {
+                    offset: -(CTX_WOW64_SIZE as i32),
+                    length: (CTX_WOW64_SIZE + xs_off + xs_len as usize) as u32,
+                },
+                legacy: Chunk {
+                    offset: -(CTX_WOW64_SIZE as i32),
+                    length: CTX_WOW64_SIZE as u32,
+                },
+                xstate: Chunk {
+                    offset: xs_off as i32,
+                    length: xs_len,
+                },
+            });
+            let (mut st, x) = sample();
+            for i in 0..8 {
+                st.ymm_hi[i] = 0x1000_0000_0000_0000u128 + i as u128;
+            }
+            st.ymm_hi[8] = 0xdead_beef;
+            store_area(&st, &x, flags::ALL_XSTATE, true, ctx_ptr);
+
+            let mut back = CpuState {
+                ymm_clean: 1,
+                ..CpuState::default()
+            };
+            back.ymm_hi[8] = 0x1234;
+            let mut bx = X86Extra::default();
+            load_area(
+                ctx_ptr as *const Wow64Context,
+                flags::ALL_XSTATE,
+                true,
+                &mut back,
+                &mut bx,
+            );
+            assert_eq!(&back.ymm_hi[..8], &st.ymm_hi[..8]);
+            assert_eq!(back.ymm_hi[8..], [0u128; 8]);
+            assert_eq!(back.ymm_clean, 0, "load_area must mark ymm_hi dirty");
+        }
     }
 }
