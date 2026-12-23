@@ -4882,13 +4882,18 @@ impl<H: Host> Cache<H> {
             pages.sort_unstable();
             pages.dedup();
             let mut bad_pages = Vec::new();
+            // Advance past whole `ReadExec` VMAs (`m.base + m.len`) so a 30 MiB
+            // `.text` issues ~1-5 `query()` syscalls instead of ~7,500.
+            let mut ok_end = 0u64;
             for p in pages {
-                let ok = self
-                    .host
-                    .query(p)
-                    .is_some_and(|m| m.committed && m.prot == Prot::ReadExec);
-                if !ok {
-                    bad_pages.push(p);
+                if p < ok_end {
+                    continue;
+                }
+                match self.host.query(p) {
+                    Some(m) if m.committed && m.prot == Prot::ReadExec => {
+                        ok_end = m.base.saturating_add(m.len);
+                    }
+                    _ => bad_pages.push(p),
                 }
             }
             if !bad_pages.is_empty() {
@@ -4930,7 +4935,7 @@ impl<H: Host> Cache<H> {
         } else {
             None
         };
-        if !exec_spans.is_empty() {
+        let published_len = if !exec_spans.is_empty() {
             self.publish_cached_batch(
                 st,
                 base,
@@ -4938,8 +4943,10 @@ impl<H: Host> Cache<H> {
                 &buf,
                 &exec_spans,
                 ro_hints_gen,
-            );
-        }
+            )
+        } else {
+            0
+        };
         self.stats
             .disk_segments_loaded
             .fetch_add(u64::from(layout.segments), Ordering::Relaxed);
@@ -4947,10 +4954,11 @@ impl<H: Host> Cache<H> {
             .disk_verified_loaded
             .fetch_add(verified_spans.len() as u64, Ordering::Relaxed);
         let any_verified = !verified_spans.is_empty();
-        let mut loaded_rvas = Vec::with_capacity(exec_spans.len() + verified_spans.len());
+        let published_spans = &exec_spans[..published_len];
+        let mut loaded_rvas = Vec::with_capacity(published_spans.len() + verified_spans.len());
         let mut loaded_extra = Vec::new();
         let mut loaded_bytes = 0usize;
-        for sp in &exec_spans {
+        for sp in published_spans {
             loaded_rvas.push(sp.rip_rva);
             loaded_bytes += sp.byte_len();
             for &(erva, elen) in sp.extra_spans_slice() {
@@ -5005,8 +5013,10 @@ impl<H: Host> Cache<H> {
 
     /// Publish a validated batch of `.armorcache` spans into the active arena
     /// directly from `buf` (zero intermediate `DiskRegion` copies) with one
-    /// shared `pub_seq`, intra-module direct pre-linking, and one batched
-    /// `flush_icache`. Never increments `stats.compiles`.
+    /// shared `pub_seq`, intra-module direct pre-linking, and window-exact
+    /// `flush_icache` (zero dead-air gap flushing). Returns the number of
+    /// leading spans processed before stopping (e.g. on arena cap). Never
+    /// increments `stats.compiles`.
     fn publish_cached_batch(
         &self,
         st: *mut CpuState,
@@ -5015,22 +5025,25 @@ impl<H: Host> Cache<H> {
         buf: &[u8],
         spans: &[crate::diskcache::RecordSpan],
         ro_hints_gen: Option<u64>,
-    ) {
+    ) -> usize {
         let mut g = self.lock_code(Some(st));
         let ro_stale =
             ro_hints_gen.is_some_and(|hgen| self.hints_gen.load(Ordering::Acquire) != hgen);
         let k = g.active;
+        let arena_base = self.arena_base(k);
         let reused = g.arenas[k].reused;
         let seq = self.shared.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let ix = &self.index.arenas[k];
         let mut ix_n = ix.len.load(Ordering::Relaxed);
         debug_assert_eq!(g.arenas[k].metas.len(), ix_n);
-        // Range the batch wrote (hot blocks and cold parts), flushed once.
-        let mut first_block = u64::MAX;
-        let mut last_end = 0u64;
+        // Per 1 MiB window: `(hot_lo, hot_hi, cold_lo, cold_hi)` so `flush_icache`
+        // skips the untouched middle of partially-filled windows (0 dead-air
+        // `dc cvau`/`ic ivau` and 0 phantom RSS page faults).
+        let mut win_ranges: BTreeMap<usize, (u64, u64, u64, u64)> = BTreeMap::new();
         let mut loaded_count = 0u64;
         let mut loop_count = 0u64;
         let mut prelinked_count = 0u64;
+        let mut processed = 0usize;
         type PendingLink = (u32, u64, bool, bool, Vec<(u32, u64, u32, u64, bool)>);
         let mut batch_entries: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
         // guest_rip -> (slot, entry, uses_fp, pure_x87, fp_entry, poll_entry)
@@ -5040,10 +5053,12 @@ impl<H: Host> Cache<H> {
 
         for sp in spans {
             if sp.used_ro_hint() && ro_stale {
+                processed += 1;
                 continue;
             }
             let r_rip = base + u64::from(sp.rip_rva);
             if self.lookup(r_rip).is_some() || batch_targets.contains_key(&r_rip) {
+                processed += 1;
                 continue;
             }
             if ix_n >= ix.capacity() || !disk_load_fits(g.arenas[k].used, 64, self.cfg.arena_size) {
@@ -5054,13 +5069,17 @@ impl<H: Host> Cache<H> {
                 base,
                 img_size,
             ) else {
+                processed += 1;
                 continue;
             };
             let sets_mxcsr = c.sets_mxcsr;
             let pure_x87 = c.pure_x87;
-            let uses_fp = pure_x87 || c.x87_sync || uses_fp_code(&c.code);
+            let uses_fp = rf
+                .uses_fp
+                .unwrap_or_else(|| pure_x87 || c.x87_sync || uses_fp_code(&c.code));
             let need = region_bytes(&c, !sets_mxcsr, uses_fp);
             if (need.0 + need.1 + 15) & !15 > self.cfg.arena_size || ix_n >= ix.capacity() {
+                processed += 1;
                 continue;
             }
             if !disk_load_fits(g.arenas[k].used, need.0 + need.1, self.cfg.arena_size) {
@@ -5070,6 +5089,7 @@ impl<H: Host> Cache<H> {
                 // Active arena full: stop publishing gracefully without flushing.
                 break;
             };
+            processed += 1;
             let block = place.block;
             let entry = block + entry_off(uses_fp);
             let ic_start = g.arenas[k].ic_pool.len() as u32;
@@ -5188,10 +5208,20 @@ impl<H: Host> Cache<H> {
             }
             ix.store(ix_n, block);
             ix_n += 1;
-            first_block = first_block.min(block).min(place.cold);
-            last_end = last_end
-                .max(block + len as u64)
-                .max(place.cold + cold_len as u64);
+            let win = ((block - arena_base) as usize) / WINDOW;
+            let wr = win_ranges
+                .entry(win)
+                .or_insert((u64::MAX, 0, u64::MAX, 0));
+            wr.0 = wr.0.min(block);
+            wr.1 = wr.1.max(block + len as u64);
+            if cold_len > 0 {
+                let cwin = ((place.cold - arena_base) as usize) / WINDOW;
+                let cwr = win_ranges
+                    .entry(cwin)
+                    .or_insert((u64::MAX, 0, u64::MAX, 0));
+                cwr.2 = cwr.2.min(place.cold);
+                cwr.3 = cwr.3.max(place.cold + cold_len as u64);
+            }
             // SAFETY: `info_ptr` was just allocated in the active arena's slab.
             let tagged = l2_tagged(entry, unsafe { &*info_ptr });
             batch_entries.push((r_rip, tagged));
@@ -5253,12 +5283,29 @@ impl<H: Host> Cache<H> {
         }
 
         if loaded_count > 0 {
-            // SAFETY: `[first_block, last_end)` lies inside the active arena.
-            unsafe {
-                self.host
-                    .flush_icache(first_block as *const u8, (last_end - first_block) as usize);
+            for (_, (h_lo, h_hi, c_lo, c_hi)) in win_ranges {
+                if h_lo < h_hi {
+                    // SAFETY: `[h_lo, h_hi)` lies inside freshly written hot code.
+                    unsafe {
+                        self.host
+                            .flush_icache(h_lo as *const u8, (h_hi - h_lo) as usize);
+                    }
+                }
+                if c_lo < c_hi {
+                    // SAFETY: `[c_lo, c_hi)` lies inside freshly written cold code.
+                    unsafe {
+                        self.host
+                            .flush_icache(c_lo as *const u8, (c_hi - c_lo) as usize);
+                    }
+                }
             }
             ix.publish(ix_n);
+            if let Some(bigger) = self.l2().grown_for(batch_entries.len()) {
+                let bigger = Box::into_raw(Box::new(bigger));
+                let old = self.shared.l2.swap(bigger, Ordering::AcqRel);
+                g.limbo_l2.push(old);
+                self.stats.l2_grows.fetch_add(1, Ordering::Relaxed);
+            }
             for (r_rip, tagged_entry) in batch_entries {
                 if !self.l2().insert(r_rip, tagged_entry) {
                     let bigger = Box::into_raw(Box::new(self.l2().grown()));
@@ -5284,6 +5331,7 @@ impl<H: Host> Cache<H> {
                     .fetch_add(prelinked_count, Ordering::Relaxed);
             }
         }
+        processed
     }
 
     // ---- compile and publish (§3.6) ----
@@ -5530,6 +5578,7 @@ impl<H: Host> Cache<H> {
             };
             let from_disk_hit = from_disk.is_some();
             let mut extra_captured = [(0u64, 0usize); armor_core::ir::MAX_EXTRA_SPANS];
+            let mut extra_held = [None::<(u64, u64)>; armor_core::ir::MAX_EXTRA_SPANS];
             let mut extra_captured_len = 0usize;
             let mut c = match from_disk {
                 Some(c) => c,
@@ -5572,6 +5621,7 @@ impl<H: Host> Cache<H> {
                     let cap_cell = core::cell::RefCell::new((
                         &mut s.extra_buf,
                         &mut extra_captured,
+                        &mut extra_held,
                         &mut extra_captured_len,
                     ));
                     let fetch_span_cb = |target: u64, dst: &mut [u8]| -> usize {
@@ -5583,6 +5633,7 @@ impl<H: Host> Cache<H> {
                         }
                         let (p, ps) = self.page_of(target);
                         let page_rem = (p.saturating_add(ps).saturating_sub(target)) as usize;
+                        let mut held_page: Option<(u64, u64)> = None;
                         let cap = if self.cfg.smc {
                             let pg = self.pages.lock_with(|| {});
                             if self.is_protect_pending(p) {
@@ -5594,6 +5645,7 @@ impl<H: Host> Cache<H> {
                                     && r.protect_pending == 0
                                     && r.xproc_write_until == 0
                                 {
+                                    held_page = Some((p, r.generation));
                                     dst.len().min(page_rem)
                                 } else {
                                     0
@@ -5658,11 +5710,12 @@ impl<H: Host> Cache<H> {
                         let got = fetch(target, &mut dst[..cap]).min(cap);
                         if got > 0 {
                             let mut st = cap_cell.borrow_mut();
-                            let idx = *st.2;
+                            let idx = *st.3;
                             if idx < armor_core::ir::MAX_EXTRA_SPANS {
                                 st.0[idx][..got].copy_from_slice(&dst[..got]);
                                 st.1[idx] = (target, got);
-                                *st.2 = idx + 1;
+                                st.2[idx] = held_page;
+                                *st.3 = idx + 1;
                             }
                         }
                         got
@@ -5767,9 +5820,15 @@ impl<H: Host> Cache<H> {
                             break;
                         }
                     }
-                } else if c.extra_spans.is_empty()
-                    && Self::held_since_fetch(&pre, &t, rip, rip + len as u64, self.page_of(rip).1)
-                    && xpwl.load(Ordering::Acquire) == 0
+                } else if Self::held_since_fetch_spans(
+                    &pre,
+                    &extra_held,
+                    &t,
+                    rip,
+                    rip + len as u64,
+                    c.extra_spans.as_slice(),
+                    self.page_of(rip).1,
+                ) && xpwl.load(Ordering::Acquire) == 0
                 {
                     // Fetch #2 would re-read bytes no one could have changed:
                     // the pages were read-only before fetch #1 and their
@@ -5945,6 +6004,7 @@ impl<H: Host> Cache<H> {
                         used_ro_hint,
                         compiled_loop,
                         !split.is_empty(),
+                        Some(uses_fp),
                         self.host.now_ns(),
                         || {
                             Some(crate::diskcache::Verify {
@@ -6712,6 +6772,27 @@ impl<H: Host> Cache<H> {
             s.fetched = unsafe { self.host.read_checked(rip, buf) }.then_some(buf.len());
         }
         s
+    }
+
+    /// True when fetch #2 can be skipped (§3.6): every page under `[lo, hi)`
+    /// and any superblock `extra_spans` was already held read-only by Armor
+    /// before its fetch and `track_spans` saw the exact same generation.
+    fn held_since_fetch_spans(
+        pre: &PreScan,
+        extra_held: &[Option<(u64, u64)>],
+        t: &TrackedPages,
+        lo: u64,
+        hi: u64,
+        extra_spans: &[(u64, u16)],
+        ps: u64,
+    ) -> bool {
+        if extra_spans.is_empty() {
+            return Self::held_since_fetch(pre, t, lo, hi, ps);
+        }
+        t.len > 0
+            && t.pages[..t.len]
+                .iter()
+                .all(|&pg| pre.held.contains(&Some(pg)) || extra_held.contains(&Some(pg)))
     }
 
     /// True when fetch #2 can be skipped (§3.6): every page under `[lo, hi)`
@@ -8543,6 +8624,9 @@ impl<H: Host> Cache<H> {
             self.signal_all(FLUSH);
             e
         };
+        if self.cfg.disk_cache {
+            self.disk.lock_with(|| {}).reset_loaded_after_flush();
+        }
         // Step 2.
         match self.barrier {
             BarrierMode::Membarrier => self.host.process_barrier(),

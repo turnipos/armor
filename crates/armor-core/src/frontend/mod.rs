@@ -184,7 +184,8 @@ pub struct Scratch {
     decoded: Vec<(u64, Instruction)>,
     /// Result of `discover_cfg_in` from `loop_budget_in`, valid only for the
     /// same `translate_probed` call (cleared on entry/exit of `translate_probed`).
-    cached_starts: Option<(u64, usize, u32, Starts)>,
+    /// Tuple: `(pc, max_insts, bits, fuel_poll, has_fetch_span, starts)`.
+    cached_starts: Option<(u64, usize, u32, bool, bool, Starts)>,
     /// Input: in-region loop candidates keep x87 state cached across internal
     /// edges and side exits, and write it back only before the back-edge.
     /// Off (default): they write it back at every internal edge and side
@@ -343,25 +344,45 @@ fn is_x87_assist_or_ctrl(ins: &Instruction) -> bool {
 /// Find the end PC of a bounded straight-line post-loop tail starting at
 /// `back_end` (after the last back-edge to `pc`), stopping before cold
 /// `x87_assist`/control ops or after `POST_LOOP_CAP` instructions.
-fn post_loop_stop_ip(code: &[u8], pc: u64, back_end: u64, bitness: u32) -> u64 {
+fn post_loop_stop_ip(
+    code: &[u8],
+    pc: u64,
+    back_end: u64,
+    bitness: u32,
+    decoded: &[(u64, Instruction)],
+) -> u64 {
     let Some(off) = back_end.checked_sub(pc).map(|d| d as usize) else {
         return back_end;
     };
     if off >= code.len() {
         return back_end;
     }
-    let mut dec = Decoder::with_ip(bitness, &code[off..], back_end, DecoderOptions::NONE);
+    let mut dec_opt: Option<Decoder<'_>> = None;
+    let mut cur_ip = back_end;
+    let mut d_idx = decoded.partition_point(|&(ip, _)| ip < back_end);
     let mut ins = Instruction::default();
     let mut end_ip = back_end;
     for _ in 0..POST_LOOP_CAP {
-        if !dec.can_decode() {
-            break;
+        if let Some(&(ip, cached)) = decoded.get(d_idx)
+            && ip == cur_ip
+        {
+            ins = cached;
+            d_idx += 1;
+        } else {
+            let dec = dec_opt.get_or_insert_with(|| {
+                let cur_off = (cur_ip - pc) as usize;
+                Decoder::with_ip(bitness, &code[cur_off..], cur_ip, DecoderOptions::NONE)
+            });
+            if !dec.can_decode() {
+                break;
+            }
+            dec.decode_out(&mut ins);
         }
-        dec.decode_out(&mut ins);
         if ins.is_invalid() || is_x87_assist_or_ctrl(&ins) {
             break;
         }
         end_ip = ins.next_ip();
+        cur_ip = end_ip;
         if matches!(
             ins.flow_control(),
             iced_x86::FlowControl::UnconditionalBranch
@@ -406,32 +427,39 @@ pub fn build_cfg_with_in(
     ctx: &BuildCtx<'_>,
 ) -> Result<Func, Error> {
     let bits = cfg.bitness();
-    s.extra_len = 0;
+    let want_fetch = ctx.fetch_span.is_some();
     let mut starts = match s.cached_starts.take() {
-        Some((c_pc, c_max, c_bits, st))
+        Some((c_pc, c_max, c_bits, c_fuel, c_fetch, st))
             if c_pc == pc
                 && c_max == max_insts
                 && c_bits == bits
-                && (ctx.fetch_span.is_none() || st.loops || !st.has_distant_jmp) =>
+                && (c_fetch == want_fetch || st.loops || !st.has_distant_jmp)
+                && (!want_fetch || c_fuel == cfg.fuel_poll || st.loops || !st.has_distant_jmp) =>
         {
+            if !want_fetch {
+                s.extra_len = 0;
+            }
             st
         }
-        _ => discover_cfg_in(
-            &mut s.decoded,
-            &mut s.extra_bufs.0,
-            &mut s.extra_meta,
-            &mut s.extra_len,
-            code,
-            pc,
-            max_insts,
-            bits,
-            cfg.fuel_poll,
-            ctx.fetch_span,
-        ),
+        _ => {
+            s.extra_len = 0;
+            discover_cfg_in(
+                &mut s.decoded,
+                &mut s.extra_bufs.0,
+                &mut s.extra_meta,
+                &mut s.extra_len,
+                code,
+                pc,
+                max_insts,
+                bits,
+                cfg.fuel_poll,
+                ctx.fetch_span,
+            )
+        }
     };
     let stop_ip = starts
         .last_backedge_ip
-        .map(|back_end| post_loop_stop_ip(code, pc, back_end, bits));
+        .map(|back_end| post_loop_stop_ip(code, pc, back_end, bits, &s.decoded));
     if let Some(end) = stop_ip {
         // Bound cold post-loop epilogue code past the last back-edge to `pc`
         // so cold `fldt`/outer-loop code never bloats or disqualifies the hot loop.
@@ -510,8 +538,11 @@ pub(crate) fn loop_budget_in(
     pc: u64,
     max_insts: usize,
     x86: bool,
+    fuel_poll: bool,
+    fetch_span: Option<FetchSpanFn<'_>>,
 ) -> Option<usize> {
     let bits = if x86 { 32 } else { 64 };
+    let has_fetch = fetch_span.is_some();
     s.extra_len = 0;
     let st = discover_cfg_in(
         &mut s.decoded,
@@ -522,13 +553,14 @@ pub(crate) fn loop_budget_in(
         pc,
         max_insts,
         bits,
-        false,
-        None,
+        fuel_poll,
+        fetch_span,
     );
     if st.loops || st.used < max_insts {
-        s.cached_starts = Some((pc, max_insts, bits, st));
+        s.cached_starts = Some((pc, max_insts, bits, fuel_poll, has_fetch, st));
         return None;
     }
+    let saved_extra_len = s.extra_len;
     let ext = discover_cfg_in(
         &mut s.decoded,
         &mut s.extra_bufs.0,
@@ -543,11 +575,16 @@ pub(crate) fn loop_budget_in(
     );
     if let Some(k) = ext.loop_at.filter(|&k| k > max_insts) {
         s.cached_starts = None;
+        s.extra_len = 0;
         return Some(k);
     }
-    // No loop found: keep `st`? `s.decoded` now holds the extended decode, which
-    // is a superset of `st`, so `build_cfg_in` still hits `s.decoded` in 1 pass!
-    s.cached_starts = Some((pc, max_insts, bits, st));
+    // No loop found: keep `st` only if no extra spans were overwritten by `ext`.
+    if saved_extra_len == 0 {
+        s.cached_starts = Some((pc, max_insts, bits, fuel_poll, has_fetch, st));
+    } else {
+        s.cached_starts = None;
+        s.extra_len = 0;
+    }
     None
 }
 
@@ -1153,6 +1190,7 @@ fn build_straight(
         &mut t.f,
         code,
         pc,
+        &s.decoded,
         &s.extra_bufs.0,
         &s.extra_meta[..0],
         cfg.bitness(),
@@ -1580,6 +1618,7 @@ fn build_dag(
         &mut t.f,
         code,
         pc,
+        &s.decoded,
         &s.extra_bufs.0,
         &s.extra_meta[..extra_len],
         cfg.bitness(),
@@ -1682,6 +1721,7 @@ fn kill_dead_exit_flags(
     f: &mut Func,
     code: &[u8],
     region_pc: u64,
+    decoded: &[(u64, Instruction)],
     extra_bufs: &[[u8; crate::ir::MAX_EXTRA_SPAN_BYTES]; crate::ir::MAX_EXTRA_SPANS],
     extra_meta: &[(u64, u16)],
     bitness: u32,
@@ -1708,7 +1748,7 @@ fn kill_dead_exit_flags(
             .find(|&&(epc, elen)| target >= epc && (target - epc) < u64::from(elen));
         let (live, used_external) = if in_span0 {
             (
-                target_live_flags(code, region_pc, guest_len, target, bitness, avx),
+                target_live_flags(code, region_pc, guest_len, target, bitness, avx, decoded),
                 false,
             )
         } else if let Some(&(epc, elen)) = in_extra {
@@ -1721,6 +1761,7 @@ fn kill_dead_exit_flags(
                         target,
                         bitness,
                         avx,
+                        &[],
                     ),
                     false,
                 )
@@ -1750,22 +1791,45 @@ fn target_live_flags(
     mut target: u64,
     bitness: u32,
     avx: bool,
+    decoded: &[(u64, Instruction)],
 ) -> FlagSet {
     let limit = (guest_len as usize).min(code.len());
     if target < region_pc || (target - region_pc) as usize >= limit {
         return FlagSet::ALL;
     }
+    let limit_ip = region_pc + limit as u64;
     let mut off = (target - region_pc) as usize;
-    let mut dec = Decoder::with_ip(bitness, &code[off..limit], target, DecoderOptions::NONE);
+    let mut d_idx = if decoded.is_empty() {
+        0
+    } else {
+        decoded.partition_point(|&(ip, _)| ip < target)
+    };
+    let mut dec_opt: Option<Decoder<'_>> = None;
     let mut ins = Instruction::default();
     let mut killed = FlagSet(0);
     let mut read = FlagSet(0);
     let mut jumps = 0u8;
     for _ in 0..FLAG_LOOKAHEAD_INSTS {
-        if !dec.can_decode() {
+        if target >= limit_ip {
             break;
         }
-        dec.decode_out(&mut ins);
+        if let Some(&(ip, cached)) = decoded.get(d_idx)
+            && ip == target
+            && cached.next_ip() <= limit_ip
+        {
+            ins = cached;
+            d_idx += 1;
+        } else {
+            let dec = dec_opt.get_or_insert_with(|| {
+                Decoder::with_ip(bitness, &code[off..limit], target, DecoderOptions::NONE)
+            });
+            if !dec.can_decode() {
+                break;
+            }
+            dec.decode_out(&mut ins);
+        }
+        target = ins.next_ip();
+        off = (target - region_pc) as usize;
         if ins.is_invalid() || ins.has_lock_prefix() {
             break;
         }
@@ -1783,7 +1847,12 @@ fn target_live_flags(
             if dst >= region_pc && (dst - region_pc) as usize <= limit {
                 target = dst;
                 off = (target - region_pc) as usize;
-                dec = Decoder::with_ip(bitness, &code[off..limit], target, DecoderOptions::NONE);
+                d_idx = if decoded.is_empty() {
+                    0
+                } else {
+                    decoded.partition_point(|&(ip, _)| ip < target)
+                };
+                dec_opt = None;
                 jumps += 1;
                 continue;
             }

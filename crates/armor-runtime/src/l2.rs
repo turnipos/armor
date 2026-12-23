@@ -235,6 +235,27 @@ impl Table {
         t
     }
 
+    /// Pre-size the table in one allocation to accommodate `extra` additional
+    /// entries without multiple sequential rehashes during batch warm loads.
+    /// Returns `None` if current capacity already fits `used + extra` below 50%.
+    pub fn grown_for(&self, extra: usize) -> Option<Table> {
+        let used = self.used.load(Ordering::Relaxed);
+        if used.saturating_add(extra).saturating_add(1).saturating_mul(2) <= self.capacity() {
+            return None;
+        }
+        let live = self.live().count();
+        let target = live.saturating_add(extra).saturating_add(1);
+        let mut log2 = self.capacity().trailing_zeros();
+        while target.saturating_mul(2) > (1usize << log2) && log2 < 24 {
+            log2 += 1;
+        }
+        let t = Table::new(log2);
+        for (g, h) in self.live() {
+            t.insert(g, h);
+        }
+        Some(t)
+    }
+
     pub fn live(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.slots().iter().filter_map(|s| {
             let g = s.guest.load(Ordering::Relaxed);

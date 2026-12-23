@@ -57,6 +57,12 @@ pub struct Scratch {
     mem: Option<VecMap<(MemAddr, u8), MemEntry>>,
     dom_snaps: Vec<DomSnap>,
     active: Vec<u64>,
+    dce_keep: Vec<bool>,
+    df_preds: Vec<Vec<usize>>,
+    df_idom: Vec<usize>,
+    df_def_block: Vec<u32>,
+    df_hot: Vec<bool>,
+    df_to_join: Vec<bool>,
 }
 
 impl core::fmt::Debug for Scratch {
@@ -126,8 +132,9 @@ pub fn run_cfg(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
     if fold_trivial_brif(f) {
         dce_with(f, s);
     }
-    defer_join_flags(f);
-    dce_with(f, s);
+    if defer_join_flags(f, s) {
+        dce_with(f, s);
+    }
 }
 
 /// SimplifyCFG for degenerate diamonds: when `BrIf { then, els }` has both
@@ -484,7 +491,7 @@ const DEFER_MARGIN: u32 = 0;
 /// they don't exist: those edges never select flags that read them). Only a
 /// recovery stub computes them. Flags any hot code reads (a `Cond`, an exit,
 /// `FlagsBits`, a later join's demand) keep the param.
-fn defer_join_flags(f: &mut Func) {
+fn defer_join_flags(f: &mut Func, s: &mut Scratch) -> bool {
     let nb = f.blocks.len();
     let n = f.insts.len();
     if nb < 3
@@ -493,10 +500,14 @@ fn defer_join_flags(f: &mut Func) {
             .iter()
             .any(|b| b.params.iter().any(|&p| f.ty(p) == Ty::Flags))
     {
-        return;
+        return false;
     }
     // Predecessors; the frontend numbers blocks so every edge goes forward.
-    let mut preds: Vec<Vec<usize>> = (0..nb).map(|_| Vec::new()).collect();
+    let mut preds = core::mem::take(&mut s.df_preds);
+    preds.resize_with(nb, Vec::new);
+    for p in &mut preds[..nb] {
+        p.clear();
+    }
     for (bi, b) in f.blocks.iter().enumerate() {
         let mut ok = true;
         let mut add = |t: crate::ir::Block, preds: &mut Vec<Vec<usize>>| {
@@ -513,16 +524,22 @@ fn defer_join_flags(f: &mut Func) {
                 add(*els, &mut preds);
             }
             Some(Term::Exit { .. }) => {}
-            None => return,
+            None => {
+                s.df_preds = preds;
+                return false;
+            }
         }
         if !ok {
-            return;
+            s.df_preds = preds;
+            return false;
         }
     }
-    let mut idom = alloc::vec![0usize; nb];
+    let mut idom = filled(&mut s.df_idom, nb, 0usize);
     for b in 1..nb {
         let Some((&p0, rest)) = preds[b].split_first() else {
-            return;
+            s.df_preds = preds;
+            s.df_idom = idom;
+            return false;
         };
         let mut d = p0;
         for &p in rest {
@@ -543,7 +560,7 @@ fn defer_join_flags(f: &mut Func) {
         }
         b == a
     };
-    let mut def_block = alloc::vec![u32::MAX; n];
+    let mut def_block = filled(&mut s.df_def_block, n, u32::MAX);
     for (bi, b) in f.blocks.iter().enumerate() {
         for &v in b.params.iter().chain(&b.insts) {
             def_block[v.0 as usize] = bi as u32;
@@ -553,7 +570,7 @@ fn defer_join_flags(f: &mut Func) {
     // Flags values anything but a snapshot reads. Not mask-aware: the
     // backend's hot liveness isn't either, so a merge a hot `Cond` reads
     // would make the rebuilt flags hot.
-    let mut hot = alloc::vec![false; n];
+    let mut hot = filled(&mut s.df_hot, n, false);
     for bi in (0..nb).rev() {
         let b = &f.blocks[bi];
         if let Some(Term::Exit { state, .. }) = &b.term
@@ -590,7 +607,7 @@ fn defer_join_flags(f: &mut Func) {
 
     // Flags that reach another join's param: deferring them would make that
     // edge materialise the whole select chain.
-    let mut to_join = alloc::vec![false; n];
+    let mut to_join = filled(&mut s.df_to_join, n, false);
     for bi in (0..nb).rev() {
         let b = &f.blocks[bi];
         if let Some(Term::Br(_, args)) = &b.term {
@@ -608,7 +625,8 @@ fn defer_join_flags(f: &mut Func) {
         }
     }
 
-    for (j, pj) in preds.iter().enumerate().skip(1) {
+    let mut changed = false;
+    for (j, pj) in preds[..nb].iter().enumerate().skip(1) {
         let Some(pi) = f.blocks[j]
             .params
             .iter()
@@ -747,7 +765,14 @@ fn defer_join_flags(f: &mut Func) {
             def_block[c.0 as usize] = 0;
         }
         hot.resize(f.insts.len(), false);
+        changed = true;
     }
+    s.df_preds = preds;
+    s.df_idom = idom;
+    s.df_def_block = def_block;
+    s.df_hot = hot;
+    s.df_to_join = to_join;
+    changed
 }
 
 /// The flags value supplying `flag` for `f`, through merges (as `Lower::src`).
@@ -1015,38 +1040,38 @@ fn dce_with(f: &mut Func, s: &mut Scratch) {
         }
     }
 
-    // 3. Prune dead params and their incoming `Term::Br` args, renumbering
-    //    surviving `Op::Param(b, idx)` slots.
+    // 3. Prune dead params and their incoming `Term::Br` args in place,
+    //    renumbering surviving `Op::Param(b, idx)` slots (0 fresh Vec allocs).
+    let mut keep = empty(&mut s.dce_keep);
     for (bi, preds) in br_preds.iter().enumerate() {
         if f.blocks[bi].params.is_empty() {
             continue;
         }
-        let keep: Vec<bool> = f.blocks[bi]
-            .params
-            .iter()
-            .map(|p| live[p.0 as usize])
-            .collect();
+        keep.clear();
+        keep.extend(f.blocks[bi].params.iter().map(|p| live[p.0 as usize]));
         if keep.iter().all(|&k| k) {
             continue;
         }
-        let mut new_params = Vec::with_capacity(keep.len());
-        for (&p, &k) in f.blocks[bi].params.iter().zip(&keep) {
+        let mut w = 0usize;
+        for (i, &k) in keep.iter().enumerate() {
             if k {
-                let idx = new_params.len() as u32;
-                f.insts[p.0 as usize].op = Op::Param(crate::ir::Block(bi as u32), idx);
-                new_params.push(p);
+                let p = f.blocks[bi].params[i];
+                f.insts[p.0 as usize].op = Op::Param(crate::ir::Block(bi as u32), w as u32);
+                f.blocks[bi].params[w] = p;
+                w += 1;
             }
         }
-        f.blocks[bi].params = new_params;
+        f.blocks[bi].params.truncate(w);
         for &pred in preds {
             if let Some(Term::Br(_, args)) = &mut f.blocks[pred].term {
-                let mut kept = Vec::with_capacity(args.len());
-                for (&a, &k) in args.iter().zip(&keep) {
+                let mut aw = 0usize;
+                for (i, &k) in keep.iter().enumerate().take(args.len()) {
                     if k {
-                        kept.push(a);
+                        args[aw] = args[i];
+                        aw += 1;
                     }
                 }
-                *args = kept;
+                args.truncate(aw);
             }
         }
     }
@@ -1057,6 +1082,7 @@ fn dce_with(f: &mut Func, s: &mut Scratch) {
     s.subst = subst;
     s.live = live;
     s.work = work;
+    s.dce_keep = keep;
 }
 
 /// Drop `f.snapshots` entries for guest instructions whose accesses were all

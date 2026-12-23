@@ -503,6 +503,8 @@ pub fn translate_probed_with(
             pc,
             base_max,
             opts.mode == Mode::X86,
+            opts.fuel_poll,
+            ctx.fetch_span,
         )
     } else {
         None
@@ -631,6 +633,11 @@ pub fn translate_probed_with(
                 if allow_superblock
                     && !f.extra_spans.is_empty()
                     && c.hot() > ir::MAX_SUPERBLOCK_HOT_BYTES =>
+            {
+                allow_superblock = false;
+            }
+            Err(Error::Backend(_))
+                if allow_superblock && !f.extra_spans.is_empty() && s.0.backend.superblock_too_big =>
             {
                 allow_superblock = false;
             }

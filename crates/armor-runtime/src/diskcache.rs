@@ -140,7 +140,11 @@ const FLAGS_KNOWN: u8 = FLAG_SETS_MXCSR
 /// Record narrowed exit flags via cross-region `entry_flags_live` lookup
 /// (targets must still lie in immutable `exec_ranges` and `Prot::ReadExec` on load).
 pub(crate) const FLAG2_USED_EXT_FLAGS: u8 = 1 << 0;
-const FLAGS2_KNOWN: u8 = FLAG2_USED_EXT_FLAGS;
+/// `FLAG2_USES_FP` carries the precomputed `uses_fp` bit (avoids scanning
+/// decoded machine code under `CodeLock` during warm `.armorcache` loads).
+const FLAG2_HAS_USES_FP: u8 = 1 << 1;
+const FLAG2_USES_FP: u8 = 1 << 2;
+const FLAGS2_KNOWN: u8 = FLAG2_USED_EXT_FLAGS | FLAG2_HAS_USES_FP | FLAG2_USES_FP;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -357,6 +361,8 @@ pub struct DiskRegion {
     pub extra_spans_len: u8,
     /// True iff this region narrowed an exit using cross-region `entry_flags_live`.
     pub used_ext_flags: bool,
+    /// Precomputed `uses_fp` flag (`None` on legacy v9 records without `FLAG2_HAS_USES_FP`).
+    pub uses_fp: Option<bool>,
 }
 
 /// What a verified record was compiled from: its exact guest bytes and
@@ -546,6 +552,7 @@ impl DiskRegion {
             extra_spans,
             extra_spans_len,
             used_ext_flags: !c.flag_dep_targets.is_empty(),
+            uses_fp: None,
         })
     }
 
@@ -618,7 +625,12 @@ fn encode_record(out: &mut Vec<u8>, r: &DiskRegion) {
     out.extend_from_slice(&r.hot_len.to_le_bytes());
     out.extend_from_slice(&(r.relocs.len() as u16).to_le_bytes());
     out.push(r.extra_spans_len);
-    out.push(u8::from(r.used_ext_flags) * FLAG2_USED_EXT_FLAGS);
+    let flags2 = (u8::from(r.used_ext_flags) * FLAG2_USED_EXT_FLAGS)
+        | match r.uses_fp {
+            Some(v) => FLAG2_HAS_USES_FP | (u8::from(v) * FLAG2_USES_FP),
+            None => 0,
+        };
+    out.push(flags2);
     out.extend_from_slice(&r.code);
     for x in &r.exits {
         out.extend_from_slice(&x.offset.to_le_bytes());
@@ -1442,6 +1454,7 @@ pub(crate) struct RecordFlags {
     pub used_ro_hint: bool,
     pub compiled_loop: bool,
     pub used_ext_flags: bool,
+    pub uses_fp: Option<bool>,
 }
 
 /// Result of zero-copy [`index_module`] over an owned or `mmap`-backed [`CacheBuf`].
@@ -1485,7 +1498,7 @@ fn validate_record_span(c: &mut Cursor<'_>, base: u64, img_size: u32) -> Option<
         || (entry_flags_live & !0x3f) != 0
         || extra_spans_len > MAX_EXTRA_SPANS
         || (flags2 & !FLAGS2_KNOWN) != 0
-        || (verified && (extra_spans_len != 0 || flags2 != 0))
+        || (verified && (extra_spans_len != 0 || (flags2 & FLAG2_USED_EXT_FLAGS) != 0))
         || rip_rva.checked_add(guest_len as u32)? > img_size
         || code_len < 4
         || !code_len.is_multiple_of(4)
@@ -1776,7 +1789,7 @@ pub(crate) fn decode_record_to_compiled(
         || (entry_flags_live & !0x3f) != 0
         || extra_spans_len > MAX_EXTRA_SPANS
         || (flags2 & !FLAGS2_KNOWN) != 0
-        || (verified && (extra_spans_len != 0 || flags2 != 0))
+        || (verified && (extra_spans_len != 0 || (flags2 & FLAG2_USED_EXT_FLAGS) != 0))
         || rip_rva.checked_add(guest_len as u32)? > img_size
         || code_len < 4
         || !code_len.is_multiple_of(4)
@@ -1922,6 +1935,7 @@ pub(crate) fn decode_record_to_compiled(
         used_ro_hint: (flags & FLAG_USED_RO_HINT) != 0,
         compiled_loop: (flags & FLAG_COMPILED_LOOP) != 0,
         used_ext_flags: (flags2 & FLAG2_USED_EXT_FLAGS) != 0,
+        uses_fp: ((flags2 & FLAG2_HAS_USES_FP) != 0).then_some((flags2 & FLAG2_USES_FP) != 0),
     };
     Some((compiled, rf))
 }
@@ -1954,7 +1968,7 @@ fn decode_record(c: &mut Cursor<'_>, base: u64, img_size: u32) -> Option<DiskReg
         || (entry_flags_live & !0x3f) != 0
         || extra_spans_len > MAX_EXTRA_SPANS
         || (flags2 & !FLAGS2_KNOWN) != 0
-        || (verified && (extra_spans_len != 0 || flags2 != 0))
+        || (verified && (extra_spans_len != 0 || (flags2 & FLAG2_USED_EXT_FLAGS) != 0))
         || rip_rva.checked_add(guest_len as u32)? > img_size
         || code_len < 4
         || !code_len.is_multiple_of(4)
@@ -2115,6 +2129,7 @@ fn decode_record(c: &mut Cursor<'_>, base: u64, img_size: u32) -> Option<DiskReg
         extra_spans,
         extra_spans_len: extra_spans_len as u8,
         used_ext_flags: (flags2 & FLAG2_USED_EXT_FLAGS) != 0,
+        uses_fp: ((flags2 & FLAG2_HAS_USES_FP) != 0).then_some((flags2 & FLAG2_USES_FP) != 0),
     })
 }
 
@@ -2802,7 +2817,16 @@ impl DiskCacheTable {
         split: bool,
         now_ns: u64,
     ) {
-        self.record_compiled_with(rip, c, used_ro_hint, compiled_loop, split, now_ns, || None);
+        self.record_compiled_with(
+            rip,
+            c,
+            used_ro_hint,
+            compiled_loop,
+            split,
+            None,
+            now_ns,
+            || None,
+        );
     }
 
     /// [`Self::record_compiled`]; a region outside `exec_ranges` but inside the
@@ -2817,6 +2841,7 @@ impl DiskCacheTable {
         used_ro_hint: bool,
         compiled_loop: bool,
         split: bool,
+        uses_fp: Option<bool>,
         now_ns: u64,
         verify: impl FnOnce() -> Option<Verify>,
     ) {
@@ -2827,11 +2852,13 @@ impl DiskCacheTable {
         if rip >= m.end {
             return;
         }
+        // Match `load_claimed_module`'s `record_all_exits_ok` check so a staged
+        // `FLAG2_USED_EXT_FLAGS` record is never rejected & tombstoned on load.
         if !c.flag_dep_targets.is_empty()
             && !c
-                .flag_dep_targets
+                .exits
                 .iter()
-                .all(|&(dep_rip, _)| span_in_ranges(&m.exec_ranges, dep_rip, 1))
+                .all(|x| span_in_ranges(&m.exec_ranges, x.target, 1))
         {
             return;
         }
@@ -2871,6 +2898,7 @@ impl DiskCacheTable {
             return;
         };
         r.split = split;
+        r.uses_fp = uses_fp;
         r.verify = verify;
         let sz = r.serialized_size();
         if HEADER_BYTES + m.bytes() + sz > MAX_MODULE_CACHE_BYTES
@@ -2989,6 +3017,11 @@ impl DiskCacheTable {
         min_delta: usize,
     ) -> Vec<DiskSnapshot> {
         let mut out = Vec::new();
+        // Limit synchronous mid-run fresh file writes (`append_at.is_none()`)
+        // to 1 module per tick when `quiet_ns > 0`, while keeping up to
+        // `max_modules` cheap O(delta) appends.
+        let max_fresh = if quiet_ns > 0 { 1usize } else { usize::MAX };
+        let mut fresh_taken = 0usize;
         for (&base, m) in self.modules.iter_mut() {
             if out.len() >= max_modules {
                 break;
@@ -3023,6 +3056,12 @@ impl DiskCacheTable {
             if append_at.is_none() && m.has_disk_data() {
                 self.deferred += 1;
                 continue;
+            }
+            if append_at.is_none() {
+                if fresh_taken >= max_fresh {
+                    continue;
+                }
+                fresh_taken += 1;
             }
             let mut s = Self::take_module_upto(base, m, budget, now_ns);
             s.append_at = append_at;
@@ -4966,12 +5005,12 @@ mod tests {
                 bytes: vec![5, 6, 7, 8],
             })
         };
-        tbl.record_compiled_with(rip, &nop_compiled(rip), false, false, false, 1, vb);
+        tbl.record_compiled_with(rip, &nop_compiled(rip), false, false, false, None, 1, vb);
         assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 0);
         // The bytes changed: the record goes, the new region stages.
         tbl.verify_failed(rip);
         assert!(tbl.verified_candidate(rip, 6).is_none());
-        tbl.record_compiled_with(rip, &nop_compiled(rip), true, false, false, 1, vb);
+        tbl.record_compiled_with(rip, &nop_compiled(rip), true, false, false, None, 1, vb);
         assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 0, "read-only proof");
         let short = || {
             Some(Verify {
@@ -4979,16 +5018,16 @@ mod tests {
                 bytes: vec![5],
             })
         };
-        tbl.record_compiled_with(rip, &nop_compiled(rip), false, false, false, 1, short);
+        tbl.record_compiled_with(rip, &nop_compiled(rip), false, false, false, None, 1, short);
         assert_eq!(
             tbl.module_counts(MOD_BASE).unwrap().1,
             0,
             "bytes != guest_len"
         );
-        tbl.record_compiled_with(rip, &nop_compiled(rip), false, false, false, 1, vb);
+        tbl.record_compiled_with(rip, &nop_compiled(rip), false, false, false, None, 1, vb);
         assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 1);
         let out = MOD_BASE + 0xb000;
-        tbl.record_compiled_with(out, &nop_compiled(out), false, false, false, 1, vb);
+        tbl.record_compiled_with(out, &nop_compiled(out), false, false, false, None, 1, vb);
         assert_eq!(
             tbl.module_counts(MOD_BASE).unwrap().1,
             1,
