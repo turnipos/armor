@@ -495,12 +495,7 @@ impl Host for LinuxHost {
         if p == libc::MAP_FAILED {
             return Err(HostError(errno()));
         }
-        let plen = crate::layout::page_up(len as u64);
-        host_maps_changed(
-            p as u64,
-            p as u64 + plen,
-            MapChange::Map(prot_bits(prot) as u32),
-        );
+        invalidate_host_maps();
         Ok(p.cast())
     }
 
@@ -510,8 +505,7 @@ impl Host for LinuxHost {
         }
         // SAFETY: allocated by `LinuxHost::alloc` via `mmap`.
         unsafe { libc::munmap(addr.cast(), len) };
-        let plen = crate::layout::page_up(len as u64);
-        host_maps_changed(addr as u64, addr as u64 + plen, MapChange::Unmap);
+        invalidate_host_maps();
     }
 
     fn protect(&self, addr: u64, len: usize, prot: Prot) -> Result<Prot, HostError> {
@@ -644,13 +638,9 @@ impl Host for LinuxHost {
     fn cache_map(&self, name: &str, max_bytes: usize) -> Option<armor_runtime::CacheBuf> {
         use std::os::unix::io::AsRawFd;
         unsafe fn unmap_linux_cache(ptr: *const u8, len: usize) {
-            // SAFETY: sysconf has no memory preconditions; page size >= 4096.
-            let pg = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize).max(4096);
-            let mapped = len.saturating_add(pg - 1) & !(pg - 1);
-            let lo = ptr as u64;
             // SAFETY: `ptr..ptr+len` was returned by `libc::mmap` in `cache_map`.
             unsafe { libc::munmap(ptr.cast_mut().cast(), len) };
-            host_maps_changed(lo, lo.saturating_add(mapped as u64), MapChange::Unmap);
+            invalidate_host_maps();
         }
         let p = self.cache_dir.as_ref()?.join(name);
         let file = std::fs::File::open(&p).ok()?;
@@ -678,14 +668,7 @@ impl Host for LinuxHost {
         }
         // SAFETY: valid mapped range; advisory hint only.
         unsafe { libc::madvise(ptr, len, libc::MADV_SEQUENTIAL) };
-        let pg = self.page.max(4096);
-        let mapped = len.saturating_add(pg - 1) & !(pg - 1);
-        let lo = ptr as u64;
-        host_maps_changed(
-            lo,
-            lo.saturating_add(mapped as u64),
-            MapChange::Map(libc::PROT_READ as u32),
-        );
+        invalidate_host_maps();
         // SAFETY: `ptr..ptr+len` is a valid `PROT_READ|MAP_PRIVATE` mapping released by `unmap_linux_cache`.
         Some(unsafe { armor_runtime::CacheBuf::from_mapped(ptr.cast(), len, unmap_linux_cache) })
     }
