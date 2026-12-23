@@ -28,7 +28,7 @@ use armor_arm64ec_pure::context::{
     CTX_GPR, CTX_RIP, EXCEPTION_EXECUTE_FAULT, KiFrame, STATUS_DATATYPE_MISALIGNMENT,
     STATUS_EMULATION_SYSCALL, STATUS_GUARD_PAGE_VIOLATION, STATUS_STACK_OVERFLOW,
     WINE_EXC_FRAME_SIZE, WINE_EXC_REC_OFF, context_defaults, decode_simd_fp_exception,
-    ec_bitmap_va_shift, is_ec_code_raw_bounded, is_emulator_stack_fault,
+    is_ec_code_raw_bounded, is_emulator_stack_fault,
     load_context as load_context_pure, pack_arm_context, validate_outer_jit_av_frame,
 };
 use armor_arm64ec_pure::cpu::{feature_present_for, processor_feature_bits};
@@ -123,11 +123,11 @@ static ARMOR_FAST_FLAGS: AtomicU32 = AtomicU32::new(0);
 static ARMOR_HAS_REUSED_PTR: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 static ARMOR_PUB_SEQ_PTR: AtomicUsize = AtomicUsize::new(0);
-/// Conservative VA limit and shift for `PEB->EcCodeBitMap` (derived from its
-/// mapped size at `process_init`, preventing OOB reads on 39-bit VA hosts).
-static EC_BITMAP_VA_LIMIT: AtomicU64 = AtomicU64::new(1u64 << 47);
+/// Exact VA upper bound (`<= 1 << 47`) for `PEB->EcCodeBitMap`, derived from
+/// its mapped extent at `process_init` so 39-bit and 48-bit hosts never read
+/// past the bitmap and never floor non-power-of-two bitmap sizes.
 #[unsafe(no_mangle)]
-static ARMOR_EC_VA_SHIFT: AtomicU32 = AtomicU32::new(47);
+static EC_BITMAP_VA_LIMIT: AtomicU64 = AtomicU64::new(1u64 << 47);
 
 /// 1024-entry write-once-until-ntdll-protect table mapping unpatched x64
 /// `ntdll.dll` syscall stub RIPs to their native ARM64EC `#Nt*$hp_target`
@@ -261,8 +261,9 @@ pub fn is_ec_code(rip: u64) -> bool {
     }
 }
 
-/// Probe `PEB->EcCodeBitMap` mapped size once at `process_init` so 39-bit VA
-/// hosts (16 MiB bitmap) never read past the mapped bitmap region.
+/// Probe `PEB->EcCodeBitMap` mapped extent once at `process_init` so 39-bit VA
+/// hosts (16 MiB bitmap) never read past the mapped bitmap region, while
+/// preserving exact non-power-of-two limits (e.g. `4 GiB - 4 KiB`) on 48-bit VA.
 fn init_ec_bitmap_bounds() {
     // SAFETY: TEB.Peb is live during ProcessInit.
     let map = unsafe {
@@ -273,17 +274,25 @@ fn init_ec_bitmap_bounds() {
             *((peb + PEB_EC_BITMAP) as *const u64)
         }
     };
-    if map != 0
-        && let Some((base, size, state, _)) = crate::syscall::query_uncached(map)
-        && state == MEM_COMMIT
-    {
-        let avail = base.saturating_add(size).saturating_sub(map);
-        let shift = ec_bitmap_va_shift(avail);
-        if shift > 0 {
-            let va_lim = avail.checked_shl(15).unwrap_or(1u64 << 47).min(1u64 << 47);
-            EC_BITMAP_VA_LIMIT.store(va_lim, Ordering::Release);
-            ARMOR_EC_VA_SHIFT.store(shift, Ordering::Release);
+    if map == 0 {
+        return;
+    }
+    let query_avail = match crate::syscall::query_uncached(map) {
+        Some((base, size, state, _)) if state == MEM_COMMIT => {
+            base.saturating_add(size).saturating_sub(map)
         }
+        _ => 0,
+    };
+    let avail = crate::syscall::view_extent(map).max(query_avail);
+    if avail == 0 {
+        return;
+    }
+    let va_lim = avail.checked_shl(15).unwrap_or(1u64 << 47).min(1u64 << 47);
+    // Sanity invariant: this native ARM64EC module's own code address must lie
+    // below `va_lim`; never clamp below our own loaded VA range.
+    let self_addr = init_ec_bitmap_bounds as *const () as usize as u64;
+    if va_lim > self_addr {
+        EC_BITMAP_VA_LIMIT.store(va_lim, Ordering::Release);
     }
 }
 
@@ -1613,10 +1622,12 @@ global_asm!(
     "  cbz x16, armor_ec_fast_enter",
     "  ldr x16, [x16, #{peb_ec_bitmap}]",
     "  cbz x16, armor_ec_fast_enter",
-    "  adrp x17, ARMOR_EC_VA_SHIFT",
-    "  ldr w17, [x17, :lo12:ARMOR_EC_VA_SHIFT]",
-    "  lsr x17, x9, x17",
+    "  lsr x17, x9, #47",
     "  cbnz x17, armor_ec_fast_enter",
+    "  adrp x17, EC_BITMAP_VA_LIMIT",
+    "  ldr x17, [x17, :lo12:EC_BITMAP_VA_LIMIT]",
+    "  sub x17, x9, x17",
+    "  tbz x17, #63, armor_ec_fast_enter",
     "  lsr x17, x9, #15",
     "  ldrb w16, [x16, x17]",
     "  ubfx x17, x9, #12, #3",
@@ -1839,10 +1850,12 @@ global_asm!(
     "  cbz x17, 39f",
     "  ldr x17, [x17, #{peb_ec_bitmap}]",
     "  cbz x17, 39f",
-    "  adrp x15, ARMOR_EC_VA_SHIFT",
-    "  ldr w15, [x15, :lo12:ARMOR_EC_VA_SHIFT]",
-    "  lsr x15, x16, x15",
+    "  lsr x15, x16, #47",
     "  cbnz x15, 39f",
+    "  adrp x15, EC_BITMAP_VA_LIMIT",
+    "  ldr x15, [x15, :lo12:EC_BITMAP_VA_LIMIT]",
+    "  sub x15, x16, x15",
+    "  tbz x15, #63, 39f",
     "  lsr x15, x16, #15",
     "  ldrb w17, [x17, x15]",
     "  ubfx x15, x16, #12, #3",
