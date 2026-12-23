@@ -223,6 +223,9 @@ pub struct Compiled {
     /// Provenance of every relaxed guest access in the code (empty under
     /// `Policy::Strict`). Fault handling and audits read it.
     pub relaxed: Vec<crate::policy::Relaxed>,
+    /// Guest ranges proved read-only (`PROOF_READONLY_PAGE`) for per-page
+    /// selective invalidation in the runtime.
+    pub ro_ranges: Vec<crate::policy::AddrRange>,
     /// (host offset of a faulting guest access, offset of its recovery
     /// stub), ascending. The stub writes the exact guest state of that
     /// instruction back and leaves through the trap glue.
@@ -569,7 +572,7 @@ fn assemble(
         }
     }
     // Accesses DCE removed have no code to explain.
-    let relaxed = f
+    let relaxed: Vec<crate::policy::Relaxed> = f
         .provenance
         .iter()
         .filter(|r| {
@@ -586,6 +589,15 @@ fn assemble(
         })
         .copied()
         .collect();
+    let has_ro = relaxed.iter().any(|r| {
+        r.why
+            == crate::policy::Provenance::Proof(crate::policy::PROOF_READONLY_PAGE)
+    });
+    let ro_ranges = if has_ro {
+        f.ro_ranges.clone()
+    } else {
+        Vec::new()
+    };
     s.placed = placed;
     Ok(Compiled {
         hot_len: if hot_len as usize >= code.len() {
@@ -602,6 +614,7 @@ fn assemble(
         guest_insts: f.guest_insts,
         spills,
         relaxed,
+        ro_ranges,
         faults,
         sets_mxcsr,
         pure_x87: low.pure_x87,

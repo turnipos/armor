@@ -1530,6 +1530,10 @@ pub struct Func {
     /// Why each relaxed (non-`Tso`) guest access may be relaxed. Only the
     /// policy pass writes it.
     pub provenance: Vec<crate::policy::Relaxed>,
+    /// Exact guest address ranges proved read-only via `PROOF_READONLY_PAGE`
+    /// during `policy::apply_proven` (used by the runtime to index RO
+    /// dependencies per page rather than flushing every RO block process-wide).
+    pub ro_ranges: Vec<crate::policy::AddrRange>,
     /// Guest state before each instruction that accesses memory, by guest
     /// pc in trace order: what a fault there writes back.
     pub snapshots: Vec<(u64, ExitState)>,
@@ -1624,6 +1628,7 @@ impl Func {
         self.entry_flags_live = FlagSet::ALL.0;
         self.flag_dep_targets.clear();
         self.provenance.clear();
+        self.ro_ranges.clear();
         self.snapshots.clear();
         self.x87_snapshots.clear();
         self.x87_exits.clear();

@@ -36,10 +36,8 @@ pub const PASS: &[(u64, libc::c_long)] = &[
     (nr::LSEEK, libc::SYS_lseek),
     (nr::IOCTL, libc::SYS_ioctl),
     (nr::PWRITE64, libc::SYS_pwrite64),
-    (nr::READV, libc::SYS_readv),
     (nr::WRITEV, libc::SYS_writev),
     (nr::SCHED_YIELD, libc::SYS_sched_yield),
-    (nr::MADVISE, libc::SYS_madvise),
     (nr::MSYNC, libc::SYS_msync),
     (nr::MINCORE, libc::SYS_mincore),
     (nr::DUP, libc::SYS_dup),
@@ -68,11 +66,8 @@ pub const PASS: &[(u64, libc::c_long)] = &[
     (nr::ACCEPT, libc::SYS_accept),
     (nr::ACCEPT4, libc::SYS_accept4),
     (nr::SENDTO, libc::SYS_sendto),
-    (nr::RECVFROM, libc::SYS_recvfrom),
     (nr::SENDMSG, libc::SYS_sendmsg),
-    (nr::RECVMSG, libc::SYS_recvmsg),
     (nr::SENDMMSG, libc::SYS_sendmmsg),
-    (nr::RECVMMSG, libc::SYS_recvmmsg),
     (nr::SHUTDOWN, libc::SYS_shutdown),
     (nr::BIND, libc::SYS_bind),
     (nr::LISTEN, libc::SYS_listen),
@@ -128,15 +123,12 @@ pub const PASS: &[(u64, libc::c_long)] = &[
     (nr::INOTIFY_INIT1, libc::SYS_inotify_init1),
     (nr::INOTIFY_RM_WATCH, libc::SYS_inotify_rm_watch),
     (nr::FALLOCATE, libc::SYS_fallocate),
-    (nr::PREADV, libc::SYS_preadv),
     (nr::PWRITEV, libc::SYS_pwritev),
     (nr::PRLIMIT64, libc::SYS_prlimit64),
     (nr::GETCPU, libc::SYS_getcpu),
-    (nr::GETRANDOM, libc::SYS_getrandom),
     (nr::MEMFD_CREATE, libc::SYS_memfd_create),
     (nr::MEMBARRIER, libc::SYS_membarrier),
     (nr::COPY_FILE_RANGE, libc::SYS_copy_file_range),
-    (nr::PREADV2, libc::SYS_preadv2),
     (nr::PWRITEV2, libc::SYS_pwritev2),
     (nr::PIDFD_OPEN, libc::SYS_pidfd_open),
     (nr::PIDFD_SEND_SIGNAL, libc::SYS_pidfd_send_signal),
@@ -668,6 +660,14 @@ impl Process {
         match c.nr {
             nr::READ => Out::Ret(self.read_into(libc::SYS_read, a)),
             nr::PREAD64 => Out::Ret(self.read_into(libc::SYS_pread64, a)),
+            nr::READV => Out::Ret(self.iov_read_into(libc::SYS_readv, a)),
+            nr::PREADV => Out::Ret(self.iov_read_into(libc::SYS_preadv, a)),
+            nr::PREADV2 => Out::Ret(self.iov_read_into(libc::SYS_preadv2, a)),
+            nr::RECVFROM => Out::Ret(self.buf_write_into(libc::SYS_recvfrom, a, 1, 2)),
+            nr::RECVMSG => Out::Ret(self.recvmsg_into(a)),
+            nr::RECVMMSG => Out::Ret(self.recvmmsg_into(a)),
+            nr::GETRANDOM => Out::Ret(self.buf_write_into(libc::SYS_getrandom, a, 0, 1)),
+            nr::MADVISE => Out::Ret(self.madvise(a)),
             nr::OPEN => ret(self.openat(AT_FDCWD, a[0], a[1] as u32, a[2])),
             nr::CREAT => ret(self.openat(
                 AT_FDCWD,
@@ -948,17 +948,52 @@ impl Process {
 
     /// `read`/`pread64` into `[a[1], a[1]+a[2])`. The kernel can't write a
     /// page Armor holds read-only for SMC and returns `EFAULT` instead of
-    /// faulting: give such pages back (as a guest store would) and retry.
+    /// faulting: for `<= PAGE` writes onto SMC-held pages, read into a scratch
+    /// buffer and apply via `patch_bytes` (keeping the page Protected with 0
+    /// unrelated recompiles); otherwise release via `on_write_fault` and retry.
     pub(super) fn read_into(&self, nr: libc::c_long, a: [u64; 6]) -> u64 {
+        self.buf_write_into(nr, a, 1, 2)
+    }
+
+    /// Generic kernel-write syscall whose buffer pointer is `a[buf_i]` and
+    /// byte length is `a[len_i]` (`read`, `pread64`, `recvfrom`, `getrandom`).
+    fn buf_write_into(&self, nr: libc::c_long, a: [u64; 6], buf_i: usize, len_i: usize) -> u64 {
         // SAFETY: kernel-checked guest buffer.
         let r = unsafe { sys(nr, a) };
-        if r != neg(EFAULT) || a[2] == 0 {
+        let (buf, len) = (a[buf_i], a[len_i]);
+        if r != neg(EFAULT) || len == 0 {
             return r;
         }
         let cache = super::cache();
-        let mut p = a[1] & !(PAGE - 1);
+        let end = buf.saturating_add(len);
+        if len <= PAGE && cache.all_held_smc(buf, end) {
+            let mut tmp = [0u8; PAGE as usize];
+            let mut a2 = a;
+            a2[buf_i] = tmp.as_mut_ptr() as u64;
+            // SAFETY: `tmp` is a writable stack buffer of at least `len` bytes.
+            let r2 = unsafe { sys(nr, a2) };
+            if is_err(r2) || r2 == 0 {
+                return r2;
+            }
+            let got = (r2 as usize).min(len as usize);
+            if cache.patch_bytes(buf, &tmp[..got]) {
+                return r2;
+            }
+            // Concurrent state change: release SMC holds and commit the bytes
+            // already consumed from the fd/socket so no stream data is lost.
+            let mut p = buf & !(PAGE - 1);
+            while p < buf.saturating_add(got as u64) {
+                cache.on_write_fault(p);
+                p += PAGE;
+            }
+            return match mem::write(buf, &tmp[..got]) {
+                Ok(()) => r2,
+                Err(e) => neg(e),
+            };
+        }
+        let mut p = buf & !(PAGE - 1);
         let mut any = false;
-        while p < a[1].saturating_add(a[2]) {
+        while p < end {
             any |= cache.on_write_fault(p);
             p += PAGE;
         }
@@ -967,6 +1002,121 @@ impl Process {
         }
         // SAFETY: as above.
         unsafe { sys(nr, a) }
+    }
+
+    fn release_smc_range(lo: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let cache = super::cache();
+        let mut p = lo & !(PAGE - 1);
+        let end = lo.saturating_add(len);
+        let mut any = false;
+        while p < end {
+            any |= cache.on_write_fault(p);
+            p += PAGE;
+        }
+        any
+    }
+
+    fn release_smc_iovs(iov_ptr: u64, iovcnt: u64) -> bool {
+        let n = iovcnt.min(1024);
+        let mut any = false;
+        for i in 0..n {
+            let base = match mem::read_u64(iov_ptr.saturating_add(i * 16)) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let len = match mem::read_u64(iov_ptr.saturating_add(i * 16 + 8)) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            any |= Self::release_smc_range(base, len);
+        }
+        any
+    }
+
+    fn iov_read_into(&self, nr: libc::c_long, a: [u64; 6]) -> u64 {
+        // SAFETY: kernel-checked guest iovec array.
+        let r = unsafe { sys(nr, a) };
+        if r != neg(EFAULT) || a[2] == 0 {
+            return r;
+        }
+        if !Self::release_smc_iovs(a[1], a[2]) {
+            return r;
+        }
+        // SAFETY: as above.
+        unsafe { sys(nr, a) }
+    }
+
+    fn release_smc_msghdr(msg_ptr: u64) -> bool {
+        // x86-64 / aarch64 `struct msghdr`:
+        // +0 msg_name, +8 msg_namelen (u32), +16 msg_iov, +24 msg_iovlen,
+        // +32 msg_control, +40 msg_controllen.
+        let mut any = false;
+        if let (Ok(name), Ok(nlen)) = (mem::read_u64(msg_ptr), mem::read_u32(msg_ptr + 8)) {
+            any |= Self::release_smc_range(name, u64::from(nlen));
+        }
+        if let (Ok(iov), Ok(iovlen)) = (mem::read_u64(msg_ptr + 16), mem::read_u64(msg_ptr + 24)) {
+            any |= Self::release_smc_iovs(iov, iovlen);
+        }
+        if let (Ok(ctl), Ok(clen)) = (mem::read_u64(msg_ptr + 32), mem::read_u64(msg_ptr + 40)) {
+            any |= Self::release_smc_range(ctl, clen);
+        }
+        any
+    }
+
+    fn recvmsg_into(&self, a: [u64; 6]) -> u64 {
+        // SAFETY: kernel-checked guest msghdr.
+        let r = unsafe { sys(libc::SYS_recvmsg, a) };
+        if r != neg(EFAULT) {
+            return r;
+        }
+        if !Self::release_smc_msghdr(a[1]) {
+            return r;
+        }
+        // SAFETY: as above.
+        unsafe { sys(libc::SYS_recvmsg, a) }
+    }
+
+    fn recvmmsg_into(&self, a: [u64; 6]) -> u64 {
+        // SAFETY: kernel-checked guest mmsghdr array.
+        let r = unsafe { sys(libc::SYS_recvmmsg, a) };
+        if r != neg(EFAULT) || a[2] == 0 {
+            return r;
+        }
+        // `struct mmsghdr { struct msghdr msg_hdr (56B); unsigned int msg_len (4B); 4B pad }` = 64 B.
+        let mut any = false;
+        for i in 0..a[2].min(256) {
+            any |= Self::release_smc_msghdr(a[1].saturating_add(i * 64));
+        }
+        if !any {
+            return r;
+        }
+        // SAFETY: as above.
+        unsafe { sys(libc::SYS_recvmmsg, a) }
+    }
+
+    /// `madvise`: `MADV_DONTNEED`/`MADV_FREE`/`MADV_REMOVE` can zero or discard
+    /// private anonymous pages without taking a write fault; drop any cached
+    /// translations on tracked pages in `[addr, addr + len)`.
+    fn madvise(&self, a: [u64; 6]) -> u64 {
+        const MADV_DONTNEED: u64 = 4;
+        const MADV_FREE: u64 = 8;
+        const MADV_REMOVE: u64 = 9;
+        let (addr, len, advice) = (a[0], a[1], a[2]);
+        let mutates = len > 0 && matches!(advice, MADV_DONTNEED | MADV_FREE | MADV_REMOVE);
+        let cache = super::cache();
+        let tracked = mutates && cache.has_tracked_pages(addr, addr.saturating_add(len));
+        if tracked {
+            cache.release_pages(addr, addr.saturating_add(len));
+        }
+        // SAFETY: guest range checked by kernel.
+        let r = unsafe { sys(libc::SYS_madvise, a) };
+        if !is_err(r) && tracked {
+            cache.invalidate(None, addr, addr.saturating_add(len));
+        }
+        r
     }
 
     pub(super) fn openat(&self, dirfd: u64, path: u64, gflags: u32, mode: u64) -> Result<u64, i64> {
@@ -1401,7 +1551,7 @@ impl Process {
         if shared {
             super::cache().force_multi_thread(None);
         }
-        if !shared && prot == flags::mmap::PROT_READ && len > 0 {
+        if !anon && !shared && prot == flags::mmap::PROT_READ && len > 0 {
             super::register_readonly_range(super::cache(), addr, addr + len);
         }
         self.maps.lock().unwrap_or_else(|e| e.into_inner()).map(m);
@@ -1423,9 +1573,7 @@ impl Process {
             .unwrap_or_else(|e| e.into_inner())
             .unmap(lo, hi);
         super::cache().invalidate_readonly_hints(lo, hi);
-        if self.disk_cache {
-            super::cache().remove_pe_hints_range(lo, hi);
-        }
+        super::cache().remove_pe_hints_range(lo, hi);
     }
 
     pub(super) fn munmap(&self, addr: u64, len: u64) -> Result<u64, i64> {
@@ -1467,6 +1615,7 @@ impl Process {
         } else {
             addr
         };
+        let raw_prot = prot;
         let prot = self.guest_prot(prot & 7);
         let hprot = flags::mmap::host_prot(prot) as u64;
         // Private file mappings that turn RX now (not RX before): with the
@@ -1490,17 +1639,20 @@ impl Process {
         } else {
             Vec::new()
         };
-        // The runtime gives back pages it holds read-only for SMC first and
-        // drops translations there (a W^X JIT's RW → patch → RX cycle).
-        // Pure data mprotects (neither old nor new has PROT_EXEC and no SMC
-        // page is tracked in `[lo, hi)`) skip `begin_protect`/`end_protect`
-        // completely (avoids `PageLock`/`CodeLock` churn on Wine data commits).
         let (lo, hi) = (addr, addr + len);
         let cache = super::cache();
-        let old_exec_or_ro = {
+        // Inspect the current private mapping state over `[lo, rx_hi)` to
+        // handle common zero-modification transitions without nuking code:
+        // no-op (`old == new`), lazy `RX -> RWX`, clean `RWX -> RX`, `R -> RX`,
+        // and pure-NX `RX -> R/NONE`.
+        let (old_exec_or_ro, fast_class) = {
             let maps = self.maps.lock().unwrap_or_else(|e| e.into_inner());
             let mut had_exec = false;
             let mut had_ro = false;
+            let mut covered = lo;
+            let mut all_private = true;
+            let mut uniform_old: Option<u32> = None;
+            let mut uniform = true;
             for m in maps.overlapping(lo, rx_hi) {
                 if m.prot & flags::mmap::PROT_EXEC != 0 {
                     had_exec = true;
@@ -1508,9 +1660,146 @@ impl Process {
                 if m.prot == flags::mmap::PROT_READ {
                     had_ro = true;
                 }
+                if m.shared {
+                    all_private = false;
+                }
+                if m.start <= covered {
+                    covered = covered.max(m.end.min(rx_hi));
+                }
+                match uniform_old {
+                    None => uniform_old = Some(m.prot),
+                    Some(prev) if prev != m.prot => uniform = false,
+                    _ => {}
+                }
             }
-            (had_exec, had_ro)
+            let eligible = len > 0
+                && addr.is_multiple_of(PAGE)
+                && raw_prot & flags::mmap::PROT_GROWSDOWN == 0
+                && all_private
+                && covered >= rx_hi
+                && uniform;
+            let old_p = if eligible { uniform_old } else { None };
+            ((had_exec, had_ro), old_p)
         };
+        if let Some(old_p) = fast_class {
+            const RX: u32 = flags::mmap::PROT_READ | flags::mmap::PROT_EXEC;
+            const RWX: u32 =
+                flags::mmap::PROT_READ | flags::mmap::PROT_WRITE | flags::mmap::PROT_EXEC;
+            const R: u32 = flags::mmap::PROT_READ;
+            const NONE: u32 = flags::mmap::PROT_NONE;
+            if old_p == prot {
+                return Ok(0);
+            }
+            if old_p == R && prot == RX {
+                // Host already has `PROT_READ`; only guest `x` turns on.
+                super::vdso_fast::on_map_change(lo, rx_hi);
+                self.maps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .protect(lo, rx_hi, prot);
+                for m in &to_rx {
+                    let (s, e) = (m.start.max(addr), m.end.min(rx_hi));
+                    let off = m.offset + (s - m.start);
+                    super::diskcache::register_content(cache, m.dev, m.inode, off, s, e - s);
+                }
+                return Ok(0);
+            }
+            if old_p == RX && (prot == R || prot == NONE) {
+                let r = if prot == NONE {
+                    // SAFETY: guest range inside the guest window.
+                    chk(unsafe { sys(libc::SYS_mprotect, [addr, len, hprot, 0, 0, 0]) })
+                } else {
+                    Ok(0)
+                };
+                if r.is_ok() {
+                    if prot == NONE {
+                        super::host::host_maps_changed(
+                            lo,
+                            rx_hi,
+                            MapChange::Protect(hprot as u32),
+                        );
+                    }
+                    super::vdso_fast::on_map_change(lo, rx_hi);
+                    self.maps
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .protect(lo, rx_hi, prot);
+                    cache.invalidate_nx(lo, rx_hi);
+                    return Ok(0);
+                }
+                super::host::invalidate_host_maps();
+                return r;
+            }
+            if old_p == RX && prot == RWX {
+                let mut err: Option<i64> = None;
+                let handled = cache.upgrade_ro_to_rwx(lo, rx_hi, |writable_runs| {
+                    for &(rlo, rhi) in writable_runs {
+                        // SAFETY: private guest sub-range inside the guest window.
+                        if let Err(e) = chk(unsafe {
+                            sys(libc::SYS_mprotect, [rlo, rhi - rlo, hprot, 0, 0, 0])
+                        }) {
+                            err = Some(e);
+                            super::host::invalidate_host_maps();
+                            return false;
+                        }
+                        super::host::host_maps_changed(
+                            rlo,
+                            rhi,
+                            MapChange::Protect(hprot as u32),
+                        );
+                    }
+                    super::vdso_fast::on_map_change(lo, rx_hi);
+                    self.maps
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .protect(lo, rx_hi, prot);
+                    true
+                });
+                if handled {
+                    return Ok(0);
+                }
+                if let Some(e) = err {
+                    return Err(e);
+                }
+            }
+            if old_p == RWX && prot == RX {
+                let mut err: Option<i64> = None;
+                let handled = cache.downgrade_rwx_to_rx(lo, rx_hi, |need_ro_runs| {
+                    for &(rlo, rhi) in need_ro_runs {
+                        // SAFETY: private guest sub-range inside the guest window.
+                        if let Err(e) = chk(unsafe {
+                            sys(libc::SYS_mprotect, [rlo, rhi - rlo, hprot, 0, 0, 0])
+                        }) {
+                            err = Some(e);
+                            super::host::invalidate_host_maps();
+                            return false;
+                        }
+                        super::host::host_maps_changed(
+                            rlo,
+                            rhi,
+                            MapChange::Protect(hprot as u32),
+                        );
+                    }
+                    super::vdso_fast::on_map_change(lo, rx_hi);
+                    self.maps
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .protect(lo, rx_hi, prot);
+                    true
+                });
+                if handled {
+                    for m in &to_rx {
+                        let (s, e) = (m.start.max(addr), m.end.min(rx_hi));
+                        let off = m.offset + (s - m.start);
+                        super::diskcache::register_content(cache, m.dev, m.inode, off, s, e - s);
+                    }
+                    return Ok(0);
+                }
+                if let Some(e) = err {
+                    return Err(e);
+                }
+            }
+        }
         let touches_code = old_exec_or_ro.0
             || prot & flags::mmap::PROT_EXEC != 0
             || cache.has_tracked_pages(lo, hi);
@@ -1558,20 +1847,7 @@ impl Process {
                     cache.force_multi_thread(None);
                 }
                 cache.invalidate_readonly_hints(lo, rx_hi);
-                if self.disk_cache {
-                    // No longer immutable code (TEXTREL, JIT reuse).
-                    cache.remove_pe_hints_range(lo, rx_hi);
-                }
-            } else if prot == flags::mmap::PROT_READ && rx_hi > lo {
-                let private_ro = self
-                    .maps
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .overlapping(lo, rx_hi)
-                    .all(|m| !m.shared);
-                if private_ro {
-                    super::register_readonly_range(cache, lo, rx_hi);
-                }
+                cache.remove_pe_hints_range(lo, rx_hi);
             }
             for m in &to_rx {
                 let (s, e) = (m.start.max(addr), m.end.min(rx_hi));
@@ -1641,9 +1917,7 @@ impl Process {
             .unwrap_or_else(|e| e.into_inner())
             .remap(old, page_up(olen), new, nlen);
         super::cache().invalidate_readonly_hints(old, old + page_up(olen));
-        if self.disk_cache {
-            super::cache().remove_pe_hints_range(old, old + page_up(olen));
-        }
+        super::cache().remove_pe_hints_range(old, old + page_up(olen));
     }
 
     /// `shmat`: without an address, place the segment in the guest window
