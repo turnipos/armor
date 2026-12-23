@@ -62,6 +62,76 @@ struct CpuAreaInfo {
     emulator_data_inline: u64,
 }
 
+/// Non-fast `CpuState` + `X86Extra` snapshot saved ONLY when a nested
+/// `BTCpuSimulate` (user callback) re-enters while an outer `unixcall` used
+/// `enter_fast` (so `Wow64KiUserCallbackDispatcher`'s saved outer context only
+/// held the 9 fast integer words). Zero cost on non-callback unixcalls.
+#[derive(Clone, Debug)]
+struct SavedNonFast {
+    nzcv: u64,
+    pf: u8,
+    af: u8,
+    df: u8,
+    eflags_sys: u32,
+    mxcsr: u32,
+    xmm: [u128; 8],
+    ymm_hi: [u128; 8],
+    ymm_clean: u8,
+    x87_st: [u64; 8],
+    x87_fcw: u16,
+    x87_fsw: u16,
+    x87_ftw: u16,
+    x87_fip: u64,
+    x87_mmx_mask: u16,
+    extra: X86Extra,
+}
+
+impl SavedNonFast {
+    fn capture(st: &CpuState, extra: &X86Extra) -> Self {
+        let mut xmm = [0u128; 8];
+        xmm.copy_from_slice(&st.xmm[..8]);
+        let mut ymm_hi = [0u128; 8];
+        ymm_hi.copy_from_slice(&st.ymm_hi[..8]);
+        Self {
+            nzcv: st.nzcv,
+            pf: st.pf,
+            af: st.af,
+            df: st.df,
+            eflags_sys: st.eflags_sys,
+            mxcsr: st.mxcsr,
+            xmm,
+            ymm_hi,
+            ymm_clean: st.ymm_clean,
+            x87_st: st.x87_st,
+            x87_fcw: st.x87_fcw,
+            x87_fsw: st.x87_fsw,
+            x87_ftw: st.x87_ftw,
+            x87_fip: st.x87_fip,
+            x87_mmx_mask: st.x87_mmx_mask,
+            extra: *extra,
+        }
+    }
+
+    fn restore(&self, st: &mut CpuState, extra: &mut X86Extra) {
+        st.nzcv = self.nzcv;
+        st.pf = self.pf;
+        st.af = self.af;
+        st.df = self.df;
+        st.eflags_sys = self.eflags_sys;
+        st.mxcsr = self.mxcsr;
+        st.xmm[..8].copy_from_slice(&self.xmm);
+        st.ymm_hi[..8].copy_from_slice(&self.ymm_hi);
+        st.ymm_clean = self.ymm_clean;
+        st.x87_st = self.x87_st;
+        st.x87_fcw = self.x87_fcw;
+        st.x87_fsw = self.x87_fsw;
+        st.x87_ftw = self.x87_ftw;
+        st.x87_fip = self.x87_fip;
+        st.x87_mmx_mask = self.x87_mmx_mask;
+        *extra = self.extra;
+    }
+}
+
 /// One per guest thread, in `TlsSlots[TLS_ARMOR_THREAD]`.
 #[derive(Debug)]
 struct ThreadData {
@@ -77,6 +147,9 @@ struct ThreadData {
     retry: bool,
     /// Base of this thread's host stack (above 4 GiB); `gpr[4]` points near its top.
     host_stack: u64,
+    /// Stack of outer non-fast state saved when `BTCpuSimulate` is entered
+    /// recursively while an outer `unixcall` has `sync.is_stale() == true`.
+    nested_fast: Vec<SavedNonFast>,
 }
 
 /// Per-thread host stack for the runtime glue (`CpuState.gpr[4]` -> SP).
@@ -568,6 +641,7 @@ pub fn thread_init() {
         fault: None,
         retry: false,
         host_stack,
+        nested_fast: Vec::new(),
     });
     // The doorbell is the low half of the runtime's poll word (rt.rs `DOORBELL`).
     td.cpu_area.suspend_doorbell = core::ptr::addr_of_mut!(td.thread.state.rt[W_POLL]).cast();
@@ -719,71 +793,106 @@ pub extern "C" fn simulate() {
             STATUS_NOT_IMPLEMENTED,
         );
     }
-    // SAFETY: this thread's own data, live until thread_term.
-    let td = unsafe { &mut *p };
-    let area = td.area;
-    // SAFETY: `area` is this thread's live CPU area (plus XSTATE when `td.sync.avx()`).
-    unsafe { td.sync.reload(&mut td.thread.state, &mut td.extra, area) };
-    bridge::settle_fpsr();
-    if !NTDLL_HINTED.swap(true, AcqRel)
-        && let Some(mbi) = query_raw(td.thread.state.rip)
-    {
-        register_module_hints(mbi.allocation_base);
-    }
-    // SAFETY: our own TEB.
-    td.thread.state.seg_base = [unsafe { rt::wow_teb(teb()) }, 0];
-    td.cpu_area.in_simulation.store(1, Release);
-    let c = cache();
-    c.reset_ras(&mut td.thread);
-    loop {
-        if armor_runtime::sampler::on() {
-            let st: *mut CpuState = &mut *td.thread.state;
-            // SAFETY: this thread's registered state, back from a stop.
-            if unsafe { armor_runtime::sampler::at_stop(c, st) } {
-                print_samples();
-            }
+    let area = {
+        // SAFETY: this thread's own data, live until thread_term; borrow ends
+        // before any host call that may re-enter `simulate()` via callback.
+        let td = unsafe { &mut *p };
+        td.sync.note_sim_entry();
+        if td.sync.is_stale() {
+            // An enclosing `unixcall` left `EFlags`/`XMM`/`x87`/`YMM` live in
+            // `td.thread.state` rather than `*area`. Preserve them before the
+            // nested callback overwrites `td.thread.state`.
+            let snap = SavedNonFast::capture(&td.thread.state, &td.extra);
+            td.nested_fast.push(snap);
         }
-        let stop = c.run(&mut td.thread, &fetch, None);
+        let area = td.area;
+        // SAFETY: `area` is this thread's live CPU area (plus XSTATE when `td.sync.avx()`).
+        unsafe { td.sync.reload(&mut td.thread.state, &mut td.extra, area) };
+        bridge::settle_fpsr();
+        if !NTDLL_HINTED.swap(true, AcqRel)
+            && let Some(mbi) = query_raw(td.thread.state.rip)
+        {
+            register_module_hints(mbi.allocation_base);
+        }
+        // SAFETY: our own TEB.
+        td.thread.state.seg_base = [unsafe { rt::wow_teb(teb()) }, 0];
+        td.cpu_area.in_simulation.store(1, Release);
+        cache().reset_ras(&mut td.thread);
+        area
+    };
+    let c = cache();
+    loop {
+        let stop = {
+            // SAFETY: this thread's own data; no nested callback can run inside `c.run`.
+            let td = unsafe { &mut *p };
+            if armor_runtime::sampler::on() {
+                let st: *mut CpuState = &mut *td.thread.state;
+                // SAFETY: this thread's registered state, back from a stop.
+                if unsafe { armor_runtime::sampler::at_stop(c, st) } {
+                    print_samples();
+                }
+            }
+            c.run(&mut td.thread, &fetch, None)
+        };
         match stop {
             // A `call` to the bridge page: never compiled (Host::is_native).
             Stop::Native { rip } => match bridge().kind(rip) {
-                Some(Kind::Syscall) => syscall(td, area, true),
-                Some(Kind::UnixCall) => unixcall(td, area),
-                None => raise(td, area, bridge::stray_native(rip)),
+                Some(Kind::Syscall) => syscall(p, area, true),
+                Some(Kind::UnixCall) => unixcall(p, area),
+                None => raise(p, area, bridge::stray_native(rip)),
             },
             // A translated `int 0x2e` / `int 0x2f` (F4a), rip = the next instruction.
             Stop::Fault {
                 reason: Reason::Wow64Syscall,
                 ..
-            } => syscall(td, area, false),
+            } => syscall(p, area, false),
             Stop::Fault {
                 reason: Reason::Wow64UnixCall,
                 ..
-            } => unixcall(td, area),
+            } => unixcall(p, area),
             Stop::Fault {
                 reason: Reason::Access,
                 ..
-            } if core::mem::take(&mut td.retry) => {}
+            } if {
+                // SAFETY: this thread's own data.
+                let td = unsafe { &mut *p };
+                core::mem::take(&mut td.retry)
+            } => {}
             Stop::Fault { reason, rip } => {
-                if reason == Reason::SingleStep {
-                    td.thread.state.eflags_sys &= !armor_runtime::cache::EFLAGS_TF;
-                }
-                let fault = td.fault.take();
-                let mut b = [0u8; 2];
-                let insn = (fetch(rip, &mut b) == 2).then_some(b);
-                raise(td, area, bridge::raise_for(reason, rip, fault, insn));
+                let r = {
+                    // SAFETY: this thread's own data.
+                    let td = unsafe { &mut *p };
+                    if reason == Reason::SingleStep {
+                        td.thread.state.eflags_sys &= !armor_runtime::cache::EFLAGS_TF;
+                    }
+                    let fault = td.fault.take();
+                    let mut b = [0u8; 2];
+                    let insn = (fetch(rip, &mut b) == 2).then_some(b);
+                    if reason == Reason::Protection && insn == Some([0xcd, 0x29]) {
+                        line("armor: __fastfail(")
+                            .x(td.thread.state.gpr[gpr::ECX] & 0xffff_ffff)
+                            .s(") at eip=")
+                            .x(rip & 0xffff_ffff)
+                            .s(" esp=")
+                            .x(td.thread.state.gpr[armor_core::state::X86_ESP] & 0xffff_ffff)
+                            .err();
+                    }
+                    bridge::raise_for(reason, rip, fault, insn)
+                };
+                raise(p, area, r);
             }
             Stop::Translate {
                 pc,
                 error: armor_core::Error::Truncated { pc: at },
             } if at == pc => {
-                td.thread.state.rip = pc & 0xffff_ffff;
-                raise(td, area, bridge::truncated_fetch(pc));
+                // SAFETY: this thread's own data.
+                unsafe { (*p).thread.state.rip = pc & 0xffff_ffff };
+                raise(p, area, bridge::truncated_fetch(pc));
             }
             Stop::Translate { pc, .. } => {
                 let mut b = [0u8; 1];
                 let ok = fetch(pc, &mut b) != 0;
-                raise(td, area, bridge::translate_failure(pc, ok));
+                raise(p, area, bridge::translate_failure(pc, ok));
             }
             Stop::Done => {}
         }
@@ -815,12 +924,17 @@ fn leave_simulation(cpu_area: &CpuAreaInfo) {
 
 /// Full tier: the whole context goes to the CPU area, `Wow64SystemServiceEx`
 /// runs (it may read or replace the context), the whole context comes back.
-fn syscall(td: &mut ThreadData, area: *mut Wow64Context, native: bool) {
-    let st = &mut *td.thread.state;
-    let f = bridge::syscall_entry(st, read_u32, native);
-    // SAFETY: `area` is this thread's live CPU area (plus XSTATE when `td.sync.avx()`).
-    unsafe { td.sync.flush_full(st, &td.extra, area) };
-    leave_simulation(&td.cpu_area);
+fn syscall(p: *mut ThreadData, area: *mut Wow64Context, native: bool) {
+    let f = {
+        // SAFETY: this thread's own data; borrow dropped before `Wow64SystemServiceEx`.
+        let td = unsafe { &mut *p };
+        let st = &mut *td.thread.state;
+        let f = bridge::syscall_entry(st, read_u32, native);
+        // SAFETY: `area` is this thread's live CPU area (plus XSTATE when `td.sync.avx()`).
+        unsafe { td.sync.flush_full(st, &td.extra, area) };
+        leave_simulation(&td.cpu_area);
+        f
+    };
     // Pop only when the work-list head is set (a plain load, as the
     // runtime's back-edge poll does): skips a call into wow64 per syscall.
     // SAFETY: `xpwl_word` points at the live work-list header.
@@ -831,7 +945,10 @@ fn syscall(td: &mut ThreadData, area: *mut Wow64Context, native: bool) {
     }
     // SAFETY: wow64's syscall entry with the guest's argument array.
     let r = unsafe { Wow64SystemServiceEx(f.num, f.args as usize as *mut u32) };
+    // SAFETY: this thread's own data, re-borrowed after host call returns.
+    let td = unsafe { &mut *p };
     td.cpu_area.in_simulation.store(1, Release);
+    let st = &mut *td.thread.state;
     // SAFETY: `area` is this thread's live CPU area (plus XSTATE when `td.sync.avx()`).
     unsafe { td.sync.reload(st, &mut td.extra, area) };
     bridge::settle_fpsr();
@@ -843,21 +960,46 @@ fn syscall(td: &mut ThreadData, area: *mut Wow64Context, native: bool) {
     }
 }
 
-/// Fast tier: EIP + the 8 GPRs only, reload only if someone changed them.
-fn unixcall(td: &mut ThreadData, area: *mut Wow64Context) {
-    let st = &mut *td.thread.state;
-    let f = bridge::unixcall_entry(st, read_u32);
-    // SAFETY: `enter_fast` touches only the 9 integer fields inside `WOW64_CONTEXT`.
-    let tok = td.sync.enter_fast(st, unsafe { &mut *area });
-    leave_simulation(&td.cpu_area);
+/// Fast tier: EIP + the 8 GPRs only, reload if someone changed them or if a
+/// nested `BTCpuSimulate` user callback ran during `__wine_unix_call_dispatcher`.
+fn unixcall(p: *mut ThreadData, area: *mut Wow64Context) {
+    let (f, tok, depth) = {
+        // SAFETY: this thread's own data; borrow dropped before `d(...)` so a
+        // nested `BTCpuSimulate` callback cannot alias `&mut ThreadData`.
+        let td = unsafe { &mut *p };
+        let depth = td.nested_fast.len();
+        let st = &mut *td.thread.state;
+        let f = bridge::unixcall_entry(st, read_u32);
+        // SAFETY: `enter_fast` touches only the 9 integer fields inside `WOW64_CONTEXT`.
+        let tok = td.sync.enter_fast(st, unsafe { &mut *area });
+        leave_simulation(&td.cpu_area);
+        (f, tok, depth)
+    };
     // SAFETY: ntdll's `__wine_unix_call_dispatcher` value, read in process_init.
     let d =
         unsafe { core::mem::transmute::<usize, UnixCallDispatcher>(UNIX_DISPATCH.load(Relaxed)) };
     // SAFETY: Wine's unix call with the guest's own arguments.
     let r = unsafe { d(f.handle, f.code, f.args as usize as PVOID) };
+    // SAFETY: this thread's own data, re-borrowed after host call returns.
+    let td = unsafe { &mut *p };
     td.cpu_area.in_simulation.store(1, Release);
-    // SAFETY: `area` is this thread's live CPU area (plus XSTATE when `td.sync.avx()`).
-    unsafe { td.sync.leave_fast(tok, st, &mut td.extra, area) };
+    let st = &mut *td.thread.state;
+    if td.sync.sim_gen_changed(&tok) && !td.sync.set_gen_changed(&tok) {
+        // A nested `Wow64KiUserCallbackDispatcher` -> `BTCpuSimulate` ran and
+        // returned via `NtCallbackReturn`. Wine accurately restored the 9 fast
+        // integer words in `*area`, while our `nested_fast[depth]` snapshot
+        // preserved the outer live `EFlags`, `XMM`, `MXCSR`, `x87`, and `YMM`.
+        // SAFETY: `area` is this thread's live `WOW64_CONTEXT`.
+        td.sync.reload_fast_regs(st, unsafe { &*area });
+        if let Some(snap) = td.nested_fast.get(depth).cloned() {
+            snap.restore(st, &mut td.extra);
+        }
+        td.nested_fast.truncate(depth);
+    } else {
+        td.nested_fast.truncate(depth);
+        // SAFETY: `area` is this thread's live CPU area (plus XSTATE when `td.sync.avx()`).
+        unsafe { td.sync.leave_fast(tok, st, &mut td.extra, area) };
+    }
     bridge::settle_fpsr();
     st.gpr[gpr::EAX] = u64::from(r as u32);
     let ret_eip = st.rip;
@@ -867,18 +1009,24 @@ fn unixcall(td: &mut ThreadData, area: *mut Wow64Context) {
 /// Deliver a guest exception through wow64 (it builds the 32-bit frame and
 /// sets the context to `KiUserExceptionDispatcher`), then continue from
 /// whatever context it left.
-fn raise(td: &mut ThreadData, area: *mut Wow64Context, r: Raise) {
+fn raise(p: *mut ThreadData, area: *mut Wow64Context, r: Raise) {
     let mut rec = match r {
         Raise::Resume => return,
         Raise::Vector(_) => bridge::ExceptionRecord::new(0, 0, &[]),
         Raise::Record(rec) => rec,
     };
     let code = if let Raise::Vector(n) = r { n } else { -1 };
-    // SAFETY: `area` is this thread's live CPU area (plus XSTATE when `td.sync.avx()`).
-    unsafe { td.sync.flush_full(&td.thread.state, &td.extra, area) };
-    leave_simulation(&td.cpu_area);
+    {
+        // SAFETY: this thread's own data; borrow dropped before `Wow64RaiseException`.
+        let td = unsafe { &mut *p };
+        // SAFETY: `area` is this thread's live CPU area (plus XSTATE when `td.sync.avx()`).
+        unsafe { td.sync.flush_full(&td.thread.state, &td.extra, area) };
+        leave_simulation(&td.cpu_area);
+    }
     // SAFETY: wow64's raise with a live record; it returns after redirecting the context.
     unsafe { Wow64RaiseException(code, &mut rec) };
+    // SAFETY: this thread's own data, re-borrowed after host call returns.
+    let td = unsafe { &mut *p };
     td.cpu_area.in_simulation.store(1, Release);
     // SAFETY: `area` is this thread's live CPU area (plus XSTATE when `td.sync.avx()`).
     unsafe { td.sync.reload(&mut td.thread.state, &mut td.extra, area) };

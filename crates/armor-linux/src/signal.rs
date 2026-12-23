@@ -156,7 +156,7 @@ pub fn fault_signal(
             t(trap::UD, 0, 0),
         ),
         // #GP: Linux sends SIGSEGV with SI_KERNEL and a zero address.
-        Reason::Protection => (
+        Reason::Protection | Reason::Privileged => (
             SigInfo::new(sig::SIGSEGV, code::SI_KERNEL),
             t(trap::GP, 0, 0),
         ),

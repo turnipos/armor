@@ -63,10 +63,23 @@ pub fn ntdll_end() -> usize {
 pub fn redirect_ntdll_syscall(rip: u64) -> Option<u64> {
     let lo = NTDLL_BASE.load(Ordering::Acquire) as u64;
     let hi = NTDLL_END.load(Ordering::Acquire) as u64;
-    if lo == 0 || rip < lo || rip.saturating_add(24) > hi {
+    let end = rip.checked_add(24)?;
+    if lo == 0 || rip < lo || end > hi {
         return None;
     }
-    // SAFETY: `[rip, rip + 24)` lies inside mapped `ntdll.dll`.
+    // Guard against jumps into uncommitted or PAGE_NOACCESS gaps inside ntdll's image.
+    let readable = |va: u64| -> Option<u64> {
+        let (base, size, state, prot) = query(va)?;
+        if state != 0x1000 || !armor_arm64ec_pure::access::is_readable_prot(prot) {
+            return None;
+        }
+        base.checked_add(size)
+    };
+    let span_end = readable(rip)?;
+    if end > span_end && readable(end - 1).is_none() {
+        return None;
+    }
+    // SAFETY: `[rip, rip + 24)` is verified committed and readable inside `ntdll.dll`.
     let b = unsafe { core::ptr::read_unaligned(rip as *const [u8; 24]) };
     if !is_unpatched_x64_syscall_stub(&b) {
         return None;

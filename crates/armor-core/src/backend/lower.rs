@@ -12238,6 +12238,7 @@ impl<'a> Lower<'a> {
                     TrapKind::Overflow => Reason::Overflow,
                     TrapKind::InvalidOpcode => Reason::InvalidOpcode,
                     TrapKind::Protection => Reason::Protection,
+                    TrapKind::Privileged => Reason::Privileged,
                     TrapKind::Breakpoint => Reason::Breakpoint,
                     TrapKind::SimdFp => Reason::SimdFp,
                     TrapKind::X87Assist => Reason::X87Assist,

@@ -49,6 +49,18 @@ impl Tr {
             | M::Bndcn
             | M::Bndmk => {}
             M::Mov => {
+                // `mov crN, r` / `mov r, crN` / `mov drN, r` / `mov r, drN` are ring-0 privileged.
+                let is_priv_reg = |k: u32| {
+                    i.op_kind(k) == OpKind::Register
+                        && (i.op_register(k).is_cr() || i.op_register(k).is_dr())
+                };
+                if is_priv_reg(0) || is_priv_reg(1) {
+                    self.exit(ExitKind::Trap {
+                        kind: TrapKind::Privileged,
+                        pc: i.ip(),
+                    });
+                    return Ok(Flow::End);
+                }
                 if self.try_mov_sreg(i)? {
                     return Ok(Flow::Next);
                 }
@@ -118,7 +130,9 @@ impl Tr {
             M::Iretq if !self.x86 && i.code() == Code::Iretq => {
                 return self.iretq();
             }
-            M::Ud2
+            M::Ud0
+            | M::Ud1
+            | M::Ud2
             | M::Vmcall
             | M::Vmmcall
             | M::Vmlaunch
@@ -137,25 +151,48 @@ impl Tr {
             | M::Stgi
             | M::Clgi
             | M::Skinit
-            | M::Invlpga
-            | M::Hlt
+            | M::Invlpga => {
+                // Undefined / VMX / SVM opcodes raise #UD in user mode.
+                self.exit(ExitKind::Trap {
+                    kind: TrapKind::InvalidOpcode,
+                    pc: i.ip(),
+                });
+                return Ok(Flow::End);
+            }
+            M::Hlt
             | M::Rdmsr
             | M::Wrmsr
             | M::Invd
             | M::Wbinvd
             | M::Xsetbv
-            | M::Swapgs => {
-                // Ring-0 instructions raise #GP in user mode; VMX/SVM ops
-                // (VMCALL/VMMCALL, etc.) raise #UD when VMX/SVM are absent.
-                let kind = if matches!(
-                    m,
-                    M::Hlt | M::Rdmsr | M::Wrmsr | M::Invd | M::Wbinvd | M::Xsetbv | M::Swapgs
-                ) {
-                    TrapKind::Protection
-                } else {
-                    TrapKind::InvalidOpcode
-                };
-                self.exit(ExitKind::Trap { kind, pc: i.ip() });
+            | M::Swapgs
+            | M::In
+            | M::Out
+            | M::Insb
+            | M::Insw
+            | M::Insd
+            | M::Outsb
+            | M::Outsw
+            | M::Outsd
+            | M::Cli
+            | M::Sti
+            | M::Rdpmc
+            | M::Invlpg
+            | M::Lgdt
+            | M::Lidt
+            | M::Lldt
+            | M::Ltr
+            | M::Lmsw
+            | M::Clts
+            | M::Sysret
+            | M::Sysexit
+            | M::Monitor
+            | M::Mwait => {
+                // Ring-0 privileged instructions raise #GP / STATUS_PRIVILEGED_INSTRUCTION.
+                self.exit(ExitKind::Trap {
+                    kind: TrapKind::Privileged,
+                    pc: i.ip(),
+                });
                 return Ok(Flow::End);
             }
             M::Mfence | M::Lfence | M::Sfence => {
@@ -295,8 +332,8 @@ impl Tr {
                 });
                 return Ok(Flow::End);
             }
-            // CLFLUSH faults like a read of its byte; there is no cache to flush.
-            M::Clflush | M::Clflushopt => {
+            // CLFLUSH/CLFLUSHOPT/CLWB fault like a read of their byte; no cache to flush.
+            M::Clflush | M::Clflushopt | M::Clwb => {
                 let a = self.addr(i)?;
                 self.push(
                     Op::Load {
@@ -346,7 +383,7 @@ impl Tr {
                 self.push(Op::SetDf(v), Ty::Unit);
             }
             M::Sgdt | M::Sidt => self.sgdt_sidt(i, m)?,
-            M::Sldt | M::Smsw => self.sldt_smsw(i, m)?,
+            M::Sldt | M::Smsw | M::Str => self.sldt_smsw(i, m)?,
             _ if i.is_string_instruction() => return self.string(i, m),
             _ if Self::is_mmx(i, m) => self.mmx(i, m)?,
             _ => {
@@ -1435,7 +1472,11 @@ impl Tr {
     /// 32-bit one in 64-bit mode keeps bits 63:32 (FEX inserts into the low
     /// 32), a 64-bit one gets the value zero-extended.
     fn sldt_smsw(&mut self, i: &Instruction, m: M) -> Result<(), Error> {
-        let val: u64 = if m == M::Smsw { 0x8005_0033 } else { 0 };
+        let val: u64 = match m {
+            M::Smsw => 0x8005_0033,
+            M::Str => 0x40,
+            _ => 0,
+        };
         match i.op0_kind() {
             OpKind::Memory => {
                 let a = self.addr(i)?;
@@ -1449,7 +1490,7 @@ impl Tr {
                         let v = self.konst(Ty::I16, val & 0xffff);
                         self.write_reg(i, r, v)?;
                     }
-                    4 if !self.x86 => {
+                    4 if !self.x86 && m != M::Str => {
                         let idx = self.gpr_index(i, r)?;
                         let old = self.reg64(idx);
                         let v = self.konst(Ty::I32, val);
@@ -1471,10 +1512,10 @@ impl Tr {
                         let v = self.konst(Ty::I64, val);
                         self.write_reg(i, r, v)?;
                     }
-                    _ => return Err(unsupported(i, "SLDT/SMSW destination size")),
+                    _ => return Err(unsupported(i, "SLDT/SMSW/STR destination size")),
                 }
             }
-            _ => return Err(unsupported(i, "SLDT/SMSW destination")),
+            _ => return Err(unsupported(i, "SLDT/SMSW/STR destination")),
         }
         Ok(())
     }

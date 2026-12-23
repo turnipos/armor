@@ -2155,3 +2155,87 @@ fn hybrid_arm64ec_superblock_never_chains_native_page() {
     }
     drop(map);
 }
+
+#[test]
+fn superblock_never_chains_into_unwindless_or_volatile_span() {
+    use armor_core::policy::AddrRange;
+    use armor_runtime::hints::ModuleHints;
+    use armor_runtime::slice_fetch;
+    use std::sync::Arc;
+
+    let ps = MacHost::new().page_size();
+    let base = 0x84_0000_0000u64;
+    let mut map = crate::host::Mapping::new(base, 2 * ps).expect("guest mem");
+    let span0_rip = base + 0x10;
+    let span1_rip = base + ps as u64 + 0x20;
+    let rel = (span1_rip as i64 - (span0_rip as i64 + 5)) as i32;
+    let mut code0 = [0u8; 5];
+    code0[0] = 0xe9; // jmp rel32 -> span1_rip
+    code0[1..5].copy_from_slice(&rel.to_le_bytes());
+    let code1: &[u8] = &[
+        0x8b, 0x07, // mov eax, [rdi]
+        0xc3, // ret
+    ];
+    map.bytes_mut()[0x10..0x15].copy_from_slice(&code0);
+    map.bytes_mut()[ps + 0x20..ps + 0x20 + code1.len()].copy_from_slice(code1);
+    map.bytes_mut()[0x100] = 0xf4; // hlt
+    let img_snap = map.bytes().to_vec();
+    let data = Box::new(0x1234_5678u32);
+    let mut stack = [0u64; 16];
+    let ret_pc = base + 0x100;
+    stack[8] = ret_pc;
+
+    // 1. Span 1 in an unwindless hole (`unwind_ranges` covers Span 0 only):
+    //    must NOT chain Span 1 into Span 0's superblock.
+    // 2. Span 1 listed in `/volatileMetadata` (`volatile_ranges` covers Span 1):
+    //    must NOT chain Span 1 into Span 0's superblock.
+    for case in ["unwindless", "volatile"] {
+        let cfg = Config {
+            arena_size: 4 << 20,
+            smc: false,
+            disk_cache: false,
+            volatile_metadata: true,
+            opts: armor_core::Options {
+                policy: armor_core::policy::Policy::Proven,
+                ..armor_core::Options::default()
+            },
+            ..Config::default()
+        };
+        let c = Cache::new(MacHost::new(), cfg).expect("cache");
+        let hints = ModuleHints {
+            base,
+            end: base + 2 * ps as u64,
+            exec_ranges: vec![AddrRange::new(base, base + 2 * ps as u64)],
+            code_ranges: vec![AddrRange::new(base, base + 2 * ps as u64)],
+            volatile_ranges: if case == "volatile" {
+                vec![AddrRange::new(span1_rip, span1_rip + 4)]
+            } else {
+                Vec::new()
+            },
+            unwind_ranges: Some(Arc::from(if case == "unwindless" {
+                vec![AddrRange::new(base, base + ps as u64)]
+            } else {
+                vec![AddrRange::new(base, base + 2 * ps as u64)]
+            })),
+            ..ModuleHints::default()
+        };
+        c.add_pe_hints(hints);
+        let mut t = c.attach().expect("attach");
+        t.state.rip = span0_rip;
+        t.state.gpr[4] = stack.as_ptr() as u64 + 64;
+        t.state.gpr[7] = &*data as *const u32 as u64;
+        t.state.fuel = 100_000;
+        t.state.mxcsr = 0x1f80;
+        let fetch = slice_fetch(base, &img_snap);
+        let _ = c.run(&mut t, &fetch, None);
+        assert_eq!(t.state.gpr[0] as u32, 0x1234_5678, "{case}");
+        let e0 = c.lookup(span0_rip).expect("span0 compiled");
+        let info0 = c.index().region_at(e0).expect("span0 info");
+        assert!(
+            info0.extra_spans().is_empty(),
+            "{case}: superblock must not chain into {case} span"
+        );
+        c.detach(t);
+    }
+    drop(map);
+}

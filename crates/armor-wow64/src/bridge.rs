@@ -153,10 +153,11 @@ pub struct SyncStats {
 }
 
 /// What [`AreaSync::enter_fast`] wrote, to tell on return whether anyone
-/// else touched the area.
+/// else touched the area or ran a nested `BTCpuSimulate` callback meanwhile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FastToken {
     set_gen: u64,
+    sim_gen: u64,
     words: [u32; 9],
 }
 
@@ -171,6 +172,8 @@ pub struct AreaSync {
     stale: AtomicBool,
     /// Bumped by every `BTCpuSetContext` aimed at this thread.
     set_gen: AtomicU64,
+    /// Bumped on every `BTCpuSimulate` entry (nested callbacks).
+    sim_gen: AtomicU64,
     pub stats: SyncStats,
 }
 
@@ -205,8 +208,35 @@ impl AreaSync {
         self.stats.fast.fetch_add(1, Relaxed);
         FastToken {
             set_gen: self.set_gen.load(Relaxed),
+            sim_gen: self.sim_gen.load(Relaxed),
             words: fast_words(ctx),
         }
+    }
+
+    /// True if `BTCpuSetContext` modified the area since `tok` was captured.
+    pub fn set_gen_changed(&self, tok: &FastToken) -> bool {
+        self.set_gen.load(Relaxed) != tok.set_gen
+    }
+
+    /// True if a nested `BTCpuSimulate` (user callback) ran since `tok` was captured.
+    pub fn sim_gen_changed(&self, tok: &FastToken) -> bool {
+        self.sim_gen.load(Relaxed) != tok.sim_gen
+    }
+
+    /// Reload only the 9 integer registers (`Eip` + 8 GPRs) that [`enter_fast`]
+    /// wrote into `ctx` (used when returning from a nested callback whose saved
+    /// outer `WOW64_CONTEXT` only held those 9 fresh words).
+    pub fn reload_fast_regs(&self, st: &mut CpuState, ctx: &Wow64Context) {
+        let w = fast_words(ctx);
+        st.rip = u64::from(w[0]);
+        st.gpr[gpr::EAX] = u64::from(w[1]);
+        st.gpr[gpr::ECX] = u64::from(w[2]);
+        st.gpr[gpr::EDX] = u64::from(w[3]);
+        st.gpr[gpr::EBX] = u64::from(w[4]);
+        st.gpr[gpr::ESP] = u64::from(w[5]);
+        st.gpr[gpr::EBP] = u64::from(w[6]);
+        st.gpr[gpr::ESI] = u64::from(w[7]);
+        st.gpr[gpr::EDI] = u64::from(w[8]);
     }
 
     /// Back from a unix call. Reloads the whole state when the area was set
@@ -225,7 +255,10 @@ impl AreaSync {
     ) -> bool {
         // SAFETY: `ctx` points to a readable `WOW64_CONTEXT`.
         let cur_words = fast_words(unsafe { &*ctx });
-        if self.set_gen.load(Relaxed) == tok.set_gen && cur_words == tok.words {
+        if self.set_gen.load(Relaxed) == tok.set_gen
+            && self.sim_gen.load(Relaxed) == tok.sim_gen
+            && cur_words == tok.words
+        {
             return false;
         }
         // SAFETY: forwarded to `reload`.
@@ -277,11 +310,18 @@ impl AreaSync {
     pub fn note_set(&self) {
         self.set_gen.fetch_add(1, Relaxed);
     }
+
+    /// A `BTCpuSimulate` entry began (e.g. a nested user callback inside a unix
+    /// call): any enclosing `enter_fast` must treat `CpuState` as clobbered.
+    pub fn note_sim_entry(&self) {
+        self.sim_gen.fetch_add(1, Relaxed);
+    }
 }
 
 pub const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
 pub const STATUS_FLOAT_MULTIPLE_TRAPS: u32 = 0xC000_02B5;
 pub const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
+pub const STATUS_ASSERTION_FAILURE: u32 = 0xC000_0420;
 
 /// `EXCEPTION_RECORD` (64-bit; `Wow64RaiseException(-1, rec)` converts it).
 #[repr(C)]
@@ -354,10 +394,18 @@ pub fn raise_for(
         Reason::Breakpoint => Raise::Vector(0x03),
         Reason::Overflow => Raise::Vector(0x04),
         Reason::InvalidOpcode => Raise::Vector(0x06),
+        Reason::Privileged => Raise::Vector(0x0d),
         Reason::Protection => match insn {
             Some([0xcd, 0x29]) => Raise::Vector(0x29),
             Some([0xcd, 0x2d]) => Raise::Vector(0x2d),
-            _ => Raise::Vector(0x0d),
+            Some([0xcd, 0x2c]) => {
+                Raise::Record(ExceptionRecord::new(STATUS_ASSERTION_FAILURE, eip, &[]))
+            }
+            _ => Raise::Record(ExceptionRecord::new(
+                STATUS_ACCESS_VIOLATION,
+                eip,
+                &[ACCESS_READ, 0xffff_ffff],
+            )),
         },
         // The x86 address: a guarded `[x + d]` that wrapped faulted at
         // `2³² + a` or `2⁶⁴ − k` (`armor_core::Options::wrap_guard`).
@@ -680,6 +728,29 @@ mod tests {
     }
 
     #[test]
+    fn nested_sim_entry_invalidates_leave_fast_even_when_area_words_match() {
+        let (st, mut x) = live();
+        let s = AreaSync::new(false);
+        let mut area = Wow64Context::zeroed();
+        let tok = s.enter_fast(&st, &mut area);
+        // Simulate a nested `Wow64KiUserCallbackDispatcher` -> `BTCpuSimulate`:
+        // `note_sim_entry` bumps `sim_gen` while `set_gen` stays unchanged, the
+        // nested callback clobbers `CpuState`, and `NtCallbackReturn` restores
+        // `area` verbatim so `cur_words == tok.words`.
+        s.note_sim_entry();
+        let mut clobbered = st;
+        clobbered.rip = 0xdead_beef;
+        clobbered.gpr[gpr::ESP] = 0x0019_0000;
+        assert!(s.sim_gen_changed(&tok));
+        assert!(!s.set_gen_changed(&tok));
+        // SAFETY: `area` is a live local `Wow64Context` (`avx == false`).
+        assert!(unsafe { s.leave_fast(tok, &mut clobbered, &mut x, &area) });
+        assert_eq!(clobbered.rip, st.rip);
+        assert_eq!(clobbered.gpr[gpr::ESP], st.gpr[gpr::ESP]);
+        assert_eq!(clobbered.gpr[gpr::EBP], st.gpr[gpr::EBP]);
+    }
+
+    #[test]
     fn faults_map_to_wow64_raises() {
         let st = |r| guest_status(&r).unwrap();
         let cases = [
@@ -696,7 +767,7 @@ mod tests {
                 STATUS_ILLEGAL_INSTRUCTION,
             ),
             (
-                Reason::Protection,
+                Reason::Privileged,
                 Raise::Vector(0xd),
                 STATUS_PRIVILEGED_INSTRUCTION,
             ),
@@ -706,6 +777,9 @@ mod tests {
             assert_eq!(r, raise, "{reason:?}");
             assert_eq!(st(r), status, "{reason:?}");
         }
+        // User-mode #GP(0) maps to STATUS_ACCESS_VIOLATION.
+        let gp = raise_for(Reason::Protection, 0x40_1000, None, None);
+        assert_eq!(st(gp), STATUS_ACCESS_VIOLATION);
         assert_eq!(
             raise_for(Reason::Protection, 0, None, Some([0xcd, 0x29])),
             Raise::Vector(0x29)
@@ -715,6 +789,8 @@ mod tests {
             raise_for(Reason::Protection, 0, None, Some([0xcd, 0x2d])),
             Raise::Vector(0x2d)
         );
+        let int2c = raise_for(Reason::Protection, 0x40_1000, None, Some([0xcd, 0x2c]));
+        assert_eq!(st(int2c), STATUS_ASSERTION_FAILURE);
         let xm = raise_for(Reason::SimdFp, 0x40_1000, None, None);
         assert_eq!(st(xm), STATUS_FLOAT_MULTIPLE_TRAPS);
         // #DB trap: STATUS_SINGLE_STEP at the next instruction, no params.

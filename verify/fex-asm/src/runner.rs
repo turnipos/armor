@@ -904,7 +904,7 @@ fn check_stop_and_state(
     match stop {
         Stop::Done => {}
         Stop::Fault {
-            reason: Reason::Protection,
+            reason: Reason::Protection | Reason::Privileged,
             rip,
         } if byte_at(ranges, rip) == Some(0xF4) => {
             // Normal FEX test termination: executed `hlt` (0xF4).

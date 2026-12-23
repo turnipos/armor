@@ -193,7 +193,7 @@ impl Executor for Armor {
                 let kind = match reason {
                     Reason::Divide | Reason::Overflow => FaultKind::Divide,
                     Reason::InvalidOpcode => FaultKind::InvalidOpcode,
-                    Reason::Access | Reason::Protection => FaultKind::Access,
+                    Reason::Access | Reason::Protection | Reason::Privileged => FaultKind::Access,
                     Reason::Timeout => FaultKind::Timeout,
                     Reason::Breakpoint | Reason::SingleStep => FaultKind::Trap,
                     Reason::SimdFp => FaultKind::SimdFloat,

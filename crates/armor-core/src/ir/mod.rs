@@ -562,8 +562,12 @@ pub enum TrapKind {
     /// #DE from division quotient overflow (e.g. `INT_MIN / -1`).
     Overflow,
     InvalidOpcode,
-    /// #GP (e.g. a misaligned 16-byte SSE operand).
+    /// #GP from a user-mode fault (e.g. misaligned 16-byte SSE operand,
+    /// reserved MXCSR bits, arbitrary `int N`).
     Protection,
+    /// #GP from a ring-0 privileged instruction (`hlt`, `rdmsr`, `in`/`out`,
+    /// `cli`/`sti`, `mov crN`/`drN`, etc.); Windows `STATUS_PRIVILEGED_INSTRUCTION`.
+    Privileged,
     /// #BP (INT3); the trap's `pc` is the next instruction.
     Breakpoint,
     /// #XM: unmasked SSE/SSE2 floating-point exception.

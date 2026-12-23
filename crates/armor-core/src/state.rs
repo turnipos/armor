@@ -137,6 +137,9 @@ pub enum Reason {
     /// (`F1`, ICEBP); `rip` is the next instruction. The runtime raises it,
     /// TF still set; Windows hosts clear TF in the exception context.
     SingleStep = 16,
+    /// #GP from a ring-0 privileged instruction (Windows: `STATUS_PRIVILEGED_INSTRUCTION`;
+    /// Linux: `SIGSEGV` `SI_KERNEL`).
+    Privileged = 17,
 }
 
 impl Reason {
@@ -159,6 +162,7 @@ impl Reason {
             14 => Reason::LinuxSysenter,
             15 => Reason::X87TopMiss,
             16 => Reason::SingleStep,
+            17 => Reason::Privileged,
             _ => return None,
         })
     }
@@ -400,10 +404,11 @@ mod tests {
             (14, Reason::LinuxSysenter),
             (15, Reason::X87TopMiss),
             (16, Reason::SingleStep),
+            (17, Reason::Privileged),
         ] {
             assert_eq!(want as u64, n);
             assert_eq!(Reason::from_u64(n), Some(want));
         }
-        assert_eq!(Reason::from_u64(17), None);
+        assert_eq!(Reason::from_u64(18), None);
     }
 }
