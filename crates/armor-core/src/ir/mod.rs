@@ -1463,6 +1463,42 @@ pub struct BlockData {
     pub term: Option<Term>,
 }
 
+/// Maximum number of non-contiguous extra spans chained into one superblock.
+pub const MAX_EXTRA_SPANS: usize = 2;
+/// Maximum guest bytes per non-contiguous extra span.
+pub const MAX_EXTRA_SPAN_BYTES: usize = 256;
+/// Maximum signed distance (`|target - pc|`) from region entry to an extra span.
+pub const MAX_SUPERBLOCK_DIST: u64 = 1 << 20;
+/// Maximum unique 4 KiB guest pages covered by a superblock (Span 0 + extra spans).
+pub const MAX_SUPERBLOCK_PAGES: usize = 4;
+
+/// Non-contiguous extra guest spans (`(guest_pc, guest_len)`) chained into one
+/// superblock via unconditional direct `JMP`s. Inline (`Copy`, 0 heap allocs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExtraSpans {
+    pub spans: [(u64, u16); MAX_EXTRA_SPANS],
+    pub len: u8,
+}
+
+impl ExtraSpans {
+    pub fn as_slice(&self) -> &[(u64, u16)] {
+        &self.spans[..self.len as usize]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn push(&mut self, pc: u64, len: u16) {
+        let i = self.len as usize;
+        debug_assert!(i < MAX_EXTRA_SPANS);
+        if i < MAX_EXTRA_SPANS {
+            self.spans[i] = (pc, len);
+            self.len += 1;
+        }
+    }
+}
+
 /// One translation region: a straight trace with side exits in Tier 0.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Func {
@@ -1474,6 +1510,16 @@ pub struct Func {
     pub guest_len: u64,
     /// Guest instructions covered.
     pub guest_insts: usize,
+    /// Non-contiguous extra spans chained into this superblock (`len == 0` for
+    /// ordinary contiguous regions). Pairwise disjoint from `[pc, pc + guest_len)`.
+    pub extra_spans: ExtraSpans,
+    /// 1-hop local status-flag demand at region entry (6-bit [`FlagSet`] mask,
+    /// computed before any cross-region exit flag pruning so it depends solely
+    /// on this region's own guest bytes and options).
+    pub entry_flags_live: u8,
+    /// External `(target_pc, used_live_mask)` dependencies where cross-region
+    /// `target_flags` returned `< 0x3f` and narrowed an exit's live flags.
+    pub flag_dep_targets: Vec<(u64, u8)>,
     /// Why each relaxed (non-`Tso`) guest access may be relaxed. Only the
     /// policy pass writes it.
     pub provenance: Vec<crate::policy::Relaxed>,
@@ -1540,6 +1586,7 @@ impl Func {
     pub fn new(pc: u64) -> Func {
         Func {
             pc,
+            entry_flags_live: FlagSet::ALL.0,
             blocks: alloc::vec![BlockData::default()],
             ..Func::default()
         }
@@ -1566,6 +1613,9 @@ impl Func {
         self.pc = pc;
         self.guest_len = 0;
         self.guest_insts = 0;
+        self.extra_spans = ExtraSpans::default();
+        self.entry_flags_live = FlagSet::ALL.0;
+        self.flag_dep_targets.clear();
         self.provenance.clear();
         self.snapshots.clear();
         self.x87_snapshots.clear();

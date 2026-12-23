@@ -456,6 +456,41 @@ impl Host for MacHost {
         (bytes.len() <= max_bytes).then_some(bytes)
     }
 
+    fn cache_map(&self, name: &str, max_bytes: usize) -> Option<armor_runtime::CacheBuf> {
+        use std::os::unix::io::AsRawFd;
+        unsafe fn unmap_mac_cache(ptr: *const u8, len: usize) {
+            // SAFETY: `ptr..ptr+len` was returned by `libc::mmap` in `cache_map`.
+            unsafe { libc::munmap(ptr.cast_mut().cast(), len) };
+        }
+        let dir = self.cache_dir.as_ref()?;
+        let path = dir.join(name);
+        let file = std::fs::File::open(&path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() as usize > max_bytes {
+            return None;
+        }
+        let len = meta.len() as usize;
+        // SAFETY: mapping an open regular file read-only `MAP_PRIVATE`.
+        let ptr = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        drop(file);
+        if ptr == libc::MAP_FAILED {
+            return self
+                .cache_read(name, max_bytes)
+                .map(armor_runtime::CacheBuf::from_vec);
+        }
+        // SAFETY: `ptr..ptr+len` is a valid `PROT_READ|MAP_PRIVATE` mapping released by `unmap_mac_cache`.
+        Some(unsafe { armor_runtime::CacheBuf::from_mapped(ptr.cast(), len, unmap_mac_cache) })
+    }
+
     fn cache_write_atomic(&self, name: &str, data: &[u8]) -> bool {
         static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
         let Some(dir) = self.cache_dir.as_ref() else {

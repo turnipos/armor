@@ -490,8 +490,7 @@ extern "C" fn fault_handler(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *m
             // alone and subsequent instructions fetch the patched bytes.
             if let Some(reg) = cache.index().region_at(pc)
                 && reg.inst_count() > 1
-                && addr >= reg.guest
-                && addr < reg.guest + reg.guest_len.max(1)
+                && reg.overlaps_guest(addr, addr.saturating_add(1))
                 && let (Some(stub), Some(rip)) = (reg.fault_stub(pc), reg.guest_pc_at(pc))
             {
                 cache.mark_single(rip);

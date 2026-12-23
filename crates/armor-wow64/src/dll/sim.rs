@@ -973,8 +973,7 @@ unsafe fn handle_unaligned(arm: *mut u8, pc: u64) -> Unaligned {
             && !td.is_null()
             && let Some(reg) = c.index().region_at(pc)
             && reg.inst_count() > 1
-            && reg.guest < end
-            && reg.guest + reg.guest_len > at
+            && reg.overlaps_guest(at, end)
             && let (Some(stub), Some(rip)) = (reg.fault_stub(pc), reg.guest_pc_at(pc))
         {
             c.mark_single(rip);
@@ -1039,9 +1038,9 @@ pub fn reset_to_consistent_state(ptrs: *mut ExceptionPointers) -> NTSTATUS {
         let st_ptr =
             unsafe { (arm.add(ARM_X0 + 8 * 28) as *const u64).read_unaligned() } as *mut CpuState;
         // SAFETY: `pc` is inside our code cache and `st_ptr` is this thread's `CpuState`.
-        if let Some(new_x23) =
-            unsafe { armor_runtime::thread::handle_ras_guard_fault(pc, addr, st_ptr, 4096) }
-        {
+        let new_x23 =
+            unsafe { armor_runtime::thread::handle_ras_guard_fault(pc, addr, st_ptr, 4096) };
+        if let Some(new_x23) = new_x23 {
             // SAFETY: update `x23` in the native context and retry `pc`.
             unsafe {
                 (arm.add(ARM_X0 + 8 * 23) as *mut u64).write_unaligned(new_x23);
@@ -1088,8 +1087,7 @@ pub fn reset_to_consistent_state(ptrs: *mut ExceptionPointers) -> NTSTATUS {
             && !td.is_null()
             && let Some(r) = c.index().region_at(pc)
             && r.inst_count() > 1
-            && r.guest < addr.saturating_add(16)
-            && r.guest + r.guest_len > addr
+            && r.overlaps_guest(addr, addr.saturating_add(16))
             && let (Some(stub), Some(rip)) = (r.fault_stub(pc), r.guest_pc_at(pc))
         {
             c.mark_single(rip);

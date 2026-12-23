@@ -28,7 +28,7 @@ pub mod unaligned;
 pub mod xstate;
 
 pub use cache::{Cache, CodeIndex, Config, ForkGuard, RegionInfo, Stop};
-pub use host::{BarrierMode, CodeMem, Host, HostError, HostFeatures, MemInfo, Prot};
+pub use host::{BarrierMode, CacheBuf, CodeMem, Host, HostError, HostFeatures, MemInfo, Prot};
 pub use thread::Thread;
 
 /// A guest-code source over a byte slice at `base` (tests, litmus, oracle).

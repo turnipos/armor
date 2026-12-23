@@ -40,7 +40,42 @@ const MAX_CFG_BLOCKS: usize = 20;
 /// Maximum forward byte span from region entry `pc` for internal branches.
 const MAX_FORWARD_SPAN: u64 = 1024;
 /// Maximum instructions inspected by SMC-safe direct-exit flag lookahead.
-const FLAG_LOOKAHEAD_INSTS: usize = 4;
+const FLAG_LOOKAHEAD_INSTS: usize = 8;
+
+/// Callback for fetching non-contiguous superblock target bytes into a caller buffer.
+pub type FetchSpanFn<'a> = &'a dyn Fn(u64, &mut [u8]) -> usize;
+
+/// External context for [`build_cfg_with_in`]: cross-region `entry_flags_live`
+/// lookup and optional non-contiguous superblock span fetching.
+pub struct BuildCtx<'a> {
+    pub target_flags: &'a dyn Fn(u64) -> FlagSet,
+    pub fetch_span: Option<FetchSpanFn<'a>>,
+}
+
+impl core::fmt::Debug for BuildCtx<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BuildCtx")
+            .field("has_fetch_span", &self.fetch_span.is_some())
+            .finish()
+    }
+}
+
+impl Default for BuildCtx<'static> {
+    fn default() -> Self {
+        BuildCtx {
+            target_flags: &|_| FlagSet::ALL,
+            fetch_span: None,
+        }
+    }
+}
+
+struct ExtraBufs([[u8; crate::ir::MAX_EXTRA_SPAN_BYTES]; crate::ir::MAX_EXTRA_SPANS]);
+
+impl Default for ExtraBufs {
+    fn default() -> Self {
+        Self([[0; crate::ir::MAX_EXTRA_SPAN_BYTES]; crate::ir::MAX_EXTRA_SPANS])
+    }
+}
 
 /// Build the IR for the region at `pc` (at most `max_insts` instructions).
 pub fn build(code: &[u8], pc: u64, max_insts: usize) -> Result<Func, Error> {
@@ -94,6 +129,7 @@ pub fn build_full(
             guest_base: 0,
             x87_top: None,
             cpu_count: 1,
+            fuel_poll: false,
         },
     )
 }
@@ -122,6 +158,9 @@ pub struct Cfg {
     pub x87_top: Option<u8>,
     /// Guest-visible logical CPU count for CPUID topology (1..=255; 0 treated as 1).
     pub cpu_count: u8,
+    /// Keep backward jumps (`target <= cur_ip`) as explicit back-edge exits so
+    /// software `CpuState.fuel` polling cannot be bypassed by backward superblocks.
+    pub fuel_poll: bool,
 }
 
 impl Cfg {
@@ -161,6 +200,15 @@ pub struct Scratch {
     /// Input: translate Linux user-mode syscall instructions (`int 0x80` and
     /// `sysenter` in [`crate::Mode::X86`]).
     pub(crate) linux_syscall: bool,
+    /// Inline scratch buffers for non-contiguous superblock extra spans (`1..=MAX_EXTRA_SPANS`).
+    extra_bufs: ExtraBufs,
+    /// `(guest_pc, fetched_len)` for each active extra span in `extra_bufs`.
+    extra_meta: [(u64, u16); crate::ir::MAX_EXTRA_SPANS],
+    /// Number of active extra spans fetched for the current compile (`0..=MAX_EXTRA_SPANS`).
+    extra_len: u8,
+    /// Reusable scratch buffers for `compute_entry_flags_live` (0 allocs steady-state).
+    entry_flag_demand: Vec<FlagSet>,
+    entry_flag_preds: Vec<Vec<usize>>,
 }
 
 impl core::fmt::Debug for Scratch {
@@ -176,6 +224,7 @@ impl Scratch {
     pub(crate) fn clear_decode_cache(&mut self) {
         self.cached_starts = None;
         self.decoded.clear();
+        self.extra_len = 0;
     }
 
     /// Look up a cached decoded instruction at `ip` using advancing cursor `cur`.
@@ -342,10 +391,43 @@ pub fn build_cfg_in(
     max_insts: usize,
     cfg: Cfg,
 ) -> Result<Func, Error> {
+    build_cfg_with_in(s, code, pc, max_insts, cfg, &BuildCtx::default())
+}
+
+/// [`build_cfg_in`] with external cross-region flag liveness and optional
+/// non-contiguous superblock span fetching ([`BuildCtx`]).
+#[inline(never)]
+pub fn build_cfg_with_in(
+    s: &mut Scratch,
+    code: &[u8],
+    pc: u64,
+    max_insts: usize,
+    cfg: Cfg,
+    ctx: &BuildCtx<'_>,
+) -> Result<Func, Error> {
     let bits = cfg.bitness();
+    s.extra_len = 0;
     let mut starts = match s.cached_starts.take() {
-        Some((c_pc, c_max, c_bits, st)) if c_pc == pc && c_max == max_insts && c_bits == bits => st,
-        _ => discover_cfg_in(&mut s.decoded, code, pc, max_insts, bits),
+        Some((c_pc, c_max, c_bits, st))
+            if c_pc == pc
+                && c_max == max_insts
+                && c_bits == bits
+                && (ctx.fetch_span.is_none() || st.loops || !st.has_distant_jmp) =>
+        {
+            st
+        }
+        _ => discover_cfg_in(
+            &mut s.decoded,
+            &mut s.extra_bufs.0,
+            &mut s.extra_meta,
+            &mut s.extra_len,
+            code,
+            pc,
+            max_insts,
+            bits,
+            cfg.fuel_poll,
+            ctx.fetch_span,
+        ),
     };
     let stop_ip = starts
         .last_backedge_ip
@@ -354,9 +436,10 @@ pub fn build_cfg_in(
         // Bound cold post-loop epilogue code past the last back-edge to `pc`
         // so cold `fldt`/outer-loop code never bloats or disqualifies the hot loop.
         starts.truncate_at(end);
+        s.extra_len = 0;
     }
-    if starts.len() <= 1 {
-        return build_straight(s, code, pc, max_insts, cfg, starts.loops, stop_ip);
+    if starts.len() <= 1 && s.extra_len == 0 {
+        return build_straight(s, code, pc, max_insts, cfg, starts.loops, stop_ip, ctx);
     }
     build_dag(
         s,
@@ -367,6 +450,7 @@ pub fn build_cfg_in(
         starts.as_slice(),
         starts.loops,
         stop_ip,
+        ctx,
     )
 }
 
@@ -383,17 +467,36 @@ const LOOP_EXTEND_FACTOR: usize = 2;
 /// a loop, ends before the cap, or no back-edge is in reach.
 pub fn loop_budget(code: &[u8], pc: u64, max_insts: usize, x86: bool) -> Option<usize> {
     let mut dummy = Vec::new();
+    let mut extra_bufs = [[0u8; crate::ir::MAX_EXTRA_SPAN_BYTES]; crate::ir::MAX_EXTRA_SPANS];
+    let mut extra_meta = [(0u64, 0u16); crate::ir::MAX_EXTRA_SPANS];
+    let mut extra_len = 0u8;
     let bits = if x86 { 32 } else { 64 };
-    let st = discover_cfg_in(&mut dummy, code, pc, max_insts, bits);
+    let st = discover_cfg_in(
+        &mut dummy,
+        &mut extra_bufs,
+        &mut extra_meta,
+        &mut extra_len,
+        code,
+        pc,
+        max_insts,
+        bits,
+        false,
+        None,
+    );
     if st.loops || st.used < max_insts {
         return None;
     }
     let ext = discover_cfg_in(
         &mut dummy,
+        &mut extra_bufs,
+        &mut extra_meta,
+        &mut extra_len,
         code,
         pc,
         max_insts.saturating_mul(LOOP_EXTEND_FACTOR),
         bits,
+        false,
+        None,
     );
     ext.loop_at.filter(|&k| k > max_insts)
 }
@@ -409,17 +512,34 @@ pub(crate) fn loop_budget_in(
     x86: bool,
 ) -> Option<usize> {
     let bits = if x86 { 32 } else { 64 };
-    let st = discover_cfg_in(&mut s.decoded, code, pc, max_insts, bits);
+    s.extra_len = 0;
+    let st = discover_cfg_in(
+        &mut s.decoded,
+        &mut s.extra_bufs.0,
+        &mut s.extra_meta,
+        &mut s.extra_len,
+        code,
+        pc,
+        max_insts,
+        bits,
+        false,
+        None,
+    );
     if st.loops || st.used < max_insts {
         s.cached_starts = Some((pc, max_insts, bits, st));
         return None;
     }
     let ext = discover_cfg_in(
         &mut s.decoded,
+        &mut s.extra_bufs.0,
+        &mut s.extra_meta,
+        &mut s.extra_len,
         code,
         pc,
         max_insts.saturating_mul(LOOP_EXTEND_FACTOR),
         bits,
+        false,
+        None,
     );
     if let Some(k) = ext.loop_at.filter(|&k| k > max_insts) {
         s.cached_starts = None;
@@ -431,13 +551,13 @@ pub(crate) fn loop_budget_in(
     None
 }
 
-/// The sorted set of block starts [`discover_cfg_in`] finds (at most
-/// [`MAX_CFG_BLOCKS`]), inline so straight traces never allocate.
+/// The sorted set of `(span_id, block_pc)` starts [`discover_cfg_in`] finds
+/// (at most [`MAX_CFG_BLOCKS`]), inline so straight traces never allocate.
 #[derive(Clone, Copy)]
 struct Starts {
-    a: [u64; MAX_CFG_BLOCKS],
+    a: [(u8, u64); MAX_CFG_BLOCKS],
     n: usize,
-    /// A scanned branch targets the region start (an in-region loop candidate).
+    /// A scanned branch in Span 0 targets the region start (in-region loop candidate).
     loops: bool,
     /// Instructions scanned when the first such branch was found.
     loop_at: Option<usize>,
@@ -445,12 +565,14 @@ struct Starts {
     last_backedge_ip: Option<u64>,
     /// Instructions scanned in total.
     used: usize,
+    /// Saw an unconditional direct `JMP` outside Span 0's forward window (non-loop).
+    has_distant_jmp: bool,
 }
 
 impl Starts {
     fn one(pc: u64) -> Starts {
-        let mut a = [0; MAX_CFG_BLOCKS];
-        a[0] = pc;
+        let mut a = [(0u8, 0u64); MAX_CFG_BLOCKS];
+        a[0] = (0, pc);
         Starts {
             a,
             n: 1,
@@ -458,15 +580,24 @@ impl Starts {
             loop_at: None,
             last_backedge_ip: None,
             used: 0,
+            has_distant_jmp: false,
         }
     }
 
     fn truncate_at(&mut self, stop_ip: u64) {
-        let keep = self.as_slice().partition_point(|&x| x < stop_ip).max(1);
+        let keep = self
+            .as_slice()
+            .partition_point(|&(s, x)| s == 0 && x < stop_ip)
+            .max(1);
         self.n = keep;
     }
 
-    fn as_slice(&self) -> &[u64] {
+    fn drop_extra_spans(&mut self) {
+        let keep = self.as_slice().partition_point(|&(s, _)| s == 0).max(1);
+        self.n = keep;
+    }
+
+    fn as_slice(&self) -> &[(u8, u64)] {
         &self.a[..self.n]
     }
 
@@ -474,73 +605,188 @@ impl Starts {
         self.n
     }
 
-    fn contains(&self, x: &u64) -> bool {
-        self.as_slice().binary_search(x).is_ok()
+    fn contains(&self, span: u8, x: u64) -> bool {
+        self.as_slice().binary_search(&(span, x)).is_ok()
     }
 
-    fn insert(&mut self, x: u64) {
-        if let Err(i) = self.as_slice().binary_search(&x) {
+    fn insert(&mut self, span: u8, x: u64) {
+        if let Err(i) = self.as_slice().binary_search(&(span, x)) {
             self.a.copy_within(i..self.n, i + 1);
-            self.a[i] = x;
+            self.a[i] = (span, x);
             self.n += 1;
         }
     }
 
-    /// The first start in `[lo, hi)`.
-    fn first_in(&self, lo: u64, hi: u64) -> Option<u64> {
+    /// The first start in the same `span` with `pc in [lo, hi)`.
+    fn first_in_span(&self, span: u8, lo: u64, hi: u64) -> Option<u64> {
         let s = self.as_slice();
-        s.get(s.partition_point(|&x| x < lo))
+        s.get(s.partition_point(|&e| e < (span, lo)))
             .copied()
-            .filter(|&x| x < hi)
+            .filter(|&(sp, x)| sp == span && x < hi)
+            .map(|(_, x)| x)
+    }
+
+    /// The first start `>= min` in `(span_id, block_pc)` order.
+    fn first_from(&self, min: (u8, u64)) -> Option<(u8, u64)> {
+        let s = self.as_slice();
+        s.get(s.partition_point(|&e| e < min)).copied()
     }
 }
 
-/// Phase 1: discover reachable forward acyclic CFG block start PCs in strictly
-/// ascending guest-PC order (guaranteed topological / cycle-free), caching
-/// decoded valid instructions into `decoded` for Phase 2.
+/// Track unique 4 KiB pages covered by a superblock, enforcing `MAX_SUPERBLOCK_PAGES`.
+#[inline]
+fn record_page(
+    pages: &mut [u64; crate::ir::MAX_SUPERBLOCK_PAGES],
+    len: &mut usize,
+    page: u64,
+) -> bool {
+    let page = page & !0xfff;
+    for &p in &pages[..*len] {
+        if p == page {
+            return true;
+        }
+    }
+    if *len >= crate::ir::MAX_SUPERBLOCK_PAGES {
+        return false;
+    }
+    pages[*len] = page;
+    *len += 1;
+    true
+}
+
+#[inline]
+fn record_span_pages(
+    pages: &mut [u64; crate::ir::MAX_SUPERBLOCK_PAGES],
+    len: &mut usize,
+    lo: u64,
+    hi: u64,
+) -> bool {
+    if hi <= lo {
+        return true;
+    }
+    let mut p = lo & !0xfff;
+    let last = (hi - 1) & !0xfff;
+    loop {
+        if !record_page(pages, len, p) {
+            return false;
+        }
+        if p == last {
+            return true;
+        }
+        p = p.wrapping_add(0x1000);
+    }
+}
+
+/// Phase 1: discover reachable forward acyclic CFG block start `(span_id, pc)`s
+/// in strictly ascending `(span_id, pc)` order (guaranteed topological / cycle-free),
+/// caching decoded valid instructions into `decoded` for Phase 2.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn discover_cfg_in(
     decoded: &mut Vec<(u64, Instruction)>,
+    extra_bufs: &mut [[u8; crate::ir::MAX_EXTRA_SPAN_BYTES]; crate::ir::MAX_EXTRA_SPANS],
+    extra_meta: &mut [(u64, u16); crate::ir::MAX_EXTRA_SPANS],
+    extra_len: &mut u8,
     code: &[u8],
     pc: u64,
     max_insts: usize,
     bitness: u32,
+    fuel_poll: bool,
+    fetch_span: Option<FetchSpanFn<'_>>,
 ) -> Starts {
     decoded.clear();
+    *extra_len = 0;
     if max_insts <= 1 || code.is_empty() {
         return Starts::one(pc);
     }
-    let span_end = pc.saturating_add(code.len().min(MAX_FORWARD_SPAN as usize) as u64);
+    let span0_end = pc.saturating_add(code.len().min(MAX_FORWARD_SPAN as usize) as u64);
     let mut discovered = Starts::one(pc);
-    let mut next_min = pc;
+    let mut next_min = (0u8, pc);
     let mut budget = 0usize;
     let mut ins = Instruction::default();
     let mut sorted = true;
-    while let Some(b_pc) = discovered.first_in(next_min, u64::MAX) {
-        next_min = b_pc.saturating_add(1);
+    let mut pages = [0u64; crate::ir::MAX_SUPERBLOCK_PAGES];
+    let mut pages_len = 0usize;
+    let _ = record_page(&mut pages, &mut pages_len, pc);
+
+    while let Some((b_span, b_pc)) = discovered.first_from(next_min) {
+        next_min = if b_pc == u64::MAX {
+            (b_span.saturating_add(1), 0)
+        } else {
+            (b_span, b_pc + 1)
+        };
         if budget >= max_insts {
             break;
         }
-        let off = (b_pc - pc) as usize;
-        if off >= code.len() {
+        let (s_pc, s_bytes, s_span_end) = if b_span == 0 {
+            (pc, code, span0_end)
+        } else {
+            let idx = (b_span - 1) as usize;
+            if idx >= *extra_len as usize {
+                continue;
+            }
+            let (epc, elen) = extra_meta[idx];
+            let sl = &extra_bufs[idx][..elen as usize];
+            (epc, sl, epc.saturating_add(elen as u64))
+        };
+        let off = (b_pc - s_pc) as usize;
+        if off >= s_bytes.len() {
             continue;
         }
-        let mut dec = Decoder::with_ip(bitness, &code[off..], b_pc, DecoderOptions::NONE);
+        let s_code_end = s_pc.saturating_add(s_bytes.len() as u64);
+        let mut dec = Decoder::with_ip(bitness, &s_bytes[off..], b_pc, DecoderOptions::NONE);
         let mut cur_ip = b_pc;
         while budget < max_insts && dec.can_decode() {
-            if cur_ip > b_pc && discovered.contains(&cur_ip) {
+            if cur_ip > b_pc && discovered.contains(b_span, cur_ip) {
                 break;
             }
-            if b_pc > pc && cur_ip >= span_end {
+            if b_span == 0 && b_pc > pc && cur_ip >= s_span_end {
                 break;
+            }
+            if b_span == 0 {
+                // Ensure Span 0 never runs into a forward extra span.
+                let mut hit_extra = false;
+                for &(epc, _) in &extra_meta[..*extra_len as usize] {
+                    if epc >= pc && cur_ip >= epc {
+                        hit_extra = true;
+                        break;
+                    }
+                }
+                if hit_extra {
+                    break;
+                }
             }
             dec.decode_out(&mut ins);
             if ins.is_invalid() {
                 break;
             }
             let next_ip = ins.next_ip();
-            if next_ip > pc.saturating_add(code.len() as u64) {
+            if next_ip > s_code_end {
                 break;
+            }
+            if b_span == 0 {
+                let mut hit_extra = false;
+                for &(epc, _) in &extra_meta[..*extra_len as usize] {
+                    if epc >= pc && next_ip > epc {
+                        hit_extra = true;
+                        break;
+                    }
+                }
+                if hit_extra {
+                    break;
+                }
+            } else {
+                // Enforce unique-page budget inside extra spans.
+                let mut tmp_pages = pages;
+                let mut tmp_len = pages_len;
+                if !record_span_pages(&mut tmp_pages, &mut tmp_len, cur_ip, next_ip) {
+                    break;
+                }
+                pages = tmp_pages;
+                pages_len = tmp_len;
+            }
+            if b_span == 0 {
+                let _ = record_span_pages(&mut pages, &mut pages_len, cur_ip, next_ip);
             }
             if let Some(&(prev_ip, _)) = decoded.last()
                 && cur_ip <= prev_ip
@@ -551,15 +797,20 @@ fn discover_cfg_in(
             budget += 1;
             // If this instruction straddles an already-discovered block start,
             // stop here so no instruction PC is ever decoded in two blocks.
-            if discovered.first_in(cur_ip + 1, next_ip).is_some() {
+            if discovered
+                .first_in_span(b_span, cur_ip + 1, next_ip)
+                .is_some()
+            {
                 break;
             }
             let m = ins.mnemonic();
-            if matches!(
-                ins.flow_control(),
-                iced_x86::FlowControl::ConditionalBranch
-                    | iced_x86::FlowControl::UnconditionalBranch
-            ) && ins.near_branch_target() == pc
+            if b_span == 0
+                && matches!(
+                    ins.flow_control(),
+                    iced_x86::FlowControl::ConditionalBranch
+                        | iced_x86::FlowControl::UnconditionalBranch
+                )
+                && ins.near_branch_target() == pc
             {
                 discovered.loops = true;
                 discovered.loop_at.get_or_insert(budget);
@@ -568,19 +819,23 @@ fn discover_cfg_in(
                         .last_backedge_ip
                         .map_or(next_ip, |prev| prev.max(next_ip)),
                 );
+                if *extra_len > 0 {
+                    *extra_len = 0;
+                    discovered.drop_extra_spans();
+                }
             }
             if ins.is_jcc_short_or_near() {
                 let target = ins.near_branch_target();
                 if target >= next_ip
-                    && target < span_end
-                    && next_ip < span_end
+                    && target < s_span_end
+                    && next_ip < s_span_end
                     && budget < max_insts
                 {
-                    let need = usize::from(!discovered.contains(&next_ip))
-                        + usize::from(target != next_ip && !discovered.contains(&target));
+                    let need = usize::from(!discovered.contains(b_span, next_ip))
+                        + usize::from(target != next_ip && !discovered.contains(b_span, target));
                     if discovered.len() + need <= MAX_CFG_BLOCKS {
-                        discovered.insert(next_ip);
-                        discovered.insert(target);
+                        discovered.insert(b_span, next_ip);
+                        discovered.insert(b_span, target);
                         break;
                     }
                 }
@@ -591,11 +846,61 @@ fn discover_cfg_in(
                 if matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32) {
                     let target = ins.near_branch_target();
                     if target >= next_ip
-                        && target < span_end
+                        && target < s_span_end
                         && budget < max_insts
-                        && (discovered.contains(&target) || discovered.len() < MAX_CFG_BLOCKS)
+                        && (discovered.contains(b_span, target)
+                            || discovered.len() < MAX_CFG_BLOCKS)
                     {
-                        discovered.insert(target);
+                        discovered.insert(b_span, target);
+                    } else if target != pc && target.abs_diff(pc) <= crate::ir::MAX_SUPERBLOCK_DIST
+                    {
+                        discovered.has_distant_jmp = true;
+                        if let Some(fetch) = fetch_span
+                            && !(fuel_poll && target <= cur_ip)
+                            && !discovered.loops
+                            && max_insts.saturating_sub(budget) >= 4
+                            && discovered.len() < MAX_CFG_BLOCKS
+                            && (*extra_len as usize) < crate::ir::MAX_EXTRA_SPANS
+                        {
+                            // Compute non-overlapping fetch cap strictly disjoint from
+                            // Span 0 `[pc, span0_end)` and every prior extra span.
+                            let mut cap = crate::ir::MAX_EXTRA_SPAN_BYTES;
+                            let mut disjoint = true;
+                            if target >= pc && target < span0_end {
+                                disjoint = false;
+                            } else if target < pc {
+                                cap = cap.min((pc - target) as usize);
+                            }
+                            if disjoint {
+                                for &(epc, elen) in &extra_meta[..*extra_len as usize] {
+                                    let eend = epc.saturating_add(elen as u64);
+                                    if target >= epc && target < eend {
+                                        disjoint = false;
+                                        break;
+                                    }
+                                    if target < epc {
+                                        cap = cap.min((epc - target) as usize);
+                                    }
+                                }
+                            }
+                            let mut tmp_pages = pages;
+                            let mut tmp_len = pages_len;
+                            if disjoint
+                                && cap > 0
+                                && record_page(&mut tmp_pages, &mut tmp_len, target)
+                            {
+                                let idx = *extra_len as usize;
+                                let got = fetch(target, &mut extra_bufs[idx][..cap]).min(cap);
+                                if got > 0 {
+                                    extra_meta[idx] = (target, got as u16);
+                                    let new_sid = (idx + 1) as u8;
+                                    *extra_len += 1;
+                                    pages = tmp_pages;
+                                    pages_len = tmp_len;
+                                    discovered.insert(new_sid, target);
+                                }
+                            }
+                        }
                     }
                 }
                 break;
@@ -670,6 +975,7 @@ fn discover_cfg_in(
 
 /// Fast path for straight-line traces (no internal forward branches).
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn build_straight(
     s: &mut Scratch,
     code: &[u8],
@@ -678,6 +984,7 @@ fn build_straight(
     cfg: Cfg,
     loops: bool,
     stop_ip: Option<u64>,
+    ctx: &BuildCtx<'_>,
 ) -> Result<Func, Error> {
     let mut t = s.tr(pc);
     t.set_cfg(cfg);
@@ -753,7 +1060,18 @@ fn build_straight(
     }
     t.f.guest_len = next - pc;
     t.f.guest_insts = n;
-    kill_dead_exit_flags(&mut t.f, code, pc, cfg.bitness());
+    t.f.entry_flags_live =
+        compute_entry_flags_live(&t.f, &mut s.entry_flag_demand, &mut s.entry_flag_preds);
+    kill_dead_exit_flags(
+        &mut t.f,
+        code,
+        pc,
+        &s.extra_bufs.0,
+        &s.extra_meta[..0],
+        cfg.bitness(),
+        cfg.avx,
+        ctx.target_flags,
+    );
     Ok(s.finish(t))
 }
 
@@ -789,9 +1107,9 @@ fn push_edge(list: &mut Vec<IncomingEdge>, src: EdgeSource, t: &Tr) {
     });
 }
 
-/// Phase 2: translate discovered forward CFG blocks in ascending guest-PC order,
-/// constructing real SSA block parameters at merge blocks and splitting critical
-/// edges so every edge `u -> v` satisfies `u.0 < v.0`.
+/// Phase 2: translate discovered forward CFG blocks in ascending `(span_id, pc)`
+/// order, constructing real SSA block parameters at merge blocks and splitting
+/// critical edges so every edge `u -> v` satisfies `u.0 < v.0`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn build_dag(
@@ -800,14 +1118,23 @@ fn build_dag(
     pc: u64,
     max_insts: usize,
     cfg: Cfg,
-    starts: &[u64],
+    starts: &[(u8, u64)],
     loops: bool,
     stop_ip: Option<u64>,
+    ctx: &BuildCtx<'_>,
 ) -> Result<Func, Error> {
-    let span_end = pc
+    let extra_len = s.extra_len as usize;
+    let mut min_fwd_extra = u64::MAX;
+    for &(epc, _) in &s.extra_meta[..extra_len] {
+        if epc >= pc {
+            min_fwd_extra = min_fwd_extra.min(epc);
+        }
+    }
+    let span0_end = pc
         .saturating_add(code.len().min(MAX_FORWARD_SPAN as usize) as u64)
-        .min(stop_ip.unwrap_or(u64::MAX));
-    let code_end = pc.saturating_add(code.len() as u64);
+        .min(stop_ip.unwrap_or(u64::MAX))
+        .min(min_fwd_extra);
+    let span0_code_end = pc.saturating_add(code.len() as u64).min(min_fwd_extra);
     let mut t = s.tr(pc);
     t.set_cfg(cfg);
     t.linux_syscall = s.linux_syscall;
@@ -819,9 +1146,14 @@ fn build_dag(
     let mut ins = Instruction::default();
     let mut cache_cur = 0usize;
     let mut n = 0usize;
-    let mut max_next_ip = pc;
+    let mut max_next_ip = [0u64; 1 + crate::ir::MAX_EXTRA_SPANS];
+    max_next_ip[0] = pc;
+    for i in 0..extra_len {
+        max_next_ip[i + 1] = s.extra_meta[i].0;
+    }
 
-    for (k, &b_pc) in starts.iter().enumerate() {
+    for (k, &(b_span, b_pc)) in starts.iter().enumerate() {
+        t.cur_span = b_span;
         if k > 0 {
             let edges = core::mem::take(&mut incoming[k]);
             if edges.is_empty() {
@@ -959,8 +1291,17 @@ fn build_dag(
             }
         }
 
-        let off = (b_pc - pc) as usize;
-        if off >= code.len() || n >= max_insts || (k > 0 && b_pc >= span_end) {
+        let (s_pc, s_bytes, s_span_end, s_code_end) = if b_span == 0 {
+            (pc, code, span0_end, span0_code_end)
+        } else {
+            let idx = (b_span - 1) as usize;
+            let (epc, elen) = s.extra_meta[idx];
+            let sl = &s.extra_bufs.0[idx][..elen as usize];
+            let end = epc.saturating_add(elen as u64);
+            (epc, sl, end, end)
+        };
+        let off = (b_pc - s_pc) as usize;
+        if off >= s_bytes.len() || n >= max_insts || (b_span == 0 && k > 0 && b_pc >= s_span_end) {
             t.exit(ExitKind::Direct {
                 target: b_pc,
                 backedge: false,
@@ -969,20 +1310,22 @@ fn build_dag(
         }
         let mut dec: Option<(Decoder<'_>, u64)> = None;
         let mut cur_ip = b_pc;
-        let next_start = starts.get(k + 1).copied();
+        let next_start = starts
+            .get(k + 1)
+            .and_then(|&(ns_span, ns_pc)| (ns_span == b_span).then_some(ns_pc));
 
         loop {
             if cur_ip > b_pc
-                && let Ok(ti) = starts.binary_search(&cur_ip)
+                && let Ok(ti) = starts.binary_search(&(b_span, cur_ip))
             {
                 t.x87_edge();
                 push_edge(&mut incoming[ti], EdgeSource::Br(t.cur), &t);
                 break;
             }
             if n >= max_insts
-                || cur_ip >= code_end
-                || (k > 0 && cur_ip >= span_end)
-                || stop_ip.is_some_and(|e| cur_ip >= e)
+                || cur_ip >= s_code_end
+                || (b_span == 0 && k > 0 && cur_ip >= s_span_end)
+                || (b_span == 0 && stop_ip.is_some_and(|e| cur_ip >= e))
             {
                 t.exit(ExitKind::Direct {
                     target: cur_ip,
@@ -996,11 +1339,11 @@ fn build_dag(
                 let (d, ip) = match &mut dec {
                     Some((d, ip)) if *ip == cur_ip => (d, ip),
                     slot => {
-                        let o = (cur_ip - pc) as usize;
+                        let o = (cur_ip - s_pc) as usize;
                         let (d, ip) = slot.insert((
                             Decoder::with_ip(
                                 cfg.bitness(),
-                                &code[o..],
+                                &s_bytes[o..],
                                 cur_ip,
                                 DecoderOptions::NONE,
                             ),
@@ -1025,7 +1368,8 @@ fn build_dag(
                             kind: TrapKind::InvalidOpcode,
                             pc: cur_ip,
                         });
-                        max_next_ip = max_next_ip.max(ins.next_ip());
+                        max_next_ip[b_span as usize] =
+                            max_next_ip[b_span as usize].max(ins.next_ip());
                         n += 1;
                     } else {
                         // Defer non-entry #UD traps to a direct exit so cold invalid bytes
@@ -1039,7 +1383,7 @@ fn build_dag(
                 }
             }
             let next_ip = ins.next_ip();
-            if next_ip > code_end {
+            if next_ip > s_code_end {
                 if n == 0 {
                     return Err(Error::Truncated { pc: cur_ip });
                 }
@@ -1058,7 +1402,7 @@ fn build_dag(
                 Ok(flow) => {
                     t.record_snapshots(&cp, arena, ins.ip());
                     n += 1;
-                    max_next_ip = max_next_ip.max(next_ip);
+                    max_next_ip[b_span as usize] = max_next_ip[b_span as usize].max(next_ip);
                     match flow {
                         Flow::Next => {
                             if straddles {
@@ -1073,14 +1417,23 @@ fn build_dag(
                         Flow::End => break,
                         Flow::Jump { target } => {
                             t.x87_edge();
-                            let ti = starts.binary_search(&target).unwrap();
+                            let ti = if target >= next_ip
+                                && let Ok(i) = starts.binary_search(&(b_span, target))
+                            {
+                                i
+                            } else {
+                                starts
+                                    .iter()
+                                    .position(|&(sp, p)| sp > b_span && p == target)
+                                    .unwrap()
+                            };
                             push_edge(&mut incoming[ti], EdgeSource::Br(t.cur), &t);
                             break;
                         }
                         Flow::Branch { cond, target } => {
                             t.x87_edge();
-                            let ti = starts.binary_search(&target).unwrap();
-                            let fi = starts.binary_search(&next_ip).unwrap();
+                            let ti = starts.binary_search(&(b_span, target)).unwrap();
+                            let fi = starts.binary_search(&(b_span, next_ip)).unwrap();
                             if ti == fi {
                                 push_edge(&mut incoming[fi], EdgeSource::Br(t.cur), &t);
                             } else {
@@ -1124,35 +1477,180 @@ fn build_dag(
         }
     }
 
-    t.f.guest_len = max_next_ip - pc;
+    t.f.guest_len = max_next_ip[0] - pc;
     t.f.guest_insts = n;
-    kill_dead_exit_flags(&mut t.f, code, pc, cfg.bitness());
+    for i in 0..extra_len {
+        let epc = s.extra_meta[i].0;
+        let elen = max_next_ip[i + 1].saturating_sub(epc);
+        if elen > 0 {
+            t.f.extra_spans.push(epc, elen as u16);
+        }
+    }
+    t.f.entry_flags_live =
+        compute_entry_flags_live(&t.f, &mut s.entry_flag_demand, &mut s.entry_flag_preds);
+    kill_dead_exit_flags(
+        &mut t.f,
+        code,
+        pc,
+        &s.extra_bufs.0,
+        &s.extra_meta[..extra_len],
+        cfg.bitness(),
+        cfg.avx,
+        ctx.target_flags,
+    );
     Ok(s.finish(t))
 }
 
-/// SMC-safe direct-exit flag lookahead: for any `ExitKind::Direct { target, .. }`
-/// inside `[region_pc, region_pc + f.guest_len)`, inspect up to 4 non-branching,
-/// strictly non-faulting register-only instructions starting at `target` (all
-/// Narrow `state.flags` / `state.flags_live` on direct exits whose target's
-/// first instructions (strictly within `[region_pc, region_pc + f.guest_len)`)
-/// overwrite some or all of the 6 status flags before any flag read or fault.
+/// 1-hop local status-flag liveness at region entry (6-bit [`FlagSet`] mask).
+/// Computed BEFORE any external `target_flags` exit pruning so every exit and
+/// every fault snapshot conservatively demands `FlagSet::ALL`: result depends
+/// solely on this region's own guest bytes and options (100% cache-pure, zero
+/// cross-region cycles, fault-before-overwrite exact).
 #[inline(never)]
-fn kill_dead_exit_flags(f: &mut Func, code: &[u8], region_pc: u64, bitness: u32) {
-    let guest_len = f.guest_len;
-    for b in &mut f.blocks {
-        if let Some(Term::Exit {
-            kind: ExitKind::Direct { target, .. },
-            state,
-        }) = &mut b.term
-            && state.flags.is_some()
+fn compute_entry_flags_live(
+    f: &Func,
+    demand: &mut Vec<FlagSet>,
+    br_preds: &mut Vec<Vec<usize>>,
+) -> u8 {
+    let Some(entry_gf) = f
+        .blocks
+        .first()
+        .and_then(|b| b.insts.iter().copied().find(|&v| f.op(v) == Op::GetFlags))
+    else {
+        return 0;
+    };
+    let n = f.insts.len();
+    let nb = f.blocks.len();
+    demand.clear();
+    demand.resize(n, FlagSet(0));
+    if br_preds.len() < nb {
+        br_preds.resize_with(nb, Vec::new);
+    }
+    for row in &mut br_preds[..nb] {
+        row.clear();
+    }
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if let Some(Term::Br(t, _)) = &b.term {
+            br_preds[t.0 as usize].push(bi);
+        }
+    }
+    for (_, snap) in &f.snapshots {
+        if let Some(fl) = snap.flags {
+            demand[fl.0 as usize] = FlagSet::ALL;
+        }
+    }
+    for (bi, b) in f.blocks.iter().enumerate().rev() {
+        if let Some(Term::Exit { state, .. }) = &b.term
+            && let Some(fl) = state.flags
         {
-            let live = target_live_flags(code, region_pc, guest_len, *target, bitness);
-            if live.0 == 0 {
-                state.flags = None;
-                state.flags_live = FlagSet(0);
-            } else {
-                state.flags_live = live;
+            demand[fl.0 as usize] = FlagSet::ALL;
+        }
+        for &v in b.insts.iter().rev() {
+            match f.op(v) {
+                Op::FlagsBits(fl) => {
+                    demand[fl.0 as usize] = FlagSet::ALL;
+                }
+                Op::Cond(fl, cc) => {
+                    demand[fl.0 as usize] = demand[fl.0 as usize].union(cc.reads());
+                }
+                Op::FlagsMerge { mask, new, old } => {
+                    let d = demand[v.0 as usize];
+                    demand[new.0 as usize] = demand[new.0 as usize].union(FlagSet(d.0 & mask.0));
+                    demand[old.0 as usize] = demand[old.0 as usize].union(FlagSet(d.0 & !mask.0));
+                }
+                Op::FlagsSel { new, old, .. } => {
+                    let d = demand[v.0 as usize];
+                    demand[new.0 as usize] = demand[new.0 as usize].union(d);
+                    demand[old.0 as usize] = demand[old.0 as usize].union(d);
+                }
+                _ => {}
             }
+        }
+        for (pi, &p) in b.params.iter().enumerate() {
+            if f.ty(p) != Ty::Flags {
+                continue;
+            }
+            let d = demand[p.0 as usize];
+            for &pred in &br_preds[bi] {
+                if let Some(Term::Br(_, args)) = &f.blocks[pred].term {
+                    let arg = args[pi];
+                    demand[arg.0 as usize] = demand[arg.0 as usize].union(d);
+                }
+            }
+        }
+    }
+    demand[entry_gf.0 as usize].0 & FlagSet::ALL.0
+}
+
+/// Narrow `state.flags` / `state.flags_live` on direct exits (`Direct` and
+/// `CallDirect`) using:
+/// 1. Intra-region SMC-safe lookahead within `[region_pc, region_pc + guest_len)`
+///    (and active extra spans).
+/// 2. External cross-region `target_flags(target)` callback for out-of-region
+///    targets, recording narrowed targets in `f.flag_dep_targets`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn kill_dead_exit_flags(
+    f: &mut Func,
+    code: &[u8],
+    region_pc: u64,
+    extra_bufs: &[[u8; crate::ir::MAX_EXTRA_SPAN_BYTES]; crate::ir::MAX_EXTRA_SPANS],
+    extra_meta: &[(u64, u16)],
+    bitness: u32,
+    avx: bool,
+    target_flags: &dyn Fn(u64) -> FlagSet,
+) {
+    let guest_len = f.guest_len;
+    let extra_spans = f.extra_spans;
+    for b in &mut f.blocks {
+        let Some(Term::Exit { kind, state }) = &mut b.term else {
+            continue;
+        };
+        if state.flags.is_none() {
+            continue;
+        }
+        let target = match *kind {
+            ExitKind::Direct { target, .. } | ExitKind::CallDirect { target, .. } => target,
+            _ => continue,
+        };
+        let in_span0 = target >= region_pc && (target - region_pc) < guest_len;
+        let in_extra = extra_spans
+            .as_slice()
+            .iter()
+            .find(|&&(epc, elen)| target >= epc && (target - epc) < u64::from(elen));
+        let (live, used_external) = if in_span0 {
+            (
+                target_live_flags(code, region_pc, guest_len, target, bitness, avx),
+                false,
+            )
+        } else if let Some(&(epc, elen)) = in_extra {
+            if let Some(idx) = extra_meta.iter().position(|&(p, _)| p == epc) {
+                (
+                    target_live_flags(
+                        &extra_bufs[idx][..extra_meta[idx].1 as usize],
+                        epc,
+                        u64::from(elen),
+                        target,
+                        bitness,
+                        avx,
+                    ),
+                    false,
+                )
+            } else {
+                (FlagSet::ALL, false)
+            }
+        } else {
+            let ext = FlagSet(target_flags(target).0 & FlagSet::ALL.0);
+            (ext, ext != FlagSet::ALL)
+        };
+        if live.0 == 0 {
+            state.flags = None;
+            state.flags_live = FlagSet(0);
+        } else {
+            state.flags_live = live;
+        }
+        if used_external && !f.flag_dep_targets.iter().any(|&(p, _)| p == target) {
+            f.flag_dep_targets.push((target, live.0));
         }
     }
 }
@@ -1163,6 +1661,7 @@ fn target_live_flags(
     guest_len: u64,
     mut target: u64,
     bitness: u32,
+    avx: bool,
 ) -> FlagSet {
     let limit = (guest_len as usize).min(code.len());
     if target < region_pc || (target - region_pc) as usize >= limit {
@@ -1275,12 +1774,46 @@ fn target_live_flags(
                 return read;
             }
             Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar
-                if gpr0
-                    && ins.op_count() == 2
-                    && ins.op1_kind() == OpKind::Immediate8
-                    && ins.immediate8() == 1 =>
+                if gpr0 && ins.op_count() == 2 && ins.op1_kind() == OpKind::Immediate8 =>
             {
-                return read;
+                let mask = if ins.op0_register().size() == 8 {
+                    63u8
+                } else {
+                    31u8
+                };
+                let cnt = ins.immediate8() & mask;
+                if cnt == 1 {
+                    return read;
+                }
+                if cnt > 1 {
+                    killed = killed.union(FlagSet(
+                        FlagSet::CF.0 | FlagSet::PF.0 | FlagSet::ZF.0 | FlagSet::SF.0,
+                    ));
+                    if killed == FlagSet::ALL {
+                        return read;
+                    }
+                }
+            }
+            Mnemonic::Imul
+                if gpr0
+                    && ((ins.op_count() == 2 && gpr1)
+                        || (ins.op_count() == 3
+                            && gpr1
+                            && matches!(
+                                ins.op2_kind(),
+                                OpKind::Immediate8
+                                    | OpKind::Immediate16
+                                    | OpKind::Immediate32
+                                    | OpKind::Immediate8to16
+                                    | OpKind::Immediate8to32
+                                    | OpKind::Immediate8to64
+                                    | OpKind::Immediate32to64
+                            ))) =>
+            {
+                killed = killed.union(FlagSet(FlagSet::CF.0 | FlagSet::OF.0));
+                if killed == FlagSet::ALL {
+                    return read;
+                }
             }
             Mnemonic::Adc | Mnemonic::Sbb if gpr0 && gpr_or_imm1 => {
                 return read.union(FlagSet::CF.minus(killed));
@@ -1316,16 +1849,18 @@ fn target_live_flags(
             | Mnemonic::Pause
             | Mnemonic::Endbr64
             | Mnemonic::Endbr32
-            | Mnemonic::Vzeroupper
             | Mnemonic::Cbw
             | Mnemonic::Cwde
             | Mnemonic::Cdqe
             | Mnemonic::Cwd
             | Mnemonic::Cdq
             | Mnemonic::Cqo => {}
-            Mnemonic::Movd | Mnemonic::Movq | Mnemonic::Vmovd | Mnemonic::Vmovq
+            Mnemonic::Vzeroupper if avx => {}
+            Mnemonic::Movd | Mnemonic::Movq
                 if ins.op_count() == 2 && ((vec0 && (vec1 || gpr1)) || (gpr0 && vec1)) => {}
-            // Non-FP-exception reg-reg SSE/VEX moves and integer SIMD ops.
+            Mnemonic::Vmovd | Mnemonic::Vmovq
+                if avx && ins.op_count() == 2 && ((vec0 && (vec1 || gpr1)) || (gpr0 && vec1)) => {}
+            // Non-FP-exception reg-reg SSE moves and integer SIMD ops.
             Mnemonic::Movaps
             | Mnemonic::Movapd
             | Mnemonic::Movups
@@ -1346,7 +1881,9 @@ fn target_live_flags(
             | Mnemonic::Psubw
             | Mnemonic::Psubd
             | Mnemonic::Psubq
-            | Mnemonic::Vmovaps
+                if vec0 && vec1 && vec2_ok => {}
+            // VEX equivalents: safe to skip only when AVX translation is active (else #UD).
+            Mnemonic::Vmovaps
             | Mnemonic::Vmovapd
             | Mnemonic::Vmovups
             | Mnemonic::Vmovupd
@@ -1366,7 +1903,7 @@ fn target_live_flags(
             | Mnemonic::Vpsubw
             | Mnemonic::Vpsubd
             | Mnemonic::Vpsubq
-                if vec0 && vec1 && vec2_ok => {}
+                if avx && vec0 && vec1 && vec2_ok => {}
             _ => break,
         }
     }
@@ -1481,8 +2018,10 @@ struct Tr {
     sha: bool,
     /// Guest-visible logical CPU count for CPUID (1..=255).
     cpu_count: u8,
-    /// Sorted internal CFG block entry PCs (empty for single-block traces).
-    internal_targets: Vec<u64>,
+    /// Sorted internal CFG block entry `(span_id, pc)`s (empty for single-block traces).
+    internal_targets: Vec<(u8, u64)>,
+    /// Span id currently being translated (`0` = primary span, `1..=MAX_EXTRA_SPANS` = extra).
+    cur_span: u8,
     /// True when the current instruction may emit an internal forward edge.
     allow_internal_branch: bool,
     /// 32-bit x86 ([`crate::Mode::X86`]): ESP is GPR [`crate::state::X86_ESP`],
@@ -1562,6 +2101,7 @@ impl Tr {
             sha: false,
             cpu_count: 1,
             internal_targets: Vec::new(),
+            cur_span: 0,
             allow_internal_branch: false,
             x86: false,
             guest_base: 0,
@@ -1590,15 +2130,24 @@ impl Tr {
         self.x87.base_top_known = self.f.x87_top;
     }
 
-    fn is_internal_target(&self, pc: u64) -> bool {
-        self.allow_internal_branch && self.internal_targets.binary_search(&pc).is_ok()
+    fn is_internal_jump(&self, next_ip: u64, target: u64) -> bool {
+        self.allow_internal_branch
+            && self.internal_targets.iter().any(|&(s, p)| {
+                p == target && (s > self.cur_span || (s == self.cur_span && target >= next_ip))
+            })
     }
 
     fn has_internal_branch(&self, next_ip: u64, target: u64) -> bool {
         self.allow_internal_branch
             && target >= next_ip
-            && self.internal_targets.binary_search(&next_ip).is_ok()
-            && self.internal_targets.binary_search(&target).is_ok()
+            && self
+                .internal_targets
+                .binary_search(&(self.cur_span, next_ip))
+                .is_ok()
+            && self
+                .internal_targets
+                .binary_search(&(self.cur_span, target))
+                .is_ok()
     }
 
     fn capture_state(&self) -> BlockState {

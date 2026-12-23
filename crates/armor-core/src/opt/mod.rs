@@ -167,6 +167,34 @@ fn fold_trivial_brif(f: &mut Func) -> bool {
                 _ => None,
             }
         };
+        let trivial_exit = |idx: usize| -> Option<&Term> {
+            let blk = &f.blocks[idx];
+            if !blk.params.is_empty()
+                || !blk
+                    .insts
+                    .iter()
+                    .all(|&v| matches!(f.insts[v.0 as usize].op, Op::GuestPc(_)))
+                || f.x87_exit(crate::ir::Block(idx as u32)).is_some()
+            {
+                return None;
+            }
+            match &blk.term {
+                Some(
+                    t @ Term::Exit {
+                        kind: ExitKind::Direct { .. },
+                        ..
+                    },
+                ) => Some(t),
+                _ => None,
+            }
+        };
+        if let (Some(t1), Some(t2)) = (trivial_exit(ti), trivial_exit(ei))
+            && t1 == t2
+        {
+            f.blocks[bi].term = Some(Term::Br(then, Vec::new()));
+            changed = true;
+            continue;
+        }
         let replacement = match (trivial_br(ti), trivial_br(ei)) {
             (Some((t1, a1)), Some((t2, a2))) if t1 == t2 && a1 == a2 => Some((t1, a1)),
             (Some((t1, a1)), None) if t1 == els && a1.is_empty() => Some((els, Vec::new())),

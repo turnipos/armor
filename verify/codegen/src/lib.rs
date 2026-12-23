@@ -293,13 +293,36 @@ pub const BLOCKS: &[Block] = &[
 /// (main path, side exits and exit stubs; fault-recovery stubs are listed
 /// but not counted: they only run when an access faults).
 pub fn blocks_snapshot(blocks: &[Block]) -> (String, usize) {
+    blocks_snapshot_with_target_flags(blocks, &|_| armor_core::ir::FlagSet::ALL)
+}
+
+/// [`blocks_snapshot`], supplying a cross-region `entry_flags_live` callback
+/// (`target_flags`) for direct exits outside the block's own bytes.
+pub fn blocks_snapshot_with_target_flags(
+    blocks: &[Block],
+    target_flags: &dyn Fn(u64) -> armor_core::ir::FlagSet,
+) -> (String, usize) {
     let mut s = String::from(
         "# Realistic blocks: whole regions (exit stubs included, fault stubs counted apart), default Options.\n\
          # Budget in budget.txt; it may only go down.\n\n",
     );
+    let mut scratch = armor_core::Scratch::new();
+    let ctx = armor_core::CompileCtx {
+        target_flags,
+        fetch_span: None,
+    };
     let mut total = 0;
     for (name, code) in blocks {
-        match translate(code, PC, &Options::default()) {
+        match armor_core::translate_probed_with(
+            &mut scratch,
+            code,
+            PC,
+            &Options::default(),
+            &|_| false,
+            &armor_core::policy::PolicyHints::EMPTY,
+            &ctx,
+            &mut |_| {},
+        ) {
             Ok(c) => {
                 // Fault-recovery stubs are cold and come last.
                 let hot = c.faults.iter().map(|f| f.1 as usize).min();

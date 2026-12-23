@@ -40,6 +40,12 @@ const FILE_RENAME_INFORMATION: u32 = 10;
 const FILE_DISPOSITION_INFORMATION: u32 = 13;
 const PROCESS_BASIC_INFORMATION: u32 = 0;
 
+const SECTION_QUERY: u32 = 0x0001;
+const SECTION_MAP_READ: u32 = 0x0004;
+const PAGE_READONLY: u32 = 0x02;
+const SEC_COMMIT: u32 = 0x0800_0000;
+const VIEW_UNMAP: u32 = 2;
+
 const IO_CHUNK: usize = 4 << 20;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -135,6 +141,28 @@ ntdll! {
         process_information_length: u32,
         return_length: *mut u32,
     ) -> NTSTATUS;
+    fn NtCreateSection(
+        section_handle: *mut HANDLE,
+        desired_access: u32,
+        object_attributes: *const ObjectAttributes,
+        maximum_size: *const i64,
+        section_page_protection: u32,
+        allocation_attributes: u32,
+        file_handle: HANDLE,
+    ) -> NTSTATUS;
+    fn NtMapViewOfSection(
+        section_handle: HANDLE,
+        process_handle: HANDLE,
+        base_address: *mut PVOID,
+        zero_bits: usize,
+        commit_size: usize,
+        section_offset: *mut i64,
+        view_size: *mut usize,
+        inherit_disposition: u32,
+        allocation_type: u32,
+        win32_protect: u32,
+    ) -> NTSTATUS;
+    fn NtUnmapViewOfSection(process_handle: HANDLE, base_address: PVOID) -> NTSTATUS;
     fn NtClose(handle: HANDLE) -> NTSTATUS;
 }
 
@@ -269,6 +297,129 @@ fn ensure_dir(nt_dir: &[u16]) -> bool {
         }
     }
     create_dir_component(nt_dir)
+}
+
+/// Zero-copy read-only section mapping of `nt_dir\name`, falling back to
+/// [`read_file`] if section creation/mapping fails.
+pub fn map_file(nt_dir: &[u16], name: &str, max_bytes: usize) -> Option<armor_runtime::CacheBuf> {
+    unsafe fn unmap_wine_section(ptr: *const u8, _len: usize) {
+        crate::ec::with_syscall_callback(|| {
+            // SAFETY: `ptr` was returned by `NtMapViewOfSection` in the current process.
+            unsafe { NtUnmapViewOfSection((-1isize) as HANDLE, ptr as PVOID) };
+        });
+    }
+    let mapped = crate::ec::with_syscall_callback(|| {
+        let path = join_nt_path(nt_dir, name);
+        let us = UnicodeString {
+            len: (path.len() * 2) as u16,
+            max: (path.len() * 2) as u16,
+            buf: path.as_ptr(),
+        };
+        let oa = make_oa(&us);
+        let mut h: HANDLE = core::ptr::null_mut();
+        let mut iosb = IoStatusBlock { status: 0, info: 0 };
+        // SAFETY: valid NT structs; opens existing non-directory file for read-only mapping.
+        let st = unsafe {
+            NtCreateFile(
+                &mut h,
+                FILE_GENERIC_READ,
+                &oa,
+                &mut iosb,
+                core::ptr::null(),
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_OPEN,
+                FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        if st < 0 || h.is_null() {
+            return Ok(None);
+        }
+        let mut std_info = FileStandardInformation {
+            allocation_size: 0,
+            end_of_file: 0,
+            number_of_links: 0,
+            delete_pending: 0,
+            directory: 0,
+            _pad: [0; 2],
+        };
+        // SAFETY: `h` is a valid file handle; `std_info` has the exact 24-byte layout.
+        let qst = unsafe {
+            NtQueryInformationFile(
+                h,
+                &mut iosb,
+                (&mut std_info as *mut FileStandardInformation).cast(),
+                core::mem::size_of::<FileStandardInformation>() as u32,
+                FILE_STANDARD_INFORMATION,
+            )
+        };
+        if qst < 0 || std_info.directory != 0 || std_info.end_of_file <= 0 {
+            // SAFETY: valid handle.
+            unsafe { NtClose(h) };
+            return Ok(None);
+        }
+        let size = std_info.end_of_file as usize;
+        if size > max_bytes {
+            // SAFETY: valid handle.
+            unsafe { NtClose(h) };
+            return Ok(None);
+        }
+        let mut sec: HANDLE = core::ptr::null_mut();
+        // SAFETY: creates a read-only file-backed section over `h`.
+        let cst = unsafe {
+            NtCreateSection(
+                &mut sec,
+                SECTION_MAP_READ | SECTION_QUERY,
+                core::ptr::null(),
+                core::ptr::null(),
+                PAGE_READONLY,
+                SEC_COMMIT,
+                h,
+            )
+        };
+        // SAFETY: `h` is no longer needed once the section references the file object.
+        unsafe { NtClose(h) };
+        if cst < 0 || sec.is_null() {
+            return Err(());
+        }
+        let mut base: PVOID = core::ptr::null_mut();
+        let mut off: i64 = 0;
+        let mut view_size: usize = 0;
+        // SAFETY: maps a read-only private view of `sec` into the current process.
+        let mst = unsafe {
+            NtMapViewOfSection(
+                sec,
+                (-1isize) as HANDLE,
+                &mut base,
+                0,
+                0,
+                &mut off,
+                &mut view_size,
+                VIEW_UNMAP,
+                0,
+                PAGE_READONLY,
+            )
+        };
+        // SAFETY: section handle is no longer needed after mapping the view.
+        unsafe { NtClose(sec) };
+        if mst < 0 || base.is_null() || view_size < size {
+            if !base.is_null() {
+                // SAFETY: `base` was mapped by `NtMapViewOfSection`.
+                unsafe { NtUnmapViewOfSection((-1isize) as HANDLE, base) };
+            }
+            return Err(());
+        }
+        // SAFETY: `base..base+size` is a valid read-only view unmapped in `Drop`.
+        Ok(Some(unsafe {
+            armor_runtime::CacheBuf::from_mapped(base.cast(), size, unmap_wine_section)
+        }))
+    });
+    match mapped {
+        Ok(buf) => buf,
+        Err(()) => read_file(nt_dir, name, max_bytes).map(armor_runtime::CacheBuf::from_vec),
+    }
 }
 
 /// Read `nt_dir\name` into a heap `Vec<u8>`, bounded by `max_bytes`.

@@ -101,6 +101,101 @@ unsafe impl Send for CodeMem {}
 // SAFETY: as above; writers coordinate through the cache's CodeLock.
 unsafe impl Sync for CodeMem {}
 
+/// Owned or OS-mapped read-only byte buffer for `.armorcache` files (`Host::cache_map`).
+///
+/// Zero-copy `Mapped` views avoid copying multi-megabyte cache files into
+/// anonymous heap RAM and let demand-loaded `Lazy` regions stay page-backed.
+pub struct CacheBuf {
+    inner: CacheBufInner,
+}
+
+enum CacheBufInner {
+    Owned(alloc::vec::Vec<u8>),
+    Mapped {
+        ptr: *const u8,
+        len: usize,
+        unmap: unsafe fn(*const u8, usize),
+    },
+}
+
+// SAFETY: `ptr..ptr+len` is an immutable read-only OS view unmapped exclusively in `Drop`.
+unsafe impl Send for CacheBuf {}
+// SAFETY: as above; readers only share `&[u8]` references to immutable pages.
+unsafe impl Sync for CacheBuf {}
+
+impl CacheBuf {
+    /// Wrap an owned heap byte buffer.
+    pub fn from_vec(v: alloc::vec::Vec<u8>) -> Self {
+        CacheBuf {
+            inner: CacheBufInner::Owned(v),
+        }
+    }
+
+    /// Wrap an immutable read-only OS file mapping of `len` bytes at `ptr`.
+    ///
+    /// # Safety
+    /// `ptr..ptr+len` must remain readable and unchanged until `unmap(ptr, len)` is
+    /// called in `Drop`, and `unmap` must safely release the OS mapping.
+    pub unsafe fn from_mapped(
+        ptr: *const u8,
+        len: usize,
+        unmap: unsafe fn(*const u8, usize),
+    ) -> Self {
+        CacheBuf {
+            inner: CacheBufInner::Mapped { ptr, len, unmap },
+        }
+    }
+
+    /// True when backed by an OS read-only file mapping rather than a heap copy.
+    pub fn is_mapped(&self) -> bool {
+        matches!(self.inner, CacheBufInner::Mapped { .. })
+    }
+}
+
+impl core::ops::Deref for CacheBuf {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match &self.inner {
+            CacheBufInner::Owned(v) => v,
+            CacheBufInner::Mapped { ptr, len, .. } => {
+                if *len == 0 {
+                    &[]
+                } else {
+                    // SAFETY: constructor guarantees `ptr..ptr+len` is valid read-only memory.
+                    unsafe { core::slice::from_raw_parts(*ptr, *len) }
+                }
+            }
+        }
+    }
+}
+
+impl AsRef<[u8]> for CacheBuf {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl core::fmt::Debug for CacheBuf {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CacheBuf")
+            .field("len", &self.len())
+            .field("mapped", &self.is_mapped())
+            .finish()
+    }
+}
+
+impl Drop for CacheBuf {
+    fn drop(&mut self) {
+        if let CacheBufInner::Mapped { ptr, len, unmap } = self.inner {
+            // SAFETY: exclusive owner dropping the OS mapping once.
+            unsafe { unmap(ptr, len) };
+        }
+    }
+}
+
 pub trait Host: Sync {
     fn features(&self) -> HostFeatures;
     /// Executable memory for the code cache, kept for the host's lifetime.
@@ -220,6 +315,12 @@ pub trait Host: Sync {
     fn cache_read(&self, name: &str, max_bytes: usize) -> Option<alloc::vec::Vec<u8>> {
         let _ = (name, max_bytes);
         None
+    }
+    /// Zero-copy read-only mapping of a persistent `.armorcache` file named
+    /// `name`, refusing files larger than `max_bytes`. Defaults to
+    /// [`Self::cache_read`] wrapped in [`CacheBuf::from_vec`].
+    fn cache_map(&self, name: &str, max_bytes: usize) -> Option<CacheBuf> {
+        self.cache_read(name, max_bytes).map(CacheBuf::from_vec)
     }
     /// Atomically persist `data` to a `.armorcache` file named `name` (write
     /// sibling temp file, then rename over `name`). Best-effort; returns `true`

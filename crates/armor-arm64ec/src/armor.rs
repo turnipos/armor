@@ -514,6 +514,11 @@ impl Host for WineHost {
         crate::diskio::read_file(dir, name, max_bytes)
     }
 
+    fn cache_map(&self, name: &str, max_bytes: usize) -> Option<armor_runtime::CacheBuf> {
+        let dir = self.cache_dir.as_deref()?;
+        crate::diskio::map_file(dir, name, max_bytes)
+    }
+
     fn cache_write_atomic(&self, name: &str, data: &[u8]) -> bool {
         let Some(dir) = self.cache_dir.as_deref() else {
             return false;
