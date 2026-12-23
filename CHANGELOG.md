@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Performance & Codegen (`armor-core`, `armor-runtime`)
+
+- Enabled PE `/volatileMetadata` (`ARMOR_VMETA=1`) by default under `Proven` policy, added `ARMOR_TSO=game` preset, and added sound `MOVNT*`, bounded `.rdata` LUT, and immutable TEB header provenance proofs.
+- Added dynamic single-thread TSO bypass (`ARMOR_ST_TSO`, `armor-linux` only) and host hardware TSO support (`ARMOR_HW_TSO`).
+- Improved inner-loop optimization and non-AFP (`!afp`) ARM64 lowering; reduced 32-bit WoW64 compile spikes (`compile_max_ms` down 4.3× in LEGO SW III; BO2 Zombies +23.4 1% low, −7.5 °C).
+- Fixed `.armorcache` checkpoint draining (`ckpt_deferred=0`): DOGWALK cache completeness rose from 12.8% to 98.7%, cutting warm compiles by 99.9% and warm launch time 5.4× (28.2 s → 5.2 s).
+
+### Compatibility & Bug Fixes (`armor-arm64ec`, `armor-wow64`, `armor-linux`)
+
+- Replaced floored power-of-two `EcCodeBitMap` shift with exact `EC_BITMAP_VA_LIMIT` bounds checking so native ARM64EC DLLs at high 48-bit VAs are never misdecoded as x86-64.
+- Fixed AArch64 SP-alignment fault on `ExitToX64` return-address-stack push (`SP = 8 mod 16`).
+- Fixed Denuvo/protected-binary execution issues (`0xC000001D` in Jurassic World Evolution 2) and overlay hook glue stability (Far Cry 4).
+- Added `mmap::PROT_NONE` ABI support in `armor-linux`.
+
 ## [0.1.0] - 2026-12-15
 
 First public release.

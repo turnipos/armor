@@ -46,6 +46,6 @@ tools/gate-full.sh --skip-gate --require-docker        # armor-linux Docker smok
 
 ## Commits
 
-Subject: `[TYPE] Imperative outcome`, under 72 characters, where TYPE is one of `BUG`, `FEATURE`, `PERF`, `REFACTOR`, `CLEAN`, `DOCS`, `TEST` or `CI`. Keep history linear and put docs in the same PR as the change.
+Subject: `[TYPE] Imperative outcome`, under 72 characters, where TYPE is one of `BUG`, `FEATURE`, `PERF`, `REFACTOR`, `CLEAN`, `DOCS`, `TEST` or `CI`. Keep history linear and update `README.md`, `docs/BENCHMARKS.md`, `docs/ENVIRONMENT.md` and `CHANGELOG.md` in the same PR whenever benchmarks, performance, env knobs or verified results change.
 
 Bugs and compatibility reports: GitHub issues.

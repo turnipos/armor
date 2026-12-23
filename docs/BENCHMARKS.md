@@ -102,3 +102,24 @@ cargo run --release -p armor-compile-bench -- --rounds 5
 ```sh
 cargo test -p armor-codegen
 ```
+
+## Handheld hardware benchmarks (Retroid Pocket 6, 8 GB)
+
+Measured on a physical 8 GB Retroid Pocket 6 (Snapdragon 8 Gen 2 / Adreno 740, 720p, Balanced 60 FPS cap, Smart fan, Wi-Fi off, battery-fed measurement mode, no mirror) comparing ARMOR Wave 2 (`4737b95`) against prior ARMOR (`3152985`) and historical FEX baselines on the same unit. Capped 60 FPS games holding 59–61 are reported as `60 FPS`.
+
+| Game | Arch / API | Baseline | ARMOR Wave 2 (`4737b95`) | Delta |
+|---|---|---|---|---|
+| **Skyrim SE** | x64 · DX11 | FEX: 52 FPS · 29.5 1% low · 7.89 W · 79 °C | **60 FPS** · 7.07 W · 73 °C · 9.2 s warm start | **+16% FPS, −0.82 W, −5.2 °C** |
+| **Black Ops II Zombies** | x86-32 · DX11 | Prior ARMOR: 58 FPS · 34.0 1% low · 3.30 W · 59 °C | **60 FPS** · 57.4 1% low · 3.03 W · 51 °C | **+23.4 1% low, −0.27 W, −7.5 °C** |
+| **Tails Noir** | x64 · UE4 DX11 | Prior ARMOR: 60 FPS · 50.4 1% low · 6.15 W · 64 °C | **60 FPS** · 59.3 1% low · 5.42 W · 59 °C | **+8.9 1% low, −0.73 W, −4.8 °C** |
+| **Aperture Desk Job** | x64 · Source 2 DX11 | Prior ARMOR: 49 FPS · 7.50 W · 81 °C | **55 FPS** · 6.92 W · 73 °C | **+6 FPS, −0.58 W, −8.3 °C** |
+| **Prey** | x64 · CryEngine DX11 | Prior ARMOR: 60 FPS · 21.2 1% low · 2,973 MB RAM | **60 FPS** · 58.7 1% low · 2,160 MB RAM | **+37.5 1% low, −813 MB RAM** |
+| **McOsu** | x64 · OpenGL 4.5 | Prior ARMOR: 60 FPS · 1.99 W · 2,585 MB RAM | **60 FPS** · 1.76 W · 1,967 MB RAM | **−0.23 W, −618 MB RAM** |
+| **20 Small Mazes** | x64 · Godot Vulkan | Prior ARMOR: 60 FPS · 3.96 W · 59 °C · 17.6 s start | **60 FPS** · 3.64 W · 51 °C · 6.2 s start | **2.8× faster start, −0.32 W, −8.3 °C** |
+
+### `.armorcache` real-game completeness (DOGWALK, Godot 4.4.1 Vulkan)
+
+| Build / Run | Blocks compiled | Cached on disk | Deferred checkpoints | Warm TTFF |
+|---|---:|---:|---:|---:|
+| Prior ARMOR (cold → warm) | 440,739 → 383,095 | 56,322 (12.8%) | 11 | 28.2 s |
+| **ARMOR Wave 2** (cold → warm) | 444,729 → **429** | **438,956 (98.7%)** | **0** | **5.2 s (5.4× faster)** |

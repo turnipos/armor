@@ -79,6 +79,21 @@
   <sub>Single-region SMC: 0.32 vs. 0.42 ns/pass (two-region: 0.57 vs. 0.50); passes cross-thread SMC checks missed by tested FEX. <a href="docs/BENCHMARKS.md">Methods &amp; limits</a> · <a href="docs/MATCHED-BENCHMARKS.md">Matched game protocol</a></sub>
 </p>
 
+### Recent handheld improvements (Retroid Pocket 6, 8 GB)
+
+Measured on the same 8 GB RP6 (Snapdragon 8 Gen 2, 720p, Smart fan) after the Wave 2 translator, `.armorcache`, and 32-bit WoW64 upgrades:
+
+| Game | Arch / API | ARMOR result | Improvement |
+|---|---|---|---|
+| **Skyrim SE** | x64 · DX11 | **60 FPS** · 7.07 W · 73 °C | **+16% FPS, −0.82 W, −5 °C** vs. FEX (`52 FPS · 7.89 W · 79 °C`) |
+| **Black Ops II Zombies** | x86-32 · DX11 | **60 FPS** · 57.4 1% low · 3.03 W · 51 °C | **+23.4 1% low, −0.27 W, −7.5 °C** vs. prior ARMOR |
+| **Tails Noir** | x64 · UE4 DX11 | **60 FPS** · 59.3 1% low · 5.42 W · 59 °C | **+8.9 1% low, −0.73 W, −4.8 °C** vs. prior ARMOR |
+| **Aperture Desk Job** | x64 · Source 2 DX11 | **55 FPS** · 6.92 W · 73 °C | **+6 FPS, −0.58 W, −8.3 °C** vs. prior ARMOR |
+| **DOGWALK** (`.armorcache`) | x64 · Godot Vulkan | **5.2 s warm start** · 98.7% cached | **5.4× faster warm start** (`28.2 s → 5.2 s`), −99.9% warm compiles |
+| **McOsu** | x64 · OpenGL 4.5 | **60 FPS** · 1.76 W · 51 °C | **−0.23 W, −618 MB RAM** vs. prior ARMOR |
+
+<sub>Full tables, cold/warm cache counts, and methodology: <a href="docs/BENCHMARKS.md#handheld-hardware-benchmarks-retroid-pocket-6-8-gb">docs/BENCHMARKS.md</a></sub>
+
 ## Architecture
 
 ```text
