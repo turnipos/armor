@@ -106,6 +106,8 @@ pub(super) struct LowerBufs {
     stored: Vec<bool>,
     pinned: Vec<(u32, PReg)>,
     exits: Vec<(Label, u64)>,
+    direct_exits: Vec<(Label, Label, u64)>,
+    cold_direct_side_exits: Vec<(Label, Label, Label, u64)>,
     ic_sites: Vec<(Label, Label, Label, IcKind)>,
     reserved: Vec<(PReg, usize)>,
     late_fault: Vec<bool>,
@@ -197,6 +199,8 @@ impl LowerBufs {
         self.edge_moves = low.edge_moves;
         self.pinned = low.pinned;
         self.exits = low.exits;
+        self.direct_exits = low.direct_exits;
+        self.cold_direct_side_exits = low.cold_direct_side_exits;
         self.ic_sites = low.ic_sites;
         self.vec = low.vec;
         self.reserved = low.reserved;
@@ -213,6 +217,11 @@ pub(super) struct Lowered {
     pub labels: u32,
     /// Patchable branch label and guest target of each direct exit.
     pub exits: Vec<(Label, u64)>,
+    /// Non-backedge `ExitKind::Direct` sites `(site_label, stub_label, target)`.
+    pub direct_exits: Vec<(Label, Label, u64)>,
+    /// Cold out-of-line side exits `(side_label, site_label, stub_label, target)`
+    /// eligible for post-RA empty same-target forwarding.
+    pub cold_direct_side_exits: Vec<(Label, Label, Label, u64)>,
     /// Patchable indirect-branch IC sites `(literal_label, branch_label, slow_label, kind)`.
     pub ic_sites: Vec<(Label, Label, Label, IcKind)>,
     /// Per virtual register: SIMD&FP class.
@@ -269,6 +278,17 @@ pub(super) enum Form {
     /// The raw FCMP result of a float compare (N less, Z equal, C greater,
     /// equal or unordered, V unordered); AXFLAG turns it into `Sub`.
     Fcmp,
+}
+
+/// Pre-computed AF strategy before an eager `adds`/`subs`/`adcs`/`sbcs`.
+#[derive(Clone, Copy)]
+enum PreAf {
+    /// `(c & 0xf) == 0` on `Add`/`Sub`: AF is identically 0.
+    Zero,
+    /// `(c & 0xf) == 8` on `Add`/`Sub`: `AF = !r[3]` (`Add`) or `r[3]` (`Sub`), 0 reads of `a`.
+    HalfNibble { sub: bool },
+    /// General `AF = (x ^ r)[4]`.
+    Xor(Reg),
 }
 
 /// What hardware `SP` currently holds (`docs/runtime.md` §1 I2): either the
@@ -370,6 +390,8 @@ pub(super) struct Lower<'a> {
     labels: u32,
     pinned: Vec<(u32, PReg)>,
     exits: Vec<(Label, u64)>,
+    direct_exits: Vec<(Label, Label, u64)>,
+    cold_direct_side_exits: Vec<(Label, Label, Label, u64)>,
     ic_sites: Vec<(Label, Label, Label, IcKind)>,
     pub(super) entry_rsp: Option<Value>,
     /// What hardware `SP` holds at the current point in the trace (`None` = unknown at merge).
@@ -590,6 +612,8 @@ impl<'a> Lower<'a> {
             labels: 0,
             pinned: empty(&mut bufs.pinned),
             exits: empty(&mut bufs.exits),
+            direct_exits: empty(&mut bufs.direct_exits),
+            cold_direct_side_exits: empty(&mut bufs.cold_direct_side_exits),
             ic_sites: empty(&mut bufs.ic_sites),
             entry_rsp: None,
             cur_sp: Some(SpState::Entry),
@@ -802,6 +826,8 @@ pub(super) fn lower(
         pinned: l.pinned,
         labels: l.labels,
         exits: l.exits,
+        direct_exits: l.direct_exits,
+        cold_direct_side_exits: l.cold_direct_side_exits,
         ic_sites: l.ic_sites,
         vec: l.vec,
         reserved: l.reserved,
@@ -3317,12 +3343,19 @@ impl<'a> Lower<'a> {
             // continues straight on): drain `then` out of line into `traps` (cold slab)
             // so the straight-line continuation `els` falls through with zero jump-over
             // branch and compact hot I-cache.
-            self.branch_if_cold(cond, block_labels[then.0 as usize])?;
+            let l_side = block_labels[then.0 as usize];
+            self.branch_if_cold(cond, l_side)?;
             let saved = (self.undo_begin(), self.x87_fp, self.in_loop_active);
+            let prev_direct = self.direct_exits.len();
             self.out.push(MInst::TrapBegin);
-            self.out.push(MInst::Label(block_labels[then.0 as usize]));
+            self.out.push(MInst::Label(l_side));
             self.terminate(then)?;
             self.out.push(MInst::TrapEnd);
+            if self.direct_exits.len() == prev_direct + 1 {
+                let (site, stub, target) = self.direct_exits[prev_direct];
+                self.cold_direct_side_exits
+                    .push((l_side, site, stub, target));
+            }
             self.undo_restore(saved.0);
             self.x87_fp = saved.1;
             self.in_loop_active = saved.2;
@@ -4572,6 +4605,7 @@ impl<'a> Lower<'a> {
             return self.gapped(v, snap, rest);
         }
         match op {
+            Op::SyncSp(a) => self.lower_sync_sp(a, rest),
             Op::MaskMovQ {
                 addr,
                 data,
@@ -6857,6 +6891,7 @@ impl<'a> Lower<'a> {
             );
         }
         let r = match self.f.op(v) {
+            Op::SyncSp(a) => self.lower_sync_sp(a, rest),
             Op::MaskMovQ {
                 addr,
                 data,
@@ -11202,6 +11237,7 @@ impl<'a> Lower<'a> {
         };
         let sz = sz_of(self.f.ty(v));
         let (ra, rb) = (self.val(a)?, self.val(b)?);
+        let pre = self.pre_store_carry(fl, ra, b)?;
         match (self.cond_of(c)?, sub) {
             (Cond::Hs, false) | (Cond::Lo, true) => {}
             (Cond::Lo, false) | (Cond::Hs, true) => self.emit(Inst::Cfinv),
@@ -11235,11 +11271,7 @@ impl<'a> Lower<'a> {
             rn: ra,
             rm: rb,
         });
-        self.set(v, d, true);
-        if let Some(f) = fl {
-            self.nzcv = Some((f, if sub { Form::Sub } else { Form::Add }));
-        }
-        Ok(())
+        self.finish_arith(v, d, fl, sub, true, pre)
     }
 
     /// Integer binary op. `setf`: may set NZCV for a flags value fed by it.
@@ -11437,7 +11469,8 @@ impl<'a> Lower<'a> {
                         return Ok(());
                     }
                 }
-                let pre = self.pre_store(fl, ra, b)?;
+                let sub = op == BinOp::Sub;
+                let pre = self.pre_store(fl, ra, b, sub)?;
                 // Only the flags need the result: compute into ZR unless a hot exit reads PF/AF from it.
                 let only_flags = fl.is_some()
                     && self.hot_uses[v.0 as usize] == 1
@@ -11452,7 +11485,6 @@ impl<'a> Lower<'a> {
                     return Ok(());
                 }
                 let d = if only_flags { ZR } else { self.new_v() };
-                let sub = op == BinOp::Sub;
                 // Non-flag `RSP +/- small_off` relative to live hardware `SP` uses `SP` directly,
                 // letting `ra.rs` delete an otherwise-dead `mov x, sp` for `GetReg(RSP)`.
                 if fl.is_none()
@@ -11485,12 +11517,7 @@ impl<'a> Lower<'a> {
                         return Ok(());
                     }
                 }
-                let sp_rn = (!self.f.x86
-                    && !self.sp_gapped
-                    && sz == Sz::X
-                    && self.cur_sp == Some(SpState::Entry)
-                    && self.f.op(a) == Op::GetReg(Gpr::RSP))
-                .then_some(Reg::P(PReg::SP));
+                let sp_rn = (sz == Sz::X && self.cur_sp_matches(a)).then_some(Reg::P(PReg::SP));
                 let rn_imm = sp_rn.unwrap_or(ra);
                 let arith = |s: bool, sub: bool| match (s, sub) {
                     (false, false) => AluOp::Add,
@@ -11714,26 +11741,53 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// Before an ADDS/SUBS whose flags every reachable exit stores: `a ^ b` for AF
-    /// (`Some(None)` when AF is statically 0, e.g. `(c & 0xf) == 0`).
+    /// Before an ADDS/SUBS whose flags every reachable exit stores: prepare
+    /// AF computation without extending `a`'s live range past the ALU op.
     fn pre_store(
         &mut self,
         fl: Option<Value>,
         ra: Reg,
         b: Value,
-    ) -> Result<Option<Option<Reg>>, Error> {
+        sub: bool,
+    ) -> Result<Option<PreAf>, Error> {
         match fl {
             Some(f) if self.eager_flags[f.0 as usize] => {
                 if let Some(c) = self.konst(b) {
                     if (c & 0xf) == 0 {
-                        return Ok(Some(None));
+                        return Ok(Some(PreAf::Zero));
+                    }
+                    if (c & 0xf) == 8 {
+                        return Ok(Some(PreAf::HalfNibble { sub }));
                     }
                     if (c & 0x10) == 0 {
-                        return Ok(Some(Some(ra)));
+                        return Ok(Some(PreAf::Xor(ra)));
                     }
-                    return Ok(Some(Some(self.logimm(LogOp::Eor, Sz::X, ra, 0x10))));
+                    return Ok(Some(PreAf::Xor(self.logimm(LogOp::Eor, Sz::X, ra, 0x10))));
                 }
-                Ok(Some(Some(self.eor_val(ra, b)?)))
+                Ok(Some(PreAf::Xor(self.eor_val(ra, b)?)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Before an ADCS/SBCS whose flags every reachable exit stores: compute
+    /// `a ^ b` (or constant bit-4 fold) so `a` dies at `adcs`/`sbcs`.
+    /// Never uses `Zero`/`HalfNibble` since carry-in may be 1.
+    fn pre_store_carry(
+        &mut self,
+        fl: Option<Value>,
+        ra: Reg,
+        b: Value,
+    ) -> Result<Option<PreAf>, Error> {
+        match fl {
+            Some(f) if self.eager_flags[f.0 as usize] => {
+                if let Some(c) = self.konst(b) {
+                    if (c & 0x10) == 0 {
+                        return Ok(Some(PreAf::Xor(ra)));
+                    }
+                    return Ok(Some(PreAf::Xor(self.logimm(LogOp::Eor, Sz::X, ra, 0x10))));
+                }
+                Ok(Some(PreAf::Xor(self.eor_val(ra, b)?)))
             }
             _ => Ok(None),
         }
@@ -11746,7 +11800,7 @@ impl<'a> Lower<'a> {
         fl: Option<Value>,
         sub: bool,
         full: bool,
-        pre: Option<Option<Reg>>,
+        pre: Option<PreAf>,
     ) -> Result<(), Error> {
         if d != ZR {
             self.set(v, d, full);
@@ -11756,10 +11810,21 @@ impl<'a> Lower<'a> {
             if let Some(x) = pre {
                 self.store_pf(d);
                 match x {
-                    None => self.store_byte(ZR, state::AF),
-                    Some(x) => {
+                    PreAf::Zero => self.store_byte(ZR, state::AF),
+                    PreAf::HalfNibble { sub: false } => {
+                        let t = self.new_v();
+                        self.alu_to(AluOp::Orn, Sz::W, t, ZR, d, Shift::Lsl, 1);
+                        self.store_byte(t, state::AF);
+                    }
+                    PreAf::HalfNibble { sub: true } => {
+                        let t = if d == ZR { ZR } else { self.lsl_w(d, 1) };
+                        self.store_byte(t, state::AF);
+                    }
+                    PreAf::Xor(x) => {
                         let t = if x == d {
                             ZR
+                        } else if x == ZR {
+                            d
                         } else {
                             self.alu(AluOp::Eor, Sz::X, x, d)
                         };
@@ -12681,9 +12746,113 @@ impl<'a> Lower<'a> {
         self.emit_sp(want)
     }
 
-    /// True when hardware `SP` currently holds exact region-entry `RSP` (not gapped).
-    pub(super) fn cur_sp_is_entry(&self) -> bool {
-        !self.sp_gapped && self.cur_sp == Some(SpState::Entry)
+    /// True when hardware `SP` currently holds exact value `a` (not gapped, 64-bit).
+    /// Safe ONLY as the `Rn` operand of ALU `AddImm`/`AddsImm`/`SubImm`/`SubsImm`
+    /// (never memory bases due to `SA0`, never when `sp_gapped`).
+    pub(super) fn cur_sp_matches(&self, a: Value) -> bool {
+        !self.f.x86
+            && !self.sp_gapped
+            && self
+                .cur_sp
+                .is_some_and(|cur| self.sp_delta(SpState::Val(a, 0), cur) == Some(0))
+    }
+
+    /// Materialise hardware `SP` for `Op::SyncSp(a)`, coalescing consecutive
+    /// constant decrements within the current block into a single `sub sp, sp, #total`
+    /// while preserving I2 (`0 <= guest_RSP - host_SP <= 4096`) and stopping before
+    /// any live flag-setting `Add`/`Sub` on `RSP` (so `sp_rn` still fires) or any
+    /// `unwindless_gapped` / `GetReg(RSP)` / `Fence` op.
+    fn lower_sync_sp(&mut self, a: Value, rest: &[Value]) -> Result<(), Error> {
+        let want = self.canonical_rsp(Some(a));
+        if let Some(cur) = self.cur_sp
+            && matches!(self.sp_delta(want, cur), Some(0..=4096))
+        {
+            return Ok(());
+        }
+        if !self.f.x86
+            && !self.sp_gapped
+            && let Some(cur) = self.cur_sp
+            && let Some(d0) = self.sp_delta(want, cur)
+            && d0 < 0
+            && -d0 <= 4096
+            && imm12((-d0) as u64).is_some()
+        {
+            let mut best = want;
+            let mut best_delta = d0;
+            let mut next_snap = self.snap;
+            let mut saw_access = false;
+            let mut min_snap_rel = i128::MAX;
+            let mut max_snap_rel = i128::MIN;
+            for &u in rest {
+                if self.f.unwindless_gapped.binary_search(&u).is_ok() {
+                    break;
+                }
+                let op = self.f.op(u);
+                match op {
+                    Op::GuestPc(pc) => {
+                        next_snap = self.f.snapshots.iter().position(|(p, _)| *p == pc);
+                    }
+                    Op::GetReg(Gpr::RSP) | Op::Fence(_) => break,
+                    Op::SyncSp(next_a) => {
+                        let next_want = self.canonical_rsp(Some(next_a));
+                        let Some(nd) = self.sp_delta(next_want, cur) else {
+                            break;
+                        };
+                        if nd > best_delta {
+                            break;
+                        }
+                        if nd < best_delta {
+                            let drop = -nd;
+                            if drop > 4096 || imm12(drop as u64).is_none() {
+                                break;
+                            }
+                            let base_ready = match next_want {
+                                SpState::Entry => true,
+                                SpState::Val(b, _) => self.vreg[b.0 as usize].is_some(),
+                            };
+                            if !base_ready {
+                                break;
+                            }
+                            if saw_access && (min_snap_rel - nd < 0 || max_snap_rel - nd > 4096) {
+                                break;
+                            }
+                            best = next_want;
+                            best_delta = nd;
+                        }
+                    }
+                    Op::Bin(BinOp::Add | BinOp::Sub, lhs, _)
+                        if self.flags_of[u.0 as usize].is_some()
+                            && self.sp_delta(SpState::Val(lhs, 0), cur).is_some() =>
+                    {
+                        break;
+                    }
+                    Op::Flags {
+                        op: FlagOp::Add | FlagOp::Sub,
+                        a: lhs,
+                        ..
+                    } if self.hot_live[u.0 as usize]
+                        && self.sp_delta(SpState::Val(lhs, 0), cur).is_some() =>
+                    {
+                        break;
+                    }
+                    _ if op.is_access() => {
+                        if let Some(si) = next_snap {
+                            let s_want =
+                                self.canonical_rsp(self.f.snapshots[si].1.gpr[Gpr::RSP.0 as usize]);
+                            let Some(s_rel) = self.sp_delta(s_want, cur) else {
+                                break;
+                            };
+                            saw_access = true;
+                            min_snap_rel = min_snap_rel.min(s_rel);
+                            max_snap_rel = max_snap_rel.max(s_rel);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return self.emit_sp(best);
+        }
+        self.emit_sp(want)
     }
 
     /// Emit an `SP` update so hardware `SP` holds `want`, if it does not already.
@@ -13137,6 +13306,9 @@ impl<'a> Lower<'a> {
                 self.out.push(MInst::Label(site));
                 self.emit(Inst::B(stub));
                 self.exits.push((site, target));
+                if !backedge {
+                    self.direct_exits.push((site, stub, target));
+                }
                 self.direct_stubs.push((stub, site, target));
             }
             ExitKind::Indirect(_) => {

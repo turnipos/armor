@@ -2131,6 +2131,8 @@ mod tests {
             pinned: Vec::new(),
             labels: 1,
             exits: Vec::new(),
+            direct_exits: Vec::new(),
+            cold_direct_side_exits: Vec::new(),
             ic_sites: Vec::new(),
             vec: alloc::vec![false; nv as usize],
             reserved: Vec::new(),

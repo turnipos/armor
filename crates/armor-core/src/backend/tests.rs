@@ -3633,3 +3633,134 @@ fn wave4_fmul_elem_zero_mask_and_frame_shufb_licm() {
         "frame load and pshufb mask must hoist out of loop body:\n{body}"
     );
 }
+
+#[test]
+fn wave5_empty_side_exit_forwarding_sp_coalesce_and_half_nibble_af() {
+    let opts = Options::default();
+    let dis_all = |c: &super::Compiled| -> String {
+        let words: Vec<u32> = c
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&w| u32::from_le_bytes(w))
+            .collect();
+        super::a64::tests::disassemble(&words)
+            .unwrap_or_default()
+            .join("\n")
+    };
+
+    // 1a. Empty same-target direct side exit (`vector push_back` shape): forwarded
+    //     directly to the hot main ExitSite (1 ExitSite, no duplicate cold stub).
+    #[rustfmt::skip]
+    let push_back: &[u8] = &[
+        0x8b, 0x41, 0x10,       // mov eax, [rcx+0x10]
+        0x3b, 0x41, 0x14,       // cmp eax, [rcx+0x14]
+        0x73, 0x0e,             // jae +14 -> end (PC+22)
+        0x8d, 0x50, 0x01,       // lea edx, [rax+1]
+        0x89, 0x51, 0x10,       // mov [rcx+0x10], edx
+        0x48, 0x8b, 0x41, 0x08, // mov rax, [rcx+8]
+        0x4c, 0x89, 0x04, 0xd0, // mov [rax+rdx*8], r8
+    ];
+    let c_pb = crate::translate(push_back, PC, &opts).unwrap();
+    assert_eq!(c_pb.exits.len(), 1, "expected 1 forwarded ExitSite: {:?}", c_pb.exits);
+    assert_eq!(c_pb.exits[0].target, PC + push_back.len() as u64);
+    assert!((c_pb.exits[0].offset as usize) < c_pb.hot());
+
+    // 1b. Non-empty side exit (needs flag materialization in cold arm: `cmp` before
+    //     `jae`, and hot arm clobbers flags with `add rax, 1`) must NOT forward.
+    #[rustfmt::skip]
+    let side_with_flags: &[u8] = &[
+        0x48, 0x39, 0xd0,       // cmp rax, rdx
+        0x73, 0x04,             // jae +4 -> end (PC+9)
+        0x48, 0x83, 0xc0, 0x01, // add rax, 1 (kills cmp flags on fallthrough)
+    ];
+    let c_fl = crate::translate(side_with_flags, PC, &opts).unwrap();
+    assert_eq!(c_fl.exits.len(), 2, "side exit with flag work must not forward");
+
+    // 1c. Side exit with a DIFFERENT target must NOT forward.
+    #[rustfmt::skip]
+    let diff_target: &[u8] = &[
+        0x8b, 0x41, 0x10,       // mov eax, [rcx+0x10]
+        0x3b, 0x41, 0x14,       // cmp eax, [rcx+0x14]
+        0x73, 0x30,             // jae +48 -> different target
+        0x8d, 0x50, 0x01,       // lea edx, [rax+1]
+        0x89, 0x51, 0x10,       // mov [rcx+0x10], edx
+    ];
+    let c_dt = crate::translate(diff_target, PC, &opts).unwrap();
+    assert_eq!(c_dt.exits.len(), 2, "different-target side exit must not forward");
+
+    // 1d. Side exit needing register write-back move (`mov rax, rbx` deferred to
+    //     exit ParMove) must NOT forward.
+    #[rustfmt::skip]
+    let side_with_move: &[u8] = &[
+        0x48, 0x89, 0xd8,       // mov rax, rbx
+        0x48, 0x39, 0xca,       // cmp rdx, rcx
+        0x73, 0x04,             // jae +4 -> end (side exit must move rbx -> rax)
+        0x48, 0x89, 0x01,       // mov [rcx], rax
+        0x90,                   // nop
+    ];
+    let c_mv = crate::translate(side_with_move, PC, &opts).unwrap();
+    assert_eq!(c_mv.exits.len(), 2, "side exit needing register move must not forward");
+
+    // 1e. Side exit needing SP update must NOT forward.
+    #[rustfmt::skip]
+    let side_with_sp: &[u8] = &[
+        0x48, 0x83, 0xec, 0x08, // sub rsp, 8 (no SyncSp yet, SP still Entry)
+        0x48, 0x39, 0xd0,       // cmp rax, rdx
+        0x73, 0x05,             // jae +5 -> end (must emit `sub sp, sp, #8`!)
+        0x53,                   // push rbx
+        0x48, 0x89, 0x01,       // mov [rcx], rax
+        0x90,                   // nop
+    ];
+    let c_sp = crate::translate(side_with_sp, PC, &opts).unwrap();
+    assert_eq!(c_sp.exits.len(), 2, "side exit needing SP update must not forward");
+
+    // 2. Consecutive `push` SyncSp coalescing: 3 pushes -> single `sub sp, sp, #24`.
+    #[rustfmt::skip]
+    let three_pushes: &[u8] = &[
+        0x55,                   // push rbp
+        0x53,                   // push rbx
+        0x57,                   // push rdi
+        0x48, 0x89, 0xc8,       // mov rax, rcx
+    ];
+    let c_p3 = crate::translate(three_pushes, PC, &opts).unwrap();
+    let d_p3 = dis_all(&c_p3);
+    let hot_p3 = {
+        let words: Vec<u32> = c_p3.code[..c_p3.hot()]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&w| u32::from_le_bytes(w))
+            .collect();
+        super::a64::tests::disassemble(&words)
+            .unwrap_or_default()
+            .join("\n")
+    };
+    assert!(
+        hot_p3.contains("sub sp, sp, #24") && !hot_p3.contains("sub sp, sp, #8"),
+        "expected coalesced `sub sp, sp, #24`:\n{hot_p3}\nfull:\n{d_p3}"
+    );
+
+    // 3. Half-nibble AF identity (`(c & 0xf) == 8`) & `adc`/`sbb` in-place `pre_store`.
+    let l_add8 = listing(&[0x48, 0x83, 0xc0, 0x08]).unwrap(); // add rax, 8
+    assert!(
+        l_add8.contains("adds x8, x8, #8") && l_add8.contains("mvn w"),
+        "add rax, 8 half-nibble AF:\n{l_add8}"
+    );
+    let l_sub8 = listing(&[0x48, 0x83, 0xe8, 0x08]).unwrap(); // sub rax, 8
+    assert!(
+        l_sub8.contains("subs x8, x8, #8") && l_sub8.contains("lsl w"),
+        "sub rax, 8 half-nibble AF:\n{l_sub8}"
+    );
+    let l_adc = listing(&[0x48, 0x11, 0xd8]).unwrap(); // adc rax, rbx
+    assert!(
+        l_adc.contains("adcs x8, x8, x27") && !l_adc.contains("mov x8,"),
+        "adc rax, rbx pre_store in-place:\n{l_adc}"
+    );
+    let l_sbb = listing(&[0x48, 0x19, 0xd8]).unwrap(); // sbb rax, rbx
+    assert!(
+        l_sbb.contains("sbcs x8, x8, x27") && !l_sbb.contains("mov x8,"),
+        "sbb rax, rbx pre_store in-place:\n{l_sbb}"
+    );
+}

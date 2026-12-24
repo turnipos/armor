@@ -1,6 +1,6 @@
 Realistic-block code-size budget (verify/codegen/tests/blocks.rs). It may only go down.
 
-budget 253
+budget 249
 
 History:
 - 0 → 287: first budget
@@ -14,3 +14,4 @@ History:
 - 272 → 271: RA fault-home reuse over dying same-GPR (-1 in vector push_back)
 - 271 → 262: fold identical empty Direct Exit arms in BrIf (B4)
 - 262 → 253: Wave 3 ISel (constant-AF identities, direct SP in AddImm/emit_sp, SCRATCH0/1 exit-target coalescing, direct-rotated RMIF, !flagm2 ccmp/rmif AXFLAG, rshrn pmulhrsw, 1-hop pmovmskb, csinc/csinv/csneg, cmn, sbfx/ubfiz)
+- 253 → 249: Wave 5: empty same-target direct side-exit forwarding (-3), generalized sp_rn & SyncSp coalescing (-1)
