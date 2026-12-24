@@ -2796,7 +2796,6 @@ fn inline_ras_pushes_and_pops_without_glue_or_flags() {
     }
     assert!(!sets_flags(0xd100_0400) && !sets_flags(0x8b02_0020) && !sets_flags(0x9240_0400));
     for mode in [crate::Mode::X64, crate::Mode::X86] {
-        let is_x64 = mode == crate::Mode::X64;
         for fuel_poll in [false, true] {
             // call rel32 (+0x100): 4-insn pinned-x23 push, then the patchable `bl` site.
             let call = [0xe8, 0x00, 0x01, 0x00, 0x00];
@@ -2854,8 +2853,8 @@ fn inline_ras_pushes_and_pops_without_glue_or_flags() {
             let poll = hot.iter().position(|&w| w == ldr_x28(9, POLL)).unwrap();
             assert_eq!(
                 hot.len() - poll,
-                9 + usize::from(is_x64) + 4 * usize::from(fuel_poll),
-                "the fast path, poll to ret"
+                9 + 4 * usize::from(fuel_poll),
+                "the fast path, poll to ret (9 insns / 36 B on both X86 and X64)"
             );
             assert_eq!(hot.contains(&ldr_x28(10, FUEL)), fuel_poll);
             assert!(!hot.contains(&0xd61f_03c0) && !hot.contains(&ldr_x28(30, GLUE_RET)));
@@ -2875,8 +2874,8 @@ fn inline_ras_pushes_and_pops_without_glue_or_flags() {
                 .count();
             assert_eq!(
                 n_cb,
-                1 + usize::from(is_x64) + usize::from(fuel_poll),
-                "poll|tag (+ empty slot on X64) (+ fuel)"
+                1 + usize::from(fuel_poll),
+                "poll|tag (+ fuel); empty-RAS u64::MAX handled by ret_empty_stub"
             );
             assert_eq!(c.relocs.len(), n_cb);
             let glue = translate(&[0xc3], PC, &opts(mode, false, fuel_poll, 0x3f)).unwrap();
@@ -4132,4 +4131,71 @@ fn x86_loop_addr_licm_honors_narrow32_wrap() {
         d_big.contains("add w") && d_big.contains(", w29, w") && !d_big.contains("x29"),
         "narrow32 hoisted large-disp i386 base must use 32-bit `add w.., w29, w..`:\n{d_big}"
     );
+}
+
+#[test]
+fn compact_x86_ras_call_direct_and_ret_shrink_hot_code() {
+    use crate::Mode;
+    use crate::state::{GLUE_RAS_PUSH, GLUE_RET};
+    let ldr_x28 = |rt: u32, off: u32| 0xf940_0000u32 | ((off / 8) << 10) | (28 << 5) | rt;
+    let words = |b: &[u8]| -> Vec<u32> {
+        b.chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+    let opts = Options {
+        mode: Mode::X86,
+        inline_ras: false,
+        indirect_ic: true,
+        fuel_poll: false,
+        ..Options::default()
+    };
+
+    // CallDirect (`call +0x100`): 12 B hot tail (`bl .Lras_push_stub; bl stub; b cont_stub`),
+    // 1 shared cold stub (`ldr x16, [x28, #GLUE_RAS_PUSH]; br x16`).
+    let call_code = [0xe8, 0x00, 0x01, 0x00, 0x00];
+    let c_call = translate(&call_code, 0x40_0000, &opts).unwrap();
+    let hot = words(&c_call.code[..c_call.hot()]);
+    let cold = words(&c_call.code[c_call.hot()..]);
+    let site_word = (c_call.exits[0].offset / 4) as usize;
+    let cont_word = (c_call.exits[1].offset / 4) as usize;
+    assert_eq!(cont_word, site_word + 1, "cont immediately follows site");
+    assert_eq!(hot.len(), cont_word + 1, "CallDirect ends hot block");
+    // Word before `site` is `bl .Lras_push_stub` (0x9400_0000), NOT `ldr + blr`.
+    assert_eq!(hot[site_word - 1] & 0xfc00_0000, 0x9400_0000);
+    assert_eq!(hot[site_word] & 0xfc00_0000, 0x9400_0000);
+    assert_eq!(hot[cont_word] & 0xfc00_0000, 0x1400_0000);
+    assert!(
+        !hot.contains(&ldr_x28(16, GLUE_RAS_PUSH)),
+        "no hot GLUE_RAS_PUSH load"
+    );
+    let stub = cold
+        .iter()
+        .position(|&w| w == ldr_x28(16, GLUE_RAS_PUSH))
+        .expect("cold ras_push stub");
+    assert_eq!(cold[stub + 1], 0xd61f_0200, "tail-call br x16 preserves lr");
+
+    // Ret (`ret`): 4 B hot tail (`b .Lret_stub` in `c.relocs`), cold `ldr lr, [x28, #GLUE_RET]; br lr`.
+    let c_ret = translate(&[0xc3], 0x40_0000, &opts).unwrap();
+    let hot_r = words(&c_ret.code[..c_ret.hot()]);
+    let cold_r = words(&c_ret.code[c_ret.hot()..]);
+    let last_off = ((hot_r.len() - 1) * 4) as u32;
+    assert_eq!(
+        hot_r.last().copied().unwrap() & 0xfc00_0000,
+        0x1400_0000,
+        "Ret hot tail is a single 4 B `b .Lret_stub`"
+    );
+    assert!(
+        c_ret.relocs.contains(&last_off),
+        "b .Lret_stub must be in relocs"
+    );
+    assert!(
+        !hot_r.contains(&ldr_x28(30, GLUE_RET)),
+        "no hot GLUE_RET load"
+    );
+    let rstub = cold_r
+        .iter()
+        .position(|&w| w == ldr_x28(30, GLUE_RET))
+        .expect("cold ret stub");
+    assert_eq!(cold_r[rstub + 1], 0xd61f_03c0, "br x30");
 }

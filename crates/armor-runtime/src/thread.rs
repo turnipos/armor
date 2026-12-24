@@ -17,7 +17,7 @@ pub const L1_ENTRIES: usize = armor_core::state::L1_ENTRIES as usize;
 /// Byte-offset mask of a 32-byte 2-way set (`511 << 5 = 0x3fe0`).
 pub const L1_SET_MASK_BYTES: u64 = armor_core::state::L1_SET_MASK_BYTES;
 /// Return address stack entries per thread (16 KiB linear stack with
-/// `PROT_NONE` guard pages at both ends; slot 0 is the `{RAS_EMPTY, 0}` sentinel).
+/// `PROT_NONE` guard pages at both ends; slot 0 is the `{RAS_EMPTY, ret_empty_stub}` sentinel).
 pub const RAS_ENTRIES: usize = 1024;
 pub const RAS_BYTES: usize = armor_core::state::RAS_BYTES as usize;
 pub const RAS_INIT_OFF: u64 = armor_core::state::RAS_INIT_OFF;
@@ -81,6 +81,8 @@ pub struct Thread {
     ras_alloc_len: usize,
     /// Writable RAS base (`ras_alloc + pg`), stored in `W_RAS_BASE`.
     ras_base: u64,
+    /// Sentinel host address (`glue.ret_empty_stub`) seeded into RAS slot 0.
+    ras_empty_stub: u64,
 }
 
 /// 2-way L1 set index (`0..L1_SETS`), bit-identical to translated code's
@@ -93,7 +95,7 @@ pub fn l1_set_index(rip: u64) -> usize {
 impl Thread {
     /// Allocate a thread's `CpuState`, 64B-aligned 16 KiB 2-way L1, and
     /// guard-page protected 16 KiB RAS (`[guard_lo | RAS | guard_hi]`).
-    pub(crate) fn new_with_host(host: &dyn Host) -> Result<Thread, HostError> {
+    pub(crate) fn new_with_host(host: &dyn Host, empty_stub: u64) -> Result<Thread, HostError> {
         let pg = host.page_size().max(4096);
         let alloc_len = RAS_BYTES + 2 * pg;
         let alloc_base = host.alloc(alloc_len, Prot::ReadWrite)?;
@@ -108,13 +110,15 @@ impl Thread {
             unsafe { host.dealloc(alloc_base, alloc_len) };
             return Err(e);
         }
-        // Seed sentinel slot 0 `{RAS_EMPTY, 0}` so an empty RAS (`W_RAS_SP == ras_base + 16`)
-        // reads slot 0 on `ldp [x23, #-16]` with zero underflow faults.
+        // Seed sentinel slot 0 `{RAS_EMPTY, empty_stub}` so an empty RAS
+        // (`W_RAS_SP == ras_base + 16`) reads slot 0 on `ldp [x23, #-16]` with
+        // zero underflow faults and traps cleanly if a non-canonical `u64::MAX`
+        // return ever matches `RAS_EMPTY` at `epoch == 0`.
         // SAFETY: `[ras_base, ras_base + RAS_BYTES)` is writable memory we own.
         unsafe {
             (ras_base as *mut RasEntry).write(RasEntry {
                 tag: RAS_EMPTY,
-                host: 0,
+                host: empty_stub,
             });
         }
         let mut t = Thread {
@@ -123,6 +127,7 @@ impl Thread {
             ras_alloc: alloc_base as usize,
             ras_alloc_len: alloc_len,
             ras_base,
+            ras_empty_stub: empty_stub,
         };
         t.state.mxcsr = 0x1f80;
         t.state.rt[W_L1] = t.l1.0.as_ptr() as u64;
@@ -161,7 +166,7 @@ impl Thread {
             unsafe {
                 (self.ras_base as *mut RasEntry).write(RasEntry {
                     tag: RAS_EMPTY,
-                    host: 0,
+                    host: self.ras_empty_stub,
                 });
             }
         }
@@ -178,14 +183,14 @@ impl Thread {
 ///
 /// # Safety
 /// `st` is the calling thread's registered state.
-pub(crate) unsafe fn reset_ras(st: *mut CpuState) {
+pub(crate) unsafe fn reset_ras(st: *mut CpuState, empty_stub: u64) {
     // SAFETY: W_RAS_BASE holds this thread's guarded RAS base, exclusively owned.
     unsafe {
         let base = (*st).rt[W_RAS_BASE];
         if base != 0 {
             (base as *mut RasEntry).write(RasEntry {
                 tag: RAS_EMPTY,
-                host: 0,
+                host: empty_stub,
             });
             (*st).rt[W_RAS_SP] = base + RAS_INIT_OFF;
         }
@@ -270,12 +275,15 @@ pub unsafe fn handle_ras_guard_fault(
         unsafe { core::ptr::copy(src, dst, half) };
         ras_base + RAS_INIT_OFF + half as u64
     } else {
-        // Defense-in-depth underflow recovery: re-seed slot 0 sentinel.
+        // Defense-in-depth underflow recovery: re-seed slot 0 sentinel while
+        // preserving its seeded `ret_empty_stub` host address.
         // SAFETY: `ras_base` is writable slot 0.
         unsafe {
-            (ras_base as *mut RasEntry).write(RasEntry {
+            let slot0 = ras_base as *mut RasEntry;
+            let host = (*slot0).host;
+            slot0.write(RasEntry {
                 tag: RAS_EMPTY,
-                host: 0,
+                host,
             });
         }
         ras_base + RAS_INIT_OFF

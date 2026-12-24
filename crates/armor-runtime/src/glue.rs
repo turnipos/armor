@@ -44,6 +44,7 @@ pub struct Built {
     noop_ret: u32,
     call: u32,
     ret: u32,
+    ret_empty_stub: u32,
     arm_fp: u32,
     arm_x87: u32,
 }
@@ -61,6 +62,7 @@ pub struct Glue {
     pub noop_ret: u64,
     pub call: u64,
     pub ret: u64,
+    pub ret_empty_stub: u64,
     pub arm_fp: u64,
     pub arm_x87: u64,
     pub len: usize,
@@ -79,6 +81,7 @@ impl Built {
             noop_ret: base + self.noop_ret as u64,
             call: base + self.call as u64,
             ret: base + self.ret as u64,
+            ret_empty_stub: base + self.ret_empty_stub as u64,
             arm_fp: base + self.arm_fp as u64,
             arm_x87: base + self.arm_x87 as u64,
             len: (self.code.len() + 63) & !63,
@@ -1328,10 +1331,11 @@ pub fn build_full(
     a.push(Inst::B(indirect_exit));
 
     // ret (guest RET): x16 = popped guest return PC. Polls W_POLL and checks the
-    // top RAS entry in a single branch on 32-bit `Mode::X86` (+ `cbz lr` on X64
-    // to reject non-canonical `u64::MAX` matching `RAS_EMPTY`). On hit: commits
-    // the pop and executes `ret x30` (matching CPU RSB). On miss: leaves
-    // `RAS_SP` untouched and probes L1 (or bails to `miss` if `W_POLL != 0`).
+    // top RAS entry in a single branch on both X86 and X64 (slot 0 holds
+    // `{RAS_EMPTY, ret_empty_stub}`, so an impossible non-canonical `u64::MAX`
+    // return at epoch 0 traps via `ret_empty_stub` with zero hot `cbz lr`). On
+    // hit: commits the pop and executes `ret x30` (matching CPU RSB). On miss:
+    // leaves `RAS_SP` untouched and probes L1 (or bails to `miss` if `W_POLL != 0`).
     let ret = a.offset();
     let ret_slow = a.label();
     let ret_miss = a.label();
@@ -1376,14 +1380,6 @@ pub fn build_full(
         rt: x(9),
         target: ret_slow,
     });
-    if !x87_homes {
-        a.push(Inst::Cbz {
-            nz: false,
-            sz: Sz::X,
-            rt: lr,
-            target: ret_miss,
-        });
-    }
     if check_fuel {
         a.push(ldr(x(9), STATE, state::FUEL));
         a.push(Inst::Cbz {
@@ -1430,6 +1426,23 @@ pub fn build_full(
         });
     }
     a.push(Inst::B(l1_probe));
+
+    // ret_empty_stub: sentinel host address seeded into RAS slot 0
+    // `{RAS_EMPTY, ret_empty_stub}`. Only reached if an x64 RET pops a
+    // non-canonical return RIP matching `RAS_EMPTY ^ (epoch << 48)` (e.g.
+    // `u64::MAX` at `epoch & 0xffff == 0`) on an empty RAS after `x23` was
+    // decremented. Restores `x23` and routes directly to `miss` (never
+    // `l1_probe`, where `EMPTY == u64::MAX`).
+    let ret_empty_stub = a.offset();
+    a.push(Inst::AddImm {
+        op: AddOp::Add,
+        sz: Sz::X,
+        rd: RAS_SP_REG,
+        rn: RAS_SP_REG,
+        imm12: 16,
+        lsl12: false,
+    });
+    a.push(Inst::B(miss));
 
     // arm_fp (in-register SSE FPCR/FPSR arming, §5b): called via `bl glue.arm_fp`
     // from a region's cold `cold_arm_fp_stub` immediately before `slow_stub`, so
@@ -1743,6 +1756,7 @@ pub fn build_full(
         noop_ret,
         call,
         ret,
+        ret_empty_stub,
         arm_fp,
         arm_x87,
     })

@@ -453,3 +453,230 @@ fn ras_guard_page_rejects_guest_spoof() {
     );
     cache.detach(t);
 }
+
+/// C2: returning to non-canonical `u64::MAX` when `W_RAS_EPOCH == 0` on an
+/// empty RAS matches slot 0's `RAS_EMPTY` tag; `ret_empty_stub` must restore
+/// `x23` (`W_RAS_SP == W_RAS_BASE + 16`) and bail cleanly to `Stop::Fault`
+/// without hitting L1 (`EMPTY == u64::MAX`) or crashing (both inline & glue RAS).
+#[test]
+fn ret_to_u64_max_at_epoch_zero_uses_ret_empty_stub() {
+    use armor_core::state::Reason;
+    for inline in [true, false] {
+        let cache = make_cache(false, inline);
+        let mut stack = vec![0u8; 0x4000];
+        let sp0 = stack.as_mut_ptr() as u64 + 0x3800;
+        // Write `u64::MAX` onto the guest stack so `ret` pops `u64::MAX`.
+        // SAFETY: `sp0` lies inside `stack`.
+        unsafe { (sp0 as *mut u64).write(u64::MAX) };
+        let code: [u8; 1] = [0xc3]; // ret
+        const BASE: u64 = 0x81_0000;
+        let mut t = cache.attach().unwrap();
+        t.state.rip = BASE;
+        t.state.gpr[4] = sp0;
+        t.state.fuel = 1 << 16;
+        t.state.mxcsr = 0x1f80;
+        // Force `W_RAS_EPOCH == 0` (models 16-bit epoch wrap) on an empty RAS.
+        t.state.rt[W_RAS_EPOCH] = 0;
+        let fetch = armor_runtime::slice_fetch(BASE, &code);
+        let stop = cache.run(&mut t, &fetch, Some(BASE + 1));
+        assert_eq!(
+            stop,
+            Stop::Fault {
+                reason: Reason::Access,
+                rip: u64::MAX,
+            },
+            "inline={inline}: returning to u64::MAX at epoch 0 must fault cleanly"
+        );
+        assert_eq!(t.state.gpr[4], sp0 + 8, "inline={inline}: ret popped RSP");
+        assert_eq!(
+            t.state.rt[W_RAS_SP],
+            t.state.rt[W_RAS_BASE] + RAS_INIT_OFF,
+            "inline={inline}: ret_empty_stub must restore W_RAS_SP to empty sentinel"
+        );
+        cache.detach(t);
+    }
+}
+
+/// C1: 32-bit `Mode::X86` compact `!inline_ras && indirect_ic` execution:
+/// verifies RAS hit, mismatched-RET miss, `Checked` SMC fallback (tail-call
+/// cold stub routing through `noop_ret` without pushing RAS), and `.armorcache`
+/// v9 warm reload patching both `CallDirect` and `Ret` cleanly.
+#[test]
+fn compact_x86_patch_direct_ras_hit_miss_checked_and_diskcache() {
+    use armor_core::Mode;
+    use armor_core::policy::AddrRange;
+    use armor_runtime::hints::{ModuleHints, PeIdentity};
+
+    // 1. Execution + RAS hit + mismatched RET miss + direct patching in Mode::X86.
+    let mut mem = vec![0u8; 0x8000];
+    let guest_base = mem.as_mut_ptr() as u64;
+    let stack_esp: u32 = 0x7000;
+    let mut host_stack = vec![0u8; 0x4000];
+    let host_sp = host_stack.as_mut_ptr() as u64 + 0x3800;
+    // 32-bit guest code at guest VA 0x1000:
+    //  0: b9 32 00 00 00       mov ecx, 50
+    //  5: e8 10 00 00 00       call 26 (callee: add eax, 3; ret)
+    // 10: 49                   dec ecx
+    // 11: 75 f8                jnz 5
+    // 13: e8 11 00 00 00       call 35 (mismatch: push 44; ret)
+    // 18: 83 c0 01             add eax, 1
+    // 21: eb 19                jmp 48 (end)
+    // 23..26: 3x nop
+    // 26: 83 c0 03             add eax, 3
+    // 29: c3                   ret
+    // 30..35: 5x nop
+    // 35: 68 2c 10 00 00       push 0x102c (44: tramp)
+    // 40: c3                   ret          ; mismatched!
+    // 41..44: 3x nop
+    // 44: 83 c0 0a             add eax, 10
+    // 47: c3                   ret          ; pops outer frame (0x1012)!
+    // 48: 90                   nop
+    #[rustfmt::skip]
+    let x86_code: [u8; 49] = [
+        0xb9, 0x32, 0x00, 0x00, 0x00,
+        0xe8, 0x10, 0x00, 0x00, 0x00,
+        0x49, 0x75, 0xf8,
+        0xe8, 0x11, 0x00, 0x00, 0x00,
+        0x83, 0xc0, 0x01,
+        0xeb, 0x19,
+        0x90, 0x90, 0x90,
+        0x83, 0xc0, 0x03, 0xc3,
+        0x90, 0x90, 0x90, 0x90, 0x90,
+        0x68, 0x2c, 0x10, 0x40, 0x00, 0xc3,
+        0x90, 0x90, 0x90,
+        0x83, 0xc0, 0x0a, 0xc3,
+        0x90,
+    ];
+    let gbase: u64 = 0x40_1000;
+    let gend: u64 = gbase + x86_code.len() as u64;
+    let make_x86_cache = |dir: Option<std::path::PathBuf>| {
+        let mut h = MacHost::new();
+        h.cache_dir = dir;
+        Cache::new(
+            h,
+            Config {
+                arena_size: 1 << 20,
+                arenas: 2,
+                l2_log2: 8,
+                max_threads: 4,
+                opts: armor_core::Options {
+                    mode: Mode::X86,
+                    guest_base,
+                    inline_ras: false,
+                    indirect_ic: true,
+                    inline_l1_indirect: true,
+                    fuel_poll: false,
+                    ..armor_core::Options::default()
+                },
+                smc: false,
+                check_fuel: false,
+                disk_cache: true,
+                ..Config::default()
+            },
+        )
+        .unwrap()
+    };
+    let dir = std::env::temp_dir().join(format!("armor-c1-ras-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let hints = ModuleHints {
+        base: 0x40_0000,
+        end: 0x40_2000,
+        identity: PeIdentity {
+            image_base: 0x40_0000,
+            size_of_image: 0x2000,
+            time_date_stamp: 0x1122_3344,
+            checksum: 0x5566_7788,
+            header_hash: 0x99aa_bbcc_ddee_ff01,
+        },
+        exec_ranges: vec![AddrRange::new(0x40_1000, 0x40_2000)],
+        code_ranges: vec![AddrRange::new(0x40_1000, 0x40_2000)],
+        ..ModuleHints::default()
+    };
+    let fetch = armor_runtime::slice_fetch(gbase, &x86_code);
+
+    // Cold run: compile, patch compact CallDirect/Ret directly to glue, save `.armorcache`.
+    let c1 = make_x86_cache(Some(dir.clone()));
+    c1.add_pe_hints(hints.clone());
+    let mut t1 = c1.attach().unwrap();
+    t1.state.rip = gbase;
+    t1.state.gpr[4] = host_sp;
+    t1.state.set_esp(stack_esp);
+    t1.state.mxcsr = 0x1f80;
+    assert_eq!(c1.run(&mut t1, &fetch, Some(gend)), Stop::Done);
+    assert_eq!(t1.state.gpr[0] & 0xffff_ffff, 50 * 3 + 10 + 1);
+    assert_eq!(t1.state.esp(), stack_esp);
+    assert_eq!(
+        t1.state.rt[W_RAS_SP],
+        t1.state.rt[W_RAS_BASE] + RAS_INIT_OFF
+    );
+    // Verify the compiled `callee` region's hot `Ret` was patched directly to `b glue.ret`
+    // and caller's `CallDirect` `bl .Lras_push_stub` was patched directly to `bl glue.ras_push`.
+    let callee_reg = c1.index().region_at(c1.lookup(gbase + 26).unwrap()).unwrap();
+    // SAFETY: `callee_reg.end - 4` is the last hot instruction in the live code cache.
+    let ret_word = unsafe { *((callee_reg.end - 4) as *const u32) };
+    let expected_b_ret = armor_runtime::glue::branch(callee_reg.end - 4, c1.glue().ret).unwrap();
+    assert_eq!(ret_word, expected_b_ret, "hot Ret must be patched to b glue.ret");
+    let caller_reg = c1.index().region_at(c1.lookup(gbase).unwrap()).unwrap();
+    // Hot CallDirect tail is 12 B (`bl glue.ras_push; bl site; b cont`) at `end - 12..end`.
+    // SAFETY: `caller_reg.end - 12` lies inside the live hot region.
+    let bl_push_word = unsafe { *((caller_reg.end - 12) as *const u32) };
+    let expected_bl_push =
+        armor_runtime::glue::branch_like(0x9400_0000, caller_reg.end - 12, c1.glue().ras_push)
+            .unwrap();
+    assert_eq!(
+        bl_push_word, expected_bl_push,
+        "hot CallDirect must be patched to 1-insn bl glue.ras_push"
+    );
+    assert!(c1.save_disk_caches() >= 3);
+    c1.detach(t1);
+
+    // Warm reload from `.armorcache` v9: compiles == 0, `patch_direct_ras` still patches both.
+    let c2 = make_x86_cache(Some(dir.clone()));
+    c2.add_pe_hints(hints);
+    let mut t2 = c2.attach().unwrap();
+    t2.state.rip = gbase;
+    t2.state.gpr[4] = host_sp;
+    t2.state.set_esp(stack_esp);
+    t2.state.mxcsr = 0x1f80;
+    assert_eq!(c2.run(&mut t2, &fetch, Some(gend)), Stop::Done);
+    assert_eq!(t2.state.gpr[0] & 0xffff_ffff, 50 * 3 + 10 + 1);
+    assert_eq!(c2.stats.compiles.load(Relaxed), 0, "warm reload must hit .armorcache");
+    assert!(c2.stats.disk_loaded.load(Relaxed) >= 3);
+    let callee_reg2 = c2.index().region_at(c2.lookup(gbase + 26).unwrap()).unwrap();
+    // SAFETY: `callee_reg2.end - 4` is the last hot instruction in the live code cache.
+    let ret_word2 = unsafe { *((callee_reg2.end - 4) as *const u32) };
+    let expected_b_ret2 = armor_runtime::glue::branch(callee_reg2.end - 4, c2.glue().ret).unwrap();
+    assert_eq!(ret_word2, expected_b_ret2, "warm-loaded hot Ret must be patched to b glue.ret");
+    let caller_reg2 = c2.index().region_at(c2.lookup(gbase).unwrap()).unwrap();
+    // SAFETY: `caller_reg2.end - 12` lies inside the live hot region.
+    let bl_push_word2 = unsafe { *((caller_reg2.end - 12) as *const u32) };
+    let expected_bl_push2 =
+        armor_runtime::glue::branch_like(0x9400_0000, caller_reg2.end - 12, c2.glue().ras_push)
+            .unwrap();
+    assert_eq!(
+        bl_push_word2, expected_bl_push2,
+        "warm-loaded hot CallDirect must be patched to bl glue.ras_push"
+    );
+    c2.detach(t2);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. Checked / unpatched fallback (unmasked MXCSR or Checked page): compact
+    // `bl .Lras_push_stub` must tail-call `[x28, #GLUE_RAS_PUSH]` (`noop_ret`)
+    // preserving `lr = &site` so CALL/RET still execute accurately with zero RAS push.
+    let c3 = make_x86_cache(None);
+    let mut t3 = c3.attach().unwrap();
+    t3.state.rip = gbase;
+    t3.state.gpr[4] = host_sp;
+    t3.state.set_esp(stack_esp);
+    // Unmask IM (bit 7 = 0) so `saved_glue` routes `GLUE_RAS_PUSH -> noop_ret` and skips `patch_direct_ras`.
+    t3.state.mxcsr = 0x1f00;
+    assert_eq!(c3.run(&mut t3, &fetch, Some(gend)), Stop::Done);
+    assert_eq!(t3.state.gpr[0] & 0xffff_ffff, 50 * 3 + 10 + 1);
+    assert_eq!(t3.state.esp(), stack_esp);
+    assert_eq!(
+        t3.state.rt[W_RAS_SP],
+        t3.state.rt[W_RAS_BASE] + RAS_INIT_OFF
+    );
+    c3.detach(t3);
+}
