@@ -1720,7 +1720,9 @@ global_asm!(
     // RAS-first fast path: peek top of RAS using only volatile scratch x11..x17
     // (preserving callee-saved x23/x28 in case we fall back to `armor_route` ->
     // `armor_ec_call`). If `tag == lr ^ (W_RAS_EPOCH << 48)` and `host != 0 &&
-    // host != armor_ec_ret_fast`, bypass `PEB->EcCodeBitMap` completely!
+    // host != armor_ec_ret_fast`, bypass `PEB->EcCodeBitMap` AND pass the
+    // already-validated `(x23 = RAS_SP, x30 = host, x10 = 5 | (ep0 << 16))`
+    // directly into `armor_ec_fast_enter_have_target` (zero second RAS ring load).
     "  ldr x17, [x18, #{teb_area}]",
     "  cbz x17, armor_route",
     "  ldr x16, [x17, #{area_state}]",
@@ -1729,15 +1731,19 @@ global_asm!(
     "  ldp x13, x14, [x11, #-16]",
     "  cbz x14, armor_route",
     "  ldr x15, [x16, #{w_ras_epoch}]",
-    "  eor x15, x9, x15, lsl #48",
-    "  eor x13, x13, x15",
+    "  eor x12, x9, x15, lsl #48",
+    "  eor x13, x13, x12",
     "  cbnz x13, armor_route",
-    "  adrp x15, armor_ec_ret_fast",
-    "  add x15, x15, :lo12:armor_ec_ret_fast",
-    "  eor x15, x14, x15",
-    "  cbz x15, armor_route",
+    "  adrp x12, armor_ec_ret_fast",
+    "  add x12, x12, :lo12:armor_ec_ret_fast",
+    "  eor x12, x14, x12",
+    "  cbz x12, armor_route",
     "  mov x28, x16",
-    "  b armor_ec_fast_enter_have_state",
+    "  mov x23, x11",
+    "  mov x30, x14",
+    "  mov x10, #5",
+    "  orr x10, x10, x15, lsl #16",
+    "  b armor_ec_fast_enter_have_target",
     "armor_route:",
     "  ldr x16, [x18, #{teb_peb}]",
     "  cbz x16, armor_ec_fast_enter",
@@ -1760,7 +1766,7 @@ global_asm!(
     "armor_ec_fast_enter:",
     "  ldr x17, [x18, #{teb_area}]",
     "  ldr x28, [x17, #{area_state}]",
-    "armor_ec_fast_enter_have_state:",
+    "armor_ec_fast_enter_have_target:",
     "  mov w16, #1",
     "  strb w16, [x17]",
     "  mov x11, #1",
@@ -1833,21 +1839,22 @@ global_asm!(
     "  ldr x11, [x17, #{area_stack}]",
     "  sub x11, x11, #{fast_frame_off}",
     "  str x11, [x28, #{host_sp}]",
-    "  str xzr, [x28, #{exit_site}]",
     "  str x14, [x28, #{w_inexact}]",
     "  ldr x11, [x28, #{w_ack_epoch}]",
     "  str x11, [x28, #{w_entered_epoch}]",
-    "  ldr x23, [x28, #{w_ras_sp}]",
-    "  tbz x10, #0, 24f",
-    "  ldp x13, x30, [x23, #-16]",
-    "  cbz x30, 24f",
+    // If entered from `armor_RetToEntryThunk_nostats` with a pre-validated RAS
+    // target (`x10` bit 2 set, `x23 = RAS_SP`, `x30 = host`), verify only that
+    // `W_RAS_EPOCH` did not advance before `W_IN_SIM = 1` (closes unlink races)
+    // and jump straight to `x30` without re-loading `RAS_SP` or `[RAS_SP-16]`.
+    "  tbz x10, #2, 239f",
     "  ldr x14, [x28, #{w_ras_epoch}]",
-    "  eor x14, x9, x14, lsl #48",
-    "  eor x15, x13, x14",
-    "  cbnz x15, 24f",
+    "  eor x14, x14, x10, lsr #16",
+    "  cbnz x14, 24f",
     "  sub x23, x23, #16",
     "  mov x16, x9",
     "  ret x30",
+    "239:",
+    "  ldr x23, [x28, #{w_ras_sp}]",
     "24:",
     "  ldr x11, [x28, #{w_l1}]",
     "  crc32cx w12, wzr, x9",
@@ -1888,6 +1895,7 @@ global_asm!(
     "  mov x16, x9",
     "  br x30",
     "28:",
+    "  and x10, x10, #3",
     "  add x15, x28, #{w_in_sim}",
     "  stlr xzr, [x15]",
     // x9 = x64 target, guest registers in their homes: save them, switch
@@ -1963,12 +1971,11 @@ global_asm!(
     "  msr fpcr, xzr",
     "40:",
     "  str x23, [x28, #{w_ras_sp}]",
-    "  add x15, x28, #{w_in_sim}",
-    "  stlr xzr, [x15]",
+    "  add x15, x28, #{w_poll}",
+    "  stlur xzr, [x15, #{w_in_sim_from_poll}]",
     "  ldr x17, [x18, #{teb_area}]",
     "  stlrb wzr, [x17]",
-    "  ldr x17, [x17, #{area_doorbell}]",
-    "  ldar w17, [x17]",
+    "  ldar w17, [x15]",
     "  cbnz w17, armor_ec_late",
     "  br x16",
     // Fast inline x64 -> EC exit from L1 hit in `glue::exit`:
@@ -2228,10 +2235,13 @@ global_asm!(
     rip = const state::RIP,
     nzcv = const state::NZCV,
     mxcsr = const state::MXCSR,
-    exit_site = const state::EXIT_SITE,
     host_sp = const state::HOST_SP,
     xmm = const state::XMM,
     w_poll = const off(W_POLL),
+    w_in_sim_from_poll = const {
+        assert!(off(W_IN_SIM) - off(W_POLL) == 40);
+        off(W_IN_SIM) - off(W_POLL)
+    },
     w_l1 = const off(W_L1),
     w_glue_poll = const off(W_GLUE_POLL),
     w_ack_epoch = const off(W_ACK_EPOCH),
