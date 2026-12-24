@@ -281,11 +281,8 @@ impl Lower<'_> {
         let op = if sub { AluOp::Subs } else { AluOp::Adds };
         if bits >= 32 {
             let sz = sz_of(ty);
-            let sp_rn = (!self.f.x86
-                && sz == Sz::X
-                && self.cur_sp_is_entry()
-                && self.f.op(a) == Op::GetReg(Gpr::RSP))
-            .then_some(Reg::P(super::a64::PReg::SP));
+            let sp_rn = (sz == Sz::X && self.cur_sp_matches(a))
+                .then_some(Reg::P(super::a64::PReg::SP));
             let rn_imm = sp_rn.unwrap_or(ra);
             let k_eff = self.konst(b).map(|c| c & ty.mask());
             if let Some((i, lsl12)) = k_eff.and_then(imm12).filter(|_| rn_imm != ZR) {
@@ -733,9 +730,26 @@ impl Lower<'_> {
             (F::Add | F::Sub | F::Adc | F::Sbb, Af) => {
                 // Exact constant-AF identities:
                 // - Add/Sub with `(c & 0xf) == 0`: zero carry/borrow across bit 3 -> AF = 0.
+                // - Add/Sub with `(c & 0xf) == 8`: carry/borrow across bit 3 == !r[3] (Add) / r[3] (Sub).
                 // - Any Add/Sub/Adc/Sbb with const `c`: bit 4 only depends on `c & 0x10`.
                 if matches!(op, F::Add | F::Sub) && self.konst(b).is_some_and(|c| (c & 0xf) == 0) {
                     ZR
+                } else if matches!(op, F::Add | F::Sub)
+                    && self.konst(b).is_some_and(|c| (c & 0xf) == 8)
+                {
+                    let rr = self.val(r)?;
+                    if op == F::Add {
+                        if rr == ZR {
+                            self.mov_const(1, Sz::W)
+                        } else {
+                            let b3 = self.ubfx(Sz::W, rr, 3, 1);
+                            self.logimm(LogOp::Eor, Sz::W, b3, 1)
+                        }
+                    } else if rr == ZR {
+                        ZR
+                    } else {
+                        self.ubfx(Sz::W, rr, 3, 1)
+                    }
                 } else {
                     let ra = self.val(a)?;
                     let t = match self.konst(b) {
@@ -746,6 +760,8 @@ impl Lower<'_> {
                     let rr = self.val(r)?;
                     let t = if t == rr {
                         ZR
+                    } else if t == ZR {
+                        rr
                     } else {
                         self.alu(AluOp::Eor, Sz::X, t, rr)
                     };
@@ -1063,29 +1079,80 @@ impl Lower<'_> {
                 b,
                 r,
             } => {
-                // For Add/Sub with `(c & 0xf) == 0`, no carry/borrow crosses bit 3 -> AF = 0.
+                // Exact constant-AF identities on Add/Sub:
+                // - `(c & 0xf) == 0`: no carry/borrow crosses bit 3 -> AF = 0.
+                // - `(c & 0xf) == 8`: AF = !r[3] (`Add`, `orn wTmp, wzr, wR, lsl #1`)
+                //   or `r[3]` (`Sub`, `lsl wTmp, wR, #1`) with zero reads of `a`.
                 if matches!(op, FlagOp::Add | FlagOp::Sub)
-                    && self.konst(b).is_some_and(|c| (c & 0xf) == 0)
+                    && let Some(c) = self.konst(b)
                 {
-                    self.store_byte(ZR, state::AF);
-                    return Ok(());
+                    if (c & 0xf) == 0 {
+                        self.store_byte(ZR, state::AF);
+                        return Ok(());
+                    }
+                    if (c & 0xf) == 8 {
+                        let rr = self.val(r)?;
+                        let t = if op == FlagOp::Add {
+                            let d = self.new_v();
+                            self.alu_to(AluOp::Orn, Sz::W, d, ZR, rr, Shift::Lsl, 1);
+                            d
+                        } else if rr == ZR {
+                            ZR
+                        } else {
+                            self.lsl_w(rr, 1)
+                        };
+                        self.store_byte(t, state::AF);
+                        return Ok(());
+                    }
                 }
-                let ra = match op {
-                    FlagOp::Add => self.cold_arith_lhs(false, a, b, r)?,
-                    FlagOp::Sub => self.cold_arith_lhs(true, a, b, r)?,
-                    _ => self.val(a)?,
+                // Unwrap unmaterialized `a = Add/Sub(x, k)` with `(k & 0xf) == 0`
+                // into an already-live `x`: no carry/borrow enters bit 4, so
+                // `a[4] == x[4] ^ ((k >> 4) & 1)`.
+                let mut a_eff = a;
+                let mut flip_b4 = false;
+                while self.vreg[a_eff.0 as usize].is_none()
+                    && let Op::Bin(BinOp::Add | BinOp::Sub, x, kv) = self.f.op(a_eff)
+                    && let Some(k) = self.konst(kv)
+                    && (k & 0xf) == 0
+                    && self.vreg[x.0 as usize].is_some()
+                {
+                    flip_b4 ^= ((k >> 4) & 1) != 0;
+                    a_eff = x;
+                }
+                let ra = if a_eff != a {
+                    self.val(a_eff)?
+                } else {
+                    match op {
+                        FlagOp::Add => self.cold_arith_lhs(false, a, b, r)?,
+                        FlagOp::Sub => self.cold_arith_lhs(true, a, b, r)?,
+                        _ => self.val(a)?,
+                    }
                 };
                 // Only bit 4 of `CpuState.af` is read: for any constant `c`,
-                // `(a ^ c ^ r)[4]` reduces to `(a ^ r)[4]` (`c & 0x10 == 0`) or
-                // `(a ^ 0x10 ^ r)[4]` (`c & 0x10 != 0`), never materialising `c`.
+                // `(a ^ c ^ r)[4]` reduces to `(a ^ r)[4]` or `(a ^ 0x10 ^ r)[4]`,
+                // never materialising `c`.
                 let t = match self.konst(b) {
-                    Some(c) if (c & 0x10) == 0 => ra,
-                    Some(_) => self.logimm(LogOp::Eor, Sz::X, ra, 0x10),
-                    None => self.eor_val(ra, b)?,
+                    Some(c) => {
+                        if (((c >> 4) & 1) != 0) ^ flip_b4 {
+                            self.logimm(LogOp::Eor, Sz::X, ra, 0x10)
+                        } else {
+                            ra
+                        }
+                    }
+                    None => {
+                        let base = if flip_b4 {
+                            self.logimm(LogOp::Eor, Sz::X, ra, 0x10)
+                        } else {
+                            ra
+                        };
+                        self.eor_val(base, b)?
+                    }
                 };
                 let rr = self.val(r)?;
                 let t = if t == rr {
                     ZR
+                } else if t == ZR {
+                    rr
                 } else {
                     self.alu(AluOp::Eor, Sz::X, t, rr)
                 };

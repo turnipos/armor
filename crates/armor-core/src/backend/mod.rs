@@ -331,6 +331,14 @@ pub struct Scratch {
     pinned: Vec<Label>,
     /// Per IR value: still in a block (`assemble`'s `relaxed` filter).
     placed: Vec<bool>,
+    /// Reusable buffers for [`forward_empty_side_exits`].
+    fwd_out: Vec<ra::AInst>,
+    fwd_dropped: Vec<Label>,
+    fwd_refs: Vec<u32>,
+    fwd_bad_ref: Vec<bool>,
+    fwd_label_pos: Vec<u32>,
+    fwd_drop_mask: Vec<bool>,
+    fwd_remap: Vec<(Label, Label)>,
     /// The last [`compile_probed`] emitted an in-region loop.
     pub(crate) looped: bool,
     /// Pre-RA hot-size bail for an oversized multi-span superblock.
@@ -503,9 +511,16 @@ fn assemble(
     s: &mut Scratch,
 ) -> Result<Compiled, Error> {
     let mut nlabels = low.labels;
+    let forwarded = forward_empty_side_exits(code, hot_end, low, s);
+    let code = if forwarded { &s.fwd_out[..] } else { code };
     let mut pinned = core::mem::take(&mut s.pinned);
     pinned.clear();
-    pinned.extend(low.exits.iter().map(|&(l, _)| l));
+    pinned.extend(
+        low.exits
+            .iter()
+            .filter(|&&(l, _)| !s.fwd_dropped.contains(&l))
+            .map(|&(l, _)| l),
+    );
     for &(a, b, c, _) in &low.ic_sites {
         pinned.extend([a, b, c]);
     }
@@ -522,8 +537,9 @@ fn assemble(
     let mut pcs = Vec::with_capacity(f.guest_insts);
     let mut points = core::mem::take(&mut s.points);
     points.clear();
+    let dropped_exits = &s.fwd_dropped;
     let is_patchable_site = |l: Label| {
-        low.exits.iter().any(|&(el, _)| el == l)
+        (!dropped_exits.contains(&l) && low.exits.iter().any(|&(el, _)| el == l))
             || low.ic_sites.iter().any(|&(_, bl, _, _)| bl == l)
     };
     let mut hot_len = None;
@@ -601,6 +617,9 @@ fn assemble(
     }
     let mut exits = Vec::with_capacity(low.exits.len());
     for &(l, target) in &low.exits {
+        if dropped_exits.contains(&l) {
+            continue;
+        }
         let offset = asm
             .label_offset(labels[l.0 as usize])
             .ok_or_else(|| Error::Internal("unbound exit site".into()))?;
@@ -707,6 +726,228 @@ fn assemble(
         flag_dep_targets: f.flag_dep_targets.clone(),
         extra_spans: f.extra_spans,
     })
+}
+
+/// Post-RA cold empty same-target direct side-exit forwarding: if a cold
+/// side-exit (`TrapBegin..TrapEnd`) consists solely of
+/// `Label(l_side); Label(l_site_side); B(l_stub_side)` targeting the exact same
+/// non-backedge `ExitKind::Direct { target, backedge: false }` as another hot
+/// `ExitSite` `l_site_main` (`< hot_end`), rewrite branches targeting `l_side`
+/// to `l_site_main`, drop `l_site_side` from `exits`, and drop `l_side` and
+/// `l_stub_side` from `code[hot_end..]`.
+fn forward_empty_side_exits(
+    code: &[ra::AInst],
+    hot_end: usize,
+    low: &lower::Lowered,
+    s: &mut Scratch,
+) -> bool {
+    s.fwd_dropped.clear();
+    if low.cold_direct_side_exits.is_empty() || low.direct_exits.len() < 2 {
+        return false;
+    }
+    let nlbl = low.labels as usize;
+    s.fwd_refs.clear();
+    s.fwd_refs.resize(nlbl, 0);
+    s.fwd_bad_ref.clear();
+    s.fwd_bad_ref.resize(nlbl, false);
+    s.fwd_label_pos.clear();
+    s.fwd_label_pos.resize(nlbl, u32::MAX);
+    s.fwd_remap.clear();
+
+    for &(a, b, c, _) in &low.ic_sites {
+        for l in [a, b, c] {
+            if let Some(slot) = s.fwd_bad_ref.get_mut(l.0 as usize) {
+                *slot = true;
+            }
+        }
+    }
+    if let Some(l) = low.unaligned_fallback
+        && let Some(slot) = s.fwd_bad_ref.get_mut(l.0 as usize)
+    {
+        *slot = true;
+    }
+
+    for (idx, a) in code.iter().enumerate() {
+        match *a {
+            ra::AInst::Label(l) => {
+                if let Some(slot) = s.fwd_label_pos.get_mut(l.0 as usize) {
+                    *slot = idx as u32;
+                }
+            }
+            ra::AInst::Fault(l) => {
+                if let Some(slot) = s.fwd_bad_ref.get_mut(l.0 as usize) {
+                    *slot = true;
+                }
+            }
+            ra::AInst::I(inst) => match inst {
+                Inst::B(l) | Inst::Bcond(_, l) | Inst::Cbz { target: l, .. } => {
+                    if let Some(slot) = s.fwd_refs.get_mut(l.0 as usize) {
+                        *slot += 1;
+                    }
+                }
+                Inst::Tbz { target: l, .. } => {
+                    if let Some(slot) = s.fwd_refs.get_mut(l.0 as usize) {
+                        *slot += 1;
+                    }
+                    // Cold `tbz` (±32 KiB) cannot be retargeted across the ±1 MiB hot/cold split.
+                    if idx >= hot_end
+                        && let Some(slot) = s.fwd_bad_ref.get_mut(l.0 as usize)
+                    {
+                        *slot = true;
+                    }
+                }
+                Inst::Adr { target: l, .. } | Inst::LdrLit { target: l, .. } | Inst::Bl(l) => {
+                    if let Some(slot) = s.fwd_refs.get_mut(l.0 as usize) {
+                        *slot += 1;
+                    }
+                    if let Some(slot) = s.fwd_bad_ref.get_mut(l.0 as usize) {
+                        *slot = true;
+                    }
+                }
+                _ => {}
+            },
+            ra::AInst::GuestPc(_) => {}
+        }
+    }
+
+    let is_uncond_end = |a: &ra::AInst| {
+        matches!(
+            a,
+            ra::AInst::I(Inst::B(_) | Inst::Br(_) | Inst::Ret(_))
+        )
+    };
+    let in_exits = |l: Label| low.exits.iter().any(|&(el, _)| el == l);
+    let in_ic_or_fb = |l: Label| {
+        low.unaligned_fallback == Some(l)
+            || low.ic_sites.iter().any(|&(a, b, c, _)| l == a || l == b || l == c)
+    };
+
+    s.fwd_drop_mask.clear();
+    s.fwd_drop_mask.resize(code.len(), false);
+
+    for &(l_side, l_site_side, l_stub_side, target) in &low.cold_direct_side_exits {
+        let Some(&(l_site_main, _, _)) = low.direct_exits.iter().find(|&&(ls, l_stub, t)| {
+            if ls == l_site_side || t != target {
+                return false;
+            }
+            let pos = s
+                .fwd_label_pos
+                .get(ls.0 as usize)
+                .copied()
+                .unwrap_or(u32::MAX) as usize;
+            pos < hot_end
+                && code.get(pos) == Some(&ra::AInst::Label(ls))
+                && code.get(pos + 1) == Some(&ra::AInst::I(Inst::B(l_stub)))
+        }) else {
+            continue;
+        };
+
+        let side_pos = s
+            .fwd_label_pos
+            .get(l_side.0 as usize)
+            .copied()
+            .unwrap_or(u32::MAX) as usize;
+        let stub_pos = s
+            .fwd_label_pos
+            .get(l_stub_side.0 as usize)
+            .copied()
+            .unwrap_or(u32::MAX) as usize;
+        if side_pos < hot_end
+            || side_pos + 2 >= code.len()
+            || stub_pos < hot_end
+            || stub_pos + 2 >= code.len()
+        {
+            continue;
+        }
+        if (side_pos > hot_end && !is_uncond_end(&code[side_pos - 1]))
+            || (stub_pos > hot_end && !is_uncond_end(&code[stub_pos - 1]))
+        {
+            continue;
+        }
+        if code[side_pos] != ra::AInst::Label(l_side)
+            || code[side_pos + 1] != ra::AInst::Label(l_site_side)
+            || code[side_pos + 2] != ra::AInst::I(Inst::B(l_stub_side))
+        {
+            continue;
+        }
+        if code[stub_pos] != ra::AInst::Label(l_stub_side)
+            || code[stub_pos + 1]
+                != ra::AInst::I(Inst::Adr {
+                    rd: SCRATCH1,
+                    target: l_site_side,
+                })
+        {
+            continue;
+        }
+        let stub_len = match code[stub_pos + 2] {
+            ra::AInst::I(Inst::B(_)) => 3,
+            ra::AInst::Label(_) => 2,
+            _ => continue,
+        };
+        if s.fwd_bad_ref[l_side.0 as usize]
+            || in_exits(l_side)
+            || s.fwd_refs[l_site_side.0 as usize] != 1
+            || in_ic_or_fb(l_site_side)
+            || s.fwd_refs[l_stub_side.0 as usize] != 1
+            || s.fwd_bad_ref[l_stub_side.0 as usize]
+            || in_exits(l_stub_side)
+        {
+            continue;
+        }
+        if s.fwd_drop_mask[side_pos..side_pos + 3].iter().any(|&d| d)
+            || s.fwd_drop_mask[stub_pos..stub_pos + stub_len]
+                .iter()
+                .any(|&d| d)
+        {
+            continue;
+        }
+        s.fwd_drop_mask[side_pos..side_pos + 3].fill(true);
+        s.fwd_drop_mask[stub_pos..stub_pos + stub_len].fill(true);
+        s.fwd_remap.push((l_side, l_site_main));
+        s.fwd_dropped.push(l_site_side);
+    }
+
+    if s.fwd_remap.is_empty() {
+        return false;
+    }
+
+    let remap = |l: Label| -> Label {
+        s.fwd_remap
+            .iter()
+            .find_map(|&(from, to)| (from == l).then_some(to))
+            .unwrap_or(l)
+    };
+    s.fwd_out.clear();
+    s.fwd_out.reserve(code.len());
+    for (idx, a) in code.iter().enumerate() {
+        if s.fwd_drop_mask[idx] {
+            continue;
+        }
+        let a = match a {
+            ra::AInst::I(Inst::B(l)) => ra::AInst::I(Inst::B(remap(*l))),
+            ra::AInst::I(Inst::Bcond(cc, l)) => ra::AInst::I(Inst::Bcond(*cc, remap(*l))),
+            ra::AInst::I(Inst::Cbz { nz, sz, rt, target }) => ra::AInst::I(Inst::Cbz {
+                nz: *nz,
+                sz: *sz,
+                rt: *rt,
+                target: remap(*target),
+            }),
+            ra::AInst::I(Inst::Tbz {
+                nz,
+                rt,
+                bit,
+                target,
+            }) => ra::AInst::I(Inst::Tbz {
+                nz: *nz,
+                rt: *rt,
+                bit: *bit,
+                target: remap(*target),
+            }),
+            other => other.clone(),
+        };
+        s.fwd_out.push(a);
+    }
+    true
 }
 
 /// True if `rest` reaches `Label(target)` with only intervening labels (no

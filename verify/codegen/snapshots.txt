@@ -39,19 +39,17 @@ add eax,ebx | 5 insts | 20 bytes
     strb w8, [x28, #200]
     eor x9, x9, x8
     strb w9, [x28, #201]
-add rax,8 | 5 insts | 20 bytes
-    adds x9, x8, #8
-    strb w9, [x28, #200]
-    eor x10, x8, x9
-    strb w10, [x28, #201]
-    mov x8, x9
-sub rax,8 | 6 insts | 24 bytes
-    subs x9, x8, #8
-    strb w9, [x28, #200]
-    eor x10, x8, x9
-    strb w10, [x28, #201]
+add rax,8 | 4 insts | 16 bytes
+    adds x8, x8, #8
+    strb w8, [x28, #200]
+    mvn w9, w8, lsl #1
+    strb w9, [x28, #201]
+sub rax,8 | 5 insts | 20 bytes
+    subs x8, x8, #8
+    strb w8, [x28, #200]
+    lsl w9, w8, #1
+    strb w9, [x28, #201]
     cfinv
-    mov x8, x9
 sub rax,rbx | 6 insts | 24 bytes
     eor x9, x8, x27
     subs x8, x8, x27
@@ -68,31 +66,28 @@ add [rbx],rax | 8 insts | 32 bytes
     eor x9, x9, x8
     eor x9, x9, x11
     strb w9, [x28, #201]
-adc rax,rbx | 6 insts | 24 bytes
-    adcs x9, x8, x27
-    strb w9, [x28, #200]
-    eor x10, x8, x27
-    eor x10, x10, x9
-    strb w10, [x28, #201]
-    mov x8, x9
-sbb rax,rbx | 8 insts | 32 bytes
+adc rax,rbx | 5 insts | 20 bytes
+    eor x9, x8, x27
+    adcs x8, x8, x27
+    strb w8, [x28, #200]
+    eor x9, x9, x8
+    strb w9, [x28, #201]
+sbb rax,rbx | 7 insts | 28 bytes
+    eor x9, x8, x27
     cfinv
-    sbcs x9, x8, x27
-    strb w9, [x28, #200]
-    eor x10, x8, x27
-    eor x10, x10, x9
-    strb w10, [x28, #201]
+    sbcs x8, x8, x27
+    strb w8, [x28, #200]
+    eor x9, x9, x8
+    strb w9, [x28, #201]
     cfinv
-    mov x8, x9
-cmp rax,rbx; adc rcx,rdx | 8 insts | 32 bytes
+cmp rax,rbx; adc rcx,rdx | 7 insts | 28 bytes
     cmp x8, x27
+    eor x9, x0, x1
     cfinv
-    adcs x9, x0, x1
-    strb w9, [x28, #200]
-    eor x10, x0, x1
-    eor x10, x10, x9
-    strb w10, [x28, #201]
-    mov x0, x9
+    adcs x0, x0, x1
+    strb w0, [x28, #200]
+    eor x9, x9, x0
+    strb w9, [x28, #201]
 and rax,rbx | 2 insts | 8 bytes
     ands x8, x8, x27
     strb w8, [x28, #200]
@@ -329,4 +324,4 @@ pmovmskb eax,xmm0 | 6 insts | 24 bytes
 movhlps xmm0,xmm1 | 1 insts | 4 bytes
     mov v0.d[0], v1.d[1]
 
-total 254 insts over 73 guest instructions
+total 249 insts over 73 guest instructions
