@@ -43,7 +43,7 @@ fn rel_of(i: &Instruction) -> Option<i64> {
 }
 
 /// A generated branch to `rel` instructions after the next one.
-fn branch(code: Code, rel: i64) -> Instruction {
+pub(crate) fn branch(code: Code, rel: i64) -> Instruction {
     Instruction::with_branch(code, BR_TAG | (rel as i32 as u32 as u64)).expect("rel32 branch")
 }
 
@@ -1438,11 +1438,42 @@ impl Generator {
             return;
         }
         let ctr32 = Register::EAX + (ctr.number() as u32);
-        let n = self.rng.random_range(1..=3u32);
+        let n = if self.loops {
+            self.rng.random_range(1..=12u32)
+        } else {
+            self.rng.random_range(1..=5u32)
+        };
         let mut trial = instrs[..a].to_vec();
-        trial.push(Instruction::with2(Code::Mov_r32_imm32, ctr32, n).expect("mov"));
+        let latch_kind = self.rng.random_range(0..4u32);
+        let (init, latch) = match latch_kind {
+            0 => (n, Instruction::with1(Code::Dec_rm32, ctr32).expect("dec")),
+            1 => {
+                let k = 1u32 << self.rng.random_range(0..5u32);
+                (
+                    n.wrapping_mul(k),
+                    Instruction::with2(Code::Sub_rm32_imm8, ctr32, k as i32).expect("sub"),
+                )
+            }
+            2 => {
+                let k = 1u32 << self.rng.random_range(0..5u32);
+                (
+                    n.wrapping_mul(k),
+                    Instruction::with2(Code::Add_rm32_imm8, ctr32, -(k as i32)).expect("add -k"),
+                )
+            }
+            _ => (
+                0u32.wrapping_sub(n),
+                Instruction::with1(Code::Inc_rm32, ctr32).expect("inc"),
+            ),
+        };
+        trial.push(Instruction::with2(Code::Mov_r32_imm32, ctr32, init).expect("mov"));
+        if self.loops && self.rng.random_bool(0.5) {
+            // Force a region boundary before the loop header so the header starts Block(0)
+            // and exercises in-region `CountedChunk` compilation.
+            trial.push(branch(Code::Jmp_rel32_64, 0));
+        }
         trial.extend_from_slice(&instrs[a..b]);
-        trial.push(Instruction::with1(Code::Dec_rm32, ctr32).expect("dec"));
+        trial.push(latch);
         trial.push(branch(Code::Jne_rel32_64, -((b - a) as i64 + 2)));
         trial.extend_from_slice(&instrs[b..]);
         if valid(&trial, protected) {
