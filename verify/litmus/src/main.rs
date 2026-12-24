@@ -36,6 +36,22 @@ fn main() {
             armor_litmus::armor::Frame::Unsound,
         )),
         #[cfg(target_arch = "aarch64")]
+        "armor-frame-aligned" => Box::new(armor_litmus::armor::ArmorRunner::aligned_frame(
+            armor_litmus::armor::Frame::Escaped,
+        )),
+        #[cfg(target_arch = "aarch64")]
+        "armor-frame-aligned-unsound" => Box::new(armor_litmus::armor::ArmorRunner::aligned_frame(
+            armor_litmus::armor::Frame::Unsound,
+        )),
+        #[cfg(target_arch = "aarch64")]
+        "armor-x86-frame" => Box::new(armor_litmus::armor::ArmorRunner::x86_frame(
+            armor_litmus::armor::Frame::Escaped,
+        )),
+        #[cfg(target_arch = "aarch64")]
+        "armor-x86-frame-unsound" => Box::new(armor_litmus::armor::ArmorRunner::x86_frame(
+            armor_litmus::armor::Frame::Unsound,
+        )),
+        #[cfg(target_arch = "aarch64")]
         "armor-split" => Box::new(armor_litmus::armor::ArmorRunner::split(
             armor_core::policy::Policy::Strict,
         )),
@@ -72,7 +88,7 @@ fn main() {
         )),
         _ => {
             eprintln!(
-                "litmus: unknown runner {which} (rosetta, armor, armor-proven, armor-split, armor-proven-split, armor-frame, armor-frame-unsound, armor-plain, armor-x86-strict, armor-x86-proven, armor-x86-unsound, armor-vmeta, armor-vmeta-unfenced)"
+                "litmus: unknown runner {which} (rosetta, armor, armor-proven, armor-split, armor-proven-split, armor-frame, armor-frame-unsound, armor-frame-aligned, armor-frame-aligned-unsound, armor-plain, armor-x86-strict, armor-x86-proven, armor-x86-frame, armor-x86-frame-unsound, armor-x86-unsound, armor-vmeta, armor-vmeta-unfenced)"
             );
             std::process::exit(2);
         }
@@ -154,7 +170,12 @@ fn main() {
     // Strict runners must show none; the negative control must show some.
     let negative = matches!(
         which,
-        "armor-plain" | "armor-frame-unsound" | "armor-x86-unsound" | "armor-vmeta-unfenced"
+        "armor-plain"
+            | "armor-frame-unsound"
+            | "armor-frame-aligned-unsound"
+            | "armor-x86-frame-unsound"
+            | "armor-x86-unsound"
+            | "armor-vmeta-unfenced"
     );
     let bad = if negative {
         forbidden == 0

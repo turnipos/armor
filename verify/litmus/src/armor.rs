@@ -275,6 +275,92 @@ pub fn encode_frame(ops: &[Op], stride: u32, nregs: u32, d: u32, escape: bool) -
     c
 }
 
+/// Like [`encode_frame`], with a dynamically aligned (`and rsp, -32`) Win64
+/// frame: `mov rbp, rsp; and rsp, -32; sub rsp, d + 64; lea rdi, [rsp + 64]`,
+/// the loop, `xor edi, edi; mov rsp, rbp; xor ebp, ebp; ret`. Requires `d`
+/// and `locations` to be 32-byte aligned so `entry_rsp & -32 == entry_rsp`.
+pub fn encode_aligned_frame(ops: &[Op], stride: u32, nregs: u32, d: u32, escape: bool) -> Vec<u8> {
+    let frame = d + 64;
+    let mut c = vec![0x48, 0x89, 0xe5]; // mov rbp, rsp
+    c.extend_from_slice(&[0x48, 0x83, 0xe4, 0xe0]); // and rsp, -32
+    c.extend_from_slice(&[0x48, 0x81, 0xec]); // sub rsp, imm32
+    c.extend_from_slice(&frame.to_le_bytes());
+    c.extend_from_slice(&[0x48, 0x8d, 0x7c, 0x24, 0x40]); // lea rdi, [rsp + 64]
+    if escape {
+        c.extend_from_slice(&[0x49, 0x89, 0x38]); // mov [r8], rdi
+    }
+    c.extend_from_slice(&encode_unrolled(ops, stride, nregs));
+    c.extend_from_slice(&[0x31, 0xff]); // xor edi, edi
+    c.extend_from_slice(&[0x48, 0x89, 0xec]); // mov rsp, rbp
+    c.extend_from_slice(&[0x31, 0xed]); // xor ebp, ebp
+    c.push(0xc3); // ret (the stop address)
+    c
+}
+
+/// 32-bit i386 (`Mode::X86`) twin of [`encode_frame`]: `sub esp, d + 64;
+/// lea edi, [esp + 64]`, optional `mov [publish_va], edi` escape, the loop,
+/// `xor edi, edi; add esp, d + 64; ret`.
+pub fn encode_frame_x86(
+    ops: &[Op],
+    stride: u32,
+    nregs: u32,
+    d: u32,
+    publish_va: u32,
+    escape: bool,
+) -> Vec<u8> {
+    let frame = d + 64;
+    let mut c = vec![0x81, 0xec]; // sub esp, imm32
+    c.extend_from_slice(&frame.to_le_bytes());
+    c.extend_from_slice(&[0x8d, 0x7c, 0x24, 0x40]); // lea edi, [esp + 64]
+    if escape {
+        c.extend_from_slice(&[0x89, 0x3d]); // mov [disp32], edi
+        c.extend_from_slice(&publish_va.to_le_bytes());
+    }
+    c.extend_from_slice(&encode_unrolled_x86(ops, stride, nregs));
+    c.extend_from_slice(&[0x31, 0xff]); // xor edi, edi
+    c.extend_from_slice(&[0x81, 0xc4]); // add esp, imm32
+    c.extend_from_slice(&frame.to_le_bytes());
+    c.push(0xc3); // ret (the stop address)
+    c
+}
+
+/// Wrap 32-bit `code` in a minimal fixed-base PE32 image at `base` (entry RVA
+/// `0x1000`) so `armor_pdata::i386` analyses it through its real PE32 path.
+fn build_pe32_for_litmus(base: u32, code: &[u8]) -> Vec<u8> {
+    let text_size = (code.len() + 0x1000).next_multiple_of(0x1000) as u32;
+    let size_of_image = 0x1000 + text_size;
+    let mut img = vec![0u8; size_of_image as usize];
+    let w16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    img[0..2].copy_from_slice(b"MZ");
+    w32(&mut img, 0x3c, 0x80);
+    let nt = 0x80usize;
+    img[nt..nt + 4].copy_from_slice(b"PE\0\0");
+    w16(&mut img, nt + 4, 0x014c); // IMAGE_FILE_MACHINE_I386
+    w16(&mut img, nt + 6, 1); // 1 section (.text)
+    w16(&mut img, nt + 20, 224); // optional header size
+    w16(&mut img, nt + 22, 0x0103); // RELOCS_STRIPPED | EXECUTABLE_IMAGE | 32BIT
+    let opt = nt + 24;
+    w16(&mut img, opt, 0x010b); // PE32
+    w32(&mut img, opt + 16, 0x1000); // AddressOfEntryPoint
+    w32(&mut img, opt + 28, base); // ImageBase
+    w32(&mut img, opt + 32, 0x1000); // SectionAlignment
+    w32(&mut img, opt + 36, 0x200); // FileAlignment
+    w32(&mut img, opt + 56, size_of_image);
+    w32(&mut img, opt + 60, 0x200); // SizeOfHeaders
+    w32(&mut img, opt + 92, 16); // NumberOfRvaAndSizes
+    let sec = opt + 224;
+    img[sec..sec + 5].copy_from_slice(b".text");
+    w32(&mut img, sec + 8, text_size);
+    w32(&mut img, sec + 12, 0x1000);
+    w32(&mut img, sec + 16, text_size);
+    w32(&mut img, sec + 20, 0x1000);
+    w32(&mut img, sec + 36, 0x6000_0020); // CNT_CODE | MEM_EXECUTE | MEM_READ
+    img[0x1000..size_of_image as usize].fill(0xcc);
+    img[0x1000..0x1000 + code.len()].copy_from_slice(code);
+    img
+}
+
 /// Where each thread's locations live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Frame {
@@ -308,6 +394,8 @@ pub struct ArmorRunner {
     /// Iterations per spin-barrier chunk.
     pub chunk: u32,
     pub frame: Frame,
+    /// Use [`encode_aligned_frame`] (`and rsp, -32`) for x64 frame tests.
+    pub aligned: bool,
     /// Instructions `armor-pdata` proved (exact + derived) in the last run.
     pub proven: usize,
     /// Guest instruction set: [`Mode::X64`] or 32-bit [`Mode::X86`].
@@ -331,6 +419,7 @@ impl ArmorRunner {
             policy,
             chunk: 4,
             frame: Frame::Off,
+            aligned: false,
             proven: 0,
             mode: Mode::X64,
             in_region_loops: false,
@@ -372,6 +461,26 @@ impl ArmorRunner {
     /// frame proofs fed through `PolicyHints`.
     pub fn frame(frame: Frame) -> ArmorRunner {
         ArmorRunner {
+            frame,
+            ..ArmorRunner::new(Policy::Proven)
+        }
+    }
+
+    /// `Policy::Proven` with locations in a dynamically aligned (`and rsp, -32`)
+    /// x64 stack frame and `armor-pdata` frame proofs fed through `PolicyHints`.
+    pub fn aligned_frame(frame: Frame) -> ArmorRunner {
+        ArmorRunner {
+            frame,
+            aligned: true,
+            ..ArmorRunner::new(Policy::Proven)
+        }
+    }
+
+    /// 32-bit `Mode::X86` `Policy::Proven` runner with locations in a stack
+    /// frame and `armor-pdata::i386` frame proofs fed through `PolicyHints`.
+    pub fn x86_frame(frame: Frame) -> ArmorRunner {
+        ArmorRunner {
+            mode: Mode::X86,
             frame,
             ..ArmorRunner::new(Policy::Proven)
         }
@@ -419,7 +528,13 @@ fn worker(
     unsafe {
         let _ = pthread_set_qos_class_self_np(qos, 0);
     }
-    let base = CODE_BASE + k as u64 * CODE_STRIDE;
+    let base = CODE_BASE
+        + k as u64 * CODE_STRIDE
+        + if sh.x86 && sh.frame_d.is_some() {
+            0x1000
+        } else {
+            0
+        };
     let stop = base + code.len() as u64 - u64::from(sh.frame_d.is_some());
     // The frame variant stops at its final `ret` (never translated).
     let fetch = slice_fetch(
@@ -443,10 +558,13 @@ fn worker(
         st.gpr[6] = rsi as u64 - sh.gbase;
         st.gpr[7] = rdi as u64 - sh.gbase;
         if sh.x86 {
-            // Guest ESP: inside the (unused) scratch output area.
-            st.set_esp((scratch_out as u64 - sh.gbase + 256) as u32);
-        }
-        if let Some(d) = sh.frame_d {
+            // Guest ESP: inside the shared frame (frame mode) or unused scratch area.
+            let esp = match sh.frame_d {
+                Some(d) => (rdi as u64 - sh.gbase + d) as u32,
+                None => (scratch_out as u64 - sh.gbase + 256) as u32,
+            };
+            st.set_esp(esp);
+        } else if let Some(d) = sh.frame_d {
             st.gpr[4] = rdi as u64 + d;
             st.gpr[8] = sh.publish as u64;
         }
@@ -546,11 +664,15 @@ fn worker(
 impl Runner for ArmorRunner {
     fn name(&self) -> &str {
         match (self.frame, self.policy) {
+            (Frame::Escaped, _) if self.mode == Mode::X86 => "armor-x86-frame",
+            (Frame::Unsound, _) if self.mode == Mode::X86 => "armor-x86-frame-unsound",
             _ if self.mode == Mode::X86 => match self.policy {
                 Policy::Strict => "armor-x86-strict",
                 Policy::Proven => "armor-x86-proven",
                 Policy::UnsoundPlain => "armor-x86-unsound",
             },
+            (Frame::Escaped, _) if self.aligned => "armor-frame-aligned",
+            (Frame::Unsound, _) if self.aligned => "armor-frame-aligned-unsound",
             (Frame::Escaped, _) => "armor-frame",
             (Frame::Unsound, _) => "armor-frame-unsound",
             _ if self.vmeta == VMeta::Fenced => "armor-vmeta",
@@ -576,17 +698,28 @@ impl Runner for ArmorRunner {
         let mut locs: Vec<u64> = Vec::new();
         let mut outs: Vec<Vec<u64>> = Vec::new();
         let mut scratch: Vec<Vec<u64>> = Vec::new();
-        let (locs_ptr, out_ptrs, scratch_ptrs, gbase): (usize, Vec<usize>, Vec<usize>, u64) = if x86
-        {
+        let (locs_ptr, out_ptrs, scratch_ptrs, gbase, x86_publish_va): (
+            usize,
+            Vec<usize>,
+            Vec<usize>,
+            u64,
+            u32,
+        ) = if x86 {
             let out_words: Vec<usize> = nregs
                 .iter()
                 .map(|&n| (n.max(1) * stride) as usize)
                 .collect();
-            let total = locs_len + out_words.iter().sum::<usize>() + nt * scratch_words;
+            // Leading 4 KiB guard before `locs` and before each `scratch` so `sub esp, d + 64`
+            // never underflows `guest_base`. Publish slot sits at guest offset 512.
+            let guard_words = 512usize;
+            let total = guard_words
+                + locs_len
+                + out_words.iter().sum::<usize>()
+                + nt * (guard_words + scratch_words);
             // 64 KiB of slack covers the alignment padding.
             arena = vec![0u64; total + 8192];
             let base = (arena.as_mut_ptr() as usize).next_multiple_of(1 << 16);
-            let mut off = base;
+            let mut off = base + guard_words * 8;
             let lp = off;
             off += locs_len * 8;
             let ops_: Vec<usize> = out_words
@@ -599,28 +732,32 @@ impl Runner for ArmorRunner {
                 .collect();
             let sps: Vec<usize> = (0..nt)
                 .map(|_| {
+                    off += guard_words * 8;
                     let p = off;
                     off += scratch_words * 8;
                     p
                 })
                 .collect();
             assert!(off - base < 1 << 32, "arena exceeds 32-bit guest space");
-            (lp, ops_, sps, base as u64)
+            (lp, ops_, sps, base as u64, 512)
         } else {
-            locs = vec![0u64; locs_len];
+            // Pad by 8 u64s so `locs_ptr` and each `scratch` pointer are 32-byte aligned
+            // for `encode_aligned_frame` (`and rsp, -32`).
+            locs = vec![0u64; locs_len + 8];
             outs = nregs
                 .iter()
                 .map(|&n| vec![0u64; (n.max(1) * stride) as usize])
                 .collect();
             // Per thread: a location buffer like `locs`, then room for 2 iterations of registers.
-            scratch = (0..nt).map(|_| vec![0u64; scratch_words]).collect();
+            scratch = (0..nt).map(|_| vec![0u64; scratch_words + 8]).collect();
             (
-                locs.as_mut_ptr() as usize,
+                (locs.as_mut_ptr() as usize).next_multiple_of(32),
                 outs.iter_mut().map(|v| v.as_mut_ptr() as usize).collect(),
                 scratch
                     .iter_mut()
-                    .map(|v| v.as_mut_ptr() as usize)
+                    .map(|v| (v.as_mut_ptr() as usize).next_multiple_of(32))
                     .collect(),
+                0,
                 0,
             )
         };
@@ -642,9 +779,9 @@ impl Runner for ArmorRunner {
             ..Config::default()
         };
         let cache = Cache::new(MacHost::new(), cfg).map_err(|e| format!("{e:?}"))?;
-        // Frame variant: entry rsp sits `d` bytes above the locations.
+        // Frame variant: entry rsp sits `d` bytes above the locations (32-byte aligned).
         let frame_d =
-            (self.frame != Frame::Off).then(|| (locs_len as u64 * 8 + 64).next_multiple_of(16));
+            (self.frame != Frame::Off).then(|| (locs_len as u64 * 8 + 64).next_multiple_of(32));
         let codes: Vec<Vec<u8>> = t
             .threads
             .iter()
@@ -652,6 +789,21 @@ impl Runner for ArmorRunner {
             .map(|(k, ops)| match frame_d {
                 None if x86 => encode_unrolled_x86(ops, stride, nregs[k]),
                 None => encode_unrolled(ops, stride, nregs[k]),
+                Some(d) if x86 => encode_frame_x86(
+                    ops,
+                    stride,
+                    nregs[k],
+                    d as u32,
+                    x86_publish_va,
+                    self.frame == Frame::Escaped,
+                ),
+                Some(d) if self.aligned => encode_aligned_frame(
+                    ops,
+                    stride,
+                    nregs[k],
+                    d as u32,
+                    self.frame == Frame::Escaped,
+                ),
                 Some(d) => encode_frame(
                     ops,
                     stride,
@@ -663,7 +815,9 @@ impl Runner for ArmorRunner {
             .collect();
         if self.split {
             for (k, code) in codes.iter().enumerate() {
-                let base = CODE_BASE + k as u64 * CODE_STRIDE;
+                let base = CODE_BASE
+                    + k as u64 * CODE_STRIDE
+                    + if x86 && frame_d.is_some() { 0x1000 } else { 0 };
                 for off in 0..code.len() as u64 {
                     cache.mark_unaligned(base + off);
                 }
@@ -708,31 +862,52 @@ impl Runner for ArmorRunner {
             };
             for (k, code) in codes.iter().enumerate() {
                 let base = CODE_BASE + k as u64 * CODE_STRIDE;
-                let ranges = [(base, base + code.len() as u64)];
-                let inp = armor_pdata::FnInput {
-                    base,
-                    bytes: code,
-                    ranges: &ranges,
-                    entry: base,
-                    frame_reg: None,
-                    allocs: &[],
-                    saves: &[],
-                    handler: false,
-                    unwind_ok: true,
-                    nocapture: &|_| false,
-                    readonly: &[],
-                    read_mem: None,
-                    find_chain_frag: None,
-                };
-                let r = armor_pdata::analyze(&inp, &armor_pdata::Config::default());
-                if std::env::var_os("LITMUS_VERBOSE").is_some() {
-                    eprintln!("{} thread {k}: {:?}", t.name, r.status);
+                if x86 {
+                    let pe = build_pe32_for_litmus(base as u32, code);
+                    let ix = armor_pdata::i386::Index::parse(base, &pe)
+                        .ok_or_else(|| "i386 Index::parse failed on litmus PE32".to_string())?;
+                    let r = armor_pdata::i386::analyze_fn(
+                        &ix,
+                        &pe,
+                        0x1000,
+                        None,
+                        &armor_pdata::Config::default(),
+                    );
+                    if std::env::var_os("LITMUS_VERBOSE").is_some() {
+                        eprintln!("{} x86 thread {k}: {:?}", t.name, r.status);
+                    }
+                    self.proven += r.exact.len() + r.derived.len();
+                    let (fr, fd) = r.ranges(base);
+                    hints.frame_ranges.extend(fr);
+                    hints.frame_derived_ranges.extend(fd);
+                } else {
+                    let ranges = [(base, base + code.len() as u64)];
+                    let inp = armor_pdata::FnInput {
+                        base,
+                        bytes: code,
+                        ranges: &ranges,
+                        entry: base,
+                        frame_reg: self.aligned.then_some(5),
+                        allocs: &[],
+                        saves: &[],
+                        handler: false,
+                        unwind_ok: true,
+                        nocapture: &|_| false,
+                        max4_arg: None,
+                        readonly: &[],
+                        read_mem: None,
+                        find_chain_frag: None,
+                    };
+                    let r = armor_pdata::analyze(&inp, &armor_pdata::Config::default());
+                    if std::env::var_os("LITMUS_VERBOSE").is_some() {
+                        eprintln!("{} thread {k}: {:?}", t.name, r.status);
+                    }
+                    self.proven += r.exact.len() + r.derived.len();
+                    hints.frame_ranges.extend(armor_pdata::to_ranges(&r.exact));
+                    hints
+                        .frame_derived_ranges
+                        .extend(armor_pdata::to_ranges(&r.derived));
                 }
-                self.proven += r.exact.len() + r.derived.len();
-                hints.frame_ranges.extend(armor_pdata::to_ranges(&r.exact));
-                hints
-                    .frame_derived_ranges
-                    .extend(armor_pdata::to_ranges(&r.derived));
             }
             cache.add_pe_hints(hints);
             if std::env::var_os("LITMUS_VERBOSE").is_some() {
@@ -978,6 +1153,83 @@ mod tests {
         let mp = tests().into_iter().find(|t| t.name == "MP").unwrap();
         u.run(&mp, 1_000).unwrap();
         assert!(u.proven > 0);
+    }
+
+    #[test]
+    fn armor_aligned_frame_escape_is_tso_and_unsound_is_proven() {
+        let mut r = ArmorRunner::aligned_frame(Frame::Escaped);
+        assert_eq!(r.name(), "armor-frame-aligned");
+        for t in tests() {
+            let h = r.run(&t, 20_000).unwrap();
+            assert_eq!(
+                r.proven, 0,
+                "{}: escaped aligned frame must not be proven",
+                t.name
+            );
+            let rep = check(&t, &h);
+            assert_eq!(rep.iterations, 20_000, "{}", t.name);
+            assert_eq!(rep.forbidden, 0, "{}: {h:?}", t.name);
+        }
+        // Positive control: without the escape, two-anchor `and rsp, -32` proves
+        // the (secretly shared) aligned frame and relaxes accesses so forbidden
+        // outcomes are observed.
+        let mut u = ArmorRunner::aligned_frame(Frame::Unsound);
+        assert_eq!(u.name(), "armor-frame-aligned-unsound");
+        let mut forbidden = 0;
+        let mut proven = 0;
+        for t in tests() {
+            if !["MP", "SB+mfences", "MP+vec", "SB+lock"].contains(&t.name) {
+                continue;
+            }
+            for _ in 0..5 {
+                let h = u.run(&t, 50_000).unwrap();
+                proven += u.proven;
+                forbidden += check(&t, &h).forbidden;
+            }
+        }
+        assert!(proven > 0, "aligned unsound frame must prove instructions");
+        assert!(
+            forbidden > 0,
+            "aligned unsound frame control showed no forbidden outcome"
+        );
+    }
+
+    #[test]
+    fn armor_x86_frame_escape_is_tso_and_unsound_is_proven() {
+        let mut r = ArmorRunner::x86_frame(Frame::Escaped);
+        assert_eq!(r.name(), "armor-x86-frame");
+        for t in tests() {
+            let h = r.run(&t, X86_ITERS).unwrap();
+            assert_eq!(
+                r.proven, 0,
+                "{}: escaped i386 frame must not be proven",
+                t.name
+            );
+            let rep = check(&t, &h);
+            assert_eq!(rep.iterations, u64::from(X86_ITERS), "{}", t.name);
+            assert_eq!(rep.forbidden, 0, "{}: {h:?}", t.name);
+        }
+        // Positive control: without the escape, `armor-pdata::i386` proves the
+        // (secretly shared) frame and relaxes accesses so forbidden outcomes appear.
+        let mut u = ArmorRunner::x86_frame(Frame::Unsound);
+        assert_eq!(u.name(), "armor-x86-frame-unsound");
+        let mut forbidden = 0;
+        let mut proven = 0;
+        for t in tests() {
+            if !["MP", "SB+mfences", "MP+vec", "SB+lock"].contains(&t.name) {
+                continue;
+            }
+            for _ in 0..5 {
+                let h = u.run(&t, 50_000).unwrap();
+                proven += u.proven;
+                forbidden += check(&t, &h).forbidden;
+            }
+        }
+        assert!(proven > 0, "x86 unsound frame must prove instructions");
+        assert!(
+            forbidden > 0,
+            "x86 unsound frame control showed no forbidden outcome"
+        );
     }
 
     /// `ARMOR_STACK_TSO=0` relaxes only RSP/ESP-addressed accesses: heap

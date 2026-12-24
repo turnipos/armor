@@ -77,7 +77,7 @@ pub struct LazyModule {
     last: Option<(u32, u32, usize)>,
 }
 
-fn thunk_is_nocapture_bytes(
+fn thunk_is_slot_bytes(
     base: u64,
     bytes: &[u8],
     target: u64,
@@ -97,10 +97,11 @@ fn thunk_is_nocapture_bytes(
         && is_slot(i.ip_rel_memory_address())
 }
 
-fn thunk_is_nocapture_reader(
+fn thunk_is_slot_reader(
     index: &PdataIndex,
     target: u64,
     read: &dyn Fn(u64, &mut [u8]) -> bool,
+    is_slot: impl Fn(u64) -> bool,
 ) -> bool {
     let Some(rva) = target
         .checked_sub(index.base)
@@ -124,7 +125,7 @@ fn thunk_is_nocapture_reader(
     i.flow_control() == FlowControl::IndirectBranch
         && i.op0_kind() == OpKind::Memory
         && i.is_ip_rel_memory_operand()
-        && index.is_nocapture_slot(i.ip_rel_memory_address())
+        && is_slot(i.ip_rel_memory_address())
 }
 
 impl LazyModule {
@@ -276,7 +277,15 @@ impl LazyModule {
             let prim_begin = f.begin;
             let nocap = |c: Callee| match c {
                 Callee::Slot(s) => index.is_nocapture_slot(s),
-                Callee::Direct(t) => thunk_is_nocapture_reader(index, t, read),
+                Callee::Direct(t) => {
+                    thunk_is_slot_reader(index, t, read, |s| index.is_nocapture_slot(s))
+                }
+            };
+            let max4 = |c: Callee| match c {
+                Callee::Slot(s) => index.is_max4_arg_slot(s),
+                Callee::Direct(t) => {
+                    thunk_is_slot_reader(index, t, read, |s| index.is_max4_arg_slot(s))
+                }
             };
             let find_frag = |va: u64| {
                 let trva = u32::try_from(va.checked_sub(base)?).ok()?;
@@ -301,6 +310,7 @@ impl LazyModule {
                 handler: f.handler,
                 unwind_ok: f.unwind_ok,
                 nocapture: &nocap,
+                max4_arg: Some(&max4),
                 readonly: &index.readonly,
                 read_mem: Some(read),
                 find_chain_frag: Some(&find_frag),
@@ -383,7 +393,13 @@ impl LazyModule {
             let nocap = |c: Callee| match c {
                 Callee::Slot(s) => index.is_nocapture_slot(s),
                 Callee::Direct(t) => {
-                    thunk_is_nocapture_bytes(base, bytes, t, |s| index.is_nocapture_slot(s))
+                    thunk_is_slot_bytes(base, bytes, t, |s| index.is_nocapture_slot(s))
+                }
+            };
+            let max4 = |c: Callee| match c {
+                Callee::Slot(s) => index.is_max4_arg_slot(s),
+                Callee::Direct(t) => {
+                    thunk_is_slot_bytes(base, bytes, t, |s| index.is_max4_arg_slot(s))
                 }
             };
             let slice_reader = |addr: u64, dst: &mut [u8]| {
@@ -422,6 +438,7 @@ impl LazyModule {
                 handler: f.handler,
                 unwind_ok: f.unwind_ok,
                 nocapture: &nocap,
+                max4_arg: Some(&max4),
                 readonly: &index.readonly,
                 read_mem: None,
                 find_chain_frag: Some(&find_frag),
@@ -476,9 +493,11 @@ pub fn analyze_va(
     let prim_begin = f.begin;
     let nocap = |c: Callee| match c {
         Callee::Slot(s) => index.is_nocapture_slot(s),
-        Callee::Direct(t) => {
-            thunk_is_nocapture_bytes(base, bytes, t, |s| index.is_nocapture_slot(s))
-        }
+        Callee::Direct(t) => thunk_is_slot_bytes(base, bytes, t, |s| index.is_nocapture_slot(s)),
+    };
+    let max4 = |c: Callee| match c {
+        Callee::Slot(s) => index.is_max4_arg_slot(s),
+        Callee::Direct(t) => thunk_is_slot_bytes(base, bytes, t, |s| index.is_max4_arg_slot(s)),
     };
     let slice_reader = |addr: u64, dst: &mut [u8]| {
         let Some(off) = addr.checked_sub(base).and_then(|o| usize::try_from(o).ok()) else {
@@ -516,6 +535,7 @@ pub fn analyze_va(
         handler: f.handler,
         unwind_ok: f.unwind_ok,
         nocapture: &nocap,
+        max4_arg: Some(&max4),
         readonly: &index.readonly,
         read_mem: None,
         find_chain_frag: Some(&find_frag),
@@ -554,7 +574,11 @@ pub fn analyze_va_with_reader(
     let prim_begin = f.begin;
     let nocap = |c: Callee| match c {
         Callee::Slot(s) => index.is_nocapture_slot(s),
-        Callee::Direct(t) => thunk_is_nocapture_reader(index, t, read),
+        Callee::Direct(t) => thunk_is_slot_reader(index, t, read, |s| index.is_nocapture_slot(s)),
+    };
+    let max4 = |c: Callee| match c {
+        Callee::Slot(s) => index.is_max4_arg_slot(s),
+        Callee::Direct(t) => thunk_is_slot_reader(index, t, read, |s| index.is_max4_arg_slot(s)),
     };
     let find_frag = |va: u64| {
         let trva = u32::try_from(va.checked_sub(base)?).ok()?;
@@ -579,6 +603,7 @@ pub fn analyze_va_with_reader(
         handler: f.handler,
         unwind_ok: f.unwind_ok,
         nocapture: &nocap,
+        max4_arg: Some(&max4),
         readonly: &index.readonly,
         read_mem: Some(read),
         find_chain_frag: Some(&find_frag),
@@ -596,7 +621,13 @@ pub fn analyze_va_with_reader(
 /// Is the direct-call target an import thunk (`jmp [rip+slot]`) for a
 /// known non-capturing CRT routine?
 fn thunk_is_nocapture(img: &Image<'_>, target: u64) -> bool {
-    thunk_is_nocapture_bytes(img.base, img.bytes, target, |s| img.is_nocapture_slot(s))
+    thunk_is_slot_bytes(img.base, img.bytes, target, |s| img.is_nocapture_slot(s))
+}
+
+/// Is the direct-call target an import thunk (`jmp [rip+slot]`) for a
+/// known frozen `<= 4`-argument Win64 routine?
+fn thunk_is_max4_arg(img: &Image<'_>, target: u64) -> bool {
+    thunk_is_slot_bytes(img.base, img.bytes, target, |s| img.is_max4_arg_slot(s))
 }
 
 /// Analyse one primary function (and its chained fragments) of `img`.
@@ -611,6 +642,10 @@ pub fn analyze_function(img: &Image<'_>, f: &Function, cfg: &Config) -> FnReport
     let nocap = |c: Callee| match c {
         Callee::Slot(s) => img.is_nocapture_slot(s),
         Callee::Direct(t) => thunk_is_nocapture(img, t),
+    };
+    let max4 = |c: Callee| match c {
+        Callee::Slot(s) => img.is_max4_arg_slot(s),
+        Callee::Direct(t) => thunk_is_max4_arg(img, t),
     };
     let base = img.base;
     let resolve_callee = |va: u64| img.resolve_local_callee(va);
@@ -631,6 +666,7 @@ pub fn analyze_function(img: &Image<'_>, f: &Function, cfg: &Config) -> FnReport
         handler: f.handler,
         unwind_ok: f.unwind_ok,
         nocapture: &nocap,
+        max4_arg: Some(&max4),
         readonly: &img.readonly,
         read_mem: None,
         find_chain_frag: None,

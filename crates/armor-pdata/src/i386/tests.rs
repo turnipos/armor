@@ -570,7 +570,7 @@ fn lego_escapes() {
                 e.1 += w;
                 "local"
             }
-            Some((_, Callee::Import(_))) => "import",
+            Some((_, Callee::Import(..))) => "import",
             Some((c, Callee::Unknown)) if c.op0_kind() == OpKind::Memory => "indirect/import",
             Some(_) => "indirect reg",
             None => "no call",
@@ -3259,10 +3259,16 @@ fn own_frame_mov_spill_and_sw_mov_copy_positive_and_negative() {
 
     // 9. Verify expanded `i386::NOCAPTURE` list.
     for name in [b"memcpy_s" as &[u8], b"strcpy_s", b"atoi", b"_wtoi"] {
-        assert!(NOCAPTURE.contains(&name), "missing {name:?}");
+        assert!(
+            NOCAPTURE.iter().any(|&(nm, _)| nm == name),
+            "missing {name:?}"
+        );
     }
     for bad in [b"strtol" as &[u8], b"strtoul", b"strtod", b"strtok"] {
-        assert!(!NOCAPTURE.contains(&bad), "must exclude {bad:?}");
+        assert!(
+            !NOCAPTURE.iter().any(|&(nm, _)| nm == bad),
+            "must exclude {bad:?}"
+        );
     }
 }
 
@@ -4301,4 +4307,420 @@ fn pic_getpc_call_next_keeps_frame_private() {
         assert_eq!(r.status, Status::Private, "fixed={fixed_mode}");
         assert!(r.exact.len() >= 2, "expected proven stack accesses");
     }
+}
+
+#[test]
+fn fpo_ebp_slot_and_entry_ebp_guard_in_summarize() {
+    const H: u32 = 0x1800;
+
+    // 1. Positive: FPO `mov [esp+k], ebp` / `xor ebp, ebp` / `mov ebp, [esp+k]`
+    //    recovers `ESP` across a stdcall 4 callee AND proves `max_arg = Some(4)`
+    //    so a caller spill above `[esp+4]` survives!
+    let h_fpo_ok = asm_at(H, |a| {
+        a.sub(esp, 0x10).unwrap();
+        a.mov(dword_ptr(esp + 0xc), ebp).unwrap();
+        a.xor(ebp, ebp).unwrap();
+        a.inc(ebp).unwrap();
+        a.mov(eax, dword_ptr(esp + 0x14)).unwrap(); // arg0 at [entry_esp + 4]
+        a.add(eax, ebp).unwrap();
+        a.mov(ebp, dword_ptr(esp + 0xc)).unwrap();
+        a.add(esp, 0x10).unwrap();
+        a.ret_1(4).unwrap();
+    });
+    let caller_fpo_spill = asm(|a| {
+        a.sub(esp, 0x10).unwrap(); // 0: Base -0x10
+        a.lea(eax, ptr(esp + 0xc)).unwrap(); // 1: &local
+        a.mov(dword_ptr(esp + 8), eax).unwrap(); // 2: spill at Base -8
+        a.xor(eax, eax).unwrap(); // 3
+        a.push(7).unwrap(); // 4: clean arg0 at Base -0x14 (spill now at [esp+0xc])
+        a.call(BASE + H as u64).unwrap(); // 5: FPO stdcall 4 (pops 4, max_arg = Some(4))
+        a.mov(dword_ptr(esp + 4), eax).unwrap(); // 6: post-call local store (needs ESP recovery!)
+        a.mov(edx, dword_ptr(esp + 8)).unwrap(); // 7: reload surviving spill
+        a.mov(dword_ptr(edx), eax).unwrap(); // 8: frame write via reloaded spill
+        a.xor(edx, edx).unwrap(); // 9: clear tainted edx before ret
+        a.add(esp, 0x10).unwrap(); // 10
+        a.ret().unwrap();
+    });
+    let (s, ex, _) = run_with_helpers(&caller_fpo_spill, &[(H, h_fpo_ok)]);
+    assert_eq!(s, Status::Private);
+    let ps = pcs(&caller_fpo_spill);
+    assert!(ex.contains(&ps[6]), "post-FPO-call local must be proven");
+    assert!(ex.contains(&ps[7]), "surviving spill reload must be proven");
+
+    // 2. Adversarial negatives: clobbering the FPO `s.slot` (direct overwrite, partial
+    //    byte overwrite, indexed stack write, address-taken overwrite, or unknown call)
+    //    MUST clear `s.slot = None` so `summarize()` returns `None` and post-call local
+    //    stays unproven!
+    let caller_esp_check = asm(|a| {
+        a.sub(esp, 4).unwrap();
+        a.push(1).unwrap();
+        a.call(BASE + H as u64).unwrap();
+        a.mov(dword_ptr(esp), eax).unwrap(); // post-call local: only proves if ESP recovered
+        a.add(esp, 4).unwrap();
+        a.ret().unwrap();
+    });
+    let post_va = pcs(&caller_esp_check)[3];
+    let clobbered_fpo_cases = [
+        // 2a: direct overwrite of `[esp+0xc]`
+        asm_at(H, |a| {
+            a.sub(esp, 0x10).unwrap();
+            a.mov(dword_ptr(esp + 0xc), ebp).unwrap();
+            a.mov(dword_ptr(esp + 0xc), 0).unwrap();
+            a.mov(ebp, dword_ptr(esp + 0xc)).unwrap();
+            a.add(esp, 0x10).unwrap();
+            a.ret_1(4).unwrap();
+        }),
+        // 2b: partial byte overwrite `[esp+0xd]`
+        asm_at(H, |a| {
+            a.sub(esp, 0x10).unwrap();
+            a.mov(dword_ptr(esp + 0xc), ebp).unwrap();
+            a.mov(byte_ptr(esp + 0xd), 0).unwrap();
+            a.mov(ebp, dword_ptr(esp + 0xc)).unwrap();
+            a.add(esp, 0x10).unwrap();
+            a.ret_1(4).unwrap();
+        }),
+        // 2c: indexed stack write `[esp+ecx*4]`
+        asm_at(H, |a| {
+            a.sub(esp, 0x10).unwrap();
+            a.mov(dword_ptr(esp + 0xc), ebp).unwrap();
+            a.mov(dword_ptr(esp + ecx * 4), eax).unwrap();
+            a.mov(ebp, dword_ptr(esp + 0xc)).unwrap();
+            a.add(esp, 0x10).unwrap();
+            a.ret_1(4).unwrap();
+        }),
+        // 2d: address of slot taken via `lea eax, [esp+0xc]; mov [eax], 0`
+        asm_at(H, |a| {
+            a.sub(esp, 0x10).unwrap();
+            a.mov(dword_ptr(esp + 0xc), ebp).unwrap();
+            a.lea(eax, ptr(esp + 0xc)).unwrap();
+            a.mov(dword_ptr(eax), 0).unwrap();
+            a.mov(ebp, dword_ptr(esp + 0xc)).unwrap();
+            a.add(esp, 0x10).unwrap();
+            a.ret_1(4).unwrap();
+        }),
+        // 2e: unknown call (`SLOT_SLEEP`) before restore
+        asm_at(H, |a| {
+            a.sub(esp, 0x10).unwrap();
+            a.mov(dword_ptr(esp + 0xc), ebp).unwrap();
+            a.push(0).unwrap();
+            a.call(dword_ptr(SLOT_SLEEP)).unwrap();
+            a.mov(ebp, dword_ptr(esp + 0xc)).unwrap();
+            a.add(esp, 0x10).unwrap();
+            a.ret_1(4).unwrap();
+        }),
+    ];
+    for (idx, h) in clobbered_fpo_cases.iter().enumerate() {
+        let (s, ex, _) = run_with_helpers(&caller_esp_check, &[(H, h.clone())]);
+        assert_eq!(s, Status::Private, "case {idx}");
+        assert!(
+            !ex.contains(&post_va),
+            "case {idx}: clobbered FPO slot must NOT recover ESP"
+        );
+    }
+
+    // 3. Adversarial negatives (`E::Entry` `ebp` guard in `summarize()`):
+    //    Caller has a standard EBP frame (`ebp = Frame(Base, -4)`) with a spilled frame
+    //    pointer at `[ebp - 4]` (`[esp + 8]`). Callee reads caller's `[ebp - 4]` (or copies
+    //    `E::Entry` `ebp` / walks saved frame chain) and leaks it: `summarize()` MUST drop
+    //    `max_arg = None` so the caller escapes `Escape::Call`!
+    let caller_ebp_spill = asm(|a| {
+        a.push(ebp).unwrap(); // Base -4
+        a.mov(ebp, esp).unwrap(); // ebp = Base -4
+        a.sub(esp, 0x10).unwrap(); // esp = Base -0x14
+        a.lea(eax, ptr(ebp - 0x10)).unwrap(); // &local
+        a.mov(dword_ptr(ebp - 4), eax).unwrap(); // spill at [esp + 0xc] (bit 3)
+        a.xor(eax, eax).unwrap();
+        a.call(BASE + H as u64).unwrap();
+        a.leave().unwrap();
+        a.ret().unwrap();
+    });
+    let ebp_reader_cases = [
+        // 3a: direct read of caller's `[ebp - 4]`
+        asm_at(H, |a| {
+            a.mov(eax, dword_ptr(ebp - 4)).unwrap();
+            a.mov(dword_ptr(0x40_3800u32), eax).unwrap();
+            a.ret().unwrap();
+        }),
+        // 3b: `lea eax, [ebp - 4]; mov edx, [eax]`
+        asm_at(H, |a| {
+            a.lea(eax, ptr(ebp - 4)).unwrap();
+            a.mov(edx, dword_ptr(eax)).unwrap();
+            a.mov(dword_ptr(0x40_3800u32), edx).unwrap();
+            a.ret().unwrap();
+        }),
+        // 3c: `mov eax, ebp; mov edx, [eax - 4]`
+        asm_at(H, |a| {
+            a.mov(eax, ebp).unwrap();
+            a.mov(edx, dword_ptr(eax - 4)).unwrap();
+            a.mov(dword_ptr(0x40_3800u32), edx).unwrap();
+            a.ret().unwrap();
+        }),
+        // 3d: `push ebp; mov ebp, esp; mov eax, [ebp]; mov edx, [eax - 4]; pop ebp; ret`
+        asm_at(H, |a| {
+            a.push(ebp).unwrap();
+            a.mov(ebp, esp).unwrap();
+            a.mov(eax, dword_ptr(ebp)).unwrap();
+            a.mov(edx, dword_ptr(eax - 4)).unwrap();
+            a.mov(dword_ptr(0x40_3800u32), edx).unwrap();
+            a.pop(ebp).unwrap();
+            a.ret().unwrap();
+        }),
+    ];
+    for (idx, h) in ebp_reader_cases.iter().enumerate() {
+        let (s, _, _) = run_with_helpers(&caller_ebp_spill, &[(H, h.clone())]);
+        assert_eq!(
+            s,
+            Status::Escaped(Escape::Call),
+            "case {idx}: callee reading E::Entry ebp must drop max_arg and escape Call"
+        );
+    }
+}
+
+#[test]
+fn expanded_win32_stdcall_tables_and_spill_survival() {
+    // 1. Verify expanded Win32 __stdcall tables across DLLs and confirm `KERNEL32!Sleep`
+    //    and variadic `USER32!wsprintfA` stay `Import::Other`.
+    let code = asm(|a| a.ret().unwrap());
+    type DllImports<'a> = (&'a [u8], &'a [(&'a [u8], Import)]);
+    let dll_imports: &[DllImports<'_>] = &[
+        (
+            b"KERNEL32.dll",
+            &[
+                (b"GetTickCount64", Import::Stdcall(0)),
+                (b"AcquireSRWLockExclusive", Import::Stdcall(4)),
+                (b"CreateFileW", Import::Stdcall(28)),
+                (b"Sleep", Import::Other),
+            ],
+        ),
+        (
+            b"USER32.dll",
+            &[
+                (b"GetSystemMetrics", Import::Stdcall(4)),
+                (b"PeekMessageA", Import::Stdcall(20)),
+                (b"wsprintfA", Import::Other),
+            ],
+        ),
+        (
+            b"GDI32.dll",
+            &[
+                (b"SelectObject", Import::Stdcall(8)),
+                (b"BitBlt", Import::Stdcall(36)),
+            ],
+        ),
+        (
+            b"WINMM.dll",
+            &[
+                (b"timeGetTime", Import::Stdcall(0)),
+                (b"timeBeginPeriod", Import::Stdcall(4)),
+            ],
+        ),
+        (
+            b"ADVAPI32.dll",
+            &[
+                (b"RegCloseKey", Import::Stdcall(4)),
+                (b"RegOpenKeyExA", Import::Stdcall(20)),
+            ],
+        ),
+        (
+            b"WS2_32.dll",
+            &[
+                (b"closesocket", Import::Stdcall(4)),
+                (b"recv", Import::Stdcall(16)),
+            ],
+        ),
+        (
+            b"NTDLL.dll",
+            &[
+                (b"RtlEnterCriticalSection", Import::Stdcall(4)),
+                (b"RtlAllocateHeap", Import::Stdcall(12)),
+            ],
+        ),
+        (
+            b"OLE32.dll",
+            &[
+                (b"CoTaskMemFree", Import::Stdcall(4)),
+                (b"CoCreateInstance", Import::Stdcall(20)),
+            ],
+        ),
+        (b"XINPUT1_3.dll", &[(b"XInputGetState", Import::Stdcall(8))]),
+    ];
+    let mut expected_slots: Vec<(u32, Import)> = Vec::new();
+    let img = image(&code, &[TEXT], |img| {
+        // Place import descriptors at 0x2400, names/thunks at 0x2600..0x2f00.
+        let idt_base = 0x2400usize;
+        let mut cursor = 0x2600usize;
+        p32(img, 0x98 + 96 + 8, idt_base as u32);
+        p32(img, 0x98 + 96 + 12, ((dll_imports.len() + 1) * 20) as u32);
+        for (dll_idx, &(dll, syms)) in dll_imports.iter().enumerate() {
+            let desc = idt_base + dll_idx * 20;
+            let name_rva = cursor;
+            put(img, name_rva, dll);
+            img[name_rva + dll.len()] = 0;
+            cursor = (cursor + dll.len() + 4) & !3;
+            let oft_rva = cursor;
+            cursor += (syms.len() + 1) * 4;
+            let ft_rva = cursor;
+            cursor += (syms.len() + 1) * 4;
+            p32(img, desc, oft_rva as u32);
+            p32(img, desc + 12, name_rva as u32);
+            p32(img, desc + 16, ft_rva as u32);
+            for (sym_idx, &(sym, want)) in syms.iter().enumerate() {
+                let ibn = cursor;
+                put(img, ibn, &[0, 0]);
+                put(img, ibn + 2, sym);
+                img[ibn + 2 + sym.len()] = 0;
+                cursor = (cursor + 2 + sym.len() + 4) & !3;
+                p32(img, oft_rva + sym_idx * 4, ibn as u32);
+                p32(img, ft_rva + sym_idx * 4, ibn as u32);
+                expected_slots.push(((BASE as u32) + (ft_rva + sym_idx * 4) as u32, want));
+            }
+            p32(img, oft_rva + syms.len() * 4, 0);
+            p32(img, ft_rva + syms.len() * 4, 0);
+        }
+        // Zero terminator descriptor.
+        put(img, idt_base + dll_imports.len() * 20, &[0u8; 20]);
+    });
+    let ix = Index::parse(BASE, &img).unwrap();
+    for (slot_va, want) in expected_slots {
+        assert_eq!(ix.import(slot_va), want, "slot {slot_va:#x}");
+    }
+
+    // 2. Positive + Negative (`Stdcall(4)` spill survival vs tainted `[esp+0]` / `ecx`):
+    const SLOT_TLS: u32 = 0x40_2044;
+    const SLOT_WFSO: u32 = 0x40_2048;
+    const SLOT_STRLEN: u32 = 0x40_2008;
+    let add_imports = |img: &mut Vec<u8>| {
+        // Append `TlsGetValue` (Stdcall(4)) and `WaitForSingleObject` (Stdcall(8)) to KERNEL32.
+        put(img, 0x2330, b"\0\0TlsGetValue\0");
+        put(img, 0x2348, b"\0\0WaitForSingleObject\0");
+        p32(img, 0x2044, 0x2330);
+        p32(img, 0x2054, 0x2330);
+        p32(img, 0x2048, 0x2348);
+        p32(img, 0x2058, 0x2348);
+        // Append `strlen` (NoCapture, 4 bytes) to CRT (`0x2000..0x2008` are memcpy/malloc).
+        put(img, 0x2370, b"\0\0strlen\0");
+        p32(img, 0x2008, 0x2370);
+        p32(img, 0x2018, 0x2370);
+    };
+
+    // 2a. Positive: spill `&local` at `[esp+8]`, push clean `0` (`[esp+0]`, spill at `[esp+0xc]`),
+    //     call `TlsGetValue` (`Stdcall(4)`): spill survives shifted to `[esp+8]`, post-call local
+    //     proves, and reloading the spill stays exact.
+    let tls_spill_ok = asm(|a| {
+        a.sub(esp, 0x10).unwrap(); // 0
+        a.lea(eax, ptr(esp + 0xc)).unwrap(); // 1
+        a.mov(dword_ptr(esp + 8), eax).unwrap(); // 2: spill at Base -8
+        a.xor(eax, eax).unwrap(); // 3
+        a.push(0).unwrap(); // 4: clean arg0 (spill at [esp+0xc], bit 3)
+        a.call(dword_ptr(SLOT_TLS)).unwrap(); // 5: Stdcall(4) -> pops 4
+        a.mov(dword_ptr(esp + 4), eax).unwrap(); // 6: post-call local
+        a.mov(edx, dword_ptr(esp + 8)).unwrap(); // 7: reload surviving spill
+        a.mov(dword_ptr(edx), eax).unwrap(); // 8: write through spill
+        a.xor(edx, edx).unwrap(); // 9: clear tainted edx before ret
+        a.add(esp, 0x10).unwrap();
+        a.ret().unwrap();
+    });
+    let (s, ex, _) = run_with(&tls_spill_ok, &[TEXT], add_imports);
+    assert_eq!(s, Status::Private);
+    let ps = pcs(&tls_spill_ok);
+    assert!(ex.contains(&ps[6]), "post-TlsGetValue local must prove");
+
+    // 2b. Negative: surviving spill reloaded and stored to global MUST still escape `Store`!
+    let tls_spill_leak = asm(|a| {
+        a.sub(esp, 0x10).unwrap();
+        a.lea(eax, ptr(esp + 0xc)).unwrap();
+        a.mov(dword_ptr(esp + 8), eax).unwrap();
+        a.xor(eax, eax).unwrap();
+        a.push(0).unwrap();
+        a.call(dword_ptr(SLOT_TLS)).unwrap();
+        a.mov(edx, dword_ptr(esp + 8)).unwrap();
+        a.mov(dword_ptr(0x40_3800u32), edx).unwrap();
+        a.add(esp, 0x10).unwrap();
+        a.ret().unwrap();
+    });
+    let (s, _, _) = run_with(&tls_spill_leak, &[TEXT], add_imports);
+    assert_eq!(s, Status::Escaped(Escape::Store));
+
+    // 2c. Negative: tainted `[esp+0]` passed to `TlsGetValue` (`Stdcall(4)`) MUST escape `Call`!
+    let tls_bad_arg0 = asm(|a| {
+        a.sub(esp, 0x10).unwrap();
+        a.lea(eax, ptr(esp + 0xc)).unwrap();
+        a.push(eax).unwrap();
+        a.xor(eax, eax).unwrap();
+        a.call(dword_ptr(SLOT_TLS)).unwrap();
+        a.add(esp, 0x10).unwrap();
+        a.ret().unwrap();
+    });
+    let (s, _, _) = run_with(&tls_bad_arg0, &[TEXT], add_imports);
+    assert_eq!(s, Status::Escaped(Escape::Call));
+
+    // 2d. Negative: clean `[esp+0]` + tainted `[esp+4]` passed to `WaitForSingleObject`
+    //     (`Stdcall(8)`) MUST escape `Call`!
+    let wfso_bad_arg1 = asm(|a| {
+        a.sub(esp, 0x10).unwrap();
+        a.lea(eax, ptr(esp + 0xc)).unwrap();
+        a.push(eax).unwrap(); // arg1 at [esp+4]
+        a.push(0).unwrap(); // arg0 at [esp+0]
+        a.xor(eax, eax).unwrap();
+        a.call(dword_ptr(SLOT_WFSO)).unwrap();
+        a.add(esp, 0x10).unwrap();
+        a.ret().unwrap();
+    });
+    let (s, _, _) = run_with(&wfso_bad_arg1, &[TEXT], add_imports);
+    assert_eq!(s, Status::Escaped(Escape::Call));
+
+    // 2e. Negative: tainted register `ecx` across `Stdcall(4)` MUST escape `Call`!
+    let tls_bad_reg = asm(|a| {
+        a.sub(esp, 0x10).unwrap();
+        a.lea(ecx, ptr(esp + 0xc)).unwrap();
+        a.push(0).unwrap();
+        a.call(dword_ptr(SLOT_TLS)).unwrap();
+        a.xor(ecx, ecx).unwrap();
+        a.add(esp, 0x10).unwrap();
+        a.ret().unwrap();
+    });
+    let (s, _, _) = run_with(&tls_bad_reg, &[TEXT], add_imports);
+    assert_eq!(s, Status::Escaped(Escape::Call));
+
+    // 3. Exact `NOCAPTURE` cdecl arg width (`strlen: 4` vs `memcpy: 12`):
+    //    Spill `&local` (`esp + 4`, BELOW the spill slot `[esp + 8]`) at `[esp + 8]` (bit 2).
+    //    Calling `strlen(global)` (4B arg `[esp+0]` clean!) does NOT pass any frame pointer,
+    //    so `eax` is untainted (`mov [global], eax` stays Private!).
+    let strlen_clean = asm(|a| {
+        a.sub(esp, 0x10).unwrap();
+        a.lea(eax, ptr(esp + 4)).unwrap();
+        a.mov(dword_ptr(esp + 8), eax).unwrap(); // bit 2 tainted, arg_lo = esp + 4
+        a.mov(dword_ptr(esp), 0x40_3800u32).unwrap(); // bit 0 clean
+        a.xor(eax, eax).unwrap();
+        a.call(dword_ptr(SLOT_STRLEN)).unwrap(); // 4B arg window -> bit 0 clean!
+        a.mov(dword_ptr(0x40_3800u32), eax).unwrap(); // eax must be Top!
+        a.add(esp, 0x10).unwrap();
+        a.ret().unwrap();
+    });
+    let (s, _, _) = run_with(&strlen_clean, &[TEXT], add_imports);
+    assert_eq!(
+        s,
+        Status::Private,
+        "strlen(global) with spill at [esp+8] must stay Private"
+    );
+
+    //    Same spill at `[esp + 8]` (bit 2, pointing to `esp + 4`), now calling `memcpy` (12B arg
+    //    window `0..12`, overlaps bit 2!): `arg_lo = esp + 4 < top = 12` MUST escape `Call`!
+    let memcpy_overlap = asm(|a| {
+        a.sub(esp, 0x10).unwrap();
+        a.lea(eax, ptr(esp + 4)).unwrap();
+        a.mov(dword_ptr(esp + 8), eax).unwrap(); // bit 2 inside memcpy's 12B arg window!
+        a.mov(dword_ptr(esp), 0x40_3800u32).unwrap();
+        a.mov(dword_ptr(esp + 4), 0x40_3800u32).unwrap();
+        a.xor(eax, eax).unwrap();
+        a.call(dword_ptr(SLOT_MEMCPY)).unwrap();
+        a.add(esp, 0x10).unwrap();
+        a.ret().unwrap();
+    });
+    let (s, _, _) = run_with(&memcpy_overlap, &[TEXT], add_imports);
+    assert_eq!(
+        s,
+        Status::Escaped(Escape::Call),
+        "memcpy seeing spilled ptr with arg_lo < top must escape Call"
+    );
 }

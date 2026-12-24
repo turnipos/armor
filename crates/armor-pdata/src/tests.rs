@@ -40,6 +40,7 @@ fn run_with(
         handler,
         unwind_ok: true,
         nocapture: &nocap,
+        max4_arg: None,
         readonly: &[],
         read_mem: None,
         find_chain_frag: None,
@@ -72,6 +73,7 @@ fn run_cfg(code: &[u8], saves: &[(i64, u8, u8)], frame_reg: Option<u8>, cfg: &Co
         handler: false,
         unwind_ok: true,
         nocapture: &nocap,
+        max4_arg: None,
         readonly: &[],
         read_mem: None,
         find_chain_frag: None,
@@ -448,7 +450,19 @@ fn alloca_bails_but_declared_chkstk_is_tracked() {
         a.pop(rbp)?;
         a.ret()
     });
-    assert_eq!(run(&align).status, Status::Bailed(Bail::DynamicStack));
+    assert_eq!(run(&align).status, Status::Private);
+
+    // A second distinct `and rsp` still bails `DynamicStack`.
+    let align2 = asm(|a| {
+        a.push(rbp)?;
+        a.mov(rbp, rsp)?;
+        a.and(rsp, -32)?;
+        a.and(rsp, -64)?;
+        a.mov(rsp, rbp)?;
+        a.pop(rbp)?;
+        a.ret()
+    });
+    assert_eq!(run(&align2).status, Status::Bailed(Bail::DynamicStack));
 
     let chk = asm(|a| {
         a.mov(eax, 0x5000)?;
@@ -724,6 +738,7 @@ fn run_ro_cfg(code: &[u8], fn_end: usize, readonly: &[(u64, u64)], cfg: &Config)
         handler: false,
         unwind_ok: true,
         nocapture: &nocap,
+        max4_arg: None,
         readonly,
         read_mem: None,
         find_chain_frag: None,
@@ -1889,6 +1904,7 @@ fn run_local_callees(
         handler: false,
         unwind_ok: true,
         nocapture: &nocap,
+        max4_arg: None,
         readonly: &[],
         read_mem: None,
         find_chain_frag: None,
@@ -1963,6 +1979,7 @@ fn local_nocap_leaf_all_arg_regs_and_vec3_normalize() {
         handler: false,
         unwind_ok: true,
         nocapture: &nocap,
+        max4_arg: None,
         readonly: &[],
         read_mem: None,
         find_chain_frag: None,
@@ -2058,6 +2075,7 @@ fn local_nocap_depth2_nested_and_static_memcpy_loop_and_r11_epilogue() {
         handler: false,
         unwind_ok: true,
         nocapture: &nocap,
+        max4_arg: None,
         readonly: &[],
         read_mem: None,
         find_chain_frag: None,
@@ -2100,6 +2118,7 @@ fn local_nocap_adversarial_escapes_all_rejected() {
             handler: false,
             unwind_ok: true,
             nocapture: &nocap,
+            max4_arg: None,
             readonly: &[],
             read_mem: None,
             find_chain_frag: None,
@@ -2603,6 +2622,7 @@ fn switch_table_cdqe_and_signext32_positive_and_negative() {
             handler: false,
             unwind_ok: true,
             nocapture: &|_| false,
+            max4_arg: None,
             readonly: &ro,
             read_mem: None,
             find_chain_frag: None,
@@ -2733,6 +2753,7 @@ fn local_nocap_bounded_switch_and_depth3_positive_and_negative() {
                 handler: false,
                 unwind_ok: true,
                 nocapture: &|_| false,
+                max4_arg: None,
                 readonly: ro,
                 read_mem: None,
                 find_chain_frag: None,
@@ -3041,6 +3062,7 @@ fn ro_trap_at_pdata_end_and_expanded_nocap_imports() {
             handler: false,
             unwind_ok: true,
             nocapture: &|_| false,
+            max4_arg: None,
             readonly: ro,
             read_mem: None,
             find_chain_frag: None,
@@ -3403,4 +3425,579 @@ fn unwind_codes_give_entry_relative_save_slots() {
     // UWOP_PUSH_MACHFRAME or a truncated operand: no slots.
     assert!(pe::save_slots(&[(10, 0, 0), (0, 3, 0)]).is_empty());
     assert!(pe::save_slots(&[(4, 3, u32::MAX)]).is_empty());
+}
+
+#[test]
+fn x64_two_anchor_dynamic_alignment_positive_and_negative() {
+    // 1. Positive: standard AVX aligned frame with Base-anchored locals (`[rbp-8]`),
+    //    Al-anchored locals (`[rsp+0x20]`), and Al-anchored derived array access.
+    let aligned_ok = asm(|a| {
+        a.push(rbp)?; // 0: Base -8
+        a.mov(rbp, rsp)?; // 1: rbp = Base -8
+        a.sub(rsp, 0x10)?; // 2: rsp = Base -0x18 (o_and = -0x18)
+        a.mov(qword_ptr(rbp - 8), rcx)?; // 3: Base -0x10
+        a.and(rsp, -32)?; // 4: rsp = Al +0
+        a.sub(rsp, 0x40)?; // 5: rsp = Al -0x40
+        a.mov(qword_ptr(rsp + 0x20), rdx)?; // 6: Al -0x20
+        a.lea(r9, ptr(rsp + 0x10))?; // 7: Al -0x30
+        a.mov(rax, qword_ptr(r9 + r8 * 8))?; // 8: derived Al -0x30
+        a.add(rax, qword_ptr(rbp - 8))?; // 9: Base -0x10 while rsp is Al -0x40
+        a.mov(rsp, rbp)?; // 10: back to Base -8
+        a.pop(rbp)?; // 11: Base -8
+        a.ret()
+    });
+    let is = insts(&aligned_ok);
+    let r = run_with(&aligned_ok, &[], Some(5), false, true);
+    assert_eq!(r.status, Status::Private, "{r:?}");
+    let ex: Vec<u64> = r.exact.iter().map(|e| e.0).collect();
+    let de: Vec<u64> = r.derived.iter().map(|e| e.0).collect();
+    for k in [0, 3, 6, 9, 11] {
+        assert!(ex.contains(&is[k].ip()), "expected exact at idx {k}");
+    }
+    assert_eq!(de, [is[8].ip()]);
+    // frame_lo(Base) = -0x18 + (-0x40) - (32 - 1) = -0x77.
+    assert_eq!(r.frame_lo, -0x18 - 0x40 - 31);
+    // Without `derived`, derived access drops while exact accesses remain.
+    let r_noderiv = run_with(&aligned_ok, &[], Some(5), false, false);
+    assert_eq!(r_noderiv.status, Status::Private);
+    assert!(r_noderiv.derived.is_empty());
+    assert_eq!(r_noderiv.exact, r.exact);
+
+    // 2. Positive: boundary alignments `N = 8` and `N = 4096`.
+    for n in [-8i32, -4096i32] {
+        let code = asm(|a| {
+            a.push(rbp)?;
+            a.mov(rbp, rsp)?;
+            a.and(rsp, n)?;
+            a.sub(rsp, 0x20)?;
+            a.mov(qword_ptr(rsp + 0x10), rcx)?;
+            a.mov(rsp, rbp)?;
+            a.pop(rbp)?;
+            a.ret()
+        });
+        let r = run_with(&code, &[], Some(5), false, true);
+        assert_eq!(r.status, Status::Private, "n={n}");
+        assert!(proven(&r).contains(&insts(&code)[4].ip()), "n={n}");
+    }
+
+    // 3. Negative: second `and rsp` while aligned, or distinct `(o_and, N)` across branches.
+    let second_same = asm(|a| {
+        a.push(rbp)?;
+        a.mov(rbp, rsp)?;
+        a.and(rsp, -32)?;
+        a.and(rsp, -32)?;
+        a.mov(rsp, rbp)?;
+        a.pop(rbp)?;
+        a.ret()
+    });
+    assert_eq!(run(&second_same).status, Status::Bailed(Bail::DynamicStack));
+
+    let two_distinct = asm(|a| {
+        let mut b = a.create_label();
+        let mut done = a.create_label();
+        a.push(rbp)?;
+        a.mov(rbp, rsp)?;
+        a.test(ecx, ecx)?;
+        a.jz(b)?;
+        a.and(rsp, -32)?; // o_and = -8, N = 32
+        a.mov(rsp, rbp)?;
+        a.jmp(done)?;
+        a.set_label(&mut b)?;
+        a.sub(rsp, 8)?;
+        a.and(rsp, -32)?; // o_and = -16, N = 32 (distinct!)
+        a.mov(rsp, rbp)?;
+        a.set_label(&mut done)?;
+        a.pop(rbp)?;
+        a.ret()
+    });
+    assert_eq!(
+        run(&two_distinct).status,
+        Status::Bailed(Bail::DynamicStack)
+    );
+
+    // 4. Negative: out-of-range / non-power-of-two alignment masks bail DynamicStack.
+    for bad in [-4i32, -12, -8192, 32] {
+        let code = asm(|a| {
+            a.push(rbp)?;
+            a.mov(rbp, rsp)?;
+            a.and(rsp, bad)?;
+            a.mov(rsp, rbp)?;
+            a.pop(rbp)?;
+            a.ret()
+        });
+        assert_eq!(
+            run(&code).status,
+            Status::Bailed(Bail::DynamicStack),
+            "bad={bad}"
+        );
+    }
+
+    // 5. Negative: returning while still on `Anc::Al` bails `UnbalancedRet`.
+    let unbal = asm(|a| {
+        a.and(rsp, -32)?;
+        a.ret()
+    });
+    assert_eq!(run(&unbal).status, Status::Bailed(Bail::UnbalancedRet));
+
+    // 6. Negative (cross-anchor home overlap): call at `(Al, -0x60)` with `o_and = -8, N = 32`
+    //    widens its 32-byte home `(Al, -0x60, -0x40)` to Base `[-0x87, -0x48)`.
+    //    `[rbp - 0x48]` (`Base [-0x50, -0x48)`) overlaps and MUST NOT be proven,
+    //    while `[rbp - 0x10]` (`Base [-0x18, -0x10)`) is disjoint and IS proven.
+    let cross_home = asm(|a| {
+        a.push(rbp)?; // 0
+        a.mov(rbp, rsp)?; // 1: rbp = Base -8
+        a.and(rsp, -32)?; // 2: o_and = -8, N = 32
+        a.sub(rsp, 0x60)?; // 3: rsp = Al -0x60
+        a.mov(qword_ptr(rbp - 0x48), rcx)?; // 4: Base [-0x50, -0x48) overlaps home!
+        a.mov(qword_ptr(rbp - 0x10), rdx)?; // 5: Base [-0x18, -0x10) disjoint!
+        a.call(SQRT)?; // 6: home = (Al, -0x60, -0x40) -> Base [-0x87, -0x48)
+        a.mov(rax, qword_ptr(rbp - 0x48))?; // 7: overlaps home!
+        a.add(rax, qword_ptr(rbp - 0x10))?; // 8: disjoint!
+        a.mov(rsp, rbp)?;
+        a.pop(rbp)?;
+        a.ret()
+    });
+    let is = insts(&cross_home);
+    let r = run_with(&cross_home, &[], Some(5), false, true);
+    assert_eq!(r.status, Status::Private, "{r:?}");
+    let p = proven(&r);
+    assert!(
+        !p.contains(&is[4].ip()),
+        "cross-anchor home store must stay TSO"
+    );
+    assert!(
+        !p.contains(&is[7].ip()),
+        "cross-anchor home load must stay TSO"
+    );
+    assert!(
+        p.contains(&is[5].ip()),
+        "disjoint Base store must be proven"
+    );
+    assert!(p.contains(&is[8].ip()), "disjoint Base load must be proven");
+
+    // 7. Negative (cross-anchor spill overwrite must degrade, never delete):
+    //    Spill frame pointer at `[rbp - 0x18]` (`Base [-0x20, -0x18)`), align `and rsp, -32`
+    //    (`o_and = -8, N = 32`), `sub rsp, 0x40`, write 0 to `[rsp + 0x20]`
+    //    (`Al [-0x20, -0x18)` -> Base `[-0x47, -0x20)` — wait: use `[rsp + 0x28]` ->
+    //    Base `[-0x3f, -0x18)` overlapping `[-0x20, -0x18)`!). Reloading `[rbp - 0x18]`
+    //    into `rax` and returning MUST still escape `Escape::Return`.
+    let cross_spill = asm(|a| {
+        a.push(rbp)?;
+        a.mov(rbp, rsp)?; // rbp = Base -8
+        a.sub(rsp, 0x20)?; // rsp = Base -0x28
+        a.lea(rax, ptr(rbp - 0x20))?; // Base -0x28
+        a.mov(qword_ptr(rbp - 0x18), rax)?; // spill at Base [-0x20, -0x18)
+        a.xor(eax, eax)?;
+        a.add(rsp, 0x20)?; // back to Base -8 (slot stays tracked!)
+        a.and(rsp, -32)?; // o_and = -8, N = 32
+        a.sub(rsp, 0x40)?; // rsp = Al -0x40
+        a.mov(qword_ptr(rsp + 0x28), 0)?; // Al [-0x18, -0x10) -> Base [-0x3f, -0x18)
+        a.mov(rax, qword_ptr(rbp - 0x18))?; // MUST still be tainted!
+        a.mov(rsp, rbp)?;
+        a.pop(rbp)?;
+        a.ret()
+    });
+    assert_eq!(
+        run_with(&cross_spill, &[], Some(5), false, true).status,
+        Status::Escaped(Escape::Return)
+    );
+}
+
+#[test]
+fn msvc_r11_epilogue_save_slots_and_vmovapd_vmovupd() {
+    // Unwind saves: rbx at +0x10, rsi at +0x18, rdi at -8, xmm6 at -0x18, xmm7 at -0x28.
+    let saves: [(i64, u8, u8); 5] = [
+        (0x10, 8, 3),
+        (0x18, 8, 6),
+        (-8, 8, 7),
+        (-0x18, 16, 16 + 6),
+        (-0x28, 16, 16 + 7),
+    ];
+    let build = |mid: &dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>| {
+        asm(|a| {
+            a.mov(qword_ptr(rsp + 0x10), rbx)?; // 0
+            a.mov(qword_ptr(rsp + 0x18), rsi)?; // 1
+            a.push(rdi)?; // 2: Base -8
+            a.sub(rsp, 0x60)?; // 3: rsp = Base -0x68
+            a.vmovapd(xmmword_ptr(rsp + 0x50), xmm6)?; // 4: Base -0x18
+            a.vmovupd(xmmword_ptr(rsp + 0x40), xmm7)?; // 5: Base -0x28
+            a.lea(rcx, ptr(rsp + 0x20))?; // 6
+            a.call(SPAWN)?; // 7: ESCAPE!
+            a.mov(rax, qword_ptr(rsp + 0x20))?; // 8: post-escape local (must NOT prove)
+            a.lea(r11, ptr(rsp + 0x60))?; // 9: r11 = Base -8 (hits rdi save slot!)
+            mid(a)?;
+            a.mov(rbx, qword_ptr(r11 + 0x18))?; // restore rbx (Base +0x10)
+            a.mov(rsi, qword_ptr(r11 + 0x20))?; // restore rsi (Base +0x18)
+            a.vmovapd(xmm6, xmmword_ptr(r11 - 0x10))?; // restore xmm6 (Base -0x18)
+            a.vmovupd(xmm7, xmmword_ptr(r11 - 0x20))?; // restore xmm7 (Base -0x28)
+            a.mov(rsp, r11)?;
+            a.pop(rdi)?;
+            a.ret()
+        })
+    };
+
+    // 1. Positive: clean MSVC `lea r11` epilogue rescues ALL 5 save slots (incl. Vmovapd/Vmovupd).
+    let clean = build(&|_| Ok(()));
+    let is = insts(&clean);
+    let r = run_cfg(&clean, &saves, None, &Config::default());
+    assert_eq!(r.status, Status::Escaped(Escape::Call));
+    let p = proven(&r);
+    for idx in [0, 1, 2, 4, 5, 10, 11, 12, 13, 15] {
+        assert!(
+            p.contains(&is[idx].ip()),
+            "save/restore idx {idx} ({:?}) must be proven",
+            is[idx]
+        );
+    }
+    assert!(
+        !p.contains(&is[8].ip()),
+        "post-escape local must remain TSO"
+    );
+
+    // 2. Adversarial negatives: any misuse of `r11` MUST mark rdi's save slot taken
+    //    so `pop rdi` is NOT proven.
+    let pop_rdi_ip = |code: &[u8]| insts(code)[insts(code).len() - 2].ip();
+
+    // 2a. `r11` escapes to global memory (`mov [r8], r11`).
+    let esc_global = build(&|a| a.mov(qword_ptr(r8), r11));
+    assert!(
+        !proven(&run_cfg(&esc_global, &saves, None, &Config::default()))
+            .contains(&pop_rdi_ip(&esc_global))
+    );
+
+    // 2b. `r11` live at a call (`call SPAWN`).
+    let esc_call = build(&|a| {
+        a.call(SPAWN)?;
+        a.lea(r11, ptr(rsp + 0x60))
+    });
+    assert!(
+        !proven(&run_cfg(&esc_call, &saves, None, &Config::default()))
+            .contains(&pop_rdi_ip(&esc_call))
+    );
+
+    // 2c. Non-exact access through `r11` (`mov rdx, [r11 + r8]`).
+    let non_exact = build(&|a| a.mov(rdx, qword_ptr(r11 + r8)));
+    assert!(
+        !proven(&run_cfg(&non_exact, &saves, None, &Config::default()))
+            .contains(&pop_rdi_ip(&non_exact))
+    );
+
+    // 2d. Non-matching write through `r11` (`mov [r11 - 0x30], rax`).
+    let bad_write = build(&|a| a.mov(qword_ptr(r11 - 0x30), rax));
+    assert!(
+        !proven(&run_cfg(&bad_write, &saves, None, &Config::default()))
+            .contains(&pop_rdi_ip(&bad_write))
+    );
+
+    // 2e. Derived pointer from `r11` (`lea rdx, [r11 - 0x10]`).
+    let bad_lea = build(&|a| a.lea(rdx, ptr(r11 - 0x10)));
+    assert!(
+        !proven(&run_cfg(&bad_lea, &saves, None, &Config::default()))
+            .contains(&pop_rdi_ip(&bad_lea))
+    );
+
+    // 2f. `r11` merged with 0 across a branch into `MaybeFrame` then stored to global!
+    let join_escape = asm(|a| {
+        let mut alt = a.create_label();
+        let mut join = a.create_label();
+        a.push(rdi)?;
+        a.sub(rsp, 0x30)?;
+        a.lea(rcx, ptr(rsp + 0x20))?;
+        a.call(SPAWN)?;
+        a.test(eax, eax)?;
+        a.jz(alt)?;
+        a.lea(r11, ptr(rsp + 0x30))?; // Base -8 (rdi save slot)
+        a.jmp(join)?;
+        a.set_label(&mut alt)?;
+        a.xor(r11d, r11d)?; // Const(0)
+        a.set_label(&mut join)?; // r11 becomes MaybeFrame!
+        a.mov(qword_ptr(r8), r11)?;
+        a.add(rsp, 0x30)?;
+        a.pop(rdi)?;
+        a.ret()
+    });
+    let rj = run_cfg(&join_escape, &[(-8, 8, 7)], None, &Config::default());
+    assert!(!proven(&rj).contains(&pop_rdi_ip(&join_escape)));
+}
+
+#[test]
+fn x64_max4_arg_imports_spill_survival_and_adversarial() {
+    const MALLOC_VA: u64 = 0x9400;
+    let run_max4 = |code: &[u8]| -> FnReport {
+        let ranges = [(BASE, BASE + code.len() as u64)];
+        let nocap = |c: Callee| c == Callee::Direct(MEMCPY);
+        let max4 = |c: Callee| c == Callee::Direct(MALLOC_VA);
+        let inp = FnInput {
+            base: BASE,
+            bytes: code,
+            ranges: &ranges,
+            entry: BASE,
+            frame_reg: None,
+            allocs: &[],
+            saves: &[],
+            handler: false,
+            unwind_ok: true,
+            nocapture: &nocap,
+            max4_arg: Some(&max4),
+            readonly: &[],
+            read_mem: None,
+            find_chain_frag: None,
+        };
+        analyze(&inp, &Config::default())
+    };
+
+    // 1. Positive: spilled frame pointer at `[rsp+0x28]` (above 32-byte shadow space)
+    //    survives a clean `MAX4_ARG_IMPORTS` call; shadow space `[rsp+0x10]` stays TSO.
+    let ok = asm(|a| {
+        a.sub(rsp, 0x48)?; // 0
+        a.lea(rax, ptr(rsp + 0x30))?; // 1
+        a.mov(qword_ptr(rsp + 0x28), rax)?; // 2: spill above shadow space
+        a.mov(qword_ptr(rsp + 0x10), rcx)?; // 3: inside shadow space (must stay TSO)
+        a.mov(ecx, 16)?; // 4: clean arg0
+        a.xor(eax, eax)?; // 5
+        a.call(MALLOC_VA)?; // 6: MAX4_ARG_IMPORTS
+        a.mov(rdx, qword_ptr(rsp + 0x28))?; // 7: reload surviving spill
+        a.mov(qword_ptr(rdx), rax)?; // 8: exact/frame write through surviving spill
+        a.add(rsp, 0x48)?; // 9
+        a.ret()
+    });
+    let is = insts(&ok);
+    let r = run_max4(&ok);
+    assert_eq!(r.status, Status::Private, "{r:?}");
+    let p = proven(&r);
+    assert!(p.contains(&is[2].ip()), "spill store must be proven");
+    assert!(!p.contains(&is[3].ip()), "shadow space must stay TSO");
+    assert!(
+        p.contains(&is[7].ip()),
+        "post-call spill reload must be proven"
+    );
+    assert!(
+        p.contains(&is[8].ip()),
+        "write through surviving spill must be proven"
+    );
+
+    // 2. Negative: same code calling non-max4 `SPAWN` MUST escape `Escape::Call`.
+    let unknown = asm(|a| {
+        a.sub(rsp, 0x48)?;
+        a.lea(rax, ptr(rsp + 0x30))?;
+        a.mov(qword_ptr(rsp + 0x28), rax)?;
+        a.mov(ecx, 16)?;
+        a.xor(eax, eax)?;
+        a.call(SPAWN)?;
+        a.add(rsp, 0x48)?;
+        a.ret()
+    });
+    assert_eq!(run_max4(&unknown).status, Status::Escaped(Escape::Call));
+
+    // 3. Negative: tainted register arg (`rcx` or `r9`) to `MAX4_ARG_IMPORTS` MUST escape!
+    let tainted_rcx = asm(|a| {
+        a.sub(rsp, 0x48)?;
+        a.lea(rcx, ptr(rsp + 0x30))?;
+        a.call(MALLOC_VA)?;
+        a.add(rsp, 0x48)?;
+        a.ret()
+    });
+    assert_eq!(
+        run_max4(&tainted_rcx).status,
+        Status::Escaped(Escape::Call),
+        "MAX4_ARG_IMPORTS is strictly NOT NoCapture"
+    );
+
+    let tainted_r9 = asm(|a| {
+        a.sub(rsp, 0x48)?;
+        a.lea(r9, ptr(rsp + 0x30))?;
+        a.call(MALLOC_VA)?;
+        a.add(rsp, 0x48)?;
+        a.ret()
+    });
+    assert_eq!(run_max4(&tainted_r9).status, Status::Escaped(Escape::Call));
+
+    // 4. Negative: spilled frame pointer in shadow space `[rsp+0x10]` or straddling `[rsp+0x1c]`
+    //    MUST escape `Escape::Call`!
+    for off in [0x10i32, 0x1ci32] {
+        let shadow_spill = asm(|a| {
+            a.sub(rsp, 0x48)?;
+            a.lea(rax, ptr(rsp + 0x30))?;
+            a.mov(qword_ptr(rsp + off), rax)?;
+            a.xor(eax, eax)?;
+            a.mov(ecx, 16)?;
+            a.call(MALLOC_VA)?;
+            a.add(rsp, 0x48)?;
+            a.ret()
+        });
+        assert_eq!(
+            run_max4(&shadow_spill).status,
+            Status::Escaped(Escape::Call),
+            "shadow spill at +{off:#x} must escape"
+        );
+    }
+
+    // 5. Negative: surviving spill reloaded and returned in `rax` MUST still escape `Return`!
+    let spill_returned = asm(|a| {
+        a.sub(rsp, 0x48)?;
+        a.lea(rax, ptr(rsp + 0x30))?;
+        a.mov(qword_ptr(rsp + 0x28), rax)?;
+        a.xor(eax, eax)?;
+        a.mov(ecx, 16)?;
+        a.call(MALLOC_VA)?;
+        a.mov(rax, qword_ptr(rsp + 0x28))?;
+        a.add(rsp, 0x48)?;
+        a.ret()
+    });
+    assert_eq!(
+        run_max4(&spill_returned).status,
+        Status::Escaped(Escape::Return)
+    );
+
+    // 6. Table & PE32+ end-to-end verification: `MAX4_ARG_IMPORTS` entries are orthogonal
+    //    to `NOCAPTURE_IMPORTS` and exclude >=5-arg and variadic APIs.
+    for sym in [
+        b"malloc" as &[u8],
+        b"free",
+        b"calloc",
+        b"realloc",
+        b"sinf",
+        b"cosf",
+        b"sqrtf",
+        b"atan2f",
+        b"powf",
+        b"EnterCriticalSection",
+        b"LeaveCriticalSection",
+        b"TlsGetValue",
+        b"HeapAlloc",
+        b"HeapFree",
+        b"WaitForSingleObject",
+        b"AcquireSRWLockExclusive",
+        b"ReleaseSRWLockExclusive",
+        b"AcquireSRWLockShared",
+        b"ReleaseSRWLockShared",
+    ] {
+        assert!(pe::MAX4_ARG_IMPORTS.contains(&sym), "missing {sym:?}");
+        assert!(
+            !pe::NOCAPTURE_IMPORTS.contains(&sym),
+            "{sym:?} must NOT be in NOCAPTURE_IMPORTS"
+        );
+    }
+    for bad in [
+        b"ReadFile" as &[u8],
+        b"WriteFile",
+        b"CreateFileW",
+        b"CreateThread",
+        b"MultiByteToWideChar",
+        b"WideCharToMultiByte",
+        b"printf",
+        b"sprintf",
+        b"snprintf",
+    ] {
+        assert!(
+            !pe::MAX4_ARG_IMPORTS.contains(&bad),
+            "5+-arg/variadic {bad:?} must NOT be in MAX4_ARG_IMPORTS"
+        );
+    }
+
+    // End-to-end PE32+ image importing `malloc` and `EnterCriticalSection` via IAT + thunk.
+    let base: u64 = 0x1_4000_0000;
+    let mut pe_buf = alloc::vec![0u8; 0x4000];
+    let pe_w16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    let pe_w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    let pe_w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    pe_buf[0..2].copy_from_slice(b"MZ");
+    pe_w32(&mut pe_buf, 0x3c, 0x80);
+    let nt = 0x80usize;
+    pe_buf[nt..nt + 4].copy_from_slice(b"PE\0\0");
+    pe_w16(&mut pe_buf, nt + 4, 0x8664);
+    pe_w16(&mut pe_buf, nt + 6, 2); // .text, .rdata
+    pe_w16(&mut pe_buf, nt + 20, 0xf0);
+    let opt = nt + 24;
+    pe_w16(&mut pe_buf, opt, 0x20b);
+    pe_w64(&mut pe_buf, opt + 24, base);
+    pe_w32(&mut pe_buf, opt + 32, 0x1000);
+    pe_w32(&mut pe_buf, opt + 56, 0x4000);
+    pe_w32(&mut pe_buf, opt + 60, 0x200);
+    pe_w32(&mut pe_buf, opt + 108, 16);
+    pe_w32(&mut pe_buf, opt + 112 + 8, 0x2000); // Import dir
+    pe_w32(&mut pe_buf, opt + 112 + 12, 0x40);
+    pe_w32(&mut pe_buf, opt + 112 + 3 * 8, 0x2400); // Exception dir (.pdata)
+    pe_w32(&mut pe_buf, opt + 112 + 3 * 8 + 4, 12);
+    let sec = opt + 0xf0;
+    pe_buf[sec..sec + 5].copy_from_slice(b".text");
+    pe_w32(&mut pe_buf, sec + 8, 0x1000);
+    pe_w32(&mut pe_buf, sec + 12, 0x1000);
+    pe_w32(&mut pe_buf, sec + 16, 0x1000);
+    pe_w32(&mut pe_buf, sec + 20, 0x1000);
+    pe_w32(&mut pe_buf, sec + 36, 0x6000_0020);
+    pe_buf[sec + 40..sec + 46].copy_from_slice(b".rdata");
+    pe_w32(&mut pe_buf, sec + 40 + 8, 0x2000);
+    pe_w32(&mut pe_buf, sec + 40 + 12, 0x2000);
+    pe_w32(&mut pe_buf, sec + 40 + 16, 0x2000);
+    pe_w32(&mut pe_buf, sec + 40 + 20, 0x2000);
+    pe_w32(&mut pe_buf, sec + 40 + 36, 0x4000_0040);
+    // Import descriptor at 0x2000: INT at 0x2100, name at 0x2200, IAT at 0x2180.
+    pe_w32(&mut pe_buf, 0x2000, 0x2100);
+    pe_w32(&mut pe_buf, 0x2000 + 12, 0x2200);
+    pe_w32(&mut pe_buf, 0x2000 + 16, 0x2180);
+    pe_buf[0x2200..0x220c].copy_from_slice(b"ucrtbase.dll");
+    pe_buf[0x2222..0x2229].copy_from_slice(b"malloc\0");
+    pe_buf[0x2242..0x2257].copy_from_slice(b"EnterCriticalSection\0");
+    pe_w64(&mut pe_buf, 0x2100, 0x2220);
+    pe_w64(&mut pe_buf, 0x2108, 0x2240);
+    pe_w64(&mut pe_buf, 0x2180, 0x2220);
+    pe_w64(&mut pe_buf, 0x2188, 0x2240);
+
+    // Function at 0x1000 calls `jmp [rip+iat_malloc]` thunk at 0x1100 and direct `call [rip+iat_ecs]`.
+    let fn_va = base + 0x1000;
+    let thunk_va = base + 0x1100;
+    let iat_malloc_va = base + 0x2180;
+    let iat_ecs_va = base + 0x2188;
+    let (mut fn_code, call_ip) = {
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut lbl = a.create_label();
+        a.sub(rsp, 0x48).unwrap();
+        a.lea(rax, ptr(rsp + 0x30)).unwrap();
+        a.mov(qword_ptr(rsp + 0x28), rax).unwrap();
+        a.mov(ecx, 16).unwrap();
+        a.xor(eax, eax).unwrap();
+        a.call(thunk_va).unwrap(); // thunk -> malloc
+        a.mov(rcx, rbx).unwrap(); // clean heap ptr to critical section
+        a.set_label(&mut lbl).unwrap();
+        a.db(&[0xff, 0x15, 0, 0, 0, 0]).unwrap(); // call qword ptr [rip + rel32]
+        a.mov(rdx, qword_ptr(rsp + 0x28)).unwrap();
+        a.mov(qword_ptr(rdx), rax).unwrap();
+        a.add(rsp, 0x48).unwrap();
+        a.ret().unwrap();
+        let res = a
+            .assemble_options(
+                fn_va,
+                iced_x86::BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
+            )
+            .unwrap();
+        let ip = res.label_ip(&lbl).unwrap();
+        (res.inner.code_buffer, ip)
+    };
+    let call_off = (call_ip - fn_va) as usize;
+    let call_rel = (iat_ecs_va as i64 - (call_ip as i64 + 6)) as i32;
+    fn_code[call_off + 2..call_off + 6].copy_from_slice(&call_rel.to_le_bytes());
+    let thunk_rel = (iat_malloc_va as i64 - (thunk_va as i64 + 6)) as i32;
+    let mut thunk_code = [0xffu8, 0x25, 0, 0, 0, 0];
+    thunk_code[2..6].copy_from_slice(&thunk_rel.to_le_bytes());
+    pe_buf[0x1000..0x1000 + fn_code.len()].copy_from_slice(&fn_code);
+    pe_buf[0x1100..0x1100 + thunk_code.len()].copy_from_slice(&thunk_code);
+    // .pdata entry + minimal UNWIND_INFO at 0x2440.
+    pe_w32(&mut pe_buf, 0x2400, 0x1000);
+    pe_w32(&mut pe_buf, 0x2404, 0x1000 + fn_code.len() as u32);
+    pe_w32(&mut pe_buf, 0x2408, 0x2440);
+    pe_buf[0x2440] = 1; // version 1, flags 0, 0 codes
+
+    let img = Image::parse(base, &pe_buf).unwrap();
+    assert!(img.is_max4_arg_slot(iat_malloc_va));
+    assert!(img.is_max4_arg_slot(iat_ecs_va));
+    assert!(!img.is_nocapture_slot(iat_malloc_va));
+    assert!(!img.is_nocapture_slot(iat_ecs_va));
+    let r_eager = analyze_function(&img, &img.funcs[0], &Config::default());
+    assert_eq!(r_eager.status, Status::Private, "{r_eager:?}");
+
+    let mut lazy = LazyModule::from_bytes(base, &pe_buf, Config::default()).unwrap();
+    let h_lazy = lazy.analyze_pc_slice(fn_va, &pe_buf).unwrap();
+    assert_eq!(h_lazy.status, Status::Private);
+    assert_eq!(h_lazy.frame_ranges, to_ranges(&r_eager.exact));
 }
