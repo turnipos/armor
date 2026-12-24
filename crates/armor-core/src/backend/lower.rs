@@ -3288,7 +3288,7 @@ impl<'a> Lower<'a> {
         els: Block,
         block_labels: &[Label],
     ) -> Result<(usize, bool), Error> {
-        if self.is_loop_backedge(then) {
+        if self.is_loop_backedge(then) || self.is_counted_latch(cond, then, els) {
             return self.lower_loop_backedge_brif(cond, then, els, block_labels);
         }
         // Trap exits and exits that write cached x87 state back are cold: out of
@@ -3387,7 +3387,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 if self.in_loop_active && !self.is_in_loop(bi) {
-                    self.leave_loop_to_post()?;
+                    self.leave_loop_to_post(bi)?;
                 }
             }
             keep_nzcv = false;
@@ -3398,7 +3398,7 @@ impl<'a> Lower<'a> {
                         return Err(unsupported("block arguments"));
                     }
                     if self.in_loop_active && !self.is_in_loop(t.0 as usize) {
-                        self.leave_loop_to_post()?;
+                        self.leave_loop_to_post(t.0 as usize)?;
                     } else if !(self.in_loop_active && self.loop_x87_env().is_some())
                         && self.region_x87.is_none()
                     {
@@ -3486,7 +3486,7 @@ impl<'a> Lower<'a> {
                 if inline_cont {
                     self.out.push(MInst::Label(block_labels[bi]));
                     if self.in_loop_active && !self.is_in_loop(bi) {
-                        self.leave_loop_to_post()?;
+                        self.leave_loop_to_post(bi)?;
                     }
                 } else {
                     self.out.push(MInst::BlockBegin(bi as u32));
@@ -3510,7 +3510,7 @@ impl<'a> Lower<'a> {
                                 self.x87_fp = self.loop_x87_env();
                                 self.in_loop_active = true;
                                 if !self.is_trap_exit(Block(bi as u32)) {
-                                    self.leave_loop_to_post()?;
+                                    self.leave_loop_to_post(bi)?;
                                 }
                             } else {
                                 self.in_loop_active = false;
@@ -3573,7 +3573,7 @@ impl<'a> Lower<'a> {
             match &f.blocks[bi].term {
                 Some(Term::Br(t, args)) => {
                     if self.in_loop_active && !self.is_in_loop(t.0 as usize) {
-                        self.leave_loop_to_post()?;
+                        self.leave_loop_to_post(t.0 as usize)?;
                     } else if !(self.in_loop_active && self.loop_x87_env().is_some())
                         && self.region_x87.is_none()
                     {
@@ -3616,12 +3616,13 @@ impl<'a> Lower<'a> {
                     bi += 1;
                 }
                 Some(Term::BrIf { cond, then, els }) => {
-                    let is_inline = then.0 as usize == bi + 1
+                    let is_inline = (then.0 as usize == bi + 1
                         && els.0 as usize == bi + 2
                         && self.is_exit_only(*then)
                         && preds[then.0 as usize] == 1
                         && preds[els.0 as usize] == 1
-                        && f.blocks[els.0 as usize].params.is_empty();
+                        && f.blocks[els.0 as usize].params.is_empty())
+                        || self.is_counted_latch(*cond, *then, *els);
                     if is_inline {
                         let (next, cont) =
                             self.lower_inline_side_exit(*cond, *then, *els, block_labels)?;
@@ -3814,7 +3815,7 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    fn terminate(&mut self, b: Block) -> Result<(), Error> {
+    pub(super) fn terminate(&mut self, b: Block) -> Result<(), Error> {
         let f = self.f;
         match &f.block(b).term {
             Some(Term::Exit { kind, state }) => self.exit(*kind, state, f.x87_exit(b)),
@@ -4763,7 +4764,7 @@ impl<'a> Lower<'a> {
         }
         let xs = self.f.x87_snapshot(pc);
         if self.in_loop_active {
-            self.flush_loop_x87_fault_stub(xs);
+            self.flush_loop_x87_fault_stub(xs, state)?;
         }
         if let Some(xs) = xs {
             self.flush_x87_snapshot(xs)?;
@@ -12983,7 +12984,7 @@ impl<'a> Lower<'a> {
             self.zero_ymm_hi(zeros, !dirty);
         }
         if iter_gt0_zeros != 0 {
-            self.emit_loop_iter_gt0_zero_ymm(iter_gt0_zeros, !dirty);
+            self.emit_loop_iter_gt0_zero_ymm(iter_gt0_zeros, !dirty, Some(state))?;
         }
         let mut moves = [(PReg::ZR, ZR); 44];
         let mut n_moves = 0usize;
