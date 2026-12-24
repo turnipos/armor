@@ -3507,6 +3507,9 @@ fn wave2_simd_ptest_pmulld_store_group_and_rep_cmp_codegen() {
 
 #[test]
 fn wave3_counted_chunk_countdown_inclusive_and_addr_licm() {
+    let Some(_) = super::a64::tests::llvm_mc() else {
+        return;
+    };
     let opts = Options {
         fuel_poll: false,
         in_region_loops: true,
@@ -3559,6 +3562,9 @@ fn wave3_counted_chunk_countdown_inclusive_and_addr_licm() {
 
 #[test]
 fn wave4_fmul_elem_zero_mask_and_frame_shufb_licm() {
+    let Some(_) = super::a64::tests::llvm_mc() else {
+        return;
+    };
     // 1. Broadcast-lane `fmul.4s` (`mulps xmm0, shufps(xmm1, 0xaa)`).
     #[rustfmt::skip]
     let fmul_bc: &[u8] = &[
@@ -3635,6 +3641,9 @@ fn wave4_fmul_elem_zero_mask_and_frame_shufb_licm() {
 
 #[test]
 fn wave5_empty_side_exit_forwarding_sp_coalesce_and_half_nibble_af() {
+    let Some(_) = super::a64::tests::llvm_mc() else {
+        return;
+    };
     let opts = Options::default();
     let dis_all = |c: &super::Compiled| -> String {
         let words: Vec<u32> = c
@@ -3787,6 +3796,9 @@ fn wave5_empty_side_exit_forwarding_sp_coalesce_and_half_nibble_af() {
 
 #[test]
 fn wave5_counted_chunk_x87_ymm_zero_and_inverted_latch() {
+    let Some(_) = super::a64::tests::llvm_mc() else {
+        return;
+    };
     let opts = Options {
         fuel_poll: false,
         in_region_loops: true,
@@ -3911,6 +3923,9 @@ fn wave5_counted_chunk_x87_ymm_zero_and_inverted_latch() {
 
 #[test]
 fn wave5_addr_anchoring_hi12_lo_and_vfmla_elem() {
+    let Some(_) = super::a64::tests::llvm_mc() else {
+        return;
+    };
     let dis_hot = |code: &[u8], opts: &Options| -> String {
         let c = crate::translate(code, PC, opts).unwrap();
         let words: Vec<u32> = c.code[..c.hot()]
@@ -4073,6 +4088,9 @@ fn wave5_addr_anchoring_hi12_lo_and_vfmla_elem() {
 
 #[test]
 fn x86_loop_addr_licm_honors_narrow32_wrap() {
+    let Some(_) = super::a64::tests::llvm_mc() else {
+        return;
+    };
     // 32-bit loop reading `[ebp - 0x400]` (`ea_with_delta` emits `Add(GetReg(EBP), 0xfffffc00)`
     // in `Ty::I64` followed by `Trunc.I32 + Zext.I64`, marked `narrow32`). Preheader addr LICM
     // MUST emit a 32-bit W-register add/sub (`sub w.., w29, #1024`) so bits [63:32] stay 0;
