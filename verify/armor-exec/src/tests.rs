@@ -3232,6 +3232,189 @@ fn x87_transcendentals_and_scaling_match_rosetta() {
     }
 }
 
+/// `(x, y)` pairs for `FPREM`: every edge of the inline fast path (exponent
+/// differences around 0 and 11, `y` exponents around 53 and 0x7f3), partial
+/// reductions, zeros, subnormals, infinities, NaNs, exact multiples and
+/// pseudo-random significands.
+pub(crate) fn fprem_pairs() -> Vec<(f64, f64)> {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mk = |sign: u64, exp: u64, frac: u64| {
+        f64::from_bits(sign << 63 | exp << 52 | frac & ((1 << 52) - 1))
+    };
+    let mut v = Vec::new();
+    for ey in [
+        1u64, 2, 51, 52, 53, 54, 1000, 1023, 1024, 0x7f2, 0x7f3, 0x7f4, 0x7fe,
+    ] {
+        for d in [
+            -60i64, -2, -1, 0, 1, 2, 3, 10, 11, 12, 13, 31, 63, 64, 65, 200,
+        ] {
+            let ex = ey as i64 + d;
+            if !(0..=0x7fe).contains(&ex) {
+                continue;
+            }
+            for (fx, fy) in [
+                (0, 0),
+                (0, (1 << 52) - 1),
+                ((1 << 52) - 1, 0),
+                (1, 0),
+                (0, 1),
+                (rnd(), rnd()),
+                (rnd(), rnd()),
+            ] {
+                let r = rnd();
+                v.push((mk(r & 1, ex as u64, fx), mk(r >> 1 & 1, ey, fy)));
+            }
+        }
+    }
+    let special = [
+        0.0,
+        -0.0,
+        f64::from_bits(1),
+        -f64::from_bits(0x000f_ffff_ffff_ffff),
+        f64::MIN_POSITIVE,
+        1.0,
+        -3.0,
+        f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    for x in special {
+        for y in special {
+            v.push((x, y));
+        }
+    }
+    // Small integers and angle wrapping: what programs call `fmod` with.
+    for k in 0..200 {
+        v.push((f64::from(k) - 100.0, f64::from(k % 7 + 1)));
+        v.push((
+            (f64::from(k) - 100.0) * 0.37,
+            core::f64::consts::TAU / f64::from(k % 3 + 1),
+        ));
+    }
+    v
+}
+
+/// The fast path's own condition, so tests know which path must run.
+pub(crate) fn fprem_is_inline(x: f64, y: f64) -> bool {
+    let e = |v: f64| (v.to_bits() >> 52 & 0x7ff) as i64;
+    (53..=0x7f3).contains(&e(y)) && e(x) - e(y) <= 11
+}
+
+/// `FPREM`: the inline integer path and its side exit to the assist give the
+/// reference function's remainder and `C0`-`C3`, and Rosetta's wherever the
+/// reduction is complete; `ST(1)`, `TOP` and the slot below stay intact.
+#[test]
+fn x87_fprem_inline_and_assist_match_rosetta() {
+    use armor_core::x87::{assist_op, fprem_f64};
+    let (_g, mut f) = armor();
+    let mut ros = armor_oracle::process::Process::rosetta().unwrap();
+    #[rustfmt::skip]
+    let code = [
+        0xdb, 0xe3,       // fninit
+        0xd9, 0xeb,       // fldpi
+        0xdd, 0x03,       // fld qword [rbx]      (y)
+        0xdd, 0x43, 0x08, // fld qword [rbx+8]    (x)
+        0xd9, 0xf8,       // fprem
+        0xdf, 0xe0,       // fnstsw ax
+        0xdd, 0x5b, 0x10, // fstp qword [rbx+0x10]
+        0xdd, 0x5b, 0x18, // fstp qword [rbx+0x18]
+        0xdd, 0x5b, 0x20, // fstp qword [rbx+0x20]
+    ];
+    let (mut inline, mut assisted) = (0, 0);
+    for (x, y) in fprem_pairs() {
+        let mut c = case(&code);
+        c.gpr[RBX] = MEM_BASE + 0x100;
+        c.mem[0x100..0x108].copy_from_slice(&y.to_bits().to_le_bytes());
+        c.mem[0x108..0x110].copy_from_slice(&x.to_bits().to_le_bytes());
+        f.thread.as_mut().unwrap().state.x87_assist_op = 0;
+        let sf = f.run(&c).unwrap();
+        let w = format!("fprem({x:e} {:#x}, {y:e} {:#x})", x.to_bits(), y.to_bits());
+
+        let op = f.thread.as_ref().unwrap().state.x87_assist_op;
+        if fprem_is_inline(x, y) {
+            assert_eq!(op, 0, "{w}: must stay inline");
+            inline += 1;
+        } else {
+            assert_eq!(op, assist_op::FPREM, "{w}: must take the assist");
+            assisted += 1;
+        }
+
+        let (rem, q, partial) = fprem_f64(x, y, false);
+        let cc = u64::from(q & 4) << 6 | u64::from(q & 2) << 13 | u64::from(q & 1) << 9;
+        let cc = if partial { 0x0400 } else { cc };
+        assert_eq!(read_u64(&sf.mem, 0x110), rem.to_bits(), "{w}: remainder");
+        assert_eq!(sf.gpr[RAX] & 0x7f00, cc | 5 << 11, "{w}: C0-C3 and TOP");
+        assert_eq!(read_u64(&sf.mem, 0x118), y.to_bits(), "{w}: ST(1)");
+        assert_eq!(
+            read_f64(&sf.mem, 0x120),
+            core::f64::consts::PI,
+            "{w}: ST(2)"
+        );
+
+        if x.is_finite() && y.is_finite() && y != 0.0 && !partial {
+            // All of FSW but DE (bit 1), which `fld` of a subnormal sets on
+            // x86 and Armor's x87 never models.
+            let sr = ros.run(&c).unwrap();
+            assert_eq!(
+                read_u64(&sf.mem, 0x110),
+                read_u64(&sr.mem, 0x110),
+                "{w}: Rosetta"
+            );
+            assert_eq!(
+                sf.gpr[RAX] & 0x7ffd,
+                sr.gpr[RAX] & 0x7ffd,
+                "{w}: Rosetta FSW"
+            );
+        }
+    }
+    assert!(inline > 500 && assisted > 500, "{inline} / {assisted}");
+}
+
+/// `fmod` as C libraries write it: loop on `fprem` while `C2` is set. The first
+/// passes of a large quotient go through the assist, the last one inline.
+#[test]
+fn x87_fmod_loop_matches_rust_remainder() {
+    for loops in [false, true] {
+        let (_g, mut f) = armor_with(Options {
+            in_region_loops: loops,
+            ..Options::default()
+        });
+        #[rustfmt::skip]
+        let code = [
+            0xdd, 0x03,       // fld qword [rbx]
+            0xdd, 0x43, 0x08, // fld qword [rbx+8]
+            0xd9, 0xf8,       // 1: fprem
+            0xdf, 0xe0,       // fnstsw ax
+            0xf6, 0xc4, 0x04, // test ah, 4
+            0x75, 0xf7,       // jne 1b
+            0xdd, 0xd9,       // fstp st(1)
+            0xdd, 0x5b, 0x10, // fstp qword [rbx+0x10]
+        ];
+        for (x, y) in fprem_pairs() {
+            if !x.is_finite() || !y.is_finite() || y == 0.0 {
+                continue;
+            }
+            let mut c = case(&code);
+            c.gpr[RBX] = MEM_BASE + 0x100;
+            c.mem[0x100..0x108].copy_from_slice(&y.to_bits().to_le_bytes());
+            c.mem[0x108..0x110].copy_from_slice(&x.to_bits().to_le_bytes());
+            let sf = f.run(&c).unwrap();
+            assert_eq!(
+                read_u64(&sf.mem, 0x110),
+                (x % y).to_bits(),
+                "fmod({x:e}, {y:e}) loops={loops}"
+            );
+        }
+    }
+}
+
 #[test]
 fn x87_fxsave_and_fxrstor_round_trip() {
     let (_g, mut f) = armor();
