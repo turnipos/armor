@@ -202,6 +202,9 @@ pub struct FnInput<'a> {
     pub unwind_ok: bool,
     /// Known non-capturing callee (pointer args are not escapes).
     pub nocapture: &'a dyn Fn(Callee) -> bool,
+    /// Optional known frozen `<= 4`-argument Win64 callee (may capture register
+    /// or shadow-space args, never reads caller stack above `[call_rsp + 0x20)`).
+    pub max4_arg: Option<&'a dyn Fn(Callee) -> bool>,
     /// Read-only VA ranges `[start, end)` (e.g. `.rdata`, `.text`) where
     /// bounded jump tables may reside. Empty disables switch-table resolution.
     pub readonly: &'a [(u64, u64)],
@@ -241,6 +244,14 @@ pub struct FnReport {
     pub frame_lo: i64,
 }
 
+/// Stack frame coordinate anchor: entry `RSP` (`Base`) or the aligned `RSP`
+/// established by a single `and rsp, -N` (`Al`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Anc {
+    Base,
+    Al,
+}
+
 /// Abstract GPR value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum V {
@@ -248,10 +259,10 @@ pub enum V {
     Top,
     /// Known 64-bit constant (not frame-derived).
     Const(u64),
-    /// Exactly `entry_rsp + o` (must-frame).
-    Frame(i64),
+    /// Exactly `anchor + o` (must-frame).
+    Frame(Anc, i64),
     /// Must be derived from this frame, anchored at exact offsets in `[lo, hi]`.
-    Derived { lo: i64, hi: i64 },
+    Derived { anc: Anc, lo: i64, hi: i64 },
     /// May be frame-derived (tainted for escape), or may be non-frame /
     /// mangled (never relaxed on dereference).
     MaybeFrame,
@@ -259,7 +270,7 @@ pub enum V {
 
 impl V {
     fn tainted(self) -> bool {
-        matches!(self, V::Frame(_) | V::Derived { .. } | V::MaybeFrame)
+        matches!(self, V::Frame(..) | V::Derived { .. } | V::MaybeFrame)
     }
 
     fn join(self, o: V) -> V {
@@ -267,22 +278,93 @@ impl V {
             return self;
         }
         match (self, o) {
-            (V::Frame(a), V::Frame(b)) => V::Derived {
-                lo: a.min(b),
-                hi: a.max(b),
+            (V::Frame(a, x), V::Frame(b, y)) if a == b => V::Derived {
+                anc: a,
+                lo: x.min(y),
+                hi: x.max(y),
             },
-            (V::Frame(a), V::Derived { lo, hi }) | (V::Derived { lo, hi }, V::Frame(a)) => {
+            (V::Frame(a, x), V::Derived { anc: b, lo, hi })
+            | (V::Derived { anc: b, lo, hi }, V::Frame(a, x))
+                if a == b =>
+            {
                 V::Derived {
-                    lo: lo.min(a),
-                    hi: hi.max(a),
+                    anc: a,
+                    lo: lo.min(x),
+                    hi: hi.max(x),
                 }
             }
-            (V::Derived { lo: a0, hi: a1 }, V::Derived { lo: b0, hi: b1 }) => V::Derived {
+            (
+                V::Derived {
+                    anc: a,
+                    lo: a0,
+                    hi: a1,
+                },
+                V::Derived {
+                    anc: b,
+                    lo: b0,
+                    hi: b1,
+                },
+            ) if a == b => V::Derived {
+                anc: a,
                 lo: a0.min(b0),
                 hi: a1.max(b1),
             },
             (a, b) if a.tainted() || b.tainted() => V::MaybeFrame,
             _ => V::Top,
+        }
+    }
+}
+
+/// Upper bound of `(a, o)` in `Anc::Base` coordinates (`A <= entry_rsp + o_and`).
+fn rsp_ub_with(align: Option<(i64, u64)>, a: Anc, o: i64) -> Option<i64> {
+    match a {
+        Anc::Base => Some(o),
+        Anc::Al => align.map(|(o_and, _)| o_and + o),
+    }
+}
+
+/// Sound Base-coordinate half-open interval `[lo_min, hi_max)` containing `[lo, hi)`
+/// in anchor `a`: `(Al, lo, hi)` widens to `[o_and + lo - (N - 1), o_and + hi)`.
+fn base_iv_with(align: Option<(i64, u64)>, a: Anc, lo: i64, hi: i64) -> Option<(i64, i64)> {
+    match a {
+        Anc::Base => Some((lo, hi)),
+        Anc::Al => align.map(|(o_and, n)| (o_and + lo - (n as i64 - 1), o_and + hi)),
+    }
+}
+
+/// Exact same-anchor overlap, or sound Base-widened cross-anchor overlap of
+/// half-open intervals `[lo1, hi1)` and `[lo2, hi2)`.
+fn intervals_overlap_with(
+    align: Option<(i64, u64)>,
+    a1: Anc,
+    lo1: i64,
+    hi1: i64,
+    a2: Anc,
+    lo2: i64,
+    hi2: i64,
+) -> bool {
+    if a1 == a2 {
+        lo1 < hi2 && hi1 > lo2
+    } else {
+        match (
+            base_iv_with(align, a1, lo1, hi1),
+            base_iv_with(align, a2, lo2, hi2),
+        ) {
+            (Some((l1, h1)), Some((l2, h2))) => l1 < h2 && h1 > l2,
+            _ => true,
+        }
+    }
+}
+
+/// True iff an 8-byte slot `(sa, eo)` is NOT proven strictly below `(ra, r)`.
+fn slot_live_above_rsp_with(align: Option<(i64, u64)>, ra: Anc, r: i64, sa: Anc, eo: i64) -> bool {
+    if sa == ra {
+        eo + 8 > r
+    } else {
+        match (align, sa, ra) {
+            (Some((o_and, n)), Anc::Base, Anc::Al) => eo + 8 > o_and + r - (n as i64 - 1),
+            (Some((o_and, _)), Anc::Al, Anc::Base) => o_and + eo + 8 > r,
+            _ => true,
         }
     }
 }
@@ -500,12 +582,14 @@ impl SwState {
 /// Dataflow state at a program point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct St {
+    rsp_anc: Anc,
     rsp: i64,
     r: [V; 16],
     sw: SwState,
     /// Number of active entries in `slots` (exact 8-byte own-frame slots
     /// currently holding a frame-derived value).
     slot_len: u8,
+    slot_anc: [Anc; MAX_FRAME_SLOTS],
     slots: [(i64, V); MAX_FRAME_SLOTS],
     /// A frame address may have escaped on some path to this point
     /// ([`Config::temporal`]). Once set, no slot is tracked (another thread
@@ -515,10 +599,12 @@ struct St {
 
 impl St {
     const ENTRY: Self = St {
+        rsp_anc: Anc::Base,
         rsp: 0,
         r: [V::Top; 16],
         sw: SwState::EMPTY,
         slot_len: 0,
+        slot_anc: [Anc::Base; MAX_FRAME_SLOTS],
         slots: [(0, V::Top); MAX_FRAME_SLOTS],
         esc: false,
     };
@@ -536,6 +622,7 @@ impl St {
     }
 
     fn copy_from(&mut self, src: &Self) {
+        self.rsp_anc = src.rsp_anc;
         self.rsp = src.rsp;
         self.r = src.r;
         self.sw = src.sw;
@@ -543,13 +630,14 @@ impl St {
         self.slot_len = src.slot_len;
         let n = src.slot_len as usize;
         if n > 0 {
+            self.slot_anc[..n].copy_from_slice(&src.slot_anc[..n]);
             self.slots[..n].copy_from_slice(&src.slots[..n]);
         }
     }
 
     fn get(&self, i: usize) -> V {
         if i == RSP {
-            V::Frame(self.rsp)
+            V::Frame(self.rsp_anc, self.rsp)
         } else {
             self.r[i]
         }
@@ -559,40 +647,65 @@ impl St {
         &self.slots[..self.slot_len as usize]
     }
 
-    fn has_live_slots_above_rsp(&self) -> bool {
-        self.active_slots().iter().any(|&(eo, _)| eo + 8 > self.rsp)
+    fn has_live_slots_above_rsp(&self, align: Option<(i64, u64)>) -> bool {
+        let n = self.slot_len as usize;
+        (0..n).any(|k| {
+            slot_live_above_rsp_with(
+                align,
+                self.rsp_anc,
+                self.rsp,
+                self.slot_anc[k],
+                self.slots[k].0,
+            )
+        })
     }
 
-    fn put_slot(&mut self, o: i64, v: V) -> Result<(), Escape> {
+    fn has_slots_overlapping(&self, align: Option<(i64, u64)>, a: Anc, lo: i64, hi: i64) -> bool {
         let n = self.slot_len as usize;
-        for slot in &mut self.slots[..n] {
-            if slot.0 == o {
-                slot.1 = v;
+        (0..n).any(|k| {
+            let eo = self.slots[k].0;
+            intervals_overlap_with(align, self.slot_anc[k], eo, eo + 8, a, lo, hi)
+        })
+    }
+
+    fn put_slot(&mut self, anc: Anc, o: i64, v: V) -> Result<(), Escape> {
+        let n = self.slot_len as usize;
+        for k in 0..n {
+            if self.slot_anc[k] == anc && self.slots[k].0 == o {
+                self.slots[k].1 = v;
                 return Ok(());
             }
         }
         if n >= MAX_FRAME_SLOTS {
             return Err(Escape::Store);
         }
+        self.slot_anc[n] = anc;
         self.slots[n] = (o, v);
         self.slot_len = (n + 1) as u8;
         Ok(())
     }
 
-    /// Clean store to `[lo, hi)` removes completely covered slots and degrades
-    /// partially overlapped slots to `V::MaybeFrame`.
-    fn clear_slots_range(&mut self, lo: i64, hi: i64) {
+    /// Clean store to `(a, [lo, hi))` removes completely covered same-anchor
+    /// slots and degrades partially or cross-anchor overlapped slots to
+    /// `V::MaybeFrame` (never removes a cross-anchor slot).
+    fn clear_slots_range(&mut self, align: Option<(i64, u64)>, a: Anc, lo: i64, hi: i64) {
         let mut k = 0usize;
         let mut n = self.slot_len as usize;
         while k < n {
+            let sa = self.slot_anc[k];
             let (eo, _) = self.slots[k];
             let ehi = eo + 8;
-            if eo < hi && ehi > lo {
-                if eo >= lo && ehi <= hi {
-                    n -= 1;
-                    self.slots[k] = self.slots[n];
-                    continue;
+            if sa == a {
+                if eo < hi && ehi > lo {
+                    if eo >= lo && ehi <= hi {
+                        n -= 1;
+                        self.slot_anc[k] = self.slot_anc[n];
+                        self.slots[k] = self.slots[n];
+                        continue;
+                    }
+                    self.slots[k].1 = V::MaybeFrame;
                 }
+            } else if intervals_overlap_with(align, sa, eo, ehi, a, lo, hi) {
                 self.slots[k].1 = V::MaybeFrame;
             }
             k += 1;
@@ -600,11 +713,13 @@ impl St {
         self.slot_len = n as u8;
     }
 
-    /// Degrade every slot overlapping `[lo, hi)` to `V::MaybeFrame` (never removes).
-    fn degrade_slots_range(&mut self, lo: i64, hi: i64) {
-        for slot in &mut self.slots[..self.slot_len as usize] {
-            if slot.0 < hi && slot.0 + 8 > lo {
-                slot.1 = V::MaybeFrame;
+    /// Degrade every slot overlapping `(a, [lo, hi))` to `V::MaybeFrame` (never removes).
+    fn degrade_slots_range(&mut self, align: Option<(i64, u64)>, a: Anc, lo: i64, hi: i64) {
+        let n = self.slot_len as usize;
+        for k in 0..n {
+            let eo = self.slots[k].0;
+            if intervals_overlap_with(align, self.slot_anc[k], eo, eo + 8, a, lo, hi) {
+                self.slots[k].1 = V::MaybeFrame;
             }
         }
     }
@@ -624,23 +739,25 @@ impl St {
     }
 
     /// Abstract value loaded from a memory operand of `size` bytes at `a`.
-    fn load_slots(&self, a: A, size: usize) -> V {
-        let slots = self.active_slots();
-        if slots.is_empty() {
+    fn load_slots(&self, align: Option<(i64, u64)>, a: A, size: usize) -> V {
+        let n = self.slot_len as usize;
+        if n == 0 {
             return V::Top;
         }
         match a {
             A::NotFrame => V::Top,
-            A::Exact(o) => {
+            A::Exact(la, o) => {
                 let sz = (size as i64).max(1);
                 let hi = o.saturating_add(sz);
                 if size == 8 {
                     let mut exact = None;
                     let mut overlap_other = false;
-                    for &(eo, ev) in slots {
-                        if eo == o {
+                    for k in 0..n {
+                        let sa = self.slot_anc[k];
+                        let (eo, ev) = self.slots[k];
+                        if sa == la && eo == o {
                             exact = Some(ev);
-                        } else if eo < hi && eo + 8 > o {
+                        } else if intervals_overlap_with(align, sa, eo, eo + 8, la, o, hi) {
                             overlap_other = true;
                         }
                     }
@@ -650,13 +767,16 @@ impl St {
                         return ev;
                     }
                 }
-                if slots.iter().any(|&(eo, _)| eo < hi && eo + 8 > o) {
+                if (0..n).any(|k| {
+                    let eo = self.slots[k].0;
+                    intervals_overlap_with(align, self.slot_anc[k], eo, eo + 8, la, o, hi)
+                }) {
                     V::MaybeFrame
                 } else {
                     V::Top
                 }
             }
-            A::MustDerived(_, _) | A::MaybeFrame => V::MaybeFrame,
+            A::MustDerived(..) | A::MaybeFrame => V::MaybeFrame,
         }
     }
 }
@@ -667,7 +787,7 @@ fn merge_state(slot: &mut Option<Box<St>>, edge: Box<St>, temporal: bool) -> Res
         *slot = Some(edge);
         return Ok(true);
     };
-    if old.rsp != edge.rsp {
+    if old.rsp_anc != edge.rsp_anc || old.rsp != edge.rsp {
         return Err(Halt::Bail(Bail::StackMismatch));
     }
     let mut changed = false;
@@ -697,14 +817,14 @@ fn merge_state(slot: &mut Option<Box<St>>, edge: Box<St>, temporal: bool) -> Res
     if !old.esc && (old.slot_len > 0 || edge.slot_len > 0) {
         // Sound union of tracked tainted slots: a slot absent on one predecessor
         // joins with `V::Top` -> `V::MaybeFrame` (stays tainted!).
+        let en = edge.slot_len as usize;
         let mut k = 0usize;
         while k < old.slot_len as usize {
+            let sa = old.slot_anc[k];
             let (o, v) = old.slots[k];
-            let w = edge
-                .active_slots()
-                .iter()
-                .find(|s| s.0 == o)
-                .map_or(V::Top, |s| s.1);
+            let w = (0..en)
+                .find(|&j| edge.slot_anc[j] == sa && edge.slots[j].0 == o)
+                .map_or(V::Top, |j| edge.slots[j].1);
             let j = v.join(w);
             if j != v {
                 old.slots[k].1 = j;
@@ -712,10 +832,13 @@ fn merge_state(slot: &mut Option<Box<St>>, edge: Box<St>, temporal: bool) -> Res
             }
             k += 1;
         }
-        for &(o, w) in edge.active_slots() {
-            if !old.active_slots().iter().any(|s| s.0 == o) {
+        for ek in 0..en {
+            let sa = edge.slot_anc[ek];
+            let (o, w) = edge.slots[ek];
+            let on = old.slot_len as usize;
+            if !(0..on).any(|j| old.slot_anc[j] == sa && old.slots[j].0 == o) {
                 let j = w.join(V::Top);
-                if let Err(e) = old.put_slot(o, j) {
+                if let Err(e) = old.put_slot(sa, o, j) {
                     if !temporal {
                         return Err(Halt::Escape(e));
                     }
@@ -733,8 +856,8 @@ fn merge_state(slot: &mut Option<Box<St>>, edge: Box<St>, temporal: bool) -> Res
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum A {
     NotFrame,
-    Exact(i64),
-    MustDerived(i64, i64),
+    Exact(Anc, i64),
+    MustDerived(Anc, i64, i64),
     MaybeFrame,
 }
 
@@ -754,27 +877,29 @@ fn addr(st: &St, seg: Register, base: Register, index: Register, scale: u32, dis
     let vi = gpr(index).map_or(V::Const(0), |i| st.get(i));
     let d = disp as i64;
     match (vb, vi) {
-        (V::Frame(o), V::Const(c)) => (c as i64)
+        (V::Frame(a, o), V::Const(c)) => (c as i64)
             .checked_mul(scale as i64)
             .and_then(|x| x.checked_add(o))
             .and_then(|x| x.checked_add(d))
             .and_then(bounded)
-            .map_or(A::MaybeFrame, A::Exact),
-        (V::Const(c), V::Frame(o)) if scale == 1 => (c as i64)
+            .map_or(A::MaybeFrame, |x| A::Exact(a, x)),
+        (V::Const(c), V::Frame(a, o)) if scale == 1 => (c as i64)
             .checked_add(o)
             .and_then(|x| x.checked_add(d))
             .and_then(bounded)
-            .map_or(A::MaybeFrame, A::Exact),
-        (V::Frame(o), V::Top) => o
+            .map_or(A::MaybeFrame, |x| A::Exact(a, x)),
+        (V::Frame(a, o), V::Top) => o
             .checked_add(d)
             .and_then(bounded)
-            .map_or(A::MaybeFrame, |a| A::MustDerived(a, a)),
-        (V::Top, V::Frame(o)) if scale == 1 => o
+            .map_or(A::MaybeFrame, |x| A::MustDerived(a, x, x)),
+        (V::Top, V::Frame(a, o)) if scale == 1 => o
             .checked_add(d)
             .and_then(bounded)
-            .map_or(A::MaybeFrame, |a| A::MustDerived(a, a)),
-        (V::Derived { lo, hi }, V::Const(_) | V::Top) => A::MustDerived(lo, hi),
-        (V::Const(_) | V::Top, V::Derived { lo, hi }) if scale == 1 => A::MustDerived(lo, hi),
+            .map_or(A::MaybeFrame, |x| A::MustDerived(a, x, x)),
+        (V::Derived { anc: a, lo, hi }, V::Const(_) | V::Top) => A::MustDerived(a, lo, hi),
+        (V::Const(_) | V::Top, V::Derived { anc: a, lo, hi }) if scale == 1 => {
+            A::MustDerived(a, lo, hi)
+        }
         (b, i) if b.tainted() || i.tainted() => A::MaybeFrame,
         _ => A::NotFrame,
     }
@@ -783,8 +908,8 @@ fn addr(st: &St, seg: Register, base: Register, index: Register, scale: u32, dis
 /// Value of `lea`'s (64-bit) address computation.
 fn lea_value(st: &St, base: Register, index: Register, scale: u32, disp: u64) -> V {
     match addr(st, Register::None, base, index, scale, disp) {
-        A::Exact(o) => V::Frame(o),
-        A::MustDerived(lo, hi) => V::Derived { lo, hi },
+        A::Exact(a, o) => V::Frame(a, o),
+        A::MustDerived(a, lo, hi) => V::Derived { anc: a, lo, hi },
         A::MaybeFrame => V::MaybeFrame,
         A::NotFrame => {
             let vb = gpr(base).map_or(V::Const(0), |i| st.get(i));
@@ -945,11 +1070,16 @@ struct Ctx<'a, 'b> {
     ranges: Vec<(u64, u64)>,
     /// Cached raw bytes per range when `inp.bytes` is empty and `inp.read_mem` is used.
     range_bufs: Vec<Vec<u8>>,
-    /// Call-site `RSP` offsets (callee home areas start there).
-    homes: Vec<i64>,
-    /// Call-site `RSP` offsets whose shadow space `[h, h + 0x20)` received a
+    /// Single `and rsp, -N` alignment fact: `(o_and, N)` (`o_and <= 0`, `N` power of 2 in `8..=4096`).
+    align: Option<(i64, u64)>,
+    /// Lowest `RSP` offset reached per anchor.
+    lo_base: i64,
+    lo_al: i64,
+    /// Call-site `(anchor, RSP)` offsets (callee home areas start there).
+    homes: Vec<(Anc, i64)>,
+    /// Call-site `(anchor, RSP)` offsets whose shadow space `[h, h + 0x20)` received a
     /// tainted pointer spill from a proven local callee.
-    tainted_homes: Vec<i64>,
+    tainted_homes: Vec<(Anc, i64)>,
     /// Memoized local nocapture callee summaries for this function analysis.
     ncs: BTreeMap<NcKey, Option<NoCap>>,
     /// Remaining callee summaries allowed during this function analysis.
@@ -985,6 +1115,9 @@ impl<'a, 'b> Ctx<'a, 'b> {
             find_callee_frag,
             ranges: Vec::with_capacity(inp.ranges.len()),
             range_bufs: Vec::new(),
+            align: None,
+            lo_base: 0,
+            lo_al: 0,
             homes: Vec::new(),
             tainted_homes: Vec::new(),
             ncs: BTreeMap::new(),
@@ -1104,8 +1237,27 @@ impl<'a, 'b> Ctx<'a, 'b> {
         self.in_readonly(pc, 2) && self.read_at(pc, &mut b) && b == [0x0f, 0x0b]
     }
 
+    fn note_rsp(&mut self, a: Anc, o: i64) {
+        match a {
+            Anc::Base => self.lo_base = self.lo_base.min(o),
+            Anc::Al => self.lo_al = self.lo_al.min(o),
+        }
+    }
+
+    fn frame_lo(&self, a: Anc) -> i64 {
+        match a {
+            Anc::Al => self.lo_al,
+            Anc::Base => {
+                let al = self
+                    .align
+                    .map_or(i64::MAX, |(o_and, n)| o_and + self.lo_al - (n as i64 - 1));
+                self.lo_base.min(al)
+            }
+        }
+    }
+
     fn frame_reg_ok(&self, st: &St, g: usize) -> bool {
-        self.inp.frame_reg == Some(g as u8) && matches!(st.r[g], V::Frame(_))
+        self.inp.frame_reg == Some(g as u8) && matches!(st.r[g], V::Frame(..))
     }
 
     /// Any frame-derived GPR other than `RSP` (and the frame register if `fr`).
@@ -1675,7 +1827,7 @@ fn step(
                         V::MaybeFrame
                     }
                 } else {
-                    st.load_slots(a, mm.size)
+                    st.load_slots(ctx.align, a, mm.size)
                 };
                 acc = Some(match acc {
                     None => v,
@@ -1707,16 +1859,26 @@ fn step(
             && i.op1_register().size() == 8
         {
             let mm = &x.mem[0];
-            if let A::Exact(o) = addr(st, mm.seg, mm.base, mm.index, mm.scale, mm.disp)
-                && o >= st.rsp
-                && o + 8 <= 0
-            {
-                let v = st.get(src_g);
-                st.clear_slots_range(o, o + 8);
-                if let Err(e) = st.put_slot(o, v) {
-                    ctx.escape(st, e)?;
+            if let A::Exact(a, o) = addr(st, mm.seg, mm.base, mm.index, mm.scale, mm.disp) {
+                let in_own = if a == st.rsp_anc {
+                    o >= st.rsp && o + 8 <= 0
+                } else {
+                    match (
+                        rsp_ub_with(ctx.align, st.rsp_anc, st.rsp),
+                        base_iv_with(ctx.align, a, o, o + 8),
+                    ) {
+                        (Some(ub), Some((bl, bh))) => bl >= ub && bh <= 0,
+                        _ => false,
+                    }
+                };
+                if in_own {
+                    let v = st.get(src_g);
+                    st.clear_slots_range(ctx.align, a, o, o + 8);
+                    if let Err(e) = st.put_slot(a, o, v) {
+                        ctx.escape(st, e)?;
+                    }
+                    return Ok(Flow::Next);
                 }
-                return Ok(Flow::Next);
             }
         }
         ctx.escape(st, Escape::Store)?;
@@ -1748,7 +1910,7 @@ fn step(
                 x.mem[0].scale,
                 x.mem[0].disp
             ),
-            A::Exact(_)
+            A::Exact(..)
         );
     if atomic
         && !fence_idiom
@@ -1779,15 +1941,15 @@ fn step(
                 }
             } else {
                 match a {
-                    A::Exact(o) => {
+                    A::Exact(anc, o) => {
                         let hi = o.saturating_add(mm.size as i64);
                         if is_cond_write(mm.access) {
-                            st.degrade_slots_range(o, hi);
+                            st.degrade_slots_range(ctx.align, anc, o, hi);
                         } else {
-                            st.clear_slots_range(o, hi);
+                            st.clear_slots_range(ctx.align, anc, o, hi);
                         }
                     }
-                    A::MustDerived(_, _) | A::MaybeFrame => st.degrade_all_slots(),
+                    A::MustDerived(..) | A::MaybeFrame => st.degrade_all_slots(),
                     A::NotFrame => {}
                 }
             }
@@ -1818,7 +1980,10 @@ fn step(
                 _ => None,
             };
             let known = callee.is_some_and(|c| (ctx.inp.nocapture)(c));
-            let live_slots = st.has_live_slots_above_rsp();
+            let max4 = !known && callee.is_some_and(|c| ctx.inp.max4_arg.is_some_and(|f| f(c)));
+            let shadow_tainted =
+                st.has_slots_overlapping(ctx.align, st.rsp_anc, st.rsp, st.rsp + HOME);
+            let live_slots = st.has_live_slots_above_rsp(ctx.align);
             let args_tainted = if known {
                 let reg_tainted = [1usize, 2, 8, 9].iter().any(|&g| st.r[g].tainted());
                 // A known CRT routine copying from a frame with stored frame pointers
@@ -1827,9 +1992,17 @@ fn step(
                     ctx.escape(st, Escape::Call)?;
                 }
                 if st.slot_len > 0 {
-                    st.degrade_slots_range(st.rsp, st.rsp + HOME);
+                    st.degrade_slots_range(ctx.align, st.rsp_anc, st.rsp, st.rsp + HOME);
                 }
                 reg_tainted
+            } else if max4 && !tainted_in(st, &CALL_ARGS) && !shadow_tainted {
+                // Frozen <=4-arg Win64 API with clean arg registers and clean shadow
+                // space `[st.rsp, st.rsp + 0x20)`: callee never reads above shadow
+                // space, so spilled frame pointers `>= st.rsp + 0x20` survive.
+                if st.slot_len > 0 {
+                    st.degrade_slots_range(ctx.align, st.rsp_anc, st.rsp, st.rsp + HOME);
+                }
+                false
             } else {
                 if tainted_in(st, &CALL_ARGS) || live_slots {
                     if !st.esc
@@ -1837,10 +2010,10 @@ fn step(
                         && let Some(ns) = ctx.local_nocap(st, target)
                     {
                         if ns.touched_home || ns.tainted_home {
-                            ctx.homes.push(st.rsp);
+                            ctx.homes.push((st.rsp_anc, st.rsp));
                         }
                         if ns.tainted_home {
-                            ctx.tainted_homes.push(st.rsp);
+                            ctx.tainted_homes.push((st.rsp_anc, st.rsp));
                         }
                         if st.slot_len > 0 {
                             st.degrade_all_slots();
@@ -1879,7 +2052,7 @@ fn step(
                 }
             };
             if !known {
-                ctx.homes.push(st.rsp);
+                ctx.homes.push((st.rsp_anc, st.rsp));
             }
             // `mov eax, K; call __chkstk; sub rsp, rax` keeps rax iff the
             // unwind codes declare exactly that allocation.
@@ -1915,7 +2088,7 @@ fn step(
             if !st.esc && tainted_in(st, &RET_LIVE) {
                 ctx.escape(st, Escape::Return)?;
             }
-            if st.rsp != 0 {
+            if st.rsp_anc != Anc::Base || st.rsp != 0 {
                 return Err(Halt::Bail(Bail::UnbalancedRet));
             }
             return Ok(Flow::Stop);
@@ -1926,7 +2099,7 @@ fn step(
                 if !st.esc && ctx.any_tainted(st, false) {
                     ctx.escape(st, Escape::TailCall)?;
                 }
-                if st.rsp != 0 {
+                if st.rsp_anc != Anc::Base || st.rsp != 0 {
                     return Err(Halt::Bail(Bail::OutOfRange));
                 }
             }
@@ -1952,7 +2125,7 @@ fn step(
                 if !st.esc && ctx.any_tainted(st, false) {
                     ctx.escape(st, Escape::TailCall)?;
                 }
-                if st.rsp != 0 {
+                if st.rsp_anc != Anc::Base || st.rsp != 0 {
                     return Err(Halt::Bail(Bail::OutOfRange));
                 }
                 return Ok(Flow::Stop);
@@ -1990,14 +2163,14 @@ fn step(
     // RSP writes.
     if x.writes_rsp {
         let m = i.mnemonic();
-        let new = match m {
+        let new: Option<(Anc, i64)> = match m {
             Mnemonic::Push | Mnemonic::Pushfq | Mnemonic::Pushf => {
                 let sz = x
                     .mem
                     .iter()
                     .find(|m| gpr(m.base) == Some(RSP) && is_write(m.access))
                     .map_or(8, |m| m.size as i64);
-                Some(st.rsp - sz)
+                Some((st.rsp_anc, st.rsp - sz))
             }
             Mnemonic::Pop | Mnemonic::Popfq | Mnemonic::Popf => {
                 if reg_op(i, 0) == Some(RSP) {
@@ -2008,7 +2181,7 @@ fn step(
                         .iter()
                         .find(|m| gpr(m.base) == Some(RSP) && is_read(m.access))
                         .map_or(8, |m| m.size as i64);
-                    Some(st.rsp + sz)
+                    Some((st.rsp_anc, st.rsp + sz))
                 }
             }
             Mnemonic::Add | Mnemonic::Sub
@@ -2022,12 +2195,34 @@ fn step(
                     },
                 };
                 d.map(|d| {
-                    if m == Mnemonic::Add {
-                        st.rsp + d
-                    } else {
-                        st.rsp - d
-                    }
+                    (
+                        st.rsp_anc,
+                        if m == Mnemonic::Add {
+                            st.rsp + d
+                        } else {
+                            st.rsp - d
+                        },
+                    )
                 })
+            }
+            Mnemonic::And if reg_op(i, 0) == Some(RSP) && i.op0_register() == Register::RSP => {
+                let k = imm(i, 1).unwrap_or(0);
+                let n = k.unsigned_abs();
+                if k < 0 && n.is_power_of_two() && (8..=4096).contains(&n) {
+                    match (st.rsp_anc, st.rsp) {
+                        (Anc::Base, o) if o <= 0 => {
+                            match ctx.align {
+                                None => ctx.align = Some((o, n)),
+                                Some(f) if f == (o, n) => {}
+                                Some(_) => return Err(Halt::Bail(Bail::DynamicStack)),
+                            }
+                            Some((Anc::Al, 0))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
             }
             Mnemonic::Lea if i.op0_register() == Register::RSP => {
                 match lea_value(
@@ -2037,28 +2232,31 @@ fn step(
                     i.memory_index_scale(),
                     i.memory_displacement64(),
                 ) {
-                    V::Frame(o) => Some(o),
+                    V::Frame(a, o) => Some((a, o)),
                     _ => None,
                 }
             }
             Mnemonic::Mov if i.op0_register() == Register::RSP => {
                 match reg_op(i, 1).map(|g| st.get(g)) {
-                    Some(V::Frame(o)) => Some(o),
+                    Some(V::Frame(a, o)) => Some((a, o)),
                     _ => None,
                 }
             }
             Mnemonic::Leave => match st.r[5] {
-                V::Frame(o) => {
-                    st.r[5] = st.load_slots(A::Exact(o), 8);
-                    Some(o + 8)
+                V::Frame(a, o) => {
+                    st.r[5] = st.load_slots(ctx.align, A::Exact(a, o), 8);
+                    Some((a, o + 8))
                 }
                 _ => None,
             },
             _ => None,
         };
-        let old_rsp = st.rsp;
-        match new.and_then(bounded) {
-            Some(n) => st.rsp = n,
+        let (old_anc, old_rsp) = (st.rsp_anc, st.rsp);
+        match new.and_then(|(a, o)| bounded(o).map(|o| (a, o))) {
+            Some((a, n)) => {
+                st.rsp_anc = a;
+                st.rsp = n;
+            }
             None => return Err(Halt::Bail(Bail::DynamicStack)),
         }
         if i.rflags_modified() & (RflagsBits::CF | RflagsBits::ZF) != 0 {
@@ -2073,13 +2271,13 @@ fn step(
         }
         if matches!(m, Mnemonic::Push | Mnemonic::Pushfq | Mnemonic::Pushf) {
             if st.slot_len > 0 && st.rsp < old_rsp {
-                st.clear_slots_range(st.rsp, old_rsp);
+                st.clear_slots_range(ctx.align, st.rsp_anc, st.rsp, old_rsp);
             }
             return Ok(Flow::Next);
         }
         if matches!(m, Mnemonic::Pop | Mnemonic::Popfq | Mnemonic::Popf) {
             let pop_sz = (st.rsp - old_rsp).max(1) as usize;
-            let pop_v = st.load_slots(A::Exact(old_rsp), pop_sz);
+            let pop_v = st.load_slots(ctx.align, A::Exact(old_anc, old_rsp), pop_sz);
             for &(g, sz, c) in &x.writes {
                 set(st, g, sz, pop_v, c);
                 st.sw.v[g] = if sz == 4 && !c {
@@ -2151,30 +2349,35 @@ fn step(
             };
             let add = m == Mnemonic::Add;
             let v = match (a, b) {
-                (V::Frame(o), V::Const(c)) => {
+                (V::Frame(anc, o), V::Const(c)) => {
                     let n = if add {
                         o.checked_add(c as i64)
                     } else {
                         o.checked_sub(c as i64)
                     };
-                    n.and_then(bounded).map_or(V::MaybeFrame, V::Frame)
+                    n.and_then(bounded)
+                        .map_or(V::MaybeFrame, |x| V::Frame(anc, x))
                 }
-                (V::Const(c), V::Frame(o)) if add => (c as i64)
+                (V::Const(c), V::Frame(anc, o)) if add => (c as i64)
                     .checked_add(o)
                     .and_then(bounded)
-                    .map_or(V::MaybeFrame, V::Frame),
-                (V::Frame(o), V::Top) => V::Derived { lo: o, hi: o },
-                (V::Top, V::Frame(o)) if add => V::Derived { lo: o, hi: o },
-                (V::Derived { lo, hi }, V::Const(_) | V::Top) => V::Derived { lo, hi },
-                (V::Const(_) | V::Top, V::Derived { lo, hi }) if add => V::Derived { lo, hi },
+                    .map_or(V::MaybeFrame, |x| V::Frame(anc, x)),
+                (V::Frame(anc, o), V::Top) => V::Derived { anc, lo: o, hi: o },
+                (V::Top, V::Frame(anc, o)) if add => V::Derived { anc, lo: o, hi: o },
+                (V::Derived { anc, lo, hi }, V::Const(_) | V::Top) => V::Derived { anc, lo, hi },
+                (V::Const(_) | V::Top, V::Derived { anc, lo, hi }) if add => {
+                    V::Derived { anc, lo, hi }
+                }
                 (V::Const(x1), V::Const(x2)) => V::Const(if add {
                     x1.wrapping_add(x2)
                 } else {
                     x1.wrapping_sub(x2)
                 }),
                 // Pointer difference within the frame is a plain integer.
-                (V::Frame(p), V::Frame(q)) if !add => V::Const(p.wrapping_sub(q) as u64),
-                (V::Frame(_) | V::Derived { .. }, V::Frame(_) | V::Derived { .. }) if !add => {
+                (V::Frame(pa, p), V::Frame(qa, q)) if !add && pa == qa => {
+                    V::Const(p.wrapping_sub(q) as u64)
+                }
+                (V::Frame(..) | V::Derived { .. }, V::Frame(..) | V::Derived { .. }) if !add => {
                     V::Top
                 }
                 (a, b) if a.tainted() || b.tainted() => V::MaybeFrame,
@@ -2259,7 +2462,7 @@ pub(crate) fn analyze_discovered(
     let mut decode_work: Vec<u64> = vec![inp.entry];
 
     let mut round = 0usize;
-    let (order, blocks, ins_state, mut frame_lo) = loop {
+    let (order, blocks, block_of, ins_state) = loop {
         // Phase 1: recursive-descent decode of every newly discovered reachable instruction.
         let mut decode_err = false;
         'walk: while let Some(start) = decode_work.pop() {
@@ -2390,6 +2593,9 @@ pub(crate) fn analyze_discovered(
         }
 
         // Phase 3: forward fixpoint (also resolves bounded switch tables).
+        ctx.align = None;
+        ctx.lo_base = 0;
+        ctx.lo_al = 0;
         ctx.homes.clear();
         ctx.tainted_homes.clear();
         let mut ins_state: Vec<Option<Box<St>>> = vec![None; blocks.len()];
@@ -2400,7 +2606,6 @@ pub(crate) fn analyze_discovered(
         let mut work_st = St::new_entry();
         let mut pre_st = St::new_entry();
         let mut work: Vec<usize> = vec![b0];
-        let mut frame_lo = 0i64;
         let mut pending_decode: Vec<u64> = Vec::new();
         let mut iters = 0usize;
         while let Some(b) = work.pop() {
@@ -2420,7 +2625,6 @@ pub(crate) fn analyze_discovered(
                 &mut work_st,
                 &mut pre_st,
                 b,
-                &mut frame_lo,
                 None,
             ) {
                 Ok(s) => s,
@@ -2448,7 +2652,7 @@ pub(crate) fn analyze_discovered(
             }
         }
         if pending_decode.is_empty() {
-            break (order, blocks, ins_state, frame_lo);
+            break (order, blocks, block_of, ins_state);
         }
         round += 1;
         if round > MAX_SWITCH_ROUNDS {
@@ -2466,12 +2670,15 @@ pub(crate) fn analyze_discovered(
     ctx.homes.dedup();
     ctx.tainted_homes.sort_unstable();
     ctx.tainted_homes.dedup();
-    rep.frame_lo = frame_lo;
+    let align = ctx.align;
+    let flo_base = ctx.frame_lo(Anc::Base);
+    let flo_al = ctx.frame_lo(Anc::Al);
+    rep.frame_lo = flo_base;
 
     // Phase 4: classify every reachable instruction under its fixpoint state.
     let homes = core::mem::take(&mut ctx.homes);
     let tainted_homes = core::mem::take(&mut ctx.tainted_homes);
-    let flo = frame_lo;
+    let local_ranges = ctx.ranges.clone();
     let mut exact = Vec::new();
     let mut derived = Vec::new();
     let mut frame_insts = 0u32;
@@ -2490,10 +2697,10 @@ pub(crate) fn analyze_discovered(
     let mut save_taken = 0u64;
     // Slots seen receiving their register (checks the unwind-code offsets).
     let mut save_stored = 0u64;
-    let hits_saves = |lo: i64, hi: i64| -> u64 {
+    let hits_saves = |anc: Anc, lo: i64, hi: i64| -> u64 {
         let mut m = 0u64;
         for (k, &(so, sz, _)) in saves.iter().enumerate() {
-            if lo < so + sz as i64 && hi >= so {
+            if intervals_overlap_with(align, anc, lo, hi, Anc::Base, so, so + sz as i64) {
                 m |= 1 << k;
             }
         }
@@ -2505,215 +2712,332 @@ pub(crate) fn analyze_discovered(
     for (b, s0) in ins_state.iter().enumerate() {
         let Some(src) = s0.as_deref() else { continue };
         work_st.copy_from(src);
-        let mut visit = |pre: &St, post: &St, x: &Ins| {
-            let i = &x.i;
-            let classes: Vec<A> = x
-                .mem
-                .iter()
-                .map(|m| addr(pre, m.seg, m.base, m.index, m.scale, m.disp))
-                .collect();
-            if !tainted_homes.is_empty() {
-                // If any local callee spilled a tainted pointer into a caller
-                // shadow space `[h, h + HOME)`, ensure the caller never reads
-                // from (or takes an address into) that shadow space.
-                if i.mnemonic() == Mnemonic::Lea {
-                    let la = addr(
-                        pre,
-                        Register::None,
-                        i.memory_base(),
-                        i.memory_index(),
-                        i.memory_index_scale(),
-                        i.memory_displacement64(),
-                    );
-                    let hits = match la {
-                        A::Exact(off) => tainted_homes.iter().any(|&h| off >= h && off < h + HOME),
-                        A::MustDerived(lo, hi) => {
-                            tainted_homes.iter().any(|&h| lo < h + HOME && hi >= h)
-                        }
-                        A::MaybeFrame => true,
-                        A::NotFrame => false,
-                    };
-                    if hits {
-                        home_leaked = true;
-                    }
-                }
-                for (m, c) in x.mem.iter().zip(&classes) {
-                    if !is_read(m.access) {
-                        continue;
-                    }
-                    let sz = (m.size as i64).max(1);
-                    let hits = match *c {
-                        A::Exact(off) => tainted_homes
-                            .iter()
-                            .any(|&h| off < h + HOME && off + sz > h),
-                        A::MustDerived(lo, hi) => {
-                            tainted_homes.iter().any(|&h| lo < h + HOME && hi >= h)
-                        }
-                        A::MaybeFrame => true,
-                        A::NotFrame => false,
-                    };
-                    if hits {
-                        home_leaked = true;
-                    }
-                }
-                if matches!(
-                    i.flow_control(),
-                    FlowControl::Call | FlowControl::IndirectCall
-                ) {
-                    for &g in &CALL_ARGS {
-                        let hits = match pre.r[g] {
-                            V::Frame(off) => {
-                                tainted_homes.iter().any(|&h| off >= h && off < h + HOME)
-                            }
-                            V::Derived { lo, hi } => {
-                                tainted_homes.iter().any(|&h| lo < h + HOME && hi >= h)
-                            }
-                            V::MaybeFrame => true,
-                            V::Top | V::Const(_) => false,
+        let succ = {
+            let mut visit = |pre: &St, post: &St, x: &Ins| {
+                let i = &x.i;
+                let classes: Vec<A> = x
+                    .mem
+                    .iter()
+                    .map(|m| addr(pre, m.seg, m.base, m.index, m.scale, m.disp))
+                    .collect();
+                if !tainted_homes.is_empty() {
+                    // If any local callee spilled a tainted pointer into a caller
+                    // shadow space `[h, h + HOME)`, ensure the caller never reads
+                    // from (or takes an address into) that shadow space.
+                    if i.mnemonic() == Mnemonic::Lea {
+                        let la = addr(
+                            pre,
+                            Register::None,
+                            i.memory_base(),
+                            i.memory_index(),
+                            i.memory_index_scale(),
+                            i.memory_displacement64(),
+                        );
+                        let hits = match la {
+                            A::Exact(a, off) => tainted_homes.iter().any(|&(ha, h)| {
+                                intervals_overlap_with(align, a, off, off + 1, ha, h, h + HOME)
+                            }),
+                            A::MustDerived(a, lo, hi) => tainted_homes.iter().any(|&(ha, h)| {
+                                intervals_overlap_with(align, a, lo, hi + 1, ha, h, h + HOME)
+                            }),
+                            A::MaybeFrame => true,
+                            A::NotFrame => false,
                         };
                         if hits {
                             home_leaked = true;
                         }
                     }
-                }
-            }
-            if x.stack || classes.iter().any(|&c| c != A::NotFrame) {
-                frame_insts += 1;
-            }
-            if !saves.is_empty() {
-                // Every frame pointer value anywhere: its anchor names an object.
-                for st in [pre, post] {
-                    for g in 0..16 {
-                        if g == RSP || Some(g) == frame_reg {
+                    for (m, c) in x.mem.iter().zip(&classes) {
+                        if !is_read(m.access) {
                             continue;
                         }
-                        save_taken |= match st.r[g] {
-                            V::Frame(o) => hits_saves(o, o),
-                            V::Derived { lo, hi } => hits_saves(lo, hi),
-                            _ => 0,
+                        let sz = (m.size as i64).max(1);
+                        let hits = match *c {
+                            A::Exact(a, off) => tainted_homes.iter().any(|&(ha, h)| {
+                                intervals_overlap_with(align, a, off, off + sz, ha, h, h + HOME)
+                            }),
+                            A::MustDerived(a, lo, hi) => tainted_homes.iter().any(|&(ha, h)| {
+                                intervals_overlap_with(align, a, lo, hi + 1, ha, h, h + HOME)
+                            }),
+                            A::MaybeFrame => true,
+                            A::NotFrame => false,
                         };
+                        if hits {
+                            home_leaked = true;
+                        }
                     }
-                    for &(_, v) in st.active_slots() {
-                        save_taken |= match v {
-                            V::Frame(a) => hits_saves(a, a),
-                            V::Derived { lo, hi } => hits_saves(lo, hi),
-                            _ => 0,
-                        };
-                    }
-                }
-                for (m, c) in x.mem.iter().zip(&classes) {
-                    match *c {
-                        A::MustDerived(lo, hi) => save_taken |= hits_saves(lo, hi),
-                        A::Exact(off) if is_write(m.access) => {
-                            let end = off + (m.size as i64).max(1);
-                            let hit = hits_saves(off, end - 1);
-                            let src = save_source(i);
-                            for (k, &(so, sz, reg)) in saves.iter().enumerate() {
-                                if hit & 1 << k == 0 {
-                                    continue;
+                    if matches!(
+                        i.flow_control(),
+                        FlowControl::Call | FlowControl::IndirectCall
+                    ) {
+                        for &g in &CALL_ARGS {
+                            let hits = match pre.r[g] {
+                                V::Frame(a, off) => tainted_homes.iter().any(|&(ha, h)| {
+                                    intervals_overlap_with(align, a, off, off + 1, ha, h, h + HOME)
+                                }),
+                                V::Derived { anc: a, lo, hi } => {
+                                    tainted_homes.iter().any(|&(ha, h)| {
+                                        intervals_overlap_with(
+                                            align,
+                                            a,
+                                            lo,
+                                            hi + 1,
+                                            ha,
+                                            h,
+                                            h + HOME,
+                                        )
+                                    })
                                 }
-                                if so == off && end == so + sz as i64 && src == Some(reg) {
-                                    save_stored |= 1 << k;
-                                } else {
-                                    save_taken |= 1 << k;
-                                }
+                                V::MaybeFrame => true,
+                                V::Top | V::Const(_) => false,
+                            };
+                            if hits {
+                                home_leaked = true;
                             }
                         }
-                        _ => {}
                     }
                 }
-            }
-            let excluded = x.mem.is_empty()
-                || i.flow_control() != FlowControl::Next
-                || i.has_lock_prefix()
-                || i.is_string_instruction()
-                || matches!(
-                    i.mnemonic(),
-                    Mnemonic::Xchg
-                        | Mnemonic::Cmpxchg
-                        | Mnemonic::Cmpxchg8b
-                        | Mnemonic::Cmpxchg16b
-                        | Mnemonic::Xadd
-                        | Mnemonic::Enter
-                        | Mnemonic::Syscall
-                )
-                || (i.mnemonic() == Mnemonic::Pop && i.op0_kind() != OpKind::Register)
-                || (matches!(
-                    i.mnemonic(),
-                    Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
-                ) && i.op1_kind() == OpKind::Register);
-            if excluded {
-                return;
-            }
-            let lower = pre.rsp.min(post.rsp);
-            // After a (possible) escape only save slots stay private.
-            let esc = pre.esc || post.esc;
-            let mut kind_derived = false;
-            let mut need_saves = 0u64;
-            for (m, c) in x.mem.iter().zip(&classes) {
-                let size = m.size as i64;
-                if m.vsib || size == 0 {
+                if x.stack || classes.iter().any(|&c| c != A::NotFrame) {
+                    frame_insts += 1;
+                }
+                if !saves.is_empty() {
+                    // Every frame pointer value anywhere: its anchor names an object,
+                    // except `RSP`, `frame_reg`, and MSVC's epilogue `r11` when `r11`
+                    // stays exact and never reaches an escape site, non-exact access,
+                    // derived pointer, or non-matching write.
+                    for st in [pre, post] {
+                        for g in 0..16 {
+                            if g == RSP || Some(g) == frame_reg {
+                                continue;
+                            }
+                            save_taken |= match st.r[g] {
+                                V::Frame(anc, o) if g != 11 => hits_saves(anc, o, o + 1),
+                                V::Derived { anc, lo, hi } => hits_saves(anc, lo, hi + 1),
+                                _ => 0,
+                            };
+                        }
+                        for &(_, v) in st.active_slots() {
+                            save_taken |= match v {
+                                V::Frame(anc, a) => hits_saves(anc, a, a + 1),
+                                V::Derived { anc, lo, hi } => hits_saves(anc, lo, hi + 1),
+                                _ => 0,
+                            };
+                        }
+                    }
+                    if let V::Frame(anc, o) = pre.r[11] {
+                        let r11_hit = hits_saves(anc, o, o + 1);
+                        if r11_hit != 0 {
+                            let degraded = matches!(post.r[11], V::MaybeFrame | V::Derived { .. });
+                            let is_mov_rsp_r11 = i.mnemonic() == Mnemonic::Mov
+                                && i.op0_kind() == OpKind::Register
+                                && i.op0_register() == Register::RSP
+                                && reg_op(i, 1) == Some(11);
+                            let bad_data_read = (x.data_reads & (1 << 11) != 0) && !is_mov_rsp_r11;
+                            let bad_lea = i.mnemonic() == Mnemonic::Lea
+                                && reg_op(i, 0) != Some(RSP)
+                                && (gpr(i.memory_base()) == Some(11)
+                                    || gpr(i.memory_index()) == Some(11));
+                            let bad_mem = x.mem.iter().zip(&classes).any(|(m, c)| {
+                                if gpr(m.base) != Some(11) && gpr(m.index) != Some(11) {
+                                    return false;
+                                }
+                                match *c {
+                                    A::Exact(Anc::Base, off) if is_write(m.access) => {
+                                        let end = off + (m.size as i64).max(1);
+                                        let src = save_source(i);
+                                        !saves.iter().any(|&(so, sz, reg)| {
+                                            so == off && end == so + sz as i64 && src == Some(reg)
+                                        })
+                                    }
+                                    A::Exact(..) if is_write(m.access) => true,
+                                    A::Exact(..) => false,
+                                    _ => true,
+                                }
+                            });
+                            let bad_cf = matches!(
+                                i.flow_control(),
+                                FlowControl::Call | FlowControl::IndirectCall
+                            ) || matches!(
+                                i.mnemonic(),
+                                Mnemonic::Syscall | Mnemonic::Sysenter
+                            ) || (i.flow_control() == FlowControl::Interrupt
+                                && !matches!(i.mnemonic(), Mnemonic::Int3 | Mnemonic::Int1)
+                                && !(i.mnemonic() == Mnemonic::Int && i.immediate8() == 0x29))
+                                || (matches!(
+                                    i.flow_control(),
+                                    FlowControl::UnconditionalBranch
+                                        | FlowControl::ConditionalBranch
+                                ) && !local_ranges.iter().any(|&(a, b)| {
+                                    let t = i.near_branch_target();
+                                    t >= a && t < b
+                                }))
+                                || (i.flow_control() == FlowControl::IndirectBranch
+                                    && i.op0_kind() == OpKind::Memory
+                                    && i.is_ip_rel_memory_operand());
+                            if degraded || bad_data_read || bad_lea || bad_mem || bad_cf {
+                                save_taken |= r11_hit;
+                            }
+                        }
+                    }
+                    for (m, c) in x.mem.iter().zip(&classes) {
+                        match *c {
+                            A::MustDerived(anc, lo, hi) => {
+                                save_taken |= hits_saves(anc, lo, hi + 1)
+                            }
+                            A::Exact(anc, off) if is_write(m.access) => {
+                                let end = off + (m.size as i64).max(1);
+                                let hit = hits_saves(anc, off, end);
+                                let src = save_source(i);
+                                for (k, &(so, sz, reg)) in saves.iter().enumerate() {
+                                    if hit & 1 << k == 0 {
+                                        continue;
+                                    }
+                                    if anc == Anc::Base
+                                        && so == off
+                                        && end == so + sz as i64
+                                        && src == Some(reg)
+                                    {
+                                        save_stored |= 1 << k;
+                                    } else {
+                                        save_taken |= 1 << k;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let excluded = x.mem.is_empty()
+                    || i.flow_control() != FlowControl::Next
+                    || i.has_lock_prefix()
+                    || i.is_string_instruction()
+                    || matches!(
+                        i.mnemonic(),
+                        Mnemonic::Xchg
+                            | Mnemonic::Cmpxchg
+                            | Mnemonic::Cmpxchg8b
+                            | Mnemonic::Cmpxchg16b
+                            | Mnemonic::Xadd
+                            | Mnemonic::Enter
+                            | Mnemonic::Syscall
+                    )
+                    || (i.mnemonic() == Mnemonic::Pop && i.op0_kind() != OpKind::Register)
+                    || (matches!(
+                        i.mnemonic(),
+                        Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
+                    ) && i.op1_kind() == OpKind::Register);
+                if excluded {
                     return;
                 }
-                match *c {
-                    A::Exact(off) => {
-                        let end = off + size;
-                        let in_frame = off >= lower && end <= 0;
-                        let home = homes.iter().any(|&h| off < h + HOME && end > h);
-                        if home {
-                            return;
-                        }
-                        if in_frame && !esc {
-                            continue;
-                        }
-                        // The whole access is one save slot at or above `RSP`: in
-                        // this frame, or in the caller's home area (never the
-                        // return address).
-                        let ours = end <= 0 || (off >= 8 && end <= 8 + HOME);
-                        match saves
-                            .iter()
-                            .position(|&(so, sz, _)| so == off && sz as i64 == size)
-                        {
-                            Some(k) if ours && off >= lower => need_saves |= 1 << k,
-                            _ => return,
-                        }
+                let lower = rsp_ub_with(align, pre.rsp_anc, pre.rsp)
+                    .zip(rsp_ub_with(align, post.rsp_anc, post.rsp))
+                    .map(|(a, b)| a.min(b));
+                // After a (possible) escape only save slots stay private.
+                let esc = pre.esc || post.esc;
+                let mut kind_derived = false;
+                let mut need_saves = 0u64;
+                for (m, c) in x.mem.iter().zip(&classes) {
+                    let size = m.size as i64;
+                    if m.vsib || size == 0 {
+                        return;
                     }
-                    A::MustDerived(lo, hi) => {
-                        let home = homes.iter().any(|&h| lo < h + HOME && hi >= h);
-                        if esc || !cfg.derived || lo < flo || hi >= 0 || home {
-                            return;
+                    match *c {
+                        A::Exact(a, off) => {
+                            let end = off + size;
+                            let in_frame = if pre.rsp_anc == a && post.rsp_anc == a {
+                                off >= pre.rsp.min(post.rsp) && end <= 0
+                            } else {
+                                match (lower, base_iv_with(align, a, off, end)) {
+                                    (Some(l), Some((bl, bh))) => bl >= l && bh <= 0,
+                                    _ => false,
+                                }
+                            };
+                            let home = homes.iter().any(|&(ha, h)| {
+                                intervals_overlap_with(align, a, off, end, ha, h, h + HOME)
+                            });
+                            if home {
+                                return;
+                            }
+                            if in_frame && !esc {
+                                continue;
+                            }
+                            // The whole access is one save slot at or above `RSP`: in
+                            // this frame, or in the caller's home area (never the
+                            // return address).
+                            let ours =
+                                a == Anc::Base && (end <= 0 || (off >= 8 && end <= 8 + HOME));
+                            let above_rsp = lower.is_some_and(|l| off >= l);
+                            match saves
+                                .iter()
+                                .position(|&(so, sz, _)| so == off && sz as i64 == size)
+                            {
+                                Some(k) if ours && above_rsp => need_saves |= 1 << k,
+                                _ => return,
+                            }
                         }
-                        kind_derived = true;
+                        A::MustDerived(a, lo, hi) => {
+                            let flo = match a {
+                                Anc::Base => flo_base,
+                                Anc::Al => flo_al,
+                            };
+                            let home = homes.iter().any(|&(ha, h)| {
+                                intervals_overlap_with(align, a, lo, hi + 1, ha, h, h + HOME)
+                            });
+                            if esc
+                                || !cfg.derived
+                                || (a == Anc::Al && align.is_none())
+                                || lo < flo
+                                || hi >= 0
+                                || home
+                            {
+                                return;
+                            }
+                            kind_derived = true;
+                        }
+                        A::MaybeFrame | A::NotFrame => return,
                     }
-                    A::MaybeFrame | A::NotFrame => return,
                 }
-            }
-            let e = (i.ip(), i.len() as u8);
-            if need_saves != 0 {
-                // Mixed with a derived access: not worth a third list.
-                if !kind_derived {
-                    save_cands.push((e, need_saves));
+                let e = (i.ip(), i.len() as u8);
+                if need_saves != 0 {
+                    // Mixed with a derived access: not worth a third list.
+                    if !kind_derived {
+                        save_cands.push((e, need_saves));
+                    }
+                } else if kind_derived {
+                    derived.push(e);
+                } else {
+                    exact.push(e);
                 }
-            } else if kind_derived {
-                derived.push(e);
-            } else {
-                exact.push(e);
+            };
+            match run_block(
+                &mut ctx,
+                &ins,
+                &order,
+                &blocks,
+                &mut work_st,
+                &mut pre_st,
+                b,
+                Some(&mut visit),
+            ) {
+                Ok(s) => s,
+                Err(_) => return fail(rep, Status::Bailed(Bail::Unsupported), ctx.ranges),
             }
         };
-        if run_block(
-            &mut ctx,
-            &ins,
-            &order,
-            &blocks,
-            &mut work_st,
-            &mut pre_st,
-            b,
-            &mut frame_lo,
-            Some(&mut visit),
-        )
-        .is_err()
+        if !saves.is_empty()
+            && let V::Frame(anc, o) = work_st.r[11]
         {
-            return fail(rep, Status::Bailed(Bail::Unsupported), ctx.ranges);
+            let r11_hit = hits_saves(anc, o, o + 1);
+            if r11_hit != 0 {
+                for (t, _) in &succ {
+                    if block_of
+                        .get(t)
+                        .and_then(|&tb| ins_state[tb].as_deref())
+                        .is_some_and(|s| s.r[11] != work_st.r[11])
+                    {
+                        save_taken |= r11_hit;
+                    }
+                }
+            }
         }
     }
     if home_leaked {
@@ -2748,7 +3072,9 @@ fn save_source(i: &Instruction) -> Option<u8> {
         | Mnemonic::Movdqa
         | Mnemonic::Movdqu
         | Mnemonic::Vmovaps
+        | Mnemonic::Vmovapd
         | Mnemonic::Vmovups
+        | Mnemonic::Vmovupd
         | Mnemonic::Vmovdqa
         | Mnemonic::Vmovdqu
             if i.op_count() == 2
@@ -2778,7 +3104,6 @@ fn run_block(
     st: &mut St,
     pre: &mut St,
     b: usize,
-    frame_lo: &mut i64,
     mut visit: Visit<'_>,
 ) -> Result<Vec<(u64, Box<St>)>, Halt> {
     let (s, e) = blocks[b];
@@ -2788,7 +3113,8 @@ fn run_block(
         let next = order.get(k + 1).map(|n| &ins[n.1 as usize]);
         pre.copy_from(st);
         let flow = step(ctx, pre, st, x, next)?;
-        *frame_lo = (*frame_lo).min(st.rsp).min(pre.rsp);
+        ctx.note_rsp(pre.rsp_anc, pre.rsp);
+        ctx.note_rsp(st.rsp_anc, st.rsp);
         if let Some(v) = visit.as_mut() {
             v(pre, st, x);
         }
@@ -3914,11 +4240,13 @@ impl Ctx<'_, '_> {
             }
         }
         let mut stack = 0u32;
-        for &(eo, _) in st.active_slots() {
-            if eo + 8 <= st.rsp {
+        for idx in 0..st.slot_len as usize {
+            let sa = st.slot_anc[idx];
+            let eo = st.slots[idx].0;
+            if !slot_live_above_rsp_with(self.align, st.rsp_anc, st.rsp, sa, eo) {
                 continue;
             }
-            if eo >= st.rsp && (eo - st.rsp) % 8 == 0 {
+            if sa == st.rsp_anc && eo >= st.rsp && (eo - st.rsp) % 8 == 0 {
                 let k = (eo - st.rsp) / 8;
                 if k < 32 {
                     if stack != NC_ALL_STACK {
@@ -4030,11 +4358,14 @@ impl Ctx<'_, '_> {
                         _ => None,
                     };
                     let known = c.is_some_and(|cc| (self.inp.nocapture)(cc));
+                    let max4 =
+                        !known && c.is_some_and(|cc| self.inp.max4_arg.is_some_and(|f| f(cc)));
                     let a = nc_args(&s, key, regs, s.rsp);
                     // Under Win64 ABI (same assumption as top-level `escape.rs`), a call with
                     // ZERO tainted volatile GPRs (`rax, rcx, rdx, r8..r11`), ZERO tainted
-                    // outgoing stack slots (`a.sm == 0`), a non-tainted call target, and private
-                    // shadow space (`s.rsp <= -32`) cannot observe any caller frame pointer.
+                    // outgoing stack slots (`a.sm == 0`, or clean shadow space for frozen
+                    // `<= 4`-arg imports), a non-tainted call target, and private shadow space
+                    // (`s.rsp <= -32`) cannot observe any caller frame pointer.
                     let target_clean = match i.op0_kind() {
                         OpKind::NearBranch64 => true,
                         OpKind::Register => {
@@ -4045,8 +4376,11 @@ impl Ctx<'_, '_> {
                         }),
                         _ => false,
                     };
-                    let abi_clean_call =
-                        (a.rm & VOLATILE_MASK) == 0 && a.sm == 0 && s.rsp <= -32 && target_clean;
+                    let shadow_clean = a.sm != NC_ALL_STACK && (a.sm & 0xf) == 0;
+                    let abi_clean_call = (a.rm & VOLATILE_MASK) == 0
+                        && (a.sm == 0 || (max4 && shadow_clean))
+                        && s.rsp <= -32
+                        && target_clean;
                     if known {
                         // All Win64 `NOCAPTURE_IMPORTS` take <= 3 register args (`rcx/rdx/r8`).
                         let reg_own = CALL_ARGS.iter().any(|&g| s.r[g].own());

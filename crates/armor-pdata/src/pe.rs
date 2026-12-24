@@ -114,6 +114,182 @@ pub const NOCAPTURE_IMPORTS: &[&[u8]] = &[
     b"SystemTimeToFileTime",
 ];
 
+/// Frozen `<= 4`-argument Win64 / CRT APIs.
+///
+/// Strictly orthogonal to [`NOCAPTURE_IMPORTS`]: these routines MAY capture
+/// register/shadow pointer arguments (so any tainted argument register or
+/// shadow-space slot `[call_rsp, call_rsp + 0x20)` still escapes), but under
+/// the Win64 ABI they never read caller stack memory above `[call_rsp + 0x20)`,
+/// allowing spilled frame pointers above shadow space to survive cleanly.
+pub const MAX4_ARG_IMPORTS: &[&[u8]] = &[
+    // CRT allocators and math (strictly <= 4 parameters; never variadic).
+    b"malloc",
+    b"free",
+    b"calloc",
+    b"realloc",
+    b"_aligned_malloc",
+    b"_aligned_free",
+    b"_aligned_realloc",
+    b"_msize",
+    b"_errno",
+    b"sinf",
+    b"cosf",
+    b"tanf",
+    b"asinf",
+    b"acosf",
+    b"atanf",
+    b"atan2f",
+    b"sqrtf",
+    b"powf",
+    b"expf",
+    b"exp2f",
+    b"logf",
+    b"log2f",
+    b"log10f",
+    b"floorf",
+    b"ceilf",
+    b"roundf",
+    b"truncf",
+    b"fmodf",
+    b"fabsf",
+    b"sin",
+    b"cos",
+    b"tan",
+    b"asin",
+    b"acos",
+    b"atan",
+    b"atan2",
+    b"sqrt",
+    b"pow",
+    b"exp",
+    b"exp2",
+    b"log",
+    b"log2",
+    b"log10",
+    b"floor",
+    b"ceil",
+    b"round",
+    b"trunc",
+    b"fmod",
+    b"fabs",
+    b"ldexp",
+    b"frexp",
+    b"modf",
+    b"modff",
+    b"rand",
+    b"srand",
+    b"qsort",
+    b"fflush",
+    b"fclose",
+    b"fopen",
+    b"fread",
+    b"fwrite",
+    b"fseek",
+    b"ftell",
+    b"getenv",
+    b"abort",
+    b"exit",
+    b"_exit",
+    b"puts",
+    b"strtol",
+    b"strtoul",
+    b"strtoll",
+    b"strtoull",
+    b"strtod",
+    b"strtof",
+    b"time",
+    b"_time64",
+    b"clock",
+    // Frozen Win32 / NTDLL synchronization, TLS, heap, timing & handle APIs (<= 4 args).
+    b"EnterCriticalSection",
+    b"LeaveCriticalSection",
+    b"TryEnterCriticalSection",
+    b"DeleteCriticalSection",
+    b"InitializeCriticalSection",
+    b"InitializeCriticalSectionAndSpinCount",
+    b"InitializeCriticalSectionEx",
+    b"InitializeSRWLock",
+    b"AcquireSRWLockExclusive",
+    b"ReleaseSRWLockExclusive",
+    b"TryAcquireSRWLockExclusive",
+    b"AcquireSRWLockShared",
+    b"ReleaseSRWLockShared",
+    b"TryAcquireSRWLockShared",
+    b"InitializeConditionVariable",
+    b"WakeConditionVariable",
+    b"WakeAllConditionVariable",
+    b"SleepConditionVariableCS",
+    b"SleepConditionVariableSRW",
+    b"TlsAlloc",
+    b"TlsFree",
+    b"TlsGetValue",
+    b"TlsSetValue",
+    b"FlsGetValue",
+    b"FlsSetValue",
+    b"GetProcessHeap",
+    b"HeapAlloc",
+    b"HeapFree",
+    b"HeapReAlloc",
+    b"HeapSize",
+    b"LocalAlloc",
+    b"LocalFree",
+    b"GlobalAlloc",
+    b"GlobalFree",
+    b"GlobalLock",
+    b"GlobalUnlock",
+    b"VirtualAlloc",
+    b"VirtualFree",
+    b"VirtualProtect",
+    b"WaitForSingleObject",
+    b"WaitForSingleObjectEx",
+    b"WaitForMultipleObjects",
+    b"SetEvent",
+    b"ResetEvent",
+    b"PulseEvent",
+    b"ReleaseMutex",
+    b"ReleaseSemaphore",
+    b"CloseHandle",
+    b"GetLastError",
+    b"SetLastError",
+    b"GetCurrentThreadId",
+    b"GetCurrentProcessId",
+    b"GetCurrentThread",
+    b"GetCurrentProcess",
+    b"GetTickCount",
+    b"GetTickCount64",
+    b"Sleep",
+    b"SleepEx",
+    b"SwitchToThread",
+    b"SetThreadPriority",
+    b"GetStdHandle",
+    b"GetProcAddress",
+    b"GetModuleHandleA",
+    b"GetModuleHandleW",
+    b"GetModuleFileNameA",
+    b"GetModuleFileNameW",
+    b"OutputDebugStringA",
+    b"OutputDebugStringW",
+    b"IsDebuggerPresent",
+    b"GetSystemInfo",
+    b"GetNativeSystemInfo",
+    b"InterlockedIncrement",
+    b"InterlockedDecrement",
+    b"InterlockedExchange",
+    b"InterlockedExchangeAdd",
+    b"InterlockedCompareExchange",
+    b"RtlEnterCriticalSection",
+    b"RtlLeaveCriticalSection",
+    b"RtlTryEnterCriticalSection",
+    b"RtlAcquireSRWLockExclusive",
+    b"RtlReleaseSRWLockExclusive",
+    b"RtlAcquireSRWLockShared",
+    b"RtlReleaseSRWLockShared",
+    b"RtlAllocateHeap",
+    b"RtlFreeHeap",
+    b"RtlReAllocateHeap",
+    b"RtlSizeHeap",
+];
+
 /// One analysable function: its primary `.pdata` range plus every chained
 /// fragment (hot/cold split) that unwinds through it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -151,6 +327,8 @@ pub struct Image<'a> {
     pub pdata_entries: usize,
     /// Sorted IAT slot RVAs importing a [`NOCAPTURE_IMPORTS`] routine.
     pub nocapture_iat: Vec<u32>,
+    /// Sorted IAT slot RVAs importing a [`MAX4_ARG_IMPORTS`] routine.
+    pub max4_arg_iat: Vec<u32>,
     pub(crate) size_of_image: u32,
     pub(crate) pdata_rva: u32,
     pub(crate) pdata_count: u32,
@@ -172,6 +350,8 @@ pub struct PdataIndex {
     pub readonly: Vec<(u64, u64)>,
     /// Sorted IAT slot RVAs importing a [`NOCAPTURE_IMPORTS`] routine.
     pub nocapture_iat: Vec<u32>,
+    /// Sorted IAT slot RVAs importing a [`MAX4_ARG_IMPORTS`] routine.
+    pub max4_arg_iat: Vec<u32>,
 }
 
 fn rd_u16(b: &[u8], off: usize) -> Option<u16> {
@@ -594,8 +774,10 @@ impl PdataIndex {
             pdata_count -= 1;
         }
 
-        // Import table: collect IAT slot RVAs for known non-capturing CRT routines.
+        // Import table: collect IAT slot RVAs for known non-capturing and
+        // frozen <=4-argument Win64 routines.
         let mut nocapture_iat = Vec::new();
+        let mut max4_arg_iat = Vec::new();
         if let Some((imp_rva, _)) = read_dir(DIR_IMPORT) {
             let mut desc = [0u8; 20];
             let mut ent_b = [0u8; 8];
@@ -646,15 +828,20 @@ impl PdataIndex {
                     }
                     let slice = &name_b[..max_len];
                     let len = slice.iter().position(|&c| c == 0).unwrap_or(max_len);
-                    if NOCAPTURE_IMPORTS.contains(&&slice[..len])
-                        && let Some(slot) = iat.checked_add((k as u32) * 8)
-                    {
-                        nocapture_iat.push(slot);
+                    let sym = &slice[..len];
+                    if let Some(slot) = iat.checked_add((k as u32) * 8) {
+                        if NOCAPTURE_IMPORTS.contains(&sym) {
+                            nocapture_iat.push(slot);
+                        } else if MAX4_ARG_IMPORTS.contains(&sym) {
+                            max4_arg_iat.push(slot);
+                        }
                     }
                 }
             }
             nocapture_iat.sort_unstable();
             nocapture_iat.dedup();
+            max4_arg_iat.sort_unstable();
+            max4_arg_iat.dedup();
         }
 
         let readonly: Vec<(u64, u64)> = readonly
@@ -670,6 +857,7 @@ impl PdataIndex {
             exec,
             readonly,
             nocapture_iat,
+            max4_arg_iat,
         })
     }
 
@@ -714,6 +902,13 @@ impl PdataIndex {
         slot.checked_sub(self.base)
             .and_then(|r| u32::try_from(r).ok())
             .is_some_and(|r| self.nocapture_iat.binary_search(&r).is_ok())
+    }
+
+    /// Is the IAT slot at VA `slot` a known frozen `<= 4`-argument Win64 import?
+    pub fn is_max4_arg_slot(&self, slot: u64) -> bool {
+        slot.checked_sub(self.base)
+            .and_then(|r| u32::try_from(r).ok())
+            .is_some_and(|r| self.max4_arg_iat.binary_search(&r).is_ok())
     }
 
     fn read_pdata_entry(
@@ -950,6 +1145,7 @@ impl<'a> Image<'a> {
             funcs: Vec::new(),
             pdata_entries: 0,
             nocapture_iat: idx.nocapture_iat,
+            max4_arg_iat: idx.max4_arg_iat,
             size_of_image: idx.size_of_image,
             pdata_rva: idx.pdata_rva,
             pdata_count: idx.pdata_count,
@@ -1056,6 +1252,13 @@ impl<'a> Image<'a> {
         slot.checked_sub(self.base)
             .and_then(|r| u32::try_from(r).ok())
             .is_some_and(|r| self.nocapture_iat.binary_search(&r).is_ok())
+    }
+
+    /// Is the IAT slot at VA `slot` a known frozen `<= 4`-argument Win64 import?
+    pub fn is_max4_arg_slot(&self, slot: u64) -> bool {
+        slot.checked_sub(self.base)
+            .and_then(|r| u32::try_from(r).ok())
+            .is_some_and(|r| self.max4_arg_iat.binary_search(&r).is_ok())
     }
 
     /// The primary function whose range or fragment contains `va`.

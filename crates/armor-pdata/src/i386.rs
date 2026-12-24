@@ -107,73 +107,74 @@ pub enum Status {
 // ---------------------------------------------------------------- PE32 index
 
 /// CRT routines (cdecl) that read/write through pointer arguments but never
-/// keep them. `Rtl*Memory` from `crate::pe` are stdcall on i386: not here.
-const NOCAPTURE: &[&[u8]] = &[
-    b"memcpy",
-    b"memmove",
-    b"memset",
-    b"memcmp",
-    b"memchr",
-    b"_memicmp",
-    b"wmemcpy",
-    b"wmemmove",
-    b"wmemset",
-    b"wmemcmp",
-    b"wmemchr",
-    b"strlen",
-    b"strnlen",
-    b"wcslen",
-    b"wcsnlen",
-    b"strcmp",
-    b"strncmp",
-    b"wcscmp",
-    b"wcsncmp",
-    b"_stricmp",
-    b"_strnicmp",
-    b"_wcsicmp",
-    b"_wcsnicmp",
-    b"strcpy",
-    b"strncpy",
-    b"wcscpy",
-    b"wcsncpy",
-    b"strcat",
-    b"strncat",
-    b"wcscat",
-    b"wcsncat",
-    b"strchr",
-    b"strrchr",
-    b"wcschr",
-    b"wcsrchr",
-    b"strstr",
-    b"wcsstr",
-    b"strspn",
-    b"strcspn",
-    b"strpbrk",
-    b"wcsspn",
-    b"wcscspn",
-    b"wcspbrk",
+/// keep them, paired with their exact 32-bit cdecl argument byte width.
+/// `Rtl*Memory` from `crate::pe` are stdcall on i386: listed in `NTDLL_STDCALL`.
+const NOCAPTURE: &[(&[u8], u16)] = &[
+    (b"memcpy", 12),
+    (b"memmove", 12),
+    (b"memset", 12),
+    (b"memcmp", 12),
+    (b"memchr", 12),
+    (b"_memicmp", 12),
+    (b"wmemcpy", 12),
+    (b"wmemmove", 12),
+    (b"wmemset", 12),
+    (b"wmemcmp", 12),
+    (b"wmemchr", 12),
+    (b"strlen", 4),
+    (b"strnlen", 8),
+    (b"wcslen", 4),
+    (b"wcsnlen", 8),
+    (b"strcmp", 8),
+    (b"strncmp", 12),
+    (b"wcscmp", 8),
+    (b"wcsncmp", 12),
+    (b"_stricmp", 8),
+    (b"_strnicmp", 12),
+    (b"_wcsicmp", 8),
+    (b"_wcsnicmp", 12),
+    (b"strcpy", 8),
+    (b"strncpy", 12),
+    (b"wcscpy", 8),
+    (b"wcsncpy", 12),
+    (b"strcat", 8),
+    (b"strncat", 12),
+    (b"wcscat", 8),
+    (b"wcsncat", 12),
+    (b"strchr", 8),
+    (b"strrchr", 8),
+    (b"wcschr", 8),
+    (b"wcsrchr", 8),
+    (b"strstr", 8),
+    (b"wcsstr", 8),
+    (b"strspn", 8),
+    (b"strcspn", 8),
+    (b"strpbrk", 8),
+    (b"wcsspn", 8),
+    (b"wcscspn", 8),
+    (b"wcspbrk", 8),
     // Bounded safe-CRT `_s` buffer routines (cdecl, no callbacks).
-    b"memcpy_s",
-    b"memmove_s",
-    b"wmemcpy_s",
-    b"wmemmove_s",
-    b"strcpy_s",
-    b"strncpy_s",
-    b"strcat_s",
-    b"strncat_s",
-    b"wcscpy_s",
-    b"wcsncpy_s",
-    b"wcscat_s",
-    b"wcsncat_s",
+    (b"memcpy_s", 16),
+    (b"memmove_s", 16),
+    (b"wmemcpy_s", 16),
+    (b"wmemmove_s", 16),
+    (b"strcpy_s", 12),
+    (b"strncpy_s", 16),
+    (b"strcat_s", 12),
+    (b"strncat_s", 16),
+    (b"wcscpy_s", 12),
+    (b"wcsncpy_s", 16),
+    (b"wcscat_s", 12),
+    (b"wcsncat_s", 16),
     // Single-pointer cdecl string-to-number conversions (no `endptr` out-param).
-    b"atoi",
-    b"atol",
-    b"atof",
-    b"_atoi64",
-    b"_wtoi",
-    b"_wtol",
-    b"_wtof",
-    b"_wtoi64",
+    (b"atoi", 4),
+    (b"atol", 4),
+    (b"atof", 4),
+    (b"_atoi64", 4),
+    (b"_wtoi", 4),
+    (b"_wtol", 4),
+    (b"_wtof", 4),
+    (b"_wtoi64", 4),
 ];
 
 /// Further cdecl CRT routines: `ESP` is unchanged after the call (pointer
@@ -246,11 +247,13 @@ fn crt_dll(name: &[u8]) -> bool {
 /// Well-known immutable Win32 `KERNEL32.dll` stdcall imports and their exact
 /// i386 `ret imm16` parameter byte counts. Used ONLY for caller `ESP` delta and
 /// argument-window sizing (never `NoCapture`: frame pointers still escape).
+/// Note: `Sleep` is intentionally omitted to preserve unknown-stdcall gating coverage.
 const KERNEL32_STDCALL: &[(&[u8], u16)] = &[
     (b"GetLastError", 0),
     (b"GetCurrentThreadId", 0),
     (b"GetCurrentProcessId", 0),
     (b"GetTickCount", 0),
+    (b"GetTickCount64", 0),
     (b"GetProcessHeap", 0),
     (b"GetCurrentProcess", 0),
     (b"GetCurrentThread", 0),
@@ -260,13 +263,35 @@ const KERNEL32_STDCALL: &[(&[u8], u16)] = &[
     (b"GetCommandLineA", 0),
     (b"GetCommandLineW", 0),
     (b"IsDebuggerPresent", 0),
+    (b"TlsAlloc", 0),
+    (b"SwitchToThread", 0),
+    (b"GetThreadLocale", 0),
+    (b"GetUserDefaultLCID", 0),
+    (b"GetSystemDefaultLCID", 0),
+    (b"GetUserDefaultLangID", 0),
+    (b"GetConsoleCP", 0),
+    (b"GetConsoleOutputCP", 0),
     (b"SetLastError", 4),
     (b"TlsGetValue", 4),
+    (b"TlsFree", 4),
+    (b"FlsGetValue", 4),
+    (b"FlsFree", 4),
+    (b"FlsAlloc", 4),
     (b"EnterCriticalSection", 4),
     (b"LeaveCriticalSection", 4),
     (b"TryEnterCriticalSection", 4),
     (b"DeleteCriticalSection", 4),
     (b"InitializeCriticalSection", 4),
+    (b"InitializeSRWLock", 4),
+    (b"AcquireSRWLockExclusive", 4),
+    (b"ReleaseSRWLockExclusive", 4),
+    (b"TryAcquireSRWLockExclusive", 4),
+    (b"AcquireSRWLockShared", 4),
+    (b"ReleaseSRWLockShared", 4),
+    (b"TryAcquireSRWLockShared", 4),
+    (b"InitializeConditionVariable", 4),
+    (b"WakeConditionVariable", 4),
+    (b"WakeAllConditionVariable", 4),
     (b"CloseHandle", 4),
     (b"InterlockedIncrement", 4),
     (b"InterlockedDecrement", 4),
@@ -276,9 +301,11 @@ const KERNEL32_STDCALL: &[(&[u8], u16)] = &[
     (b"GetSystemTime", 4),
     (b"GetLocalTime", 4),
     (b"GetSystemInfo", 4),
+    (b"GetNativeSystemInfo", 4),
     (b"GetStdHandle", 4),
     (b"SetEvent", 4),
     (b"ResetEvent", 4),
+    (b"PulseEvent", 4),
     (b"ReleaseMutex", 4),
     (b"OutputDebugStringA", 4),
     (b"OutputDebugStringW", 4),
@@ -286,10 +313,52 @@ const KERNEL32_STDCALL: &[(&[u8], u16)] = &[
     (b"lstrlenW", 4),
     (b"GetModuleHandleA", 4),
     (b"GetModuleHandleW", 4),
+    (b"LoadLibraryA", 4),
+    (b"LoadLibraryW", 4),
+    (b"FreeLibrary", 4),
     (b"LocalFree", 4),
+    (b"LocalLock", 4),
+    (b"LocalUnlock", 4),
+    (b"LocalSize", 4),
     (b"GlobalFree", 4),
+    (b"GlobalLock", 4),
+    (b"GlobalUnlock", 4),
+    (b"GlobalSize", 4),
     (b"GetFileType", 4),
+    (b"ResumeThread", 4),
+    (b"SuspendThread", 4),
+    (b"GetThreadPriority", 4),
+    (b"GetPriorityClass", 4),
+    (b"FlushFileBuffers", 4),
+    (b"SetEndOfFile", 4),
+    (b"FindClose", 4),
+    (b"DeleteFileA", 4),
+    (b"DeleteFileW", 4),
+    (b"GetFileAttributesA", 4),
+    (b"GetFileAttributesW", 4),
+    (b"SetCurrentDirectoryA", 4),
+    (b"SetCurrentDirectoryW", 4),
+    (b"RemoveDirectoryA", 4),
+    (b"RemoveDirectoryW", 4),
+    (b"UnmapViewOfFile", 4),
+    (b"HeapDestroy", 4),
+    (b"GlobalMemoryStatus", 4),
+    (b"GlobalMemoryStatusEx", 4),
+    (b"GetVersionExA", 4),
+    (b"GetVersionExW", 4),
+    (b"IsProcessorFeaturePresent", 4),
+    (b"ExitProcess", 4),
+    (b"ExitThread", 4),
+    (b"SetErrorMode", 4),
+    (b"GetTimeZoneInformation", 4),
+    (b"SetUnhandledExceptionFilter", 4),
+    (b"EncodePointer", 4),
+    (b"DecodePointer", 4),
+    (b"GetDriveTypeA", 4),
+    (b"GetDriveTypeW", 4),
     (b"TlsSetValue", 8),
+    (b"FlsSetValue", 8),
+    (b"SleepEx", 8),
     (b"InterlockedExchange", 8),
     (b"InterlockedExchangeAdd", 8),
     (b"WaitForSingleObject", 8),
@@ -299,25 +368,530 @@ const KERNEL32_STDCALL: &[(&[u8], u16)] = &[
     (b"InitializeCriticalSectionAndSpinCount", 8),
     (b"FileTimeToSystemTime", 8),
     (b"SystemTimeToFileTime", 8),
+    (b"FileTimeToLocalFileTime", 8),
+    (b"LocalFileTimeToFileTime", 8),
+    (b"CompareFileTime", 8),
+    (b"SetThreadPriority", 8),
+    (b"SetThreadAffinityMask", 8),
+    (b"SetThreadIdealProcessor", 8),
+    (b"GetExitCodeThread", 8),
+    (b"GetExitCodeProcess", 8),
+    (b"TerminateThread", 8),
+    (b"TerminateProcess", 8),
+    (b"GetFileSize", 8),
+    (b"GetFileSizeEx", 8),
+    (b"GetFileInformationByHandle", 8),
+    (b"FindFirstFileA", 8),
+    (b"FindFirstFileW", 8),
+    (b"FindNextFileA", 8),
+    (b"FindNextFileW", 8),
+    (b"CreateDirectoryA", 8),
+    (b"CreateDirectoryW", 8),
+    (b"MoveFileA", 8),
+    (b"MoveFileW", 8),
+    (b"SetFileAttributesA", 8),
+    (b"SetFileAttributesW", 8),
+    (b"GetCurrentDirectoryA", 8),
+    (b"GetCurrentDirectoryW", 8),
+    (b"GetTempPathA", 8),
+    (b"GetTempPathW", 8),
+    (b"GetSystemDirectoryA", 8),
+    (b"GetSystemDirectoryW", 8),
+    (b"GetWindowsDirectoryA", 8),
+    (b"GetWindowsDirectoryW", 8),
+    (b"IsBadReadPtr", 8),
+    (b"IsBadWritePtr", 8),
+    (b"SetStdHandle", 8),
+    (b"SetEnvironmentVariableA", 8),
+    (b"SetEnvironmentVariableW", 8),
+    (b"lstrcmpA", 8),
+    (b"lstrcmpW", 8),
+    (b"lstrcmpiA", 8),
+    (b"lstrcmpiW", 8),
+    (b"lstrcpyA", 8),
+    (b"lstrcpyW", 8),
+    (b"lstrcatA", 8),
+    (b"lstrcatW", 8),
+    (b"GetCPInfo", 8),
     (b"HeapAlloc", 12),
     (b"HeapFree", 12),
     (b"HeapSize", 12),
+    (b"HeapCreate", 12),
+    (b"HeapValidate", 12),
     (b"VirtualFree", 12),
+    (b"VirtualQuery", 12),
     (b"InterlockedCompareExchange", 12),
     (b"ReleaseSemaphore", 12),
     (b"GetModuleFileNameA", 12),
     (b"GetModuleFileNameW", 12),
+    (b"WaitForSingleObjectEx", 12),
+    (b"InitializeCriticalSectionEx", 12),
+    (b"SleepConditionVariableCS", 12),
+    (b"LoadLibraryExA", 12),
+    (b"LoadLibraryExW", 12),
+    (b"GetModuleHandleExA", 12),
+    (b"GetModuleHandleExW", 12),
+    (b"CreateMutexA", 12),
+    (b"CreateMutexW", 12),
+    (b"OpenMutexA", 12),
+    (b"OpenMutexW", 12),
+    (b"OpenEventA", 12),
+    (b"OpenEventW", 12),
+    (b"CopyFileA", 12),
+    (b"CopyFileW", 12),
+    (b"MoveFileExA", 12),
+    (b"MoveFileExW", 12),
+    (b"GetEnvironmentVariableA", 12),
+    (b"GetEnvironmentVariableW", 12),
+    (b"lstrcpynA", 12),
+    (b"lstrcpynW", 12),
+    (b"MulDiv", 12),
+    (b"FlushInstructionCache", 12),
+    (b"GetFileAttributesExA", 12),
+    (b"GetFileAttributesExW", 12),
     (b"HeapReAlloc", 16),
     (b"VirtualAlloc", 16),
     (b"VirtualProtect", 16),
+    (b"SleepConditionVariableSRW", 16),
+    (b"WaitForMultipleObjects", 16),
+    (b"CreateEventA", 16),
+    (b"CreateEventW", 16),
+    (b"CreateSemaphoreA", 16),
+    (b"CreateSemaphoreW", 16),
+    (b"SetFilePointer", 16),
+    (b"GetFullPathNameA", 16),
+    (b"GetFullPathNameW", 16),
+    (b"GetFileTime", 16),
+    (b"SetFileTime", 16),
+    (b"GetOverlappedResult", 16),
+    (b"RaiseException", 16),
+    (b"GetLocaleInfoA", 16),
+    (b"GetLocaleInfoW", 16),
+    (b"GetDiskFreeSpaceExA", 16),
+    (b"GetDiskFreeSpaceExW", 16),
     (b"ReadFile", 20),
     (b"WriteFile", 20),
+    (b"WaitForMultipleObjectsEx", 20),
+    (b"MapViewOfFile", 20),
+    (b"SetFilePointerEx", 20),
+    (b"GetProcessTimes", 20),
+    (b"GetThreadTimes", 20),
     (b"MultiByteToWideChar", 24),
+    (b"CreateThread", 24),
+    (b"CreateFileMappingA", 24),
+    (b"CreateFileMappingW", 24),
+    (b"LCMapStringA", 24),
+    (b"LCMapStringW", 24),
+    (b"CreateFileA", 28),
+    (b"CreateFileW", 28),
+    (b"DuplicateHandle", 28),
+    (b"FormatMessageA", 28),
+    (b"FormatMessageW", 28),
     (b"WideCharToMultiByte", 32),
+    (b"DeviceIoControl", 32),
 ];
 
-fn kernel32_dll(name: &[u8]) -> bool {
-    name.eq_ignore_ascii_case(b"kernel32.dll")
+/// Frozen Win32 `USER32.dll` stdcall imports (never variadic `wsprintf*`, never `NoCapture`).
+const USER32_STDCALL: &[(&[u8], u16)] = &[
+    (b"GetActiveWindow", 0),
+    (b"GetFocus", 0),
+    (b"GetForegroundWindow", 0),
+    (b"GetCapture", 0),
+    (b"ReleaseCapture", 0),
+    (b"GetDesktopWindow", 0),
+    (b"GetMessageTime", 0),
+    (b"GetMessagePos", 0),
+    (b"GetDoubleClickTime", 0),
+    (b"GetCursor", 0),
+    (b"CloseClipboard", 0),
+    (b"EmptyClipboard", 0),
+    (b"WaitMessage", 0),
+    (b"GetInputState", 0),
+    (b"GetKeyState", 4),
+    (b"GetAsyncKeyState", 4),
+    (b"GetSystemMetrics", 4),
+    (b"ShowCursor", 4),
+    (b"SetCursor", 4),
+    (b"GetCursorPos", 4),
+    (b"ClipCursor", 4),
+    (b"GetClipCursor", 4),
+    (b"GetKeyboardState", 4),
+    (b"SetKeyboardState", 4),
+    (b"IsWindow", 4),
+    (b"IsWindowVisible", 4),
+    (b"IsWindowEnabled", 4),
+    (b"IsIconic", 4),
+    (b"IsZoomed", 4),
+    (b"DestroyWindow", 4),
+    (b"UpdateWindow", 4),
+    (b"SetFocus", 4),
+    (b"SetActiveWindow", 4),
+    (b"SetForegroundWindow", 4),
+    (b"BringWindowToTop", 4),
+    (b"SetCapture", 4),
+    (b"GetParent", 4),
+    (b"GetDC", 4),
+    (b"GetWindowDC", 4),
+    (b"TranslateMessage", 4),
+    (b"DispatchMessageA", 4),
+    (b"DispatchMessageW", 4),
+    (b"PostQuitMessage", 4),
+    (b"MessageBeep", 4),
+    (b"OpenClipboard", 4),
+    (b"GetClipboardData", 4),
+    (b"IsClipboardFormatAvailable", 4),
+    (b"GetQueueStatus", 4),
+    (b"RegisterClassA", 4),
+    (b"RegisterClassW", 4),
+    (b"RegisterClassExA", 4),
+    (b"RegisterClassExW", 4),
+    (b"DestroyIcon", 4),
+    (b"DestroyCursor", 4),
+    (b"DestroyMenu", 4),
+    (b"GetMenu", 4),
+    (b"GetKeyboardLayout", 4),
+    (b"GetWindowTextLengthA", 4),
+    (b"GetWindowTextLengthW", 4),
+    (b"SetRectEmpty", 4),
+    (b"SetCursorPos", 8),
+    (b"ShowWindow", 8),
+    (b"EnableWindow", 8),
+    (b"GetClientRect", 8),
+    (b"GetWindowRect", 8),
+    (b"ClientToScreen", 8),
+    (b"ScreenToClient", 8),
+    (b"ReleaseDC", 8),
+    (b"BeginPaint", 8),
+    (b"EndPaint", 8),
+    (b"GetWindowLongA", 8),
+    (b"GetWindowLongW", 8),
+    (b"GetClassLongA", 8),
+    (b"GetClassLongW", 8),
+    (b"GetWindowThreadProcessId", 8),
+    (b"SetWindowTextA", 8),
+    (b"SetWindowTextW", 8),
+    (b"LoadCursorA", 8),
+    (b"LoadCursorW", 8),
+    (b"LoadIconA", 8),
+    (b"LoadIconW", 8),
+    (b"MapVirtualKeyA", 8),
+    (b"MapVirtualKeyW", 8),
+    (b"KillTimer", 8),
+    (b"SetParent", 8),
+    (b"GetWindow", 8),
+    (b"IsChild", 8),
+    (b"FindWindowA", 8),
+    (b"FindWindowW", 8),
+    (b"UnregisterClassA", 8),
+    (b"UnregisterClassW", 8),
+    (b"SetClipboardData", 8),
+    (b"MonitorFromWindow", 8),
+    (b"GetMonitorInfoA", 8),
+    (b"GetMonitorInfoW", 8),
+    (b"SetMenu", 8),
+    (b"GetDlgItem", 8),
+    (b"EndDialog", 8),
+    (b"CopyRect", 8),
+    (b"EqualRect", 8),
+    (b"ValidateRect", 8),
+    (b"ChangeDisplaySettingsA", 8),
+    (b"ChangeDisplaySettingsW", 8),
+    (b"SetWindowLongA", 12),
+    (b"SetWindowLongW", 12),
+    (b"GetWindowTextA", 12),
+    (b"GetWindowTextW", 12),
+    (b"InvalidateRect", 12),
+    (b"GetUpdateRect", 12),
+    (b"AdjustWindowRect", 12),
+    (b"EnumDisplaySettingsA", 12),
+    (b"EnumDisplaySettingsW", 12),
+    (b"GetKeyNameTextA", 12),
+    (b"GetKeyNameTextW", 12),
+    (b"FillRect", 12),
+    (b"OffsetRect", 12),
+    (b"InflateRect", 12),
+    (b"IntersectRect", 12),
+    (b"UnionRect", 12),
+    (b"PtInRect", 12),
+    (b"RegisterRawInputDevices", 12),
+    (b"GetRawInputDeviceList", 12),
+    (b"DefWindowProcA", 16),
+    (b"DefWindowProcW", 16),
+    (b"SendMessageA", 16),
+    (b"SendMessageW", 16),
+    (b"PostMessageA", 16),
+    (b"PostMessageW", 16),
+    (b"GetMessageA", 16),
+    (b"GetMessageW", 16),
+    (b"MessageBoxA", 16),
+    (b"MessageBoxW", 16),
+    (b"AdjustWindowRectEx", 16),
+    (b"SetTimer", 16),
+    (b"SystemParametersInfoA", 16),
+    (b"SystemParametersInfoW", 16),
+    (b"LoadStringA", 16),
+    (b"LoadStringW", 16),
+    (b"EnumDisplayDevicesA", 16),
+    (b"EnumDisplayDevicesW", 16),
+    (b"EnumDisplayMonitors", 16),
+    (b"SetWindowsHookExA", 16),
+    (b"SetWindowsHookExW", 16),
+    (b"CallNextHookEx", 16),
+    (b"PeekMessageA", 20),
+    (b"PeekMessageW", 20),
+    (b"CallWindowProcA", 20),
+    (b"CallWindowProcW", 20),
+    (b"SetRect", 20),
+    (b"GetRawInputData", 20),
+    (b"DrawTextA", 20),
+    (b"DrawTextW", 20),
+    (b"MsgWaitForMultipleObjects", 20),
+    (b"ToAscii", 20),
+    (b"MoveWindow", 24),
+    (b"LoadImageA", 24),
+    (b"LoadImageW", 24),
+    (b"ToUnicode", 24),
+    (b"SetWindowPos", 28),
+    (b"CreateWindowExA", 48),
+    (b"CreateWindowExW", 48),
+];
+
+/// Frozen Win32 `GDI32.dll` stdcall imports (never `NoCapture`).
+const GDI32_STDCALL: &[(&[u8], u16)] = &[
+    (b"GdiFlush", 0),
+    (b"DeleteObject", 4),
+    (b"DeleteDC", 4),
+    (b"CreateCompatibleDC", 4),
+    (b"GetStockObject", 4),
+    (b"SwapBuffers", 4),
+    (b"GetPixelFormat", 4),
+    (b"SaveDC", 4),
+    (b"CreateSolidBrush", 4),
+    (b"CreateFontIndirectA", 4),
+    (b"CreateFontIndirectW", 4),
+    (b"SelectObject", 8),
+    (b"GetDeviceCaps", 8),
+    (b"SetBkMode", 8),
+    (b"SetTextColor", 8),
+    (b"SetBkColor", 8),
+    (b"RestoreDC", 8),
+    (b"ChoosePixelFormat", 8),
+    (b"GetTextMetricsA", 8),
+    (b"GetTextMetricsW", 8),
+    (b"GetDeviceGammaRamp", 8),
+    (b"SetDeviceGammaRamp", 8),
+    (b"SetPixelFormat", 12),
+    (b"CreateCompatibleBitmap", 12),
+    (b"GetObjectA", 12),
+    (b"GetObjectW", 12),
+    (b"CreatePen", 12),
+    (b"LineTo", 12),
+    (b"MoveToEx", 16),
+    (b"DescribePixelFormat", 16),
+    (b"GetTextExtentPoint32A", 16),
+    (b"GetTextExtentPoint32W", 16),
+    (b"Rectangle", 20),
+    (b"TextOutA", 20),
+    (b"TextOutW", 20),
+    (b"CreateDIBSection", 24),
+    (b"BitBlt", 36),
+    (b"StretchBlt", 44),
+];
+
+/// Frozen Win32 `WINMM.dll` stdcall imports (never `NoCapture`).
+const WINMM_STDCALL: &[(&[u8], u16)] = &[
+    (b"timeGetTime", 0),
+    (b"joyGetNumDevs", 0),
+    (b"waveOutGetNumDevs", 0),
+    (b"waveInGetNumDevs", 0),
+    (b"timeBeginPeriod", 4),
+    (b"timeEndPeriod", 4),
+    (b"timeKillEvent", 4),
+    (b"waveOutClose", 4),
+    (b"waveOutReset", 4),
+    (b"waveOutPause", 4),
+    (b"waveOutRestart", 4),
+    (b"timeGetDevCaps", 8),
+    (b"timeGetSystemTime", 8),
+    (b"joyGetPos", 8),
+    (b"joyGetPosEx", 8),
+    (b"waveOutSetVolume", 8),
+    (b"waveOutGetVolume", 8),
+    (b"joyGetDevCapsA", 12),
+    (b"joyGetDevCapsW", 12),
+    (b"PlaySoundA", 12),
+    (b"PlaySoundW", 12),
+    (b"waveOutPrepareHeader", 12),
+    (b"waveOutUnprepareHeader", 12),
+    (b"waveOutWrite", 12),
+    (b"waveOutGetPosition", 12),
+    (b"waveOutGetDevCapsA", 12),
+    (b"waveOutGetDevCapsW", 12),
+    (b"mciSendStringA", 16),
+    (b"mciSendStringW", 16),
+    (b"timeSetEvent", 20),
+    (b"waveOutOpen", 24),
+];
+
+/// Frozen Win32 `ADVAPI32.dll` stdcall imports (never `NoCapture`).
+const ADVAPI32_STDCALL: &[(&[u8], u16)] = &[
+    (b"RegCloseKey", 4),
+    (b"RegFlushKey", 4),
+    (b"GetUserNameA", 8),
+    (b"GetUserNameW", 8),
+    (b"RegDeleteKeyA", 8),
+    (b"RegDeleteKeyW", 8),
+    (b"RegDeleteValueA", 8),
+    (b"RegDeleteValueW", 8),
+    (b"CryptReleaseContext", 8),
+    (b"CryptGenRandom", 12),
+    (b"RegOpenKeyA", 12),
+    (b"RegOpenKeyW", 12),
+    (b"RegCreateKeyA", 12),
+    (b"RegCreateKeyW", 12),
+    (b"RegOpenKeyExA", 20),
+    (b"RegOpenKeyExW", 20),
+    (b"CryptAcquireContextA", 20),
+    (b"CryptAcquireContextW", 20),
+    (b"RegQueryValueExA", 24),
+    (b"RegQueryValueExW", 24),
+    (b"RegSetValueExA", 24),
+    (b"RegSetValueExW", 24),
+    (b"RegCreateKeyExA", 36),
+    (b"RegCreateKeyExW", 36),
+];
+
+/// Frozen Win32 `WS2_32.dll` stdcall imports (never `NoCapture`).
+const WS2_32_STDCALL: &[(&[u8], u16)] = &[
+    (b"WSAGetLastError", 0),
+    (b"WSACleanup", 0),
+    (b"WSASetLastError", 4),
+    (b"closesocket", 4),
+    (b"htonl", 4),
+    (b"ntohl", 4),
+    (b"htons", 4),
+    (b"ntohs", 4),
+    (b"inet_addr", 4),
+    (b"inet_ntoa", 4),
+    (b"gethostbyname", 4),
+    (b"freeaddrinfo", 4),
+    (b"WSAStartup", 8),
+    (b"shutdown", 8),
+    (b"listen", 8),
+    (b"gethostname", 8),
+    (b"socket", 12),
+    (b"bind", 12),
+    (b"connect", 12),
+    (b"accept", 12),
+    (b"getsockname", 12),
+    (b"getpeername", 12),
+    (b"ioctlsocket", 12),
+    (b"gethostbyaddr", 12),
+    (b"send", 16),
+    (b"recv", 16),
+    (b"getaddrinfo", 16),
+    (b"select", 20),
+    (b"setsockopt", 20),
+    (b"getsockopt", 20),
+    (b"sendto", 24),
+    (b"recvfrom", 24),
+];
+
+/// Frozen Win32 `NTDLL.dll` stdcall imports (never `NoCapture`).
+const NTDLL_STDCALL: &[(&[u8], u16)] = &[
+    (b"NtYieldExecution", 0),
+    (b"RtlGetLastWin32Error", 0),
+    (b"RtlEnterCriticalSection", 4),
+    (b"RtlLeaveCriticalSection", 4),
+    (b"RtlTryEnterCriticalSection", 4),
+    (b"RtlDeleteCriticalSection", 4),
+    (b"RtlInitializeCriticalSection", 4),
+    (b"RtlInitializeSRWLock", 4),
+    (b"RtlAcquireSRWLockExclusive", 4),
+    (b"RtlReleaseSRWLockExclusive", 4),
+    (b"RtlTryAcquireSRWLockExclusive", 4),
+    (b"RtlAcquireSRWLockShared", 4),
+    (b"RtlReleaseSRWLockShared", 4),
+    (b"RtlTryAcquireSRWLockShared", 4),
+    (b"RtlInitializeConditionVariable", 4),
+    (b"RtlWakeConditionVariable", 4),
+    (b"RtlWakeAllConditionVariable", 4),
+    (b"NtClose", 4),
+    (b"ZwClose", 4),
+    (b"RtlSetLastWin32Error", 4),
+    (b"RtlZeroMemory", 8),
+    (b"RtlInitializeCriticalSectionAndSpinCount", 8),
+    (b"NtDelayExecution", 8),
+    (b"NtQueryPerformanceCounter", 8),
+    (b"RtlAllocateHeap", 12),
+    (b"RtlFreeHeap", 12),
+    (b"RtlSizeHeap", 12),
+    (b"RtlFillMemory", 12),
+    (b"RtlMoveMemory", 12),
+    (b"RtlCopyMemory", 12),
+    (b"RtlCompareMemory", 12),
+    (b"NtWaitForSingleObject", 12),
+    (b"RtlReAllocateHeap", 16),
+    (b"NtQuerySystemInformation", 16),
+    (b"NtFreeVirtualMemory", 16),
+    (b"NtQueryInformationProcess", 20),
+    (b"NtQueryInformationThread", 20),
+    (b"NtProtectVirtualMemory", 20),
+    (b"NtAllocateVirtualMemory", 24),
+];
+
+/// Frozen Win32 `OLE32.dll` stdcall imports (never `NoCapture`).
+const OLE32_STDCALL: &[(&[u8], u16)] = &[
+    (b"CoUninitialize", 0),
+    (b"CoInitialize", 4),
+    (b"CoTaskMemAlloc", 4),
+    (b"CoTaskMemFree", 4),
+    (b"CoCreateGuid", 4),
+    (b"CoInitializeEx", 8),
+    (b"CoTaskMemRealloc", 8),
+    (b"CLSIDFromString", 8),
+    (b"IIDFromString", 8),
+    (b"StringFromGUID2", 12),
+    (b"CoCreateInstance", 20),
+];
+
+/// Frozen Win32 `XINPUT1_3.dll` / `XINPUT1_4.dll` / `XINPUT9_1_0.dll` stdcall imports.
+const XINPUT_STDCALL: &[(&[u8], u16)] = &[
+    (b"XInputEnable", 4),
+    (b"XInputGetState", 8),
+    (b"XInputSetState", 8),
+    (b"XInputGetCapabilities", 12),
+    (b"XInputGetBatteryInformation", 12),
+    (b"XInputGetKeystroke", 12),
+    (b"XInputGetDSoundAudioDeviceGuids", 12),
+    (b"XInputGetAudioDeviceIds", 20),
+];
+
+fn stdcall_table(name: &[u8]) -> Option<&'static [(&'static [u8], u16)]> {
+    if name.eq_ignore_ascii_case(b"kernel32.dll") {
+        Some(KERNEL32_STDCALL)
+    } else if name.eq_ignore_ascii_case(b"user32.dll") {
+        Some(USER32_STDCALL)
+    } else if name.eq_ignore_ascii_case(b"gdi32.dll") {
+        Some(GDI32_STDCALL)
+    } else if name.eq_ignore_ascii_case(b"winmm.dll") {
+        Some(WINMM_STDCALL)
+    } else if name.eq_ignore_ascii_case(b"advapi32.dll") {
+        Some(ADVAPI32_STDCALL)
+    } else if name.eq_ignore_ascii_case(b"ws2_32.dll") {
+        Some(WS2_32_STDCALL)
+    } else if name.eq_ignore_ascii_case(b"ntdll.dll") {
+        Some(NTDLL_STDCALL)
+    } else if name.eq_ignore_ascii_case(b"ole32.dll") {
+        Some(OLE32_STDCALL)
+    } else if name.eq_ignore_ascii_case(b"xinput1_3.dll")
+        || name.eq_ignore_ascii_case(b"xinput1_4.dll")
+        || name.eq_ignore_ascii_case(b"xinput9_1_0.dll")
+    {
+        Some(XINPUT_STDCALL)
+    } else {
+        None
+    }
 }
 
 /// Import slot class.
@@ -341,8 +915,8 @@ pub struct Index {
     pub size_of_image: u32,
     /// Executable section RVA ranges, sorted.
     pub exec: Vec<(u32, u32)>,
-    /// Sorted `(iat_slot_va, class)` for CRT imports.
-    slots: Vec<(u32, Import)>,
+    /// Sorted `(iat_slot_va, class, arg_bytes)` for CRT and Win32 stdcall imports.
+    slots: Vec<(u32, Import, u16)>,
     /// Verified anchors (exports, entry point, `.reloc` code pointers, SafeSEH
     /// handlers; fixed-base images: boundary-checked scan roots), sorted RVAs.
     pub roots: Vec<u32>,
@@ -595,7 +1169,7 @@ impl Index {
             Vec::new()
         };
 
-        // CRT and known KERNEL32 stdcall imports.
+        // CRT and known Win32 stdcall imports.
         let mut slots = Vec::new();
         let (ir, _) = dir(1);
         if ir != 0 {
@@ -610,8 +1184,8 @@ impl Index {
                 if oft != 0 {
                     let dll = cstr(img, name as usize)?;
                     let is_crt = crt_dll(dll);
-                    let is_k32 = !is_crt && kernel32_dll(dll);
-                    if is_crt || is_k32 {
+                    let std_tbl = if is_crt { None } else { stdcall_table(dll) };
+                    if is_crt || std_tbl.is_some() {
                         for k in 0..4096usize {
                             let th = rd32(img, oft as usize + 4 * k)?;
                             if th == 0 {
@@ -623,23 +1197,25 @@ impl Index {
                             let Some(n) = cstr(img, th as usize + 2) else {
                                 continue;
                             };
-                            let class = if is_crt {
-                                if NOCAPTURE.contains(&n) {
-                                    Import::NoCapture
+                            let (class, arg_bytes) = if is_crt {
+                                if let Some(&(_, bytes)) =
+                                    NOCAPTURE.iter().find(|&&(nm, _)| nm == n)
+                                {
+                                    (Import::NoCapture, bytes)
                                 } else if CDECL.contains(&n) {
-                                    Import::Cdecl
+                                    (Import::Cdecl, 0)
                                 } else {
                                     continue;
                                 }
                             } else if let Some(&(_, bytes)) =
-                                KERNEL32_STDCALL.iter().find(|&&(nm, _)| nm == n)
+                                std_tbl.and_then(|tbl| tbl.iter().find(|&&(nm, _)| nm == n))
                             {
-                                Import::Stdcall(bytes)
+                                (Import::Stdcall(bytes), bytes)
                             } else {
                                 continue;
                             };
                             let slot = (base as u32).wrapping_add(ft).wrapping_add(4 * k as u32);
-                            slots.push((slot, class));
+                            slots.push((slot, class, arg_bytes));
                         }
                     }
                 }
@@ -751,9 +1327,13 @@ impl Index {
 
     /// Class of an IAT slot VA.
     pub fn import(&self, slot_va: u32) -> Import {
+        self.import_with_args(slot_va).0
+    }
+
+    fn import_with_args(&self, slot_va: u32) -> (Import, u16) {
         match self.slots.binary_search_by_key(&slot_va, |s| s.0) {
-            Ok(k) => self.slots[k].1,
-            Err(_) => Import::Other,
+            Ok(k) => (self.slots[k].1, self.slots[k].2),
+            Err(_) => (Import::Other, 0),
         }
     }
 
@@ -1412,9 +1992,20 @@ enum Halt {
 /// A call site's target as seen by the analysis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Callee {
-    Import(Import),
+    /// `(class, exact_arg_bytes)` for known CRT/Win32 imports (`exact_arg_bytes`
+    /// is valid for `Import::NoCapture` and `Import::Stdcall(n)`).
+    Import(Import, u16),
     Local(u32),
     Unknown,
+}
+
+fn arg_bits_mask(bytes: u16) -> u64 {
+    let dwords = u32::from(bytes).div_ceil(4);
+    if dwords >= 64 {
+        ALL
+    } else {
+        (1u64 << dwords) - 1
+    }
 }
 
 /// Inputs of a nocapture summary: which entry registers and outgoing stack
@@ -1816,11 +2407,11 @@ impl Ctx<'_> {
                     && j.memory_base() == Register::None
                     && j.memory_index() == Register::None
                 {
-                    let c = self.ix.import(j.memory_displacement32());
+                    let (c, bytes) = self.ix.import_with_args(j.memory_displacement32());
                     return if c == Import::Other {
                         Callee::Unknown
                     } else {
-                        Callee::Import(c)
+                        Callee::Import(c, bytes)
                     };
                 }
                 if self.ix.in_exec(t) {
@@ -1832,9 +2423,9 @@ impl Ctx<'_> {
             OpKind::Memory
                 if i.memory_base() == Register::None && i.memory_index() == Register::None =>
             {
-                match self.ix.import(i.memory_displacement32()) {
-                    Import::Other => Callee::Unknown,
-                    c => Callee::Import(c),
+                match self.ix.import_with_args(i.memory_displacement32()) {
+                    (Import::Other, _) => Callee::Unknown,
+                    (c, bytes) => Callee::Import(c, bytes),
                 }
             }
             _ => Callee::Unknown,
@@ -1845,15 +2436,19 @@ impl Ctx<'_> {
     /// caller stack-argument bytes touched above `[callee_entry_esp + 4]`.
     fn summary(&mut self, c: Callee, depth: u32) -> Option<Sum> {
         match c {
-            Callee::Import(Import::NoCapture | Import::Cdecl) => Some(Sum {
+            Callee::Import(Import::NoCapture, n) => Some(Sum {
+                pops: 0,
+                max_arg: Some(n),
+            }),
+            Callee::Import(Import::Cdecl, _) => Some(Sum {
                 pops: 0,
                 max_arg: None,
             }),
-            Callee::Import(Import::Stdcall(n)) => Some(Sum {
+            Callee::Import(Import::Stdcall(n), _) => Some(Sum {
                 pops: n,
                 max_arg: Some(n),
             }),
-            Callee::Import(Import::Other) | Callee::Unknown => None,
+            Callee::Import(Import::Other, _) | Callee::Unknown => None,
             Callee::Local(t) => {
                 if let Some(&s) = self.sums.get(&t) {
                     return s;
@@ -1872,7 +2467,8 @@ impl Ctx<'_> {
 
     /// Esp/ebp-only walk of a local callee: `Some(Sum)` iff every reachable
     /// return is `ret n` at the entry `ESP` with the entry `EBP`. Supports
-    /// inductive self-recursion, bounded RO switches, and proven `max_arg`.
+    /// inductive self-recursion, bounded RO switches, FPO `mov [esp+k], ebp`
+    /// save/restore, and proven `max_arg` (with `E::Entry` `ebp` unread).
     fn summarize(&mut self, t: u32, depth: u32) -> Option<Sum> {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum E {
@@ -1934,7 +2530,15 @@ impl Ctx<'_> {
                         if m == Mnemonic::Call && self.callee(&i) == Callee::Local(next) =>
                     {
                         // PIC GetPC idiom (`call $+5`): pushes constant `next` and falls through.
+                        let old_e = s.esp;
                         s.esp = s.esp.map(|e| e - 4);
+                        if let Some(sl) = s.slot
+                            && old_e.is_none_or(|oe| {
+                                (sl as i64) < (oe as i64) && (sl as i64) + 4 > (oe as i64) - 4
+                            })
+                        {
+                            s.slot = None;
+                        }
                         succ_buf[0] = Some((next, s));
                         nsucc = 1;
                     }
@@ -1953,9 +2557,13 @@ impl Ctx<'_> {
                         let noreturn = self.ix.is_entry(next);
                         if noreturn {
                             max_arg = None;
+                            s.slot = None;
                         } else if c == Callee::Local(t) {
                             saw_self = true;
                             max_arg = None;
+                            if s.esp.is_none() || s.slot.zip(s.esp).is_some_and(|(sl, e)| sl < e) {
+                                s.slot = None;
+                            }
                             if let Some(n) = self_pops {
                                 s.esp = s.esp.map(|e| e + n as i32);
                                 succ_buf[0] = Some((next, s));
@@ -1972,13 +2580,20 @@ impl Ctx<'_> {
                                         } else if hi > 0 {
                                             max_arg = max_arg.map(|cur| cur.max(hi as u16));
                                         }
+                                        if s.slot.is_some_and(|sl| sl < e + cm as i32) {
+                                            s.slot = None;
+                                        }
                                     } else {
                                         max_arg = None;
+                                        if s.slot.is_some_and(|sl| sl < e) {
+                                            s.slot = None;
+                                        }
                                     }
                                     s.esp = Some(e + cs.pops as i32);
                                 }
                                 _ => {
                                     s.esp = None;
+                                    s.slot = None;
                                     max_arg = None;
                                 }
                             }
@@ -2050,6 +2665,12 @@ impl Ctx<'_> {
                         }
                     }
                     FlowControl::IndirectBranch => {
+                        if s.ebp == E::Entry
+                            && (gpr(i.memory_base()) == Some(EBP)
+                                || gpr(i.memory_index()) == Some(EBP))
+                        {
+                            max_arg = None;
+                        }
                         if let Some(targets) = self.sw_callee_targets(t, &i, &s.bnd) {
                             sw_succ = Some(targets);
                         } else if i.op0_kind() == OpKind::Memory
@@ -2058,10 +2679,12 @@ impl Ctx<'_> {
                             && s.esp == Some(0)
                             && s.ebp == E::Entry
                         {
-                            let (n, ma) = match self.ix.import(i.memory_displacement32()) {
-                                Import::NoCapture | Import::Cdecl => (0u16, None),
-                                Import::Stdcall(n) => (n, Some(n)),
-                                Import::Other => return None,
+                            let (n, ma) = match self.ix.import_with_args(i.memory_displacement32())
+                            {
+                                (Import::NoCapture, ab) => (0u16, Some(ab)),
+                                (Import::Cdecl, _) => (0u16, None),
+                                (Import::Stdcall(n), _) => (n, Some(n)),
+                                (Import::Other, _) => return None,
                             };
                             if pops.is_some_and(|p| p != n) {
                                 return None;
@@ -2079,28 +2702,65 @@ impl Ctx<'_> {
                         let info = fac.info(&i);
                         let mut writes_mask = 0u8;
                         let mut addr_regs = 0u8;
+                        let entry_ebp = s.ebp == E::Entry;
                         let fp_ebp = matches!(s.ebp, E::Frame(_));
+                        let is_push_entry_ebp = entry_ebp
+                            && m == Mnemonic::Push
+                            && i.op0_kind() == OpKind::Register
+                            && i.op0_register() == Register::EBP;
+                        let fpo_save_slot = if entry_ebp
+                            && m == Mnemonic::Mov
+                            && i.op0_kind() == OpKind::Memory
+                            && i.op1_kind() == OpKind::Register
+                            && i.op1_register() == Register::EBP
+                            && !matches!(i.memory_segment(), Register::FS | Register::GS)
+                            && i.memory_base() == Register::ESP
+                            && i.memory_index() == Register::None
+                            && i.memory_size().size() == 4
+                            && let Some(e) = s.esp
+                            && let Some(sl) = bounded(e as i64 + off32(i.memory_displacement64()))
+                            && sl >= e
+                            && sl + 4 <= 0
+                        {
+                            Some(sl)
+                        } else {
+                            None
+                        };
+                        let is_fpo_restore = m == Mnemonic::Mov
+                            && i.op0_kind() == OpKind::Register
+                            && i.op0_register() == Register::EBP
+                            && i.op1_kind() == OpKind::Memory
+                            && !matches!(i.memory_segment(), Register::FS | Register::GS)
+                            && i.memory_base() == Register::ESP
+                            && i.memory_index() == Register::None
+                            && i.memory_size().size() == 4;
+                        let is_ebp_zero = matches!(m, Mnemonic::Xor | Mnemonic::Sub)
+                            && i.op0_kind() == OpKind::Register
+                            && i.op1_kind() == OpKind::Register
+                            && i.op0_register() == Register::EBP
+                            && i.op1_register() == Register::EBP;
+                        let is_pop_ebp = m == Mnemonic::Pop && reg_op(&i, 0) == Some(EBP);
+                        let mut clobbers_slot = false;
                         for mm in info.used_memory() {
-                            if let Some(b) = gpr(mm.base()) {
-                                addr_regs |= 1 << b;
+                            let b = gpr(mm.base());
+                            let ixr = gpr(mm.index());
+                            if let Some(br) = b {
+                                addr_regs |= 1 << br;
                             }
-                            if let Some(ixr) = gpr(mm.index()) {
-                                addr_regs |= 1 << ixr;
+                            if let Some(xr) = ixr {
+                                addr_regs |= 1 << xr;
                             }
-                            if max_arg.is_none()
-                                || matches!(mm.access(), OpAccess::NoMemAccess | OpAccess::None)
+                            if entry_ebp && (b == Some(EBP) || ixr == Some(EBP)) {
+                                max_arg = None;
+                            }
+                            if matches!(mm.access(), OpAccess::NoMemAccess | OpAccess::None)
                                 || matches!(mm.segment(), Register::FS | Register::GS)
                             {
                                 continue;
                             }
-                            let b = gpr(mm.base());
-                            let ixr = gpr(mm.index());
                             let touches_stack = b == Some(ESP)
                                 || ixr == Some(ESP)
                                 || (fp_ebp && (b == Some(EBP) || ixr == Some(EBP)));
-                            if !touches_stack {
-                                continue;
-                            }
                             let base_off = match (b, ixr) {
                                 (Some(ESP), None) => s.esp,
                                 (Some(EBP), None) => match s.ebp {
@@ -2110,16 +2770,87 @@ impl Ctx<'_> {
                                 _ => None,
                             };
                             let sz = mm.memory_size().size();
-                            match base_off {
-                                Some(bo) if sz > 0 => {
-                                    let hi = bo as i64 + off32(mm.displacement()) + sz as i64;
-                                    if hi - 4 > u16::MAX as i64 {
-                                        max_arg = None;
-                                    } else if hi > 4 {
-                                        max_arg = max_arg.map(|cur| cur.max((hi - 4) as u16));
+                            let exact_range = if !i.is_string_instruction()
+                                && mm.vsib_size() == 0
+                                && sz > 0
+                                && let Some(bo) = base_off
+                            {
+                                let lo = bo as i64 + off32(mm.displacement());
+                                Some((lo, lo + sz as i64))
+                            } else {
+                                None
+                            };
+                            if max_arg.is_some() && touches_stack {
+                                match exact_range {
+                                    Some((lo, hi)) => {
+                                        if hi - 4 > u16::MAX as i64 {
+                                            max_arg = None;
+                                        } else if hi > 4 {
+                                            max_arg = max_arg.map(|cur| cur.max((hi - 4) as u16));
+                                        }
+                                        // Reading the saved `E::Entry` `ebp` slot into another
+                                        // register would expose caller's frame pointer chain.
+                                        if is_read(mm.access())
+                                            && !is_pop_ebp
+                                            && m != Mnemonic::Leave
+                                            && !is_fpo_restore
+                                            && let Some(sl) = s.slot
+                                            && lo < sl as i64 + 4
+                                            && hi > sl as i64
+                                        {
+                                            max_arg = None;
+                                        }
                                     }
+                                    None => max_arg = None,
                                 }
-                                _ => max_arg = None,
+                            }
+                            if let Some(sl) = s.slot
+                                && is_write(mm.access())
+                                && !is_push_entry_ebp
+                                && fpo_save_slot.is_none()
+                                && !matches!(m, Mnemonic::Push | Mnemonic::Pushfd | Mnemonic::Pushf)
+                                && touches_stack
+                            {
+                                let sl = sl as i64;
+                                match exact_range {
+                                    Some((lo, hi)) => {
+                                        if lo < sl + 4 && hi > sl {
+                                            clobbers_slot = true;
+                                        }
+                                    }
+                                    None => clobbers_slot = true,
+                                }
+                            }
+                        }
+                        if let Some(sl) = s.slot
+                            && m == Mnemonic::Lea
+                            && reg_op(&i, 0) != Some(ESP)
+                            && !matches!(i.memory_segment(), Register::FS | Register::GS)
+                        {
+                            let b = gpr(i.memory_base());
+                            let ixr = gpr(i.memory_index());
+                            let touches_stack = b == Some(ESP)
+                                || ixr == Some(ESP)
+                                || (fp_ebp && (b == Some(EBP) || ixr == Some(EBP)));
+                            if touches_stack {
+                                let sl = sl as i64;
+                                let base_off = match (b, ixr) {
+                                    (Some(ESP), None) => s.esp,
+                                    (Some(EBP), None) => match s.ebp {
+                                        E::Frame(o) => Some(o),
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                };
+                                match base_off {
+                                    Some(bo) => {
+                                        let a = bo as i64 + off32(i.memory_displacement64());
+                                        if a >= sl && a < sl + 4 {
+                                            clobbers_slot = true;
+                                        }
+                                    }
+                                    None => clobbers_slot = true,
+                                }
                             }
                         }
                         let mut reads_sp = false;
@@ -2127,6 +2858,16 @@ impl Ctx<'_> {
                             if let Some(g) = gpr(u.register()) {
                                 if is_write(u.access()) {
                                     writes_mask |= 1 << g;
+                                }
+                                if max_arg.is_some()
+                                    && entry_ebp
+                                    && g == EBP
+                                    && is_read(u.access())
+                                    && !is_push_entry_ebp
+                                    && fpo_save_slot.is_none()
+                                    && !is_ebp_zero
+                                {
+                                    max_arg = None;
                                 }
                                 if max_arg.is_some()
                                     && (g == ESP || (fp_ebp && g == EBP))
@@ -2141,6 +2882,18 @@ impl Ctx<'_> {
                                     }
                                 }
                             }
+                        }
+                        if s.slot.is_some()
+                            && ((m == Mnemonic::Push && reg_op(&i, 0) == Some(ESP))
+                                || (m == Mnemonic::Mov
+                                    && reg_op(&i, 1) == Some(ESP)
+                                    && reg_op(&i, 0) != Some(EBP))
+                                || matches!(
+                                    m,
+                                    Mnemonic::Pushad | Mnemonic::Pusha | Mnemonic::Enter
+                                ))
+                        {
+                            clobbers_slot = true;
                         }
                         if max_arg.is_some() {
                             // Standard prologue/epilogue stack adjustments that never leak
@@ -2184,21 +2937,40 @@ impl Ctx<'_> {
                                 }
                             }
                         }
+                        if clobbers_slot {
+                            s.slot = None;
+                        }
                         let wesp = writes_mask & (1 << ESP) != 0;
                         let webp = writes_mask & (1 << EBP) != 0;
                         match m {
                             Mnemonic::Push if reg_op(&i, 0) == Some(EBP) => {
+                                let old_e = s.esp;
                                 s.esp = s.esp.map(|e| e - 4);
                                 if s.ebp == E::Entry {
-                                    s.slot = s.esp;
+                                    s.slot = s.esp.filter(|&e| e + 4 <= 0);
+                                } else if let Some(sl) = s.slot
+                                    && old_e.is_none_or(|oe| {
+                                        (sl as i64) < (oe as i64)
+                                            && (sl as i64) + 4 > (oe as i64) - 4
+                                    })
+                                {
+                                    s.slot = None;
                                 }
                             }
-                            Mnemonic::Push => {
-                                s.esp = s
-                                    .esp
-                                    .map(|e| e - i.stack_pointer_increment().unsigned_abs() as i32)
+                            Mnemonic::Push | Mnemonic::Pushfd | Mnemonic::Pushf => {
+                                let d = i.stack_pointer_increment().unsigned_abs() as i32;
+                                let old_e = s.esp;
+                                s.esp = s.esp.map(|e| e - d);
+                                if let Some(sl) = s.slot
+                                    && old_e.is_none_or(|oe| {
+                                        (sl as i64) < (oe as i64)
+                                            && (sl as i64) + 4 > (oe as i64) - d as i64
+                                    })
+                                {
+                                    s.slot = None;
+                                }
                             }
-                            Mnemonic::Pop if reg_op(&i, 0) == Some(EBP) => {
+                            Mnemonic::Pop if is_pop_ebp => {
                                 s.ebp = if s.esp.is_some() && s.esp == s.slot {
                                     E::Entry
                                 } else {
@@ -2207,7 +2979,30 @@ impl Ctx<'_> {
                                 s.esp = s.esp.map(|e| e + 4);
                             }
                             Mnemonic::Pop if wesp && !(reg_op(&i, 0) == Some(ESP)) => {
-                                s.esp = s.esp.map(|e| e + i.stack_pointer_increment());
+                                let d = i.stack_pointer_increment();
+                                if max_arg.is_some()
+                                    && let Some(sl) = s.slot
+                                    && s.esp.is_none_or(|e| {
+                                        (e as i64) < (sl as i64) + 4
+                                            && (e as i64) + (d as i64) > (sl as i64)
+                                    })
+                                {
+                                    max_arg = None;
+                                }
+                                s.esp = s.esp.map(|e| e + d);
+                            }
+                            Mnemonic::Mov if fpo_save_slot.is_some() => {
+                                s.slot = fpo_save_slot;
+                            }
+                            Mnemonic::Mov if is_fpo_restore => {
+                                let off = s.esp.and_then(|e| {
+                                    bounded(e as i64 + off32(i.memory_displacement64()))
+                                });
+                                s.ebp = if off.is_some() && off == s.slot {
+                                    E::Entry
+                                } else {
+                                    E::Other
+                                };
                             }
                             Mnemonic::Mov
                                 if reg_op(&i, 0) == Some(EBP) && reg_op(&i, 1) == Some(ESP) =>
@@ -2664,25 +3459,28 @@ impl Ctx<'_> {
                         }
                         let mut skip_next = self.ix.is_entry(next);
                         match c {
-                            Callee::Import(Import::NoCapture) => {
-                                if a.sm != 0 && (!a.clean_sm || (a.own && a.own_tainted)) {
+                            Callee::Import(Import::NoCapture, arg_bytes) => {
+                                let passed = a.sm == ALL || (a.sm & arg_bits_mask(arg_bytes)) != 0;
+                                if passed && (!a.clean_sm || (a.own && a.own_tainted)) {
                                     return None;
                                 }
                                 let f = (if a.own { SV_OWN } else { 0 })
                                     | (if !a.clean_sm { SV_DIRTY } else { 0 });
-                                s.r[EAX] = if a.any { Sv::T(f) } else { Sv::Top };
+                                s.r[EAX] = if passed { Sv::T(f) } else { Sv::Top };
                                 s.r[1] = Sv::Top;
                                 s.r[2] = Sv::Top;
-                                if a.own {
+                                if passed && a.own {
                                     nc_degrade(&mut s, regs, key.dirty_regs);
                                 }
                             }
-                            Callee::Import(Import::Cdecl) if !a.any => {
+                            Callee::Import(Import::Cdecl, _) if !a.any => {
                                 for g in [0, 1, 2] {
                                     s.r[g] = Sv::Top;
                                 }
                             }
-                            Callee::Import(Import::Stdcall(n)) if !a.any => {
+                            Callee::Import(Import::Stdcall(n), _)
+                                if a.rm == 0 && a.sm != ALL && (a.sm & arg_bits_mask(n)) == 0 =>
+                            {
                                 for g in [0, 1, 2] {
                                     s.r[g] = Sv::Top;
                                 }
@@ -2906,21 +3704,27 @@ impl Ctx<'_> {
                             }
                             let a = nc_args(&s, key, regs, 4);
                             let mut r = s.r;
-                            let n = match self.ix.import(i.memory_displacement32()) {
-                                Import::NoCapture => {
-                                    if a.sm != 0 && (!a.clean_sm || (a.own && a.own_tainted)) {
+                            let n = match self.ix.import_with_args(i.memory_displacement32()) {
+                                (Import::NoCapture, arg_bytes) => {
+                                    let passed =
+                                        a.sm == ALL || (a.sm & arg_bits_mask(arg_bytes)) != 0;
+                                    if passed && (!a.clean_sm || (a.own && a.own_tainted)) {
                                         return None;
                                     }
                                     let f = (if a.own { SV_OWN } else { 0 })
                                         | (if !a.clean_sm { SV_DIRTY } else { 0 });
-                                    r[EAX] = if a.any { Sv::T(f) } else { Sv::Top };
+                                    r[EAX] = if passed { Sv::T(f) } else { Sv::Top };
                                     0
                                 }
-                                Import::Cdecl if !a.any => {
+                                (Import::Cdecl, _) if !a.any => {
                                     r[EAX] = Sv::Top;
                                     0
                                 }
-                                Import::Stdcall(n) if !a.any => {
+                                (Import::Stdcall(n), _)
+                                    if a.rm == 0
+                                        && a.sm != ALL
+                                        && (a.sm & arg_bits_mask(n)) == 0 =>
+                                {
                                     r[EAX] = Sv::Top;
                                     n
                                 }
@@ -3814,42 +4618,68 @@ fn step(ctx: &mut Ctx<'_>, st: &mut St, x: &Ins, pc: u32) -> Result<Flow, Halt> 
                 set_mask(st, shift_by(st.arg_mask, Some(-4)), st.arg_lo);
                 return Ok(Flow::Next);
             }
-            let nocap = c == Callee::Import(Import::NoCapture);
-            if nocap && st.arg_mask != 0 {
-                // `memcpy`-class CRT routines copy bytes from their pointer
-                // arguments: those pointers must not reach pushed frame pointers.
-                let top = 4 * (64 - st.arg_mask.leading_zeros()) as i64;
-                let clean = st.arg_mask != ALL && arg_lo_clean_above(ctx, st.esp, top, st.arg_lo);
-                if !clean {
+            let nocap_args = match c {
+                Callee::Import(Import::NoCapture, n) => Some(n),
+                _ => None,
+            };
+            let nocap = nocap_args.is_some();
+            let mut nocap_passed = false;
+            if let Some(arg_bytes) = nocap_args
+                && st.arg_mask != 0
+            {
+                nocap_passed = st.arg_mask == ALL || (st.arg_mask & arg_bits_mask(arg_bytes)) != 0;
+                if nocap_passed {
+                    // `memcpy`-class CRT routines copy bytes from their pointer
+                    // arguments: those pointers must not reach pushed/spilled frame pointers.
+                    let top = 4 * (64 - st.arg_mask.leading_zeros()) as i64;
+                    let clean =
+                        st.arg_mask != ALL && arg_lo_clean_above(ctx, st.esp, top, st.arg_lo);
+                    if !clean {
+                        ctx.escape(st, Escape::Call)?;
+                    }
+                }
+            }
+            let mut sum_opt: Option<Option<Sum>> = None;
+            if !nocap && !st.esc && (st.arg_mask != 0 || any_taint(st, true)) {
+                let mut survived = false;
+                if !any_taint(st, true) && st.arg_mask != 0 && st.arg_mask != ALL {
+                    let s = ctx.summary(c, 0);
+                    sum_opt = Some(s);
+                    if let Some(Sum {
+                        max_arg: Some(ma), ..
+                    }) = s
+                        && (st.arg_mask & arg_bits_mask(ma)) == 0
+                    {
+                        survived = true;
+                    }
+                }
+                if !survived {
+                    // A frame pointer reaches a local callee: proven non-capturing?
+                    if let Callee::Local(t) = c
+                        && let Some(ns) = local_nocap(ctx, st, t)
+                    {
+                        let pre = *st;
+                        for g in 0..8 {
+                            if g != ESP {
+                                st.r[g] = match ns.exit[g] {
+                                    Exit::Top => V::Top,
+                                    Exit::In(h) if h as usize != ESP => pre.r[h as usize],
+                                    _ => V::Maybe,
+                                };
+                            }
+                        }
+                        st.pushed = 0;
+                        st.esp = shift(st.esp, ns.pops as i64);
+                        set_mask(st, shift_by(pre.arg_mask, Some(ns.pops as i64)), pre.arg_lo);
+                        return Ok(Flow::Next);
+                    }
                     ctx.escape(st, Escape::Call)?;
                 }
             }
-            if !nocap && !st.esc && (st.arg_mask != 0 || any_taint(st, true)) {
-                // A frame pointer reaches a local callee: proven non-capturing?
-                if let Callee::Local(t) = c
-                    && let Some(ns) = local_nocap(ctx, st, t)
-                {
-                    let pre = *st;
-                    for g in 0..8 {
-                        if g != ESP {
-                            st.r[g] = match ns.exit[g] {
-                                Exit::Top => V::Top,
-                                Exit::In(h) if h as usize != ESP => pre.r[h as usize],
-                                _ => V::Maybe,
-                            };
-                        }
-                    }
-                    st.pushed = 0;
-                    st.esp = shift(st.esp, ns.pops as i64);
-                    set_mask(st, shift_by(pre.arg_mask, Some(ns.pops as i64)), pre.arg_lo);
-                    return Ok(Flow::Next);
-                }
-                ctx.escape(st, Escape::Call)?;
-            }
-            let sum = ctx.summary(c, 0);
+            let sum = sum_opt.unwrap_or_else(|| ctx.summary(c, 0));
             if !nocap && let Esp::Known(a, e) = st.esp {
                 let w = match sum.and_then(|s| s.max_arg) {
-                    Some(m) => (st.pushed as i32).min(m as i32),
+                    Some(m) => m as i32,
                     None => st.pushed as i32,
                 }
                 .max(0);
@@ -3857,11 +4687,7 @@ fn step(ctx: &mut Ctx<'_>, st: &mut St, x: &Ins, pc: u32) -> Result<Flow, Halt> 
                     ctx.excl.push((a, e, e + w));
                 }
             }
-            let ret = if nocap && st.arg_mask != 0 {
-                V::Maybe
-            } else {
-                V::Top
-            };
+            let ret = if nocap_passed { V::Maybe } else { V::Top };
             st.pushed = 0;
             for g in [0, 1, 2] {
                 st.r[g] = V::Top;
@@ -4344,8 +5170,10 @@ fn local_nocap(ctx: &mut Ctx<'_>, st: &St, t: u32) -> Option<NoCap> {
     for g in 0..8 {
         if g != ESP && st.r[g].tainted() {
             regs |= 1 << g;
+            // `EBP` sits at the top of the frame (`Base - 4`), so negative
+            // `[ebp - k]` accesses reach down into own-frame spills in `arg_mask`.
             if st.arg_mask != 0
-                && (st.arg_mask == ALL || !val_clean_above(ctx, st.esp, top, st.r[g]))
+                && (g == EBP || st.arg_mask == ALL || !val_clean_above(ctx, st.esp, top, st.r[g]))
             {
                 dirty_regs |= 1 << g;
             }
