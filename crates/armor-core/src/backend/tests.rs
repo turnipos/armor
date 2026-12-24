@@ -229,7 +229,7 @@ fn features_pick_fallbacks_or_unsupported() {
     };
     let l = listing_with(&mov_load, no_rcpc).unwrap();
     assert!(l.contains("ldar x"), "{l}");
-    // No FlagM2: COMISS gets the mrs/msr form of AXFLAG.
+    // No FlagM2: COMISS gets the zero-GPR `b.vc; ccmp; rmif` form of AXFLAG (no `mrs`/`msr`).
     let comiss = [0x0f, 0x2f, 0xc1];
     let no_m2 = Features {
         flagm2: false,
@@ -237,7 +237,10 @@ fn features_pick_fallbacks_or_unsupported() {
     };
     let l = listing_with(&comiss, no_m2).unwrap();
     assert!(
-        !l.contains("axflag") && l.to_lowercase().contains("msr nzcv"),
+        !l.contains("axflag")
+            && !l.to_lowercase().contains("msr nzcv")
+            && l.contains("ccmp wzr, #0, #4, vc")
+            && l.contains("rmif xzr, #0, #9"),
         "{l}"
     );
     assert!(
@@ -245,6 +248,28 @@ fn features_pick_fallbacks_or_unsupported() {
             .unwrap()
             .contains("axflag")
     );
+    // Wave 3 codegen patterns: pmulhrsw -> rshrn/rshrn2, pmovmskb -> ins+umov h[0],
+    // constant-AF elision on sub rsp, 0x20, direct-rotated rmif on shr, and
+    // !flagm2 shared-exit ucomiss; jp.
+    let pmulhrsw = [0x66, 0x0f, 0x38, 0x0b, 0xc1]; // pmulhrsw xmm0, xmm1
+    let l = listing_with(&pmulhrsw, Features::MODERN).unwrap();
+    assert!(
+        l.contains("rshrn v") && l.contains("rshrn2 v") && !l.contains("xtn"),
+        "{l}"
+    );
+    let pmovmskb = [0x66, 0x0f, 0xd7, 0xc0]; // pmovmskb eax, xmm0
+    let l = listing_with(&pmovmskb, Features::MODERN).unwrap();
+    assert!(l.contains(".h[0]"), "{l}");
+    let ucomiss_jp = [0x0f, 0x2e, 0xc1, 0x7a, 0x02, 0x90, 0x90]; // ucomiss xmm0, xmm1; jp +2
+    let l = listing_with(&ucomiss_jp, no_m2).unwrap();
+    assert!(
+        l.contains("ccmp wzr, #0, #4, vc") && !l.to_lowercase().contains("mrs "),
+        "{l}"
+    );
+    // Dead-flag `sbb eax, eax` -> `csetm` (`csinv`) and `cmp eax, -1` -> `cmn`.
+    let cmp_sbb = [0x83, 0xf8, 0xff, 0x19, 0xc0, 0x31, 0xdb]; // cmp eax, -1; sbb eax, eax; xor ebx, ebx
+    let l = listing_with(&cmp_sbb, Features::MODERN).unwrap();
+    assert!(l.contains("cmn w") && l.contains("csetm w"), "{l}");
 }
 
 #[test]

@@ -493,6 +493,8 @@ pub enum VSh {
     /// Signed/unsigned shift left long (`sxtl`/`uxtl` with 0) from the lower half.
     Sshll,
     Ushll,
+    /// Rounding shift right narrow (`rshrn`/`rshrn2`); `esz` is the destination size.
+    Rshrn,
 }
 
 /// Scalar FP data-processing, two sources (`f<op> s/d`). With FPCR.NEP the
@@ -669,6 +671,14 @@ pub enum Inst<R> {
         rd: R,
         rn: R,
         rm: R,
+        cond: Cond,
+    },
+    /// `ccmp rn, #imm5, #nzcv, cond` (if `cond`, compare `rn` with `imm5`; else set NZCV = `nzcv`).
+    CcmpImm {
+        sz: Sz,
+        rn: R,
+        imm5: u8,
+        nzcv: u8,
         cond: Cond,
     },
     Carry {
@@ -1464,6 +1474,19 @@ impl<R: Copy> Inst<R> {
                     cond,
                 }
             }
+            CcmpImm {
+                sz,
+                rn,
+                imm5,
+                nzcv,
+                cond,
+            } => CcmpImm {
+                sz,
+                rn: f(rn, Use),
+                imm5,
+                nzcv,
+                cond,
+            },
             Carry { op, sz, rd, rn, rm } => {
                 let (rn, rm) = (f(rn, Use), f(rm, Use));
                 Carry {
@@ -1971,11 +1994,12 @@ impl<R: Copy> Inst<R> {
                 amt,
             } => {
                 let rn = f(rn, Use);
+                let merges = op == VSh::Usra || (op == VSh::Rshrn && q);
                 VShift {
                     op,
                     esz,
                     q,
-                    rd: f(rd, if op == VSh::Usra { UseDef } else { Def }),
+                    rd: f(rd, if merges { UseDef } else { Def }),
                     rn,
                     amt,
                 }
@@ -2419,9 +2443,10 @@ impl<R: Copy> Inst<R> {
                 f(rn, Use);
                 f(rd, if op.merges(q) { UseDef } else { Def });
             }
-            VShift { op, rd, rn, .. } => {
+            VShift { op, q, rd, rn, .. } => {
                 f(rn, Use);
-                f(rd, if op == VSh::Usra { UseDef } else { Def });
+                let merges = op == VSh::Usra || (op == VSh::Rshrn && q);
+                f(rd, if merges { UseDef } else { Def });
             }
             FScalar1 { merge, rd, rn, .. } | Scvtf { merge, rd, rn, .. } => {
                 f(rn, Use);
@@ -2468,7 +2493,8 @@ impl<R: Copy> Inst<R> {
                 f(rn, Use);
                 f(rm, Use);
             }
-            Rmif { rn, .. }
+            CcmpImm { rn, .. }
+            | Rmif { rn, .. }
             | MsrNzcv { rn }
             | MsrFp { rn, .. }
             | LdpD { rn, .. }
@@ -2563,7 +2589,7 @@ impl<R: Copy> Inst<R> {
             AddImm { op, .. } => matches!(op, AddOp::Adds | AddOp::Subs),
             LogImm { op, .. } => *op == LogOp::Ands,
             Carry { op, .. } => matches!(op, CarryOp::Adcs | CarryOp::Sbcs),
-            Cfinv | Rmif { .. } | MsrNzcv { .. } | Fcmp { .. } | Axflag => true,
+            Cfinv | CcmpImm { .. } | Rmif { .. } | MsrNzcv { .. } | Fcmp { .. } | Axflag => true,
             _ => false,
         }
     }
@@ -2859,6 +2885,21 @@ impl Inst<PReg> {
                     CsOp::Csneg => 0x5A80_0400,
                 };
                 base | sz.sf() << 31 | z(rm)? << 16 | (cond as u32) << 12 | z(rn)? << 5 | z(rd)?
+            }
+            CcmpImm {
+                sz,
+                rn,
+                imm5,
+                nzcv,
+                cond,
+            } => {
+                check(imm5 < 32 && nzcv < 16)?;
+                0x7A40_0800
+                    | sz.sf() << 31
+                    | (imm5 as u32) << 16
+                    | (cond as u32) << 12
+                    | z(rn)? << 5
+                    | nzcv as u32
             }
             Carry { op, sz, rd, rn, rm } => {
                 let base = match op {
@@ -3265,6 +3306,7 @@ impl Inst<PReg> {
                     VSh::Ushr => (1, 0b00000, 2 * bits - amt),
                     VSh::Sshr => (0, 0b00000, 2 * bits - amt),
                     VSh::Usra => (1, 0b00010, 2 * bits - amt),
+                    VSh::Rshrn => (0, 0b10001, 2 * bits - amt),
                 };
                 let left = matches!(op, VSh::Shl | VSh::Sshll | VSh::Ushll);
                 check(if left {
@@ -3272,7 +3314,7 @@ impl Inst<PReg> {
                 } else {
                     (1..=bits).contains(&amt)
                 })?;
-                check(!matches!(op, VSh::Sshll | VSh::Ushll) || esz < 3)?;
+                check(!matches!(op, VSh::Sshll | VSh::Ushll | VSh::Rshrn) || esz < 3)?;
                 0x0F00_0400
                     | (wide as u32) << 30
                     | u << 29

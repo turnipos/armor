@@ -40,18 +40,18 @@ add eax,ebx | 5 insts | 20 bytes
     eor x9, x9, x8
     strb w9, [x28, #201]
 add rax,8 | 5 insts | 20 bytes
-    eor x9, x8, #0x8
-    adds x8, x8, #8
-    strb w8, [x28, #200]
-    eor x9, x9, x8
-    strb w9, [x28, #201]
+    adds x9, x8, #8
+    strb w9, [x28, #200]
+    eor x10, x8, x9
+    strb w10, [x28, #201]
+    mov x8, x9
 sub rax,8 | 6 insts | 24 bytes
-    eor x9, x8, #0x8
-    subs x8, x8, #8
-    strb w8, [x28, #200]
-    eor x9, x9, x8
-    strb w9, [x28, #201]
+    subs x9, x8, #8
+    strb w9, [x28, #200]
+    eor x10, x8, x9
+    strb w10, [x28, #201]
     cfinv
+    mov x8, x9
 sub rax,rbx | 6 insts | 24 bytes
     eor x9, x8, x27
     subs x8, x8, x27
@@ -99,10 +99,9 @@ and rax,rbx | 2 insts | 8 bytes
 xor rax,rax | 2 insts | 8 bytes
     ands x8, xzr, xzr
     strb w8, [x28, #200]
-xor eax,eax | 3 insts | 12 bytes
-    strb wzr, [x28, #200]
-    tst wzr, wzr
-    mov x8, xzr
+xor eax,eax | 2 insts | 8 bytes
+    ands w8, wzr, wzr
+    strb w8, [x28, #200]
 cmp rax,rbx | 6 insts | 24 bytes
     eor x9, x8, x27
     subs x10, x8, x27
@@ -113,12 +112,11 @@ cmp rax,rbx | 6 insts | 24 bytes
 test rax,rax | 2 insts | 8 bytes
     ands x9, x8, x8
     strb w9, [x28, #200]
-inc rax | 8 insts | 32 bytes
+inc rax | 7 insts | 28 bytes
     mrs x9, NZCV
     adds x10, x8, #1
     strb w10, [x28, #200]
-    eor x11, x8, #0x1
-    eor x11, x11, x10
+    eor x11, x8, x10
     strb w11, [x28, #201]
     rmif x9, #28, #2
     mov x8, x10
@@ -132,21 +130,19 @@ neg rax | 6 insts | 24 bytes
 shl rax,5 | 9 insts | 36 bytes
     lsl x9, x8, #5
     strb w9, [x28, #200]
-    ubfx x10, x8, #59, #1
-    lsr x11, x9, #63
-    eor w11, w11, w10
+    lsr x10, x9, #63
+    ubfx x11, x8, #59, #1
+    eor w10, w10, w11
     tst x9, x9
-    rmif x10, #63, #2
-    rmif x11, #0, #1
+    rmif x8, #58, #2
+    rmif x10, #0, #1
     mov x8, x9
-shr rax,5 | 8 insts | 32 bytes
+shr rax,5 | 6 insts | 24 bytes
     lsr x9, x8, #5
     strb w9, [x28, #200]
-    ubfx x10, x8, #4, #1
-    lsr x11, x8, #63
     tst x9, x9
-    rmif x10, #63, #2
-    rmif x11, #0, #1
+    rmif x8, #3, #2
+    rmif x8, #63, #1
     mov x8, x9
 shl rax,cl | 13 insts | 52 bytes
     and x9, x0, #0x3f
@@ -168,16 +164,16 @@ ror rax,cl | 8 insts | 32 bytes
     cbz x9, #24
     lsr x9, x8, #63
     ubfx x10, x8, #62, #1
-    eor w10, w9, w10
-    rmif x9, #63, #2
-    rmif x10, #0, #1
+    eor w9, w9, w10
+    rmif x8, #62, #2
+    rmif x9, #0, #1
 rol rax,5 | 6 insts | 24 bytes
     ror x8, x8, #59
-    ubfx x9, x8, #0, #1
-    lsr x10, x8, #63
-    eor w10, w10, w9
-    rmif x9, #63, #2
-    rmif x10, #0, #1
+    lsr x9, x8, #63
+    ubfx x10, x8, #0, #1
+    eor w9, w9, w10
+    rmif x8, #63, #2
+    rmif x9, #0, #1
 sete al | 2 insts | 8 bytes
     cset w9, eq
     bfxil x8, x9, #0, #8
@@ -187,12 +183,12 @@ cmovl rax,rbx | 1 insts | 4 bytes
     csel x8, x27, x8, lt
 push rax | 3 insts | 12 bytes
     mov x9, sp
-    sub sp, x9, #8
+    sub sp, sp, #8
     stlur x8, [x9, #-8]
 pop rax | 3 insts | 12 bytes
     mov x9, sp
     ldapur x8, [x9]
-    add sp, x9, #8
+    add sp, sp, #8
 cmp rax,rbx; je short 0000008000000005h | 6 insts | 24 bytes
     eor x9, x8, x27
     subs x10, x8, x27
@@ -207,13 +203,12 @@ lock add [rbx],rax | 6 insts | 24 bytes
     strb w9, [x28, #200]
     eor x9, x10, x9
     strb w9, [x28, #201]
-lock inc qword ptr [rbx] | 9 insts | 36 bytes
+lock inc qword ptr [rbx] | 8 insts | 32 bytes
     mov x9, #1
     ldaddal x9, x9, [x27]
     mrs x10, NZCV
     adds x11, x9, #1
     strb w11, [x28, #200]
-    eor x9, x9, #0x1
     eor x9, x9, x11
     strb w9, [x28, #201]
     rmif x10, #28, #2
@@ -324,15 +319,14 @@ pslld xmm0,xmm1 | 5 insts | 20 bytes
 pslldq xmm0,4 | 2 insts | 8 bytes
     movi v16.2d, #0000000000000000
     ext v0.16b, v16.16b, v0.16b, #12
-pmovmskb eax,xmm0 | 7 insts | 28 bytes
+pmovmskb eax,xmm0 | 6 insts | 24 bytes
     ushr v16.16b, v0.16b, #7
     usra v16.8h, v16.8h, #7
     usra v16.4s, v16.4s, #14
     usra v16.2d, v16.2d, #28
-    umov w9, v16.b[0]
-    umov w10, v16.b[8]
-    orr w8, w9, w10, lsl #8
+    mov v16.b[1], v16.b[8]
+    umov w8, v16.h[0]
 movhlps xmm0,xmm1 | 1 insts | 4 bytes
     mov v0.d[0], v1.d[1]
 
-total 260 insts over 73 guest instructions
+total 254 insts over 73 guest instructions
