@@ -3867,13 +3867,9 @@ mod tests {
             0x31, 0xd2,       // xor edx, edx
             0xc3,             // ret
         ];
-        let mut f1 = crate::frontend::build_cfg(
-            &sub_then_xor,
-            0x1000,
-            64,
-            crate::frontend::Cfg::default(),
-        )
-        .unwrap();
+        let mut f1 =
+            crate::frontend::build_cfg(&sub_then_xor, 0x1000, 64, crate::frontend::Cfg::default())
+                .unwrap();
         run_cfg(&mut f1, &mut Scratch::default(), Cfg::default());
         let has_xor = f1
             .blocks
@@ -3890,13 +3886,9 @@ mod tests {
             0x31, 0xd2,       // xor edx, edx
             0xc3,             // ret
         ];
-        let mut f2 = crate::frontend::build_cfg(
-            &xor_then_xor,
-            0x2000,
-            64,
-            crate::frontend::Cfg::default(),
-        )
-        .unwrap();
+        let mut f2 =
+            crate::frontend::build_cfg(&xor_then_xor, 0x2000, 64, crate::frontend::Cfg::default())
+                .unwrap();
         run_cfg(&mut f2, &mut Scratch::default(), Cfg::default());
         let has_xor2 = f2
             .blocks

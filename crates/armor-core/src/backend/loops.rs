@@ -21,7 +21,9 @@ use crate::ir::{
     BinOp, Block, Cast, Cc, ExitKind, ExitState, Flag, FlagOp, FlagSet, Gpr, HostReg, IntCc, Op,
     Ordering, Term, TrapKind, Ty, UnOp, Value, X87Ctrl, X87Snapshot, X87UnOp,
 };
-use crate::policy::{PROOF_READONLY_PAGE, Provenance};
+use crate::policy::{
+    PROOF_FRAME_DERIVED, PROOF_FRAME_SLOT, PROOF_LOCAL_STACK, PROOF_READONLY_PAGE, Provenance,
+};
 use crate::state::{self, Reason};
 use alloc::boxed::Box;
 use alloc::format;
@@ -202,6 +204,21 @@ pub(super) struct CountedChunk {
     pub iv_init: Option<Reg>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HoistAddr {
+    Const(u64),
+    Frame { gpr: u8, off: i32, wrap32: bool },
+}
+
+pub(super) struct HoistLoad {
+    pub rep: Value,
+    pub addr: HoistAddr,
+    pub ty: Ty,
+    pub is_x87_fp: bool,
+    pub shufb_only: bool,
+    pub dups: Vec<Value>,
+}
+
 /// Metadata for an active in-region loop lowering.
 pub(super) struct LoopInfo {
     pub in_loop: Vec<bool>,
@@ -224,9 +241,9 @@ pub(super) struct LoopInfo {
     pub deferred_align: Vec<PreheaderAlignCheck>,
     pub backedge_unwritten: Vec<PReg>,
     pub hoist_vals: Vec<Value>,
-    /// Preheader-hoisted `PROOF_READONLY_PAGE` constant-address `Plain` loads:
-    /// `(rep_val, addr, ty, is_x87_fp_use, dup_vals)`.
-    pub hoist_ro_loads: Vec<(Value, u64, Ty, bool, Vec<Value>)>,
+    /// Preheader-hoisted `PROOF_READONLY_PAGE` constant-address and unaliased
+    /// `PROOF_FRAME_SLOT` `Plain` loads.
+    pub hoist_ro_loads: Vec<HoistLoad>,
     /// Loop-carried `ymm_hi[n]` halves kept in physical NEON homes `v16..v25` across back-edges.
     pub ymm_homes: Vec<(u8, PReg)>,
     /// Bitmask of `ymm_hi[n]` halves written exclusively with `vzero` on every back-edge
@@ -629,6 +646,7 @@ impl Lower<'_> {
         let needs_iv_init = counted.as_ref().is_some_and(|c| c.needs_iv_init);
         let hoist_ro_loads = self.select_hoist_ro_loads(
             &in_loop,
+            backedges,
             ymm_homes.len() + hoist_ymm_hi.len() + shufb_masks.len(),
             x87.is_some(),
         );
@@ -2844,26 +2862,258 @@ impl Lower<'_> {
         })
     }
 
-    /// Select loop-invariant `PROOF_READONLY_PAGE` constant-address `Plain` loads inside
-    /// `in_loop` to hoist once into the loop preheader (`tb_sse` X86, `tb_x87` X64).
+    /// Parse an invariant frame load/store address `GetReg(g) +/- off` (or i386
+    /// `zext32(GetReg(g) +/- off) + guest_base`) with `|off| <= 4095`.
+    fn parse_frame_addr(&self, addr: Value) -> Option<(u8, i32, bool)> {
+        let f = self.f;
+        if f.x86 {
+            let gb = f.guest_base;
+            let inner = match f.op(addr) {
+                _ if gb == 0 => addr,
+                Op::Bin(BinOp::Add, z, c) if self.konst(c) == Some(gb) => z,
+                Op::Bin(BinOp::Add, c, z) if self.konst(c) == Some(gb) => z,
+                _ => return None,
+            };
+            let Op::Cast(Cast::Zext, t) = f.op(inner) else {
+                // Direct `GetReg(g) + off` without wrap (when `upper_zero` elided it).
+                let (mut cur, mut off) = (inner, 0i64);
+                for _ in 0..4 {
+                    match f.op(cur) {
+                        Op::Bin(BinOp::Add, x, c) if let Some(k) = self.konst(c) => {
+                            off = off.wrapping_add(k as u32 as i32 as i64);
+                            cur = x;
+                        }
+                        Op::Bin(BinOp::Add, c, x) if let Some(k) = self.konst(c) => {
+                            off = off.wrapping_add(k as u32 as i32 as i64);
+                            cur = x;
+                        }
+                        Op::Bin(BinOp::Sub, x, c) if let Some(k) = self.konst(c) => {
+                            off = off.wrapping_sub(k as u32 as i32 as i64);
+                            cur = x;
+                        }
+                        _ => break,
+                    }
+                }
+                let Op::GetReg(Gpr(g)) = f.op(cur) else {
+                    return None;
+                };
+                return (off.abs() <= 4095).then_some((g, off as i32, true));
+            };
+            if f.ty(t) != Ty::I32 {
+                return None;
+            }
+            let (x, d) = match f.op(t) {
+                Op::Cast(Cast::Trunc, a) if f.ty(a) == Ty::I64 => match f.op(a) {
+                    Op::Bin(BinOp::Add, x, c) if let Some(k) = self.konst(c) => {
+                        (x, k as u32 as i32)
+                    }
+                    Op::Bin(BinOp::Add, c, x) if let Some(k) = self.konst(c) => {
+                        (x, k as u32 as i32)
+                    }
+                    Op::Bin(BinOp::Sub, x, c) if let Some(k) = self.konst(c) => {
+                        (x, (k as u32).wrapping_neg() as i32)
+                    }
+                    _ => (a, 0),
+                },
+                Op::Bin(BinOp::Add, xt, c)
+                    if let Op::Cast(Cast::Trunc, x) = f.op(xt)
+                        && f.ty(x) == Ty::I64
+                        && let Some(k) = self.konst(c) =>
+                {
+                    (x, k as u32 as i32)
+                }
+                Op::Bin(BinOp::Add, c, xt)
+                    if let Op::Cast(Cast::Trunc, x) = f.op(xt)
+                        && f.ty(x) == Ty::I64
+                        && let Some(k) = self.konst(c) =>
+                {
+                    (x, k as u32 as i32)
+                }
+                Op::Bin(BinOp::Sub, xt, c)
+                    if let Op::Cast(Cast::Trunc, x) = f.op(xt)
+                        && f.ty(x) == Ty::I64
+                        && let Some(k) = self.konst(c) =>
+                {
+                    (x, (k as u32).wrapping_neg() as i32)
+                }
+                _ => return None,
+            };
+            let Op::GetReg(Gpr(g)) = f.op(x) else {
+                return None;
+            };
+            return (d.abs() <= 4095).then_some((g, d, true));
+        }
+        let (mut cur, mut off) = (addr, 0i64);
+        for _ in 0..4 {
+            match f.op(cur) {
+                Op::Bin(BinOp::Add, x, c) if let Some(k) = self.konst(c) => {
+                    off = off.wrapping_add(k as i64);
+                    cur = x;
+                }
+                Op::Bin(BinOp::Add, c, x) if let Some(k) = self.konst(c) => {
+                    off = off.wrapping_add(k as i64);
+                    cur = x;
+                }
+                Op::Bin(BinOp::Sub, x, c) if let Some(k) = self.konst(c) => {
+                    off = off.wrapping_sub(k as i64);
+                    cur = x;
+                }
+                _ => break,
+            }
+        }
+        let Op::GetReg(Gpr(g)) = f.op(cur) else {
+            return None;
+        };
+        (off.abs() <= 4095).then_some((g, off as i32, false))
+    }
+
+    fn expr_mentions_frame_reg(&self, v: Value, depth: u8) -> bool {
+        if depth == 0 {
+            return true;
+        }
+        match self.f.op(v) {
+            Op::GetReg(Gpr::RSP | Gpr(5)) => true,
+            Op::GetReg(Gpr(g)) if self.f.x86 && g as usize == crate::state::X86_ESP => true,
+            Op::Const(_) | Op::GetReg(_) | Op::ReadHost(_) => false,
+            Op::Cast(_, a) | Op::Un(_, a) | Op::Extract(a, _) => {
+                self.expr_mentions_frame_reg(a, depth - 1)
+            }
+            Op::Bin(_, a, b) => {
+                self.expr_mentions_frame_reg(a, depth - 1)
+                    || self.expr_mentions_frame_reg(b, depth - 1)
+            }
+            _ => true,
+        }
+    }
+
+    /// Select loop-invariant `PROOF_READONLY_PAGE` constant-address and unaliased
+    /// `PROOF_FRAME_SLOT` `Plain` loads inside `in_loop` to hoist once into the preheader.
     fn select_hoist_ro_loads(
         &self,
         in_loop: &[bool],
+        backedges: &[(usize, &ExitState)],
         used_neon_pre: usize,
         has_loop_x87: bool,
-    ) -> Vec<(Value, u64, Ty, bool, Vec<Value>)> {
+    ) -> Vec<HoistLoad> {
         let f = self.f;
         if f.provenance.is_empty() {
             return Vec::new();
         }
-        // Leave >= 2 slots for `!afp` `saved_scalar_xmm` + >= 5 scratch NEON regs (`v16..v30`).
+        // Leave >= 4-5 scratch NEON regs (`v16..v30`, plus `v8..v15` on `x86 && x87_mem`).
+        let neon_cap: usize = if f.x86 && self.x87_mem { 16 } else { 11 };
         let mut neon_budget = if has_loop_x87 {
             0
         } else {
-            8usize.saturating_sub(used_neon_pre + 2)
+            neon_cap.saturating_sub(used_neon_pre + 1)
         };
         let mut gpr_budget = 2usize;
-        let mut out: Vec<(Value, u64, Ty, bool, Vec<Value>)> = Vec::new();
+
+        // Bitmask of GPRs invariant across every back-edge (`RSP` is always invariant).
+        let mut inv_gpr = 1u16 << Gpr::RSP.0;
+        for g in 0..16u8 {
+            if g == Gpr::RSP.0 {
+                continue;
+            }
+            if backedges.iter().all(|(_, sb)| match sb.gpr[g as usize] {
+                None => true,
+                Some(bv) => f.op(bv) == Op::GetReg(Gpr(g)),
+            }) {
+                inv_gpr |= 1 << g;
+            }
+        }
+
+        // Summarize stores in `in_loop` for sound `PROOF_FRAME_SLOT` non-aliasing.
+        // Whole-function `PROOF_FRAME_SLOT` proves the frame never escaped anywhere
+        // in the function, so strictly non-frame stores cannot alias it.
+        let mut frame_hoist_blocked = false;
+        let mut frame_stores: Vec<(u8, i32, i32)> = Vec::new();
+        for (bi, b) in f.blocks.iter().enumerate() {
+            if !in_loop[bi] || frame_hoist_blocked {
+                continue;
+            }
+            for &v in &b.insts {
+                match f.op(v) {
+                    Op::Rmw { .. }
+                    | Op::Cas { .. }
+                    | Op::Cas128 { .. }
+                    | Op::MaskMovQ { .. }
+                    | Op::VMaskStore { .. } => {
+                        frame_hoist_blocked = true;
+                        break;
+                    }
+                    Op::Store { addr, v: sv, .. } => {
+                        let bytes = (f.ty(sv).bits() / 8) as i32;
+                        if let Some((sg, so, _)) = self.parse_frame_addr(addr) {
+                            frame_stores.push((sg, so, bytes));
+                        } else {
+                            let is_frame = f.provenance.iter().any(|r| {
+                                r.value == v
+                                    && matches!(
+                                        r.why,
+                                        Provenance::Proof(
+                                            PROOF_FRAME_SLOT
+                                                | PROOF_FRAME_DERIVED
+                                                | PROOF_LOCAL_STACK
+                                        )
+                                    )
+                            });
+                            if is_frame || self.expr_mentions_frame_reg(addr, 8) {
+                                frame_hoist_blocked = true;
+                                break;
+                            }
+                        }
+                    }
+                    Op::Store256 { addr, .. } => {
+                        if let Some((sg, so, _)) = self.parse_frame_addr(addr) {
+                            frame_stores.push((sg, so, 32));
+                        } else {
+                            let is_frame = f.provenance.iter().any(|r| {
+                                r.value == v
+                                    && matches!(
+                                        r.why,
+                                        Provenance::Proof(
+                                            PROOF_FRAME_SLOT
+                                                | PROOF_FRAME_DERIVED
+                                                | PROOF_LOCAL_STACK
+                                        )
+                                    )
+                            });
+                            if is_frame || self.expr_mentions_frame_reg(addr, 8) {
+                                frame_hoist_blocked = true;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Unconditional in-loop spine from `Block(0)` (following `Br` and non-trap fallthroughs).
+        let mut on_spine = vec![false; f.blocks.len()];
+        let mut sbi = 0usize;
+        let mut steps = 0usize;
+        while sbi < f.blocks.len() && in_loop[sbi] && steps < f.blocks.len() {
+            on_spine[sbi] = true;
+            steps += 1;
+            match &f.blocks[sbi].term {
+                Some(Term::Br(t, _)) => sbi = t.0 as usize,
+                Some(Term::BrIf { then, els, .. })
+                    if matches!(
+                        f.block(*then).term,
+                        Some(Term::Exit {
+                            kind: ExitKind::Trap { .. },
+                            ..
+                        })
+                    ) =>
+                {
+                    sbi = els.0 as usize;
+                }
+                _ => break,
+            }
+        }
+
+        let mut out: Vec<HoistLoad> = Vec::new();
         for (bi, b) in f.blocks.iter().enumerate() {
             if !in_loop[bi] {
                 continue;
@@ -2886,21 +3136,40 @@ impl Lower<'_> {
                 if !is_vec && !is_x87_fp && !matches!(ty, Ty::I32 | Ty::I64) {
                     continue;
                 }
-                let Some(c) = self.konst(addr) else {
+                let hoist_addr = if let Some(c) = self.konst(addr) {
+                    let is_ro = f
+                        .provenance
+                        .iter()
+                        .any(|r| r.value == v && r.why == Provenance::Proof(PROOF_READONLY_PAGE));
+                    if !is_ro {
+                        continue;
+                    }
+                    HoistAddr::Const(c)
+                } else if on_spine[bi]
+                    && !frame_hoist_blocked
+                    && let Some((gpr, off, wrap32)) = self.parse_frame_addr(addr)
+                    && (inv_gpr >> gpr) & 1 != 0
+                {
+                    let is_frame = f
+                        .provenance
+                        .iter()
+                        .any(|r| r.value == v && r.why == Provenance::Proof(PROOF_FRAME_SLOT));
+                    let bytes = (ty.bits() / 8) as i32;
+                    let disjoint = frame_stores
+                        .iter()
+                        .all(|&(sg, so, sb)| sg == gpr && (off + bytes <= so || so + sb <= off));
+                    if !is_frame || !disjoint {
+                        continue;
+                    }
+                    HoistAddr::Frame { gpr, off, wrap32 }
+                } else {
                     continue;
                 };
-                let is_ro = f
-                    .provenance
-                    .iter()
-                    .any(|r| r.value == v && r.why == Provenance::Proof(PROOF_READONLY_PAGE));
-                if !is_ro {
-                    continue;
-                }
                 if let Some(entry) = out
                     .iter_mut()
-                    .find(|&&mut (_, ec, ety, ex87, _)| ec == c && ety == ty && ex87 == is_x87_fp)
+                    .find(|e| e.addr == hoist_addr && e.ty == ty && e.is_x87_fp == is_x87_fp)
                 {
-                    entry.4.push(v);
+                    entry.dups.push(v);
                     continue;
                 }
                 if is_vec || is_x87_fp {
@@ -2914,7 +3183,61 @@ impl Lower<'_> {
                     }
                     gpr_budget -= 1;
                 }
-                out.push((v, c, ty, is_x87_fp, Vec::new()));
+                out.push(HoistLoad {
+                    rep: v,
+                    addr: hoist_addr,
+                    ty,
+                    is_x87_fp,
+                    shufb_only: false,
+                    dups: Vec::new(),
+                });
+            }
+        }
+
+        // Mark hoisted `V128` loads used ONLY as `VOp::Shufb` masks (and absent from
+        // every exit state / snapshot) so the preheader pre-masks `d &= 0x8f` once.
+        for hl in &mut out {
+            if hl.ty != Ty::V128 {
+                continue;
+            }
+            let matches_hl = |u: Value| u == hl.rep || hl.dups.contains(&u);
+            let mut shufb_uses = 0usize;
+            let mut other_use = false;
+            for b in &f.blocks {
+                for &u in &b.insts {
+                    match f.op(u) {
+                        crate::ir::Op::VBin(crate::ir::VOp::Shufb, a, mb) => {
+                            if matches_hl(a) {
+                                other_use = true;
+                            }
+                            if matches_hl(mb) {
+                                shufb_uses += 1;
+                            }
+                        }
+                        op => op.for_each_arg(|arg| {
+                            if matches_hl(arg) {
+                                other_use = true;
+                            }
+                        }),
+                    }
+                }
+                if let Some(t) = &b.term {
+                    t.for_each_use(|arg| {
+                        if matches_hl(arg) {
+                            other_use = true;
+                        }
+                    });
+                }
+            }
+            for (_, snap) in &f.snapshots {
+                snap.for_each(|arg| {
+                    if matches_hl(arg) {
+                        other_use = true;
+                    }
+                });
+            }
+            if shufb_uses > 0 && !other_use {
+                hl.shufb_only = true;
             }
         }
         out
@@ -2930,7 +3253,7 @@ impl Lower<'_> {
         hoist_x87_fp: bool,
         needs_entry_nzcv: bool,
         needs_iv_init: bool,
-        hoist_ro_loads: &[(Value, u64, Ty, bool, Vec<Value>)],
+        hoist_ro_loads: &[HoistLoad],
     ) -> Vec<Value> {
         let f = self.f;
         let n = f.insts.len();
@@ -2949,7 +3272,7 @@ impl Lower<'_> {
         }
         let ro_gpr_count = hoist_ro_loads
             .iter()
-            .filter(|&&(_, _, ty, is_x87, _)| ty != Ty::V128 && !is_x87)
+            .filter(|hl| hl.ty != Ty::V128 && !hl.is_x87_fp)
             .count();
         // Keep ample scratch headroom (11 scratch GPRs + up to 6 dead guest GPRs
         // in 32-bit Mode::X86; trip/chunk_limit takes 1, fuel_base 1, entry_rsp 1,
@@ -2971,7 +3294,7 @@ impl Lower<'_> {
         let is_hoisted_ro = |v: Value| {
             hoist_ro_loads
                 .iter()
-                .any(|(rep, _, _, _, dups)| *rep == v || dups.contains(&v))
+                .any(|hl| hl.rep == v || hl.dups.contains(&v))
         };
 
         let mut lb = self
@@ -3878,27 +4201,113 @@ impl Lower<'_> {
             }
         }
 
-        // 5g. Hoist `PROOF_READONLY_PAGE` constant-address `Plain` loads into locked regs.
+        // 5g. Hoist `PROOF_READONLY_PAGE` and unaliased `PROOF_FRAME_SLOT` `Plain` loads.
         if !info.hoist_ro_loads.is_empty() {
             let x16 = Reg::P(SCRATCH0);
-            for &(rep, addr, ty, is_x87_fp, ref dups) in &info.hoist_ro_loads {
-                for inst in mov_imm_seq(x16, ZR, addr, Sz::X) {
-                    self.emit(inst);
+            let x17 = Reg::P(SCRATCH1);
+            let mut m8f_ro: Option<Reg> = None;
+            for hl in &info.hoist_ro_loads {
+                match hl.addr {
+                    HoistAddr::Const(addr) => {
+                        for inst in mov_imm_seq(x16, ZR, addr, Sz::X) {
+                            self.emit(inst);
+                        }
+                    }
+                    HoistAddr::Frame { gpr, off, wrap32 } => {
+                        let base_r = if gpr == Gpr::RSP.0 {
+                            Reg::P(PReg::SP)
+                        } else {
+                            Reg::P(HOMES[gpr as usize])
+                        };
+                        let abs_off = off.unsigned_abs() as u16;
+                        let op = if off < 0 { AddOp::Sub } else { AddOp::Add };
+                        if wrap32 {
+                            // Always compute into GPR `x16` (SA0-safe) with exact 32-bit wrap.
+                            if gpr == Gpr::RSP.0 {
+                                self.emit(Inst::AddImm {
+                                    op: AddOp::Add,
+                                    sz: Sz::X,
+                                    rd: x16,
+                                    rn: base_r,
+                                    imm12: 0,
+                                    lsl12: false,
+                                });
+                                if abs_off != 0 {
+                                    self.emit(Inst::AddImm {
+                                        op,
+                                        sz: Sz::W,
+                                        rd: x16,
+                                        rn: x16,
+                                        imm12: abs_off,
+                                        lsl12: false,
+                                    });
+                                }
+                            } else {
+                                self.emit(Inst::AddImm {
+                                    op,
+                                    sz: Sz::W,
+                                    rd: x16,
+                                    rn: base_r,
+                                    imm12: abs_off,
+                                    lsl12: false,
+                                });
+                            }
+                            if self.f.guest_base != 0 {
+                                for inst in mov_imm_seq(x17, ZR, self.f.guest_base, Sz::X) {
+                                    self.emit(inst);
+                                }
+                                self.emit(Inst::Alu {
+                                    op: AluOp::Add,
+                                    sz: Sz::X,
+                                    rd: x16,
+                                    rn: x16,
+                                    rm: x17,
+                                    shift: Shift::Lsl,
+                                    amt: 0,
+                                });
+                            }
+                        } else {
+                            // SA0-safe: materialize `SP +/- off` into `x16` before loading.
+                            self.emit(Inst::AddImm {
+                                op,
+                                sz: Sz::X,
+                                rd: x16,
+                                rn: base_r,
+                                imm12: abs_off,
+                                lsl12: false,
+                            });
+                        }
+                    }
                 }
-                if ty == Ty::V128 {
-                    let d = self.new_q();
+                if hl.ty == Ty::V128 {
+                    let mut d = self.new_q();
                     self.emit(Inst::LdQ {
                         rt: d,
                         rn: x16,
                         off: 0,
                     });
-                    self.set_vreg(rep, d, false);
-                    for &dv in dups {
+                    if hl.shufb_only {
+                        let m8f = *m8f_ro.get_or_insert_with(|| {
+                            let m = self.new_q();
+                            self.emit(Inst::Movi8 { rd: m, imm: 0x8f });
+                            m
+                        });
+                        let masked = self.new_q();
+                        self.emit(Inst::VLogic {
+                            op: VLog::And,
+                            rd: masked,
+                            rn: d,
+                            rm: m8f,
+                        });
+                        d = masked;
+                    }
+                    self.set_vreg(hl.rep, d, false);
+                    for &dv in &hl.dups {
                         self.set_vreg(dv, d, false);
                     }
-                } else if is_x87_fp {
+                } else if hl.is_x87_fp {
                     let d = self.new_q();
-                    self.emit(if ty == Ty::I32 {
+                    self.emit(if hl.ty == Ty::I32 {
                         Inst::LdS {
                             rt: d,
                             rn: x16,
@@ -3911,21 +4320,21 @@ impl Lower<'_> {
                             off: 0,
                         }
                     });
-                    self.x87_dreg[rep.0 as usize] = Some(d);
-                    for &dv in dups {
+                    self.x87_dreg[hl.rep.0 as usize] = Some(d);
+                    for &dv in &hl.dups {
                         self.x87_dreg[dv.0 as usize] = Some(d);
                     }
                 } else {
                     let d = self.new_v();
                     self.emit(Inst::Ld {
-                        sz: if ty == Ty::I32 { MSz::W } else { MSz::X },
+                        sz: if hl.ty == Ty::I32 { MSz::W } else { MSz::X },
                         rt: d,
                         rn: x16,
                         off: 0,
                         acq: false,
                     });
-                    self.set_vreg(rep, d, true);
-                    for &dv in dups {
+                    self.set_vreg(hl.rep, d, true);
+                    for &dv in &hl.dups {
                         self.set_vreg(dv, d, true);
                     }
                 }
@@ -4622,6 +5031,15 @@ impl Lower<'_> {
             .iter()
             .find(|&&(x, _)| x == n)
             .map(|&(_, r)| r)
+    }
+
+    pub(super) fn loop_hoist_shufb_mask(&self, v: Value) -> Option<Reg> {
+        let info = self.loop_info.as_ref()?;
+        info.hoist_ro_loads
+            .iter()
+            .any(|hl| hl.shufb_only && (hl.rep == v || hl.dups.contains(&v)))
+            .then(|| self.vreg[v.0 as usize])
+            .flatten()
     }
 
     /// Find up to 4 loop-invariant `GetXmm(x)` operands used as `VOp::Shufb` masks

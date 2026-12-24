@@ -5359,6 +5359,25 @@ impl<'a> Lower<'a> {
                 a,
                 b,
             } => {
+                // Bit-exact `fmul vd.{4s,2d}, vn.{4s,2d}, vm.{s,d}[lane]` when `b` is a
+                // single-lane broadcast (`a` stays `rn`, preserving dual-NaN payload order).
+                if !scalar
+                    && op == FOp::Mul
+                    && matches!(esz, 2 | 3)
+                    && let Some((src, lane)) = self.broadcast_lane_src(b, esz)
+                {
+                    let (ra, rsrc) = (self.val(a)?, self.val(src)?);
+                    let d = self.new_q();
+                    self.emit(Inst::FMulElem {
+                        esz,
+                        rd: d,
+                        rn: ra,
+                        rm: rsrc,
+                        lane,
+                    });
+                    self.set(v, d, false);
+                    return Ok(());
+                }
                 let (ra, rb) = (self.val(a)?, self.val(b)?);
                 let d = if self.feat.afp {
                     let d = self.new_q();
@@ -8473,11 +8492,16 @@ impl<'a> Lower<'a> {
             }
             VOp::Shufb => {
                 // TBL gives 0 for indices ≥ 16; `& 0x8f` keeps bit 7 for that.
-                // Reuse loop-preheader hoisted `rb & 0x8f` when `rb` is an invariant XMM.
+                // Reuse loop-preheader hoisted `rb & 0x8f` when `rb` is an invariant XMM
+                // or a hoisted read-only/frame mask load.
                 let idx = if self.in_loop_active
-                    && let Op::GetXmm(x) = self.f.op(b)
-                    && let Some(r) = self.loop_shufb_mask(x)
-                {
+                    && let Some(r) = self.loop_hoist_shufb_mask(b).or_else(|| {
+                        if let Op::GetXmm(x) = self.f.op(b) {
+                            self.loop_shufb_mask(x)
+                        } else {
+                            None
+                        }
+                    }) {
                     r
                 } else {
                     let m = self.new_q();
@@ -9001,9 +9025,31 @@ impl<'a> Lower<'a> {
     /// Lane `i` = lane `sel[i]` of `a ‖ b`. Recognises identity, wider-lane
     /// shuffles, DUP, EXT, ZIP/UZP/TRN, REV32, and REV64 (alone or over a
     /// 64-bit half shuffle), falling back to DUP/copy + INS per moved lane.
+    /// If `v` is a single-lane broadcast of element size `esz` (`2` or `3`),
+    /// return `(source_vec, lane)` so `FMulElem` can consume the source directly.
+    fn broadcast_lane_src(&self, v: Value, esz: u8) -> Option<(Value, u8)> {
+        let n = 16u8 >> esz;
+        match self.f.op(v) {
+            Op::VShuffle { esz: e2, a, b, sel } if e2 == esz => {
+                let s0 = if a == b { sel[0] % n } else { sel[0] };
+                if (1..n as usize).all(|i| (if a == b { sel[i] % n } else { sel[i] }) == s0) {
+                    Some(if s0 < n { (a, s0) } else { (b, s0 - n) })
+                } else {
+                    None
+                }
+            }
+            Op::VBroadcast { esz: e2, a } if e2 == esz && self.f.ty(a) == Ty::V128 => Some((a, 0)),
+            _ => None,
+        }
+    }
+
+    fn is_vzero(&self, v: Value) -> bool {
+        matches!(self.f.op(v), Op::VFromInt(k) if self.konst(k) == Some(0))
+    }
+
     fn shuffle(&mut self, esz: u8, a: Value, b: Value, sel: [u8; 8]) -> Result<Reg, Error> {
         let n = 16u8 >> esz;
-        let (ra, rb) = (self.val(a)?, self.val(b)?);
+        let ra = self.val(a)?;
         // With a == b, lane k of b is lane k of a.
         let mut sbuf = [0u8; 8];
         for i in 0..n as usize {
@@ -9013,6 +9059,29 @@ impl<'a> Lower<'a> {
         if (0..n).all(|i| sel[i as usize] == i) {
             return Ok(ra);
         }
+        // Fast zero-mask shuffles (`dpps $0x7f`/`$0x3f`, `dppd $0x13`) without
+        // materializing a zero vector (`movi #0`).
+        if a != b && self.is_vzero(b) {
+            if (esz == 2 && sel == [0, 1, 4, 4]) || (esz == 3 && sel == [0, 2]) {
+                let d = self.new_q();
+                self.emit(Inst::FmovD { rd: d, rn: ra });
+                return Ok(d);
+            }
+            let in_a = (0..n).filter(|&i| sel[i as usize] == i).count();
+            if in_a + 1 == n as usize
+                && let Some(zi) = (0..n).find(|&i| sel[i as usize] >= n)
+            {
+                let d = self.copy_q(a)?;
+                self.emit(Inst::InsGpr {
+                    esz,
+                    rd: d,
+                    di: zi,
+                    rn: ZR,
+                });
+                return Ok(d);
+            }
+        }
+        let rb = self.val(b)?;
         if (0..n).all(|i| sel[i as usize] == n + i) {
             return Ok(rb);
         }
@@ -11388,6 +11457,7 @@ impl<'a> Lower<'a> {
                 // letting `ra.rs` delete an otherwise-dead `mov x, sp` for `GetReg(RSP)`.
                 if fl.is_none()
                     && !self.f.x86
+                    && !self.sp_gapped
                     && sz == Sz::X
                     && d != ZR
                     && let Some(cur) = self.cur_sp
@@ -11416,6 +11486,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 let sp_rn = (!self.f.x86
+                    && !self.sp_gapped
                     && sz == Sz::X
                     && self.cur_sp == Some(SpState::Entry)
                     && self.f.op(a) == Op::GetReg(Gpr::RSP))
@@ -12609,9 +12680,9 @@ impl<'a> Lower<'a> {
         self.emit_sp(want)
     }
 
-    /// True when hardware `SP` currently holds exact region-entry `RSP`.
+    /// True when hardware `SP` currently holds exact region-entry `RSP` (not gapped).
     pub(super) fn cur_sp_is_entry(&self) -> bool {
-        self.cur_sp == Some(SpState::Entry)
+        !self.sp_gapped && self.cur_sp == Some(SpState::Entry)
     }
 
     /// Emit an `SP` update so hardware `SP` holds `want`, if it does not already.

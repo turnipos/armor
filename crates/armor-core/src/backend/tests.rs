@@ -2202,12 +2202,12 @@ fn no_afp_dead_upper_lane_bif_and_deferred_align_codegen() {
     assert_eq!(fp.len(), 64, "fp64_inner [BASE]:\n{}", fp.join("\n"));
     assert_eq!(fp.iter().filter(|l| l.contains(".d[0]")).count(), 1);
 
-    // 4. sse_fp [BASELINE]: 100 -> 92 -> 72 -> 64 -> 60 insns (0 align checks, 0 dpps InsLane0, 0 extra
-    //    movs on minps/maxps; `dpps` uses 2x `faddp` and one shared masked input).
+    // 4. sse_fp [BASELINE]: 100 -> 92 -> 72 -> 64 -> 60 -> 59 insns (0 align checks, 0 dpps InsLane0,
+    //    0 extra movs on minps/maxps; `dpps` uses `ins wzr` + 2x `faddp` and one shared masked input).
     let sf_p = body_dis(sse_fp, Features::MODERN);
     let sf_b = body_dis(sse_fp, Features::BASELINE);
-    assert_eq!(sf_p.len(), 54, "sse_fp [MODERN]:\n{}", sf_p.join("\n"));
-    assert_eq!(sf_b.len(), 60, "sse_fp [BASE]:\n{}", sf_b.join("\n"));
+    assert_eq!(sf_p.len(), 53, "sse_fp [MODERN]:\n{}", sf_p.join("\n"));
+    assert_eq!(sf_b.len(), 59, "sse_fp [BASE]:\n{}", sf_b.join("\n"));
     assert!(!sf_b.iter().any(|l| l.contains("#0xf")));
     assert_eq!(sf_b.iter().filter(|l| l.starts_with("bif ")).count(), 2);
 
@@ -3555,5 +3555,81 @@ fn wave3_counted_chunk_countdown_inclusive_and_addr_licm() {
     assert!(
         !l2.contains("cbnz w") && l2.contains("b.le #-"),
         "inclusive CountedChunk:\n{l2}"
+    );
+}
+
+#[test]
+fn wave4_fmul_elem_zero_mask_and_frame_shufb_licm() {
+    // 1. Broadcast-lane `fmul.4s` (`mulps xmm0, shufps(xmm1, 0xaa)`).
+    #[rustfmt::skip]
+    let fmul_bc: &[u8] = &[
+        0x0f, 0xc6, 0xc9, 0xaa, // shufps xmm1, xmm1, 0xaa
+        0x0f, 0x59, 0xc1,       // mulps xmm0, xmm1
+        0xc3,                   // ret
+    ];
+    let l_bc = listing(fmul_bc).unwrap();
+    assert!(
+        l_bc.contains("fmul v") && l_bc.contains(".s[2]"),
+        "expected FMulElem:\n{l_bc}"
+    );
+
+    // 2. `dpps $0x7f` zeroes lane 3 via `mov v*.s[3], wzr` without `movi #0`.
+    let l_dp = listing(&[0x66, 0x0f, 0x3a, 0x40, 0xc1, 0x7f, 0xc3]).unwrap();
+    assert!(
+        l_dp.contains(".s[3], wzr") && !l_dp.contains("movi "),
+        "dpps $0x7f should use ins wzr without movi:\n{l_dp}"
+    );
+
+    // 3. Loop-invariant `PROOF_FRAME_SLOT` `[rsp+0x10]` load + `PROOF_READONLY_PAGE`
+    //    `pshufb` mask hoist into the preheader with zero `ldr q` / `movi #0x8f` in body.
+    #[rustfmt::skip]
+    let loop_code: &[u8] = &[
+        0x0f, 0x59, 0x44, 0x24, 0x10,                         // 0x1000: mulps xmm0, [rsp+0x10]
+        0x66, 0x0f, 0x38, 0x00, 0x05, 0xf2, 0x0f, 0x00, 0x00, // 0x1005: pshufb xmm0, [rip+0xff2] -> 0x2000
+        0x48, 0xff, 0xc9,                                     // 0x100e: dec rcx
+        0x75, 0xed,                                           // 0x1011: jne 0x1000
+        0xc3,                                                 // 0x1013: ret
+    ];
+    let ro = [crate::policy::AddrRange {
+        start: PC + 0x1000,
+        end: PC + 0x1100,
+    }];
+    let fr = [crate::policy::AddrRange {
+        start: PC,
+        end: PC + 5,
+    }];
+    let hints = crate::policy::PolicyHints {
+        readonly_ranges: &ro,
+        frame_ranges: &fr,
+        ..crate::policy::PolicyHints::EMPTY
+    };
+    let opts = Options {
+        fuel_poll: false,
+        in_region_loops: true,
+        policy: crate::policy::Policy::Proven,
+        ..Options::default()
+    };
+    let c = crate::translate_with_hints(loop_code, PC, &opts, &|_| false, &hints).unwrap();
+    let words: Vec<u32> = c.code[..c.hot_len as usize]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&w| u32::from_le_bytes(w))
+        .collect();
+    let lines = super::a64::tests::disassemble(&words).unwrap_or_default();
+    let back_idx = lines
+        .iter()
+        .position(|l| l.contains("#-"))
+        .unwrap_or_else(|| panic!("backedge branch:\n{}", lines.join("\n")));
+    let off_bytes: usize = lines[back_idx]
+        .rsplit("#-")
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let body = lines[back_idx - off_bytes / 4..=back_idx].join("\n");
+    assert!(
+        !body.contains("ldr q") && !body.contains("#0x8f") && body.contains("tbl "),
+        "frame load and pshufb mask must hoist out of loop body:\n{body}"
     );
 }
