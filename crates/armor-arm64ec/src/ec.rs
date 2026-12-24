@@ -790,6 +790,7 @@ pub fn process_init(
         patch_smc: k.patch_smc,
         checked_inline: k.checked_inline,
         live_fpsr: true,
+        live_fpsr_ec: true,
         check_fuel: tracing,
         disk_cache,
         pdata_hints,
