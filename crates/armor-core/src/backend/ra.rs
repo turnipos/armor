@@ -2138,6 +2138,8 @@ mod tests {
             reserved: Vec::new(),
             x86: false,
             is_loop: false,
+            counted_chunk: false,
+            counted_chunk_exit_flags: false,
             pure_x87: false,
             x87_sync: false,
             skip_l1_poll: false,

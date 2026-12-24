@@ -233,6 +233,10 @@ pub(super) struct Lowered {
     pub x86: bool,
     /// True when lowered as an in-region inner loop (`Options.in_region_loops`).
     pub is_loop: bool,
+    /// True when lowered as a chunked counted loop (`CountedChunk`).
+    pub counted_chunk: bool,
+    /// True when lowered as a countdown `CountedChunk` with live exit flags.
+    pub counted_chunk_exit_flags: bool,
     /// True when pure x87 compiled with `CompileOpts::x87_fp_armed`.
     pub pure_x87: bool,
     /// True when the region reads/mutates `X87_FCW` or `X87_FSW.IE` and must
@@ -799,6 +803,12 @@ pub(super) fn lower(
     bufs.lane_demand = l.lane_demand;
     bufs.deferred_upper = l.deferred_upper;
     let unaligned_fallback = l.unaligned_fallback;
+    let counted_chunk = l.loop_info.as_ref().is_some_and(|li| li.counted.is_some());
+    let counted_chunk_exit_flags = l
+        .loop_info
+        .as_ref()
+        .and_then(|li| li.counted.as_ref())
+        .is_some_and(|c| c.result_exit_flags.is_some());
     bufs.cont_stubs = l.cont_stubs;
     bufs.x87_dreg = l.x87_dreg;
     bufs.x87_fp_use = l.x87_fp_use;
@@ -840,6 +850,8 @@ pub(super) fn lower(
         reserved: l.reserved,
         x86: f.x86,
         is_loop,
+        counted_chunk,
+        counted_chunk_exit_flags,
         pure_x87: l.pure_x87,
         x87_sync: l.x87_sync,
         skip_l1_poll: !is_loop && l.skip_l1_poll,

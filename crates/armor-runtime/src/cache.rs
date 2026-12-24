@@ -295,6 +295,10 @@ const RI_USES_FP: u8 = 1 << 2;
 const ST_ACTIVE: u8 = 0;
 const MT_TRANSITIONING: u8 = 1;
 const MT_READY: u8 = 2;
+
+const TEB_IMMUTABLE: u8 = 0;
+const TEB_FLUSHING: u8 = 1;
+const TEB_DYNAMIC: u8 = 2;
 const RI_SETS_MXCSR: u8 = 1 << 3;
 const RI_WIDE_TABLES: u8 = 1 << 4;
 /// Dual-use bit (mutually exclusive on `RI_CHECKED`):
@@ -1336,6 +1340,10 @@ struct Inner {
     st_blocks: u64,
     /// Max flush epoch that retired an arena containing `st_blocks > 0`.
     retired_st_epoch: u64,
+    /// Number of `PROOF_IMMUTABLE_TEB` blocks published in the active arena.
+    teb_blocks: u64,
+    /// Max flush epoch that retired an arena containing `teb_blocks > 0`.
+    retired_teb_epoch: u64,
 }
 
 // SAFETY: raw L2 table and `RegionInfo` pointers are owned by `Inner` / its slabs
@@ -1795,6 +1803,10 @@ pub struct Stats {
     pub st_tso_flushes: AtomicU64,
     pub st_tso_flushed_blocks: AtomicU64,
     pub st_tso_flush_ns: AtomicU64,
+    /// Regions compiled as chunked counted loops (`CountedChunk`), and those
+    /// using countdown live-exit-flag materialization (`result_exit_flags`).
+    pub counted_chunks: AtomicU64,
+    pub counted_chunk_exit_flags: AtomicU64,
 }
 
 impl Stats {
@@ -2006,6 +2018,10 @@ pub struct Cache<H: Host> {
     /// Monotonic single-thread → multi-thread TSO state:
     /// `0 = ST_ACTIVE`, `1 = MT_TRANSITIONING`, `2 = MT_READY` (sticky).
     mt_state: core::sync::atomic::AtomicU8,
+    /// Monotonic `Options::immutable_teb` state: disabled and flushed on the
+    /// first translated `WRGSBASE` so subsequent `gs:[0x30/0x40/0x48/0x60]`
+    /// loads stay `Ordering::Tso`.
+    teb_state: core::sync::atomic::AtomicU8,
     /// Monotonic count of [`Cache::attach`] calls so a 2nd thread always
     /// transitions to `MT_READY` even if the 1st already detached.
     ever_attached: AtomicUsize,
@@ -2858,12 +2874,16 @@ impl<H: Host> Cache<H> {
             limbo_threads: Vec::new(),
             st_blocks: 0,
             retired_st_epoch: 0,
+            teb_blocks: 0,
+            retired_teb_epoch: 0,
         };
         let patch_buf = alloc::vec![0u8; 2 * host.page_size()].into_boxed_slice();
         let st_eligible = cfg.st_tso
             && cfg.opts.policy == armor_core::policy::Policy::Proven
             && !cfg.opts.hw_tso
             && host.os_thread_count() == Some(1);
+        let teb_eligible =
+            cfg.opts.immutable_teb && cfg.opts.policy == armor_core::policy::Policy::Proven;
         let cold = Box::new(ColdTables {
             free_threads: SpinLock::new(Vec::new()),
             pending_protects: SpinLock::new(Vec::new()),
@@ -2902,6 +2922,11 @@ impl<H: Host> Cache<H> {
                 ST_ACTIVE
             } else {
                 MT_READY
+            }),
+            teb_state: core::sync::atomic::AtomicU8::new(if teb_eligible {
+                TEB_IMMUTABLE
+            } else {
+                TEB_DYNAMIC
             }),
             ever_attached: AtomicUsize::new(0),
             shared,
@@ -3016,7 +3041,7 @@ impl<H: Host> Cache<H> {
         let disk_io = self.cold.disk_io.lock_with(|| {});
         let thread_lock = self.thread_lock.lock_with(|| {});
         let code = self.code.lock_with(|| {});
-        let pages = self.pages.lock_with(|| {});
+        let pages = self.lock_pages_quiet(0, u64::MAX);
         let disk = self.cold.disk.lock_with(|| {});
         ForkGuard {
             cache: self,
@@ -4952,6 +4977,64 @@ impl<H: Host> Cache<H> {
             Err(MT_READY) => {}
             Err(_) => {
                 while self.mt_state.load(Ordering::Acquire) != MT_READY {
+                    if let Some(st) = st {
+                        // SAFETY: caller's own registered state.
+                        unsafe { self.ack_if_flush(st) };
+                    }
+                    self.host.yield_now();
+                }
+            }
+        }
+    }
+
+    /// Permanently disable `Options::immutable_teb` for this process and flush
+    /// any previously compiled `PROOF_IMMUTABLE_TEB` regions (including cached
+    /// `.armorcache` blocks) before a translated `WRGSBASE` can execute.
+    pub fn disable_immutable_teb(&self, st: Option<*mut CpuState>) {
+        if self.teb_state.load(Ordering::Acquire) == TEB_DYNAMIC {
+            return;
+        }
+        match self.teb_state.compare_exchange(
+            TEB_IMMUTABLE,
+            TEB_FLUSHING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                let (teb_blocks, retired_ep, seen_ep, had_disk) = {
+                    let g = self.lock_code(st);
+                    (
+                        g.teb_blocks,
+                        g.retired_teb_epoch,
+                        self.epoch(),
+                        self.stats.disk_loaded.load(Ordering::Relaxed) > 0,
+                    )
+                };
+                let need_flush = teb_blocks > 0 || had_disk;
+                let wait_ep = if need_flush {
+                    self.flush_st(st, seen_ep);
+                    seen_ep + 1
+                } else {
+                    retired_ep
+                };
+                while wait_ep != 0 && self.completed_epoch.load(Ordering::Acquire) < wait_ep {
+                    if let Some(st) = st {
+                        // SAFETY: caller's own registered state.
+                        unsafe { self.ack_if_flush(st) };
+                    }
+                    self.host.yield_now();
+                }
+                if need_flush {
+                    self.has_lazy_exec.store(false, Ordering::Release);
+                    if self.cfg.disk_cache {
+                        self.cold.disk.lock_with(|| {}).reset_loaded_after_flush();
+                    }
+                }
+                self.teb_state.store(TEB_DYNAMIC, Ordering::Release);
+            }
+            Err(TEB_DYNAMIC) => {}
+            Err(_) => {
+                while self.teb_state.load(Ordering::Acquire) != TEB_DYNAMIC {
                     if let Some(st) = st {
                         // SAFETY: caller's own registered state.
                         unsafe { self.ack_if_flush(st) };
@@ -7056,7 +7139,9 @@ impl<H: Host> Cache<H> {
         masks: u8,
         fetch: &dyn Fn(u64, &mut [u8]) -> usize,
     ) -> Result<Target, Stop> {
-        if self.cfg.disk_cache && masks == MXCSR_ALL_MASKED {
+        let disk_teb_ok =
+            !self.cfg.opts.immutable_teb || self.teb_state.load(Ordering::Acquire) == TEB_IMMUTABLE;
+        if self.cfg.disk_cache && disk_teb_ok && masks == MXCSR_ALL_MASKED {
             if let Some(hit) = self.try_load_module_cache(st, rip) {
                 return Ok(hit);
             }
@@ -7121,6 +7206,8 @@ impl<H: Host> Cache<H> {
                 st_tso = false;
             }
             opts.single_thread = st_tso;
+            let imm_teb = self.teb_state.load(Ordering::Acquire) == TEB_IMMUTABLE;
+            opts.immutable_teb = imm_teb;
             if self.has_single.load(Ordering::Acquire) {
                 let single = self.cold.single.lock_with(|| {});
                 if single.contains(&rip) {
@@ -7233,10 +7320,12 @@ impl<H: Host> Cache<H> {
                 )
             };
             // The options a staged region was compiled with (below).
-            // NEVER persist `ST-TSO` blocks into `.armorcache`.
+            // NEVER persist `ST-TSO` blocks (or regions after `WRGSBASE`
+            // disabled `immutable_teb`) into `.armorcache`.
             let stageable = self.cfg.disk_cache
                 && !pre_checked
                 && !opts.single_thread
+                && (!self.cfg.opts.immutable_teb || imm_teb)
                 && masks == MXCSR_ALL_MASKED
                 && opts.max_insts == self.cfg.opts.max_insts;
             // Lock-free verified record check + zero-alloc decode: hold
@@ -7537,6 +7626,16 @@ impl<H: Host> Cache<H> {
                 }
             };
             self.host.trace("compiled", rip, c.code.len() as u64);
+            // First translated `WRGSBASE`: permanently disable `immutable_teb`,
+            // flush any prior `PROOF_IMMUTABLE_TEB` code, and re-translate this
+            // region with `immutable_teb = false` before installing it.
+            if c.writes_gs_base && self.teb_state.load(Ordering::Acquire) != TEB_DYNAMIC {
+                if from_disk_hit {
+                    slot.decode.reclaim(c);
+                }
+                self.disable_immutable_teb(Some(st));
+                continue;
+            }
             // §3.6 step 1: hold the source pages read-only (Span 0 + any extra
             // superblock spans), then re-read the bytes. Checked pages stay
             // writable (§4.1) and verify bytes at dispatch (always single-span).
@@ -7714,12 +7813,22 @@ impl<H: Host> Cache<H> {
                 snap.ro_used.store(true, Ordering::Release);
                 h.mark_all_ro_cached();
             }
+            let used_teb_hint = imm_teb
+                && c.relaxed.iter().any(|r| {
+                    r.why
+                        == armor_core::policy::Provenance::Proof(
+                            armor_core::policy::PROOF_IMMUTABLE_TEB,
+                        )
+                });
             let compiled_loop = opts.in_region_loops && is_in_region_loop(rip, &c);
+            let counted_chunk = c.counted_chunk;
+            let counted_chunk_exit_flags = c.counted_chunk_exit_flags;
             // Prepare `DiskRegion` lock-free outside both `CodeLock` and `self.cold.disk`,
             // capturing the unmutated position-independent `Compiled` before `publish`
             // relocates branches and patches direct RAS.
             let staged = if !from_disk_hit
                 && stageable
+                && !c.writes_gs_base
                 && !checked
                 && Self::bloom_may_hit(&self.module_bloom, rip, rip.saturating_add(1))
             {
@@ -7787,6 +7896,7 @@ impl<H: Host> Cache<H> {
             });
             if self.epoch() != epoch
                 || (st_tso && self.mt_state.load(Ordering::Acquire) != ST_ACTIVE)
+                || (imm_teb && self.teb_state.load(Ordering::Acquire) != TEB_IMMUTABLE)
                 || self.hints_gen.load(Ordering::Acquire) != hints_gen
                 || !self.pages_unchanged(&tracked.pages[..tracked.len])
                 || !flag_deps_ok
@@ -7882,6 +7992,17 @@ impl<H: Host> Cache<H> {
             if st_tso {
                 g.st_blocks = g.st_blocks.saturating_add(1);
                 self.stats.st_tso_compiles.fetch_add(1, Ordering::Relaxed);
+            }
+            if used_teb_hint {
+                g.teb_blocks = g.teb_blocks.saturating_add(1);
+            }
+            if counted_chunk {
+                self.stats.counted_chunks.fetch_add(1, Ordering::Relaxed);
+            }
+            if counted_chunk_exit_flags {
+                self.stats
+                    .counted_chunk_exit_flags
+                    .fetch_add(1, Ordering::Relaxed);
             }
             let pub_info = g.arenas[g.active]
                 .metas
@@ -9124,7 +9245,7 @@ impl<H: Host> Cache<H> {
         let buckets = page_bucket_mask(p, ps, ea, end);
         let is_plain_store = crate::patch::is_plain(&store);
         let (code_hit, patched_hit) = {
-            let g = self.pages.lock_with(|| {});
+            let g = self.lock_pages_quiet(p, p.saturating_add(ps));
             let rec = g.get(&p)?;
             if rec.guest.is_none()
                 || rec.busy
@@ -9165,7 +9286,7 @@ impl<H: Host> Cache<H> {
             }
         };
         let generation = {
-            let mut g = self.pages.lock_with(|| {});
+            let mut g = self.lock_pages_quiet(p, p.saturating_add(ps));
             let rec = g.get_mut(&p)?;
             if rec.guest.is_none()
                 || rec.busy
@@ -9379,8 +9500,9 @@ impl<H: Host> Cache<H> {
         };
         // Pre-verify every touched page is SMC-held before writing any prefix.
         {
-            let g = self.pages.lock_with(|| {});
-            let mut p = addr & !(ps - 1);
+            let first = addr & !(ps - 1);
+            let g = self.lock_pages_quiet(first, total_end);
+            let mut p = first;
             while p < total_end {
                 let Some(rec) = g.get(&p) else {
                     return false;
@@ -9405,7 +9527,7 @@ impl<H: Host> Cache<H> {
             let src = &data[off..off + seg_len];
             let buckets = page_bucket_mask(p, ps, cur, seg_end);
             let (generation, code_hit) = {
-                let mut g = self.pages.lock_with(|| {});
+                let mut g = self.lock_pages_quiet(p, p.saturating_add(ps));
                 let Some(rec) = g.get_mut(&p) else {
                     return false;
                 };
@@ -9706,7 +9828,7 @@ impl<H: Host> Cache<H> {
             return false;
         }
         let (first, ps) = self.page_of(lo);
-        let g = self.pages.lock_with(|| {});
+        let g = self.lock_pages_quiet(first, hi);
         let mut p = first;
         while p < hi {
             let Some(rec) = g.get(&p) else {
@@ -10779,6 +10901,10 @@ impl<H: Host> Cache<H> {
                 g.retired_st_epoch = e;
                 g.st_blocks = 0;
             }
+            if g.teb_blocks > 0 {
+                g.retired_teb_epoch = e;
+                g.teb_blocks = 0;
+            }
             let old = g.active;
             g.retired.push(old);
             g.arenas[old].clear_control();
@@ -11020,6 +11146,7 @@ impl<H: Host> Drop for Cache<H> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
     #[test]
@@ -11591,7 +11718,9 @@ mod tests {
             fn page_size(&self) -> usize {
                 4096
             }
-            fn yield_now(&self) {}
+            fn yield_now(&self) {
+                std::thread::yield_now();
+            }
             fn now_ns(&self) -> u64 {
                 0
             }
@@ -11664,6 +11793,12 @@ mod tests {
         /// while it is held (`under_lock` counts them).
         pages: AtomicPtr<()>,
         under_lock: AtomicU64,
+        /// One-shot pause gate for concurrency tests: when a `protect()` targets
+        /// this page base (CAS `page -> 0`), set `protect_entered = true` and spin
+        /// until `protect_release == true`.
+        pause_on_protect: AtomicU64,
+        protect_entered: AtomicBool,
+        protect_release: AtomicBool,
         xpwl: bool,
     }
     impl ClockHost {
@@ -11673,6 +11808,9 @@ mod tests {
                 prots: SpinLock::new(BTreeMap::new()),
                 pages: AtomicPtr::new(core::ptr::null_mut()),
                 under_lock: AtomicU64::new(0),
+                pause_on_protect: AtomicU64::new(0),
+                protect_entered: AtomicBool::new(false),
+                protect_release: AtomicBool::new(false),
                 xpwl: true,
             }
         }
@@ -11740,7 +11878,19 @@ mod tests {
             prot: Prot,
         ) -> Result<Prot, crate::host::HostError> {
             self.note_call();
-            let old = self.prots.lock_with(|| {}).insert(addr & !0xfff, prot);
+            let page = addr & !0xfff;
+            if page != 0
+                && self
+                    .pause_on_protect
+                    .compare_exchange(page, 0, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                self.protect_entered.store(true, Ordering::Release);
+                while !self.protect_release.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            }
+            let old = self.prots.lock_with(|| {}).insert(page, prot);
             Ok(old.unwrap_or(Prot::ReadWriteExec))
         }
         fn query(&self, addr: u64) -> Option<crate::host::MemInfo> {
@@ -11761,7 +11911,9 @@ mod tests {
         fn page_size(&self) -> usize {
             4096
         }
-        fn yield_now(&self) {}
+        fn yield_now(&self) {
+            std::thread::yield_now();
+        }
         fn now_ns(&self) -> u64 {
             self.now.load(Ordering::Relaxed)
         }
@@ -11956,6 +12108,177 @@ mod tests {
             0,
             "Host::protect/query was called while PageLock was held"
         );
+        c.detach(t);
+    }
+
+    #[test]
+    fn quiesce_for_fork_waits_for_busy_page_to_finish() {
+        let c = std::sync::Arc::new(clock_cache());
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        let p = 0x54_0000u64;
+        assert!(c.track_pages(st, p, p + 16).is_some());
+        c.detach(t);
+
+        // Pause Thread 1 inside `begin_protect`'s `Host::protect()` while `rec.busy == true`.
+        c.host.pause_on_protect.store(p, Ordering::Release);
+        let c1 = std::sync::Arc::clone(&c);
+        let th1 = std::thread::spawn(move || {
+            c1.begin_protect(p, p + 0x1000, false);
+        });
+        while !c.host.protect_entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        assert!(c.pages.lock_with(|| {}).get(&p).is_some_and(|r| r.busy));
+
+        // Thread 2 calls `quiesce_for_fork()`: must wait until `busy` clears rather
+        // than copying a `busy=true` page into a forked child.
+        let fork_acquired = std::sync::Arc::new(AtomicBool::new(false));
+        let c2 = std::sync::Arc::clone(&c);
+        let fa2 = std::sync::Arc::clone(&fork_acquired);
+        let th2 = std::thread::spawn(move || {
+            let fg = c2.quiesce_for_fork();
+            assert!(
+                fg._pages.values().all(|r| !r.busy),
+                "quiesce_for_fork returned while a page was still busy"
+            );
+            fa2.store(true, Ordering::Release);
+            drop(fg);
+        });
+        for _ in 0..64 {
+            std::thread::yield_now();
+        }
+        assert!(
+            !fork_acquired.load(Ordering::Acquire),
+            "quiesce_for_fork returned before busy protect finished"
+        );
+
+        c.host.protect_release.store(true, Ordering::Release);
+        th1.join().unwrap();
+        th2.join().unwrap();
+        assert!(fork_acquired.load(Ordering::Acquire));
+        c.end_protect(p, p + 0x1000, true, true, false);
+    }
+
+    #[test]
+    fn concurrent_patches_on_same_page_wait_for_busy_without_dropping_page() {
+        #[repr(C, align(4096))]
+        struct AlignedPage([u8; 4096]);
+
+        let c = std::sync::Arc::new(clock_cache());
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        let mut backing = alloc::boxed::Box::new(AlignedPage([0x90u8; 4096]));
+        let p = backing.0.as_mut_ptr() as u64;
+        assert!(c.track_pages(st, p, p + 16).is_some());
+
+        // Publish a live region at `[p, p + 3)` containing `mov [rcx], eax`.
+        let mut tr = armor_core::translate(&[0x89, 0x01, 0xc3], p, &Options::default()).unwrap();
+        let entry = {
+            let mut g = c.lock_code(None);
+            let pl = c
+                .alloc(&mut g, region_bytes(&tr, false, false, true, false))
+                .unwrap();
+            c.publish(
+                &mut g,
+                pl,
+                p,
+                &mut tr,
+                false,
+                true,
+                false,
+                false,
+                false,
+                MXCSR_ALL_MASKED,
+                false,
+                &[],
+                false,
+            )
+            .expect("published entry")
+        };
+        let reg = c.index().region_at(entry).expect("published region");
+        let store_pc = (entry..reg.end)
+            .step_by(4)
+            // SAFETY: `[entry, reg.end)` is our published code memory.
+            .find(|&a| unsafe { crate::patch::decode((a as *const u32).read()) }.is_some())
+            .expect("store instruction");
+        // SAFETY: `store_pc` is inside our published code memory.
+        let crate::patch::PatchStore::Single(acc) =
+            unsafe { crate::patch::decode((store_pc as *const u32).read()) }.unwrap()
+        else {
+            panic!("expected single store");
+        };
+        let (rn, rt, off) = (acc.rn, acc.rt, acc.offset);
+
+        // Pause Thread 1 inside `on_patch_fault`'s `Host::protect()` while `rec.busy == true`.
+        c.host.pause_on_protect.store(p, Ordering::Release);
+        let c1 = std::sync::Arc::clone(&c);
+        let th1 = std::thread::spawn(move || {
+            let mut regs = [0u64; 32];
+            regs[rn] = (p + 64).wrapping_sub(off as u64);
+            regs[rt] = 0x1122_3344;
+            // SAFETY: `regs` targets `[p + 64, p + 68)` inside `backing`.
+            unsafe { c1.on_patch_fault(p + 64, store_pc, &mut regs) }
+        });
+        while !c.host.protect_entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        assert!(c.pages.lock_with(|| {}).get(&p).is_some_and(|r| r.busy));
+
+        // Thread 2 concurrently patches `[p + 128, p + 132)` on the same page: must
+        // wait via `lock_pages_quiet` rather than returning `None` to `on_write_fault`.
+        let c2 = std::sync::Arc::clone(&c);
+        let th2 = std::thread::spawn(move || {
+            let mut regs = [0u64; 32];
+            regs[rn] = (p + 128).wrapping_sub(off as u64);
+            regs[rt] = 0x5566_7788;
+            // SAFETY: `regs` targets `[p + 128, p + 132)` inside `backing`.
+            unsafe { c2.on_patch_fault(p + 128, store_pc, &mut regs) }
+        });
+        for _ in 0..64 {
+            std::thread::yield_now();
+        }
+        c.host.protect_release.store(true, Ordering::Release);
+
+        assert_eq!(th1.join().unwrap(), Some((p + 64)..(p + 68)));
+        assert_eq!(th2.join().unwrap(), Some((p + 128)..(p + 132)));
+        assert_eq!(
+            u32::from_le_bytes(backing.0[64..68].try_into().unwrap()),
+            0x1122_3344
+        );
+        assert_eq!(
+            u32::from_le_bytes(backing.0[128..132].try_into().unwrap()),
+            0x5566_7788
+        );
+        assert_eq!(c.stats.smc_patches.load(Ordering::Relaxed), 2);
+        assert_eq!(c.stats.smc_faults.load(Ordering::Relaxed), 0);
+        assert!(c.all_held_smc(p, p + 0x1000));
+
+        // Also verify `patch_bytes` and `all_held_smc` wait for a concurrent `busy` page.
+        c.host.protect_entered.store(false, Ordering::Release);
+        c.host.protect_release.store(false, Ordering::Release);
+        c.host.pause_on_protect.store(p, Ordering::Release);
+        let c3 = std::sync::Arc::clone(&c);
+        let th3 = std::thread::spawn(move || c3.patch_bytes(p + 192, &[0xaa, 0xbb, 0xcc, 0xdd]));
+        while !c.host.protect_entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        let c4 = std::sync::Arc::clone(&c);
+        let th4 = std::thread::spawn(move || {
+            let held = c4.all_held_smc(p, p + 0x1000);
+            let ok = c4.patch_bytes(p + 256, &[0xde, 0xad, 0xbe, 0xef]);
+            (held, ok)
+        });
+        for _ in 0..64 {
+            std::thread::yield_now();
+        }
+        c.host.protect_release.store(true, Ordering::Release);
+        assert!(th3.join().unwrap());
+        assert_eq!(th4.join().unwrap(), (true, true));
+        assert_eq!(&backing.0[192..196], &[0xaa, 0xbb, 0xcc, 0xdd]);
+        assert_eq!(&backing.0[256..260], &[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(c.stats.smc_faults.load(Ordering::Relaxed), 0);
+
         c.detach(t);
     }
 
@@ -13235,6 +13558,68 @@ mod tests {
         c.end_protect(code_page, code_page + 0x1000, true, true, false);
         assert!(!c.is_protect_pending(code_page));
         assert!(c.lookup(code_page).is_none());
+    }
+
+    #[test]
+    fn wrgsbase_disables_immutable_teb_and_flushes_relaxed_regions() {
+        let mut cfg = Config {
+            arena_size: 256 << 10,
+            arenas: 2,
+            l2_log2: 8,
+            max_threads: 2,
+            smc: false,
+            check_fuel: false,
+            ..Config::default()
+        };
+        cfg.opts.policy = armor_core::policy::Policy::Proven;
+        cfg.opts.immutable_teb = true;
+        let c = Cache::new(ClockHost::new(), cfg).unwrap();
+        assert_eq!(c.teb_state.load(Ordering::Acquire), TEB_IMMUTABLE);
+
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        // PC1: `mov rax, gs:[0x30]; ret` — relaxed via PROOF_IMMUTABLE_TEB initially.
+        const PC1: u64 = 0x10_0000;
+        const TEB_LOAD: [u8; 10] = [0x65, 0x48, 0x8b, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00, 0xc3];
+        // PC2: `wrgsbase rcx` — mutates GS base and ends the region.
+        const PC2: u64 = 0x10_1000;
+        const WRGS: [u8; 5] = [0xf3, 0x48, 0x0f, 0xae, 0xd9];
+        let fetch = |pc: u64, buf: &mut [u8]| -> usize {
+            let src: &[u8] = match pc {
+                PC1 => &TEB_LOAD,
+                PC2 => &WRGS,
+                _ => return 0,
+            };
+            let n = src.len().min(buf.len());
+            buf[..n].copy_from_slice(&src[..n]);
+            n
+        };
+
+        // 1. Before WRGSBASE: `gs:[0x30]` compiles with `PROOF_IMMUTABLE_TEB`.
+        assert!(c.compile(st, PC1, MXCSR_ALL_MASKED, &fetch).is_ok());
+        assert!(c.lookup(PC1).is_some());
+        assert_eq!(c.lock_code(None).teb_blocks, 1);
+        assert_eq!(c.stats.flushes.load(Ordering::Relaxed), 0);
+
+        // 2. First translated `WRGSBASE` disables `immutable_teb` and flushes PC1.
+        assert!(c.compile(st, PC2, MXCSR_ALL_MASKED, &fetch).is_ok());
+        assert_eq!(c.teb_state.load(Ordering::Acquire), TEB_DYNAMIC);
+        assert_eq!(c.stats.flushes.load(Ordering::Relaxed), 1);
+        assert!(
+            c.lookup(PC1).is_none(),
+            "prior PROOF_IMMUTABLE_TEB region must be flushed on first WRGSBASE"
+        );
+        assert!(c.lookup(PC2).is_some());
+
+        // 3. Recompiling `gs:[0x30]` after `WRGSBASE` keeps full `Ordering::Tso`.
+        assert!(c.compile(st, PC1, MXCSR_ALL_MASKED, &fetch).is_ok());
+        assert_eq!(
+            c.lock_code(None).teb_blocks,
+            0,
+            "gs:[0x30] must not relax via PROOF_IMMUTABLE_TEB after WRGSBASE"
+        );
+        assert_eq!(c.stats.flushes.load(Ordering::Relaxed), 1);
+        c.detach(t);
     }
 
     #[test]
