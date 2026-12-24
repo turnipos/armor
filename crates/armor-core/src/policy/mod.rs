@@ -698,6 +698,52 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                     }
                     rsp_taint[vi] = rsp_taint[ai] || rsp_taint[bi_];
                 }
+                Op::Bin(BinOp::Mul, a, b) => {
+                    let (ai, bi_) = (a.0 as usize, b.0 as usize);
+                    if let (Some(ca), Some(cb)) = (const_val[ai], const_val[bi_]) {
+                        const_val[vi] = Some(ca.wrapping_mul(cb) & ty.mask());
+                    }
+                    if track_ro
+                        && let (Some((la, ha)), Some((lb, hb))) = (
+                            range_in_block(a, bi, &addr_range, &block_bound),
+                            range_in_block(b, bi, &addr_range, &block_bound),
+                        )
+                        && let Some(hi) = ha.checked_mul(hb)
+                        && hi <= ty.mask()
+                    {
+                        addr_range[vi] = Some((la.saturating_mul(lb), hi));
+                    }
+                    rsp_taint[vi] = rsp_taint[ai] || rsp_taint[bi_];
+                }
+                Op::Bin(BinOp::Or, a, b) => {
+                    let (ai, bi_) = (a.0 as usize, b.0 as usize);
+                    if let (Some(ca), Some(cb)) = (const_val[ai], const_val[bi_]) {
+                        const_val[vi] = Some((ca | cb) & ty.mask());
+                    }
+                    if track_ro
+                        && let (Some((la, ha)), Some((lb, hb))) = (
+                            range_in_block(a, bi, &addr_range, &block_bound),
+                            range_in_block(b, bi, &addr_range, &block_bound),
+                        )
+                    {
+                        // For all non-negative integers x, y: max(x, y) <= (x | y) <= x + y.
+                        let hi = ha.saturating_add(hb).min(ty.mask());
+                        addr_range[vi] = Some((la.max(lb), hi));
+                    }
+                    rsp_taint[vi] = rsp_taint[ai] || rsp_taint[bi_];
+                }
+                Op::Select(_, a, b) => {
+                    let (ai, bi_) = (a.0 as usize, b.0 as usize);
+                    if track_ro
+                        && let (Some((la, ha)), Some((lb, hb))) = (
+                            range_in_block(a, bi, &addr_range, &block_bound),
+                            range_in_block(b, bi, &addr_range, &block_bound),
+                        )
+                    {
+                        addr_range[vi] = Some((la.min(lb), ha.max(hb)));
+                    }
+                    rsp_taint[vi] = rsp_taint[ai] || rsp_taint[bi_];
+                }
                 Op::Cast(c, a) => {
                     let ai = a.0 as usize;
                     let from = f.insts[ai].ty;
@@ -720,7 +766,17 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                                 _ if ty.bits() <= 32 => Some((0, ty.mask())),
                                 _ => None,
                             },
-                            Cast::Sext => const_val[vi].map(|v| (v, v)),
+                            Cast::Sext => match (const_val[vi], ra) {
+                                (Some(v), _) => Some((v, v)),
+                                (None, Some((la, ha)))
+                                    if from.is_int()
+                                        && from.bits() <= 64
+                                        && ha < (1u64 << (from.bits() - 1)) =>
+                                {
+                                    Some((la, ha))
+                                }
+                                _ => None,
+                            },
                             _ => None,
                         };
                     }
@@ -748,8 +804,19 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                     }
                     rsp_taint[vi] = rsp_taint[ai];
                 }
-                Op::Load { .. }
-                | Op::Store { .. }
+                Op::Load { addr, .. } => {
+                    // Windows TEB.Self (`gs:[0x30]` on x64, `fs:[0x18]` on x86) returns
+                    // the thread's own immutable TEB pointer (`teb_off = 0`), enabling
+                    // `NtCurrentTeb()->Peb` / `UniqueThread` to prove `PROOF_IMMUTABLE_TEB`.
+                    if relax.immutable_teb {
+                        let self_off = if x86 { 0x18 } else { 0x30 };
+                        let want_ty = if x86 { Ty::I32 } else { Ty::I64 };
+                        if ty == want_ty && teb_off[addr.0 as usize] == Some(self_off) {
+                            teb_off[vi] = Some(0);
+                        }
+                    }
+                }
+                Op::Store { .. }
                 | Op::MaskMovQ { .. }
                 | Op::Store256 { .. }
                 | Op::CondLoad { .. }
@@ -914,8 +981,25 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
     // Listed `/volatileMetadata` accesses that stay TSO (no allocation unless
     // `hints.volatile_ranges` lists one here).
     let mut fenced: Vec<Listed> = Vec::new();
+    // Track how many predecessors have merged into each block so diamond merges
+    // inherit `PROOF_LOCAL_STACK` iff every predecessor stayed unescaped with `cur_sp < 0`.
+    let mut seen_preds = [0u32; 64];
+    let mut seen_preds_heap: Vec<u32> = Vec::new();
+    let seen_preds: &mut [u32] = if nb <= seen_preds.len() {
+        &mut seen_preds[..nb]
+    } else {
+        seen_preds_heap.resize(nb, 0);
+        &mut seen_preds_heap
+    };
+    if nb > 0 {
+        seen_preds[0] = preds[0];
+    }
     for bi in 0..nb {
-        let (init_sp, mut rsp_escaped, mut pc) = entry[bi].unwrap_or((None, true, f.pc));
+        let (init_sp, mut rsp_escaped, mut pc) = if bi == 0 || seen_preds[bi] == preds[bi] {
+            entry[bi].unwrap_or((None, true, f.pc))
+        } else {
+            (None, true, f.pc)
+        };
         let mut cur_load_sp = init_sp;
         let mut cur_store_sp = init_sp;
         for k in 0..f.blocks[bi].insts.len() {
@@ -1118,21 +1202,31 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
             }
         }
 
-        // Propagate state to single-predecessor continuations, and classify RepString.
-        match &mut f.blocks[bi].term {
-            Some(Term::Br(t, args)) => {
-                let ti = t.0 as usize;
-                if ti < nb && preds[ti] == 1 && args.is_empty() && f.blocks[ti].params.is_empty() {
-                    entry[ti] = Some((cur_store_sp, rsp_escaped, pc));
-                }
+        // Propagate stack state across edges (including diamond merges where every
+        // incoming arm kept `rsp_escaped == false` and `cur_store_sp < 0`), and
+        // classify RepString.
+        let mut prop_edge = |ti: usize| {
+            if ti <= bi || ti >= nb {
+                return;
             }
-            Some(Term::BrIf { then, els, .. }) => {
-                for s in [*then, *els] {
-                    let si = s.0 as usize;
-                    if si < nb && preds[si] == 1 && f.blocks[si].params.is_empty() {
-                        entry[si] = Some((cur_store_sp, rsp_escaped, pc));
-                    }
+            seen_preds[ti] += 1;
+            entry[ti] = Some(match entry[ti] {
+                None => (cur_store_sp, rsp_escaped, pc),
+                Some((e_sp, e_esc, _)) => {
+                    let merged_esc = e_esc || rsp_escaped;
+                    let merged_sp = match (e_sp, cur_store_sp) {
+                        (Some(a), Some(b)) if !merged_esc => Some(a.max(b)),
+                        _ => None,
+                    };
+                    (merged_sp, merged_esc, pc)
                 }
+            });
+        };
+        match &mut f.blocks[bi].term {
+            Some(Term::Br(t, _)) => prop_edge(t.0 as usize),
+            Some(Term::BrIf { then, els, .. }) => {
+                prop_edge(then.0 as usize);
+                prop_edge(els.0 as usize);
             }
             Some(Term::Exit {
                 kind: ExitKind::RepString { ord, pc: p, .. },
@@ -1268,6 +1362,14 @@ fn fence_listed(f: &mut Func, fenced: &[Listed]) {
 /// touch the guest stack
 /// (`FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp:123-124`).
 pub fn split_const(f: &mut Func) {
+    split_const_for(f, false);
+}
+
+/// [`split_const`], with `FEAT_LSE2` 16-byte single-copy granule awareness:
+/// on `lse2` hosts `ldapur`/`stlur` never fault unless an access crosses a
+/// 16-byte boundary, so only split known granule-crossing addresses (exact
+/// `mod 16` for constants/shifts; `mod 8` when trusting 8-byte-aligned x64 RSP).
+pub fn split_const_for(f: &mut Func, lse2: bool) {
     for bi in 0..f.blocks.len() {
         for k in 0..f.blocks[bi].insts.len() {
             let v = f.blocks[bi].insts[k];
@@ -1294,8 +1396,20 @@ pub fn split_const(f: &mut Func) {
             if !(2..=8).contains(&bytes) {
                 continue;
             }
-            let mut guess = u8::from(!f.x86 && f.stack_accesses.binary_search(&v).is_ok());
-            if low_bits(f, addr, 8, &mut guess, true).is_some_and(|r| r % u64::from(bytes) != 0) {
+            let crosses = if lse2 {
+                let mut g0 = 0u8;
+                if let Some(r16) = low_bits_mod(f, addr, 8, &mut g0, false, 15) {
+                    r16 + u64::from(bytes) > 16
+                } else {
+                    let mut guess = u8::from(!f.x86 && f.stack_accesses.binary_search(&v).is_ok());
+                    low_bits(f, addr, 8, &mut guess, true)
+                        .is_some_and(|r8| r8 + u64::from(bytes) > 8)
+                }
+            } else {
+                let mut guess = u8::from(!f.x86 && f.stack_accesses.binary_search(&v).is_ok());
+                low_bits(f, addr, 8, &mut guess, true).is_some_and(|r| r % u64::from(bytes) != 0)
+            };
+            if crosses {
                 match &mut f.insts[v.0 as usize].op {
                     Op::Load { ord, .. } | Op::CondLoad { ord, .. } | Op::Store { ord, .. } => {
                         *ord = Ordering::TsoSplit
@@ -1329,6 +1443,12 @@ pub fn split_const(f: &mut Func) {
 /// faults never touch the guest stack
 /// (`FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp:123-124`).
 pub fn fault_free_unwindless(f: &mut Func, ranges: &[AddrRange]) {
+    fault_free_unwindless_for(f, ranges, false);
+}
+
+/// [`fault_free_unwindless`], skipping runtime alignment checks on `FEAT_LSE2`
+/// hosts whenever a proof bounds the access inside one 16-byte granule.
+pub fn fault_free_unwindless_for(f: &mut Func, ranges: &[AddrRange], lse2: bool) {
     if ranges.is_empty() {
         return;
     }
@@ -1403,7 +1523,15 @@ pub fn fault_free_unwindless(f: &mut Func, ranges: &[AddrRange]) {
             // Only a proof skips the check: no guesses about RSP, which this
             // code moves freely (`mov rsp, [rsp]`, 4-mod-8 frames).
             let mut guess = 0;
-            if low_bits(f, addr, 8, &mut guess, false).is_some_and(|r| r % u64::from(bytes) == 0) {
+            let safe = if lse2 {
+                low_bits_mod(f, addr, 8, &mut guess, false, 15)
+                    .is_some_and(|r16| r16 + u64::from(bytes) <= 16)
+                    || low_bits(f, addr, 8, &mut guess, false)
+                        .is_some_and(|r8| r8 + u64::from(bytes) <= 8)
+            } else {
+                low_bits(f, addr, 8, &mut guess, false).is_some_and(|r| r % u64::from(bytes) == 0)
+            };
+            if safe {
                 continue;
             }
             match &mut f.insts[v.0 as usize].op {
@@ -1457,23 +1585,37 @@ pub fn fault_free_unwindless(f: &mut Func, ranges: &[AddrRange]) {
 /// mode) entry RSP taken as 8-byte aligned, through adds, subtracts and left
 /// shifts. `guess` unknown leaves (a stack access's RSP) count as aligned too.
 fn low_bits(f: &Func, v: Value, depth: u8, guess: &mut u8, trust_rsp: bool) -> Option<u64> {
+    low_bits_mod(f, v, depth, guess, trust_rsp, 7)
+}
+
+fn low_bits_mod(
+    f: &Func,
+    v: Value,
+    depth: u8,
+    guess: &mut u8,
+    trust_rsp: bool,
+    mask: u64,
+) -> Option<u64> {
+    let sh_zero = (mask + 1).trailing_zeros() as u64;
     let sub = |x: Value, g: &mut u8| {
         if depth == 0 {
             None
         } else {
-            low_bits(f, x, depth - 1, g, trust_rsp)
+            low_bits_mod(f, x, depth - 1, g, trust_rsp, mask)
         }
     };
     let known = match f.insts[v.0 as usize].op {
-        Op::Const(k) => Some(k & 7),
-        Op::GetReg(Gpr::RSP) if trust_rsp && !f.x86 => Some(0),
-        Op::Bin(BinOp::Add, a, b) => sub(a, guess).zip(sub(b, guess)).map(|(x, y)| (x + y) & 7),
+        Op::Const(k) => Some(k & mask),
+        Op::GetReg(Gpr::RSP) if trust_rsp && !f.x86 && mask <= 7 => Some(0),
+        Op::Bin(BinOp::Add, a, b) => sub(a, guess)
+            .zip(sub(b, guess))
+            .map(|(x, y)| (x + y) & mask),
         Op::Bin(BinOp::Sub, a, b) => sub(a, guess)
             .zip(sub(b, guess))
-            .map(|(x, y)| x.wrapping_sub(y) & 7),
+            .map(|(x, y)| x.wrapping_sub(y) & mask),
         Op::Bin(BinOp::Shl, a, k) => match f.insts[k.0 as usize].op {
-            Op::Const(k) if k >= 3 => Some(0),
-            Op::Const(k) => sub(a, guess).map(|x| (x << k) & 7),
+            Op::Const(k) if k >= sh_zero => Some(0),
+            Op::Const(k) => sub(a, guess).map(|x| (x << k) & mask),
             _ => None,
         },
         _ => None,
@@ -1702,11 +1844,27 @@ mod tests {
             at(&[0x48, 0x8b, 0x1d, 0x09, 0x08, 0, 0]),
             (ld0 + 1, st0, dmb0)
         );
-        // movsxd r9, dword [rip+0x80b]: 0x1812, misaligned inside the line.
+        // movsxd r9, dword [rip+0x80b]: 0x1812, inside a 16-byte granule (2+4 <= 16):
+        // keeps `ldapursw` (0 `dmb`) on LSE2 (`opts`), splits on `!lse2`; 0x181e (14+4 > 16) splits on both.
+        assert_eq!(at(&[0x4c, 0x63, 0x0d, 0x0b, 0x08, 0, 0]), (ld0, st0, dmb0));
         assert_eq!(
-            at(&[0x4c, 0x63, 0x0d, 0x0b, 0x08, 0, 0]),
+            at(&[0x4c, 0x63, 0x0d, 0x17, 0x08, 0, 0]),
             (ld0, st0, dmb0 + 1)
         );
+        let no_lse2 = Options {
+            features: crate::Features {
+                lse2: false,
+                ..crate::Features::MODERN
+            },
+            ..Options::default()
+        };
+        let c_no_lse2 = [0x4c, 0x63, 0x0d, 0x0b, 0x08, 0, 0, 0xc3];
+        let (_, _, dmb_no_lse2) = census(
+            &translate_with(&c_no_lse2, 0x1000, &no_lse2, &|_| false)
+                .unwrap()
+                .code,
+        );
+        assert_eq!(dmb_no_lse2, dmb0 + 1);
         // mov [rip+0x812], rbx: split store; mov [rip+0x809], rbx keeps stlur.
         let (ld, st, _) = at(&[0x48, 0x89, 0x1d, 0x12, 0x08, 0, 0]);
         assert_eq!((ld, st), (ld0, st0));
@@ -3827,5 +3985,71 @@ mod tests {
             },
         );
         assert_eq!(access_ords(&f_short), [(0x401006, Ordering::Tso)]);
+    }
+
+    #[test]
+    fn wave4_teb_self_diamond_stack_and_readonly_intervals() {
+        // 1. Windows x64 `mov rax, gs:[0x30]; mov rcx, [rax+0x60]` (NtCurrentTeb()->Peb):
+        //    both loads prove `PROOF_IMMUTABLE_TEB`.
+        #[rustfmt::skip]
+        let teb_self = [
+            0x65, 0x48, 0x8b, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00, // mov rax, gs:[0x30]
+            0x48, 0x8b, 0x48, 0x60,                               // mov rcx, [rax+0x60]
+        ];
+        let mut f = build(&teb_self, 0x1000, 64).unwrap();
+        apply_with_relax(
+            &mut f,
+            Policy::Proven,
+            &PolicyHints::EMPTY,
+            Relax {
+                immutable_teb: true,
+                ..Relax::NONE
+            },
+        );
+        assert_eq!(
+            f.provenance
+                .iter()
+                .filter(|r| r.why == Provenance::Proof(PROOF_IMMUTABLE_TEB))
+                .count(),
+            2
+        );
+
+        // 2. Diamond merge where NEITHER arm escapes preserves `PROOF_LOCAL_STACK`.
+        #[rustfmt::skip]
+        let diamond_clean = [
+            0x48, 0x83, 0xec, 0x20,       // sub rsp, 0x20
+            0x85, 0xc0,                   // test eax, eax
+            0x74, 0x07,                   // je else
+            0x48, 0x89, 0x5c, 0x24, 0x08, // mov [rsp+8], rbx
+            0xeb, 0x05,                   // jmp merge
+            0x48, 0x89, 0x4c, 0x24, 0x08, // mov [rsp+8], rcx
+            0x48, 0x8b, 0x44, 0x24, 0x08, // merge: mov rax, [rsp+8]
+        ];
+        let f2 = apply_proven_ir(&diamond_clean, 0x1000, &PolicyHints::EMPTY);
+        assert!(
+            access_ords(&f2).iter().all(|&(_, o)| o == Ordering::Plain),
+            "clean diamond merge must keep PROOF_LOCAL_STACK: {:?}",
+            access_ords(&f2)
+        );
+
+        // 3. `PROOF_READONLY_PAGE` through `and` + `imul` + `cdqe` (`Sext` non-negative) + `add`.
+        #[rustfmt::skip]
+        let ro_mul = [
+            0x83, 0xe0, 0x07,                               // 0x1000 (3): and eax, 7 -> [0, 7]
+            0x6b, 0xc0, 0x0c,                               // 0x1003 (3): imul eax, eax, 12 -> [0, 84]
+            0x48, 0x63, 0xc0,                               // 0x1006 (3): movsxd rax, eax -> [0, 84]
+            0x48, 0x8d, 0x0d, 0xf0, 0x0f, 0x00, 0x00,       // 0x1009 (7): lea rcx, [0x2000]
+            0x8b, 0x44, 0x01, 0x04,                         // 0x1010 (4): mov eax, [rcx+rax+4] -> [0x2004, 0x2058]
+        ];
+        let ro = [AddrRange::new(0x2000, 0x2100)];
+        let f3 = apply_proven_ir(
+            &ro_mul,
+            0x1000,
+            &PolicyHints {
+                readonly_ranges: &ro,
+                ..PolicyHints::EMPTY
+            },
+        );
+        assert_eq!(access_ords(&f3), [(0x1010, Ordering::Plain)]);
     }
 }

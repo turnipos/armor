@@ -597,8 +597,8 @@ pub fn translate_probed_with(
         // (LZ4/codecs/parsers), `TsoChecked`'s runtime branch mispredicts up to
         // 44% of 8B accesses and adds a 5-insn address check + cold jump.
         policy::split(&mut f, split, false);
-        policy::split_const(&mut f);
-        policy::fault_free_unwindless(&mut f, hints.no_unwind_ranges);
+        policy::split_const_for(&mut f, opts.features.lse2);
+        policy::fault_free_unwindless_for(&mut f, hints.no_unwind_ranges, opts.features.lse2);
         probe(Stage::Policy);
         opt::run_cfg(
             &mut f,

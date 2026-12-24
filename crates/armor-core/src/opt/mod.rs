@@ -2740,7 +2740,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
             continue;
         }
         match r.why {
-            Provenance::Proof(PROOF_READONLY_PAGE) => {
+            Provenance::Proof(PROOF_READONLY_PAGE | crate::policy::PROOF_IMMUTABLE_TEB) => {
                 proven_private[r.value.0 as usize] = true;
                 proven_readonly[r.value.0 as usize] = true;
             }
@@ -2976,6 +2976,25 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
                             eliminated[vi] = true;
                             continue;
                         }
+                        // Cross-width little-endian forwarding (`St/Ld(64)->Ld(32/16/8)`, etc.)
+                        // at the exact same address: rewrite load in-place to `Cast::Trunc`.
+                        if ty.is_int()
+                            && let Some(wider) = mem.iter().find_map(|&((k_addr, _), e)| {
+                                (k_addr == l_addr
+                                    && e.size > l_sz
+                                    && f.insts[e.val.0 as usize].ty.is_int()
+                                    && window(&e))
+                                .then_some(e.val)
+                            })
+                        {
+                            let src = subst[wider.0 as usize];
+                            f.insts[vi].op = match konst(f, src) {
+                                Some(c) => Op::Const(c & ty.mask()),
+                                None => Op::Cast(Cast::Trunc, src),
+                            };
+                            any_changed = true;
+                            continue;
+                        }
                         if fwd && !proven_private[vi] {
                             // A relaxed load may read `[p]` itself and see a newer
                             // write than an entry for `[p]` holds; a later load of
@@ -3006,6 +3025,25 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
                         {
                             subst[vi] = subst[e.val.0 as usize];
                             eliminated[vi] = true;
+                            continue;
+                        }
+                        if ty.is_int()
+                            && let Some(wider) = mem.iter().find_map(|&((k_addr, _), e)| {
+                                (k_addr == l_addr
+                                    && e.size > l_sz
+                                    && e.tso_ok
+                                    && e.epoch == epoch
+                                    && f.insts[e.val.0 as usize].ty.is_int()
+                                    && window(&e))
+                                .then_some(e.val)
+                            })
+                        {
+                            let src = subst[wider.0 as usize];
+                            f.insts[vi].op = match konst(f, src) {
+                                Some(c) => Op::Const(c & ty.mask()),
+                                None => Op::Cast(Cast::Trunc, src),
+                            };
+                            any_changed = true;
                             continue;
                         }
                         epoch = epoch.wrapping_add(1);
@@ -3525,9 +3563,11 @@ mod tests {
             ]),
             (1, 2)
         );
-        // Different widths never share a value.
-        // mov eax, [rcx+8]; mov dl, [rcx+8]
-        assert_eq!(fwd64(&[0x8b, 0x41, 0x08, 0x8a, 0x51, 0x08]), (2, 2));
+        // Narrow-from-wide at the same address forwards via `Cast::Trunc`:
+        // mov eax, [rcx+8]; mov dl, [rcx+8] -> 1 load; narrow-to-wide never shares:
+        // mov al, [rcx+8]; mov edx, [rcx+8] -> 2 loads.
+        assert_eq!(fwd64(&[0x8b, 0x41, 0x08, 0x8a, 0x51, 0x08]), (1, 2));
+        assert_eq!(fwd64(&[0x8a, 0x41, 0x08, 0x8b, 0x51, 0x08]), (2, 2));
     }
 
     #[test]
