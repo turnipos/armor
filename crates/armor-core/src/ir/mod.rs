@@ -912,6 +912,8 @@ pub enum Op {
         cnt: Value,
         freq: Value,
     },
+    /// Write FS (`0`) or GS (`1`) segment base (`CpuState::seg_base`, `WRFSBASE`/`WRGSBASE`).
+    SetSegBase(u8, Value),
     /// RFLAGS.DF (0 or 1, I64). DF lives in `CpuState`, not in the flags.
     GetDf,
     /// Set RFLAGS.DF from an I64 0/1 (CLD, STD).
@@ -1301,6 +1303,7 @@ impl Op {
             | Op::Fence(_) => [None; 4],
             Op::SetDf(a)
             | Op::SetEflagsSys(a)
+            | Op::SetSegBase(_, a)
             | Op::SetMxcsr(a)
             | Op::SyncSp(a)
             | Op::SetYmmHi(_, a)
@@ -1415,6 +1418,7 @@ impl Op {
                 | Op::ReadHost(HostReg::Counter)
                 | Op::SetDf(_)
                 | Op::SetEflagsSys(_)
+                | Op::SetSegBase(_, _)
                 | Op::GetMxcsr
                 | Op::SetMxcsr(_)
                 | Op::SyncSp(_)
@@ -1912,6 +1916,9 @@ impl fmt::Display for Func {
                     Op::SetDf(a) => write!(f, "set_df {a}")?,
                     Op::GetEflagsSys => write!(f, "get_eflags_sys")?,
                     Op::SetEflagsSys(a) => write!(f, "set_eflags_sys {a}")?,
+                    Op::SetSegBase(s, a) => {
+                        write!(f, "set_{}_base {a}", if s == 0 { "fs" } else { "gs" })?
+                    }
                     Op::GetMxcsr => write!(f, "get_mxcsr")?,
                     Op::SetMxcsr(a) => write!(f, "set_mxcsr {a}")?,
                     Op::SyncSp(a) => write!(f, "sync_sp {a}")?,
