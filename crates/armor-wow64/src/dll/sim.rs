@@ -32,6 +32,8 @@ static EXEC_FLAGS: AtomicU32 = AtomicU32::new(0);
 struct Wow64Fast {
     /// Bit 0: `BarrierMode::Fence` (`1` => emit `dmb ish` after `W_IN_SIM = 1`).
     /// Bit 1: fast unixcall disabled (sampler active or `ARMOR_WOW64_FAST_UNIXCALL=0`).
+    /// Bit 2: `!afp` (`1` => host lacks FEAT_AFP, so `FPCR == 0` satisfies default
+    /// `mxcsr == 0x1f80` and fast return can pre-arm `OFF_FP_ARMED = 2`).
     flags: AtomicU32,
     _pad: u32,
     unix_dispatch: AtomicUsize,
@@ -41,6 +43,7 @@ struct Wow64Fast {
 
 const FAST_FLAG_FENCE: u32 = 1 << 0;
 const FAST_FLAG_DISABLED: u32 = 1 << 1;
+const FAST_FLAG_NO_AFP: u32 = 1 << 2;
 
 static WOW64_FAST: Wow64Fast = Wow64Fast {
     flags: AtomicU32::new(FAST_FLAG_DISABLED),
@@ -359,6 +362,7 @@ pub fn process_init() -> Result<(), &'static str> {
     AVX_ENABLED.store(xstate_ok, Release);
     opts.hw_tso = !knobs.strict_tso && knobs.hw_tso && features.hw_tso;
     opts.cpu_count = rt::host_cpu_count();
+    let no_afp = !(opts.features.afp && features.afp);
     let cache_dir = diskio::resolve_cache_dir();
     let disk_cache = cache_dir.is_some();
     let barrier = host::barrier_probe();
@@ -443,6 +447,9 @@ pub fn process_init() -> Result<(), &'static str> {
     }
     if fast_off || armor_runtime::sampler::on() {
         fast_flags |= FAST_FLAG_DISABLED;
+    }
+    if no_afp {
+        fast_flags |= FAST_FLAG_NO_AFP;
     }
     // SAFETY: `c_ptr` is the live leaked `Cache<Wow64Host>`.
     let (has_reused, pub_seq) = unsafe { ((*c_ptr).has_reused_ptr(), (*c_ptr).pub_seq_ptr()) };
@@ -1335,18 +1342,19 @@ core::arch::global_asm!(
     "  add  x3,  x3,  #1",
     "  str  x3,  [x21, #{td_sync_stats_fast}]",
 
-    // Switch to Wine's native stack (`orig_host_sp - 96`) and save FastToken snapshot.
+    // Switch to Wine's native stack (`orig_host_sp - 96`) and save only the
+    // metadata + 4 caller-saved FastToken words (`w9/w8/w0/w1`); the 5 AAPCS64
+    // callee-saved words (`w19/w25/w26/w27/w29`) stay in registers across `blr`
+    // and are sunk into cold label `9:`.
     "  sub  sp,  x24, #96",
     "  ldr  x3,  [x21, #{td_sync_set_gen}]",
     "  ldr  x4,  [x21, #{td_sync_sim_gen}]",
     "  ldr  x5,  [x21, #{td_nested_depth}]",
     "  stp  x3,  x4,  [sp, #0]",
     "  str  x5,  [sp, #16]",
-    "  stp  w9,  w19, [sp, #24]",
-    "  stp  w29, w8,  [sp, #32]",
+    "  str  w9,       [sp, #24]",
+    "  str  w8,       [sp, #36]",
     "  stp  w0,  w1,  [sp, #40]",
-    "  stp  w27, w25, [sp, #48]",
-    "  str  w26,      [sp, #56]",
 
     // Leave runtime + Wine simulation; RCsc check late suspend doorbell.
     "  add  x3,  x28, #{w_in_sim}",
@@ -1420,11 +1428,27 @@ core::arch::global_asm!(
     "  orr  x5,  x5,  x9",
     "  cbnz x5,  9f",
 
-    // Fast return: settle FPSR, write EAX = NTSTATUS, reload volatile regs, return via W_GLUE_RET.
+    // Fast return: settle FPSR, pre-arm `OFF_FP_ARMED = 2` on `!afp` when
+    // `(mxcsr & 0xffc0) == 0x1f80` and `FPCR == 0` (matching `ec.rs:1808` so
+    // the next SSE region skips cold `glue.arm_fp`), write EAX = NTSTATUS,
+    // reload volatile regs, and return via W_GLUE_RET.
     "  mrs  x3,  fpsr",
     "  cbz  x3,  5f",
     "  msr  fpsr, xzr",
     "5:",
+    "  adrp x3,  {wow64_fast}",
+    "  add  x3,  x3,  :lo12:{wow64_fast}",
+    "  ldr  w3,  [x3, #{fast_flags}]",
+    "  tbz  w3,  #2,  50f",
+    "  ldr  w4,  [x28, #{mxcsr}]",
+    "  and  w4,  w4,  #0xffc0",
+    "  eor  w4,  w4,  #0x1f80",
+    "  cbnz w4,  50f",
+    "  mrs  x4,  fpcr",
+    "  cbnz x4,  50f",
+    "  mov  w4,  #2",
+    "  str  w4,  [x28, #{off_fp_armed}]",
+    "50:",
     "  mov  w8,  w0",
     "  mov  w16, w15",
     "  ldp  x0,  x1,  [x28, #8]",
@@ -1462,7 +1486,13 @@ core::arch::global_asm!(
     "  b    4b",
 
     // Cold: nested callback, SetContext, rewritten area word, or pending W_POLL/W_XPWL.
+    // Materialize the 5 AAPCS64 callee-saved FastToken words (`w19/w29/w27/w25/w26`)
+    // into `[sp + 24..60]` before handing `&words` to Rust.
     "9:",
+    "  str  w19,      [sp, #28]",
+    "  str  w29,      [sp, #32]",
+    "  stp  w27, w25, [sp, #48]",
+    "  str  w26,      [sp, #56]",
     "  add  x4,  x28, #{w_in_sim}",
     "  stlr xzr, [x4]",
     "  mov  w1,  w0",
