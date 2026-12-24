@@ -331,6 +331,30 @@ pub fn deliver_pending(p: &Process, ctx: &mut ThreadCtx, st: &mut CpuState) {
     }
 }
 
+/// Pure integer/non-allocating check called from `syscall_fast`'s cold `-EINTR`
+/// path: true iff an unblocked pending guest signal has `SA_RESTART` and `nr` is
+/// restartable (matching [`after_syscall`]).
+pub(super) fn should_restart_eintr(nr: u64) -> bool {
+    if !ANY_SIGNAL_QUEUED.load(Ordering::Relaxed) || !crate::signal::restartable(nr) {
+        return false;
+    }
+    let Some(p) = super::process() else {
+        return false;
+    };
+    // SAFETY: `CTX` is set by `attach` for this thread's run loop; no `&mut ThreadCtx`
+    // is live while translated code (including `syscall_fast`) runs.
+    let Some(ctx) = CTX.with(|c| unsafe { c.get().as_ref() }) else {
+        return false;
+    };
+    let pend = pending_unblocked(ctx.sigmask);
+    if pend == 0 {
+        return false;
+    }
+    let first = pend.trailing_zeros() as usize;
+    let act = p.sigactions.lock().unwrap_or_else(|e| e.into_inner())[first];
+    act.handler > 1 && act.flags & crate::abi::signal::sa::SA_RESTART != 0
+}
+
 /// After a syscall returned `ret` (already in `rax`): if it was interrupted
 /// by a handled signal and that handler has `SA_RESTART`, rewind to the
 /// `syscall` instruction (`rax` = the number) so it runs again after the

@@ -228,6 +228,16 @@ pub fn publish_exe(path: &str) {
 /// The flush generation this process has handled.
 static FLUSH_SEEN: AtomicU32 = AtomicU32::new(0);
 
+/// Address of the mapped ptrace register page (`pt::PAGE_ADDR` or 0 on 39-bit hosts).
+pub(super) fn page_addr() -> u64 {
+    PAGE.load(Ordering::Acquire)
+}
+
+/// Pointer to `FLUSH_SEEN` for lock-free checking in `syscall_fast`.
+pub(super) fn flush_seen_ptr() -> *const AtomicU32 {
+    &FLUSH_SEEN
+}
+
 /// Drop the translations of guest code a tracer wrote (`POKETEXT`,
 /// `process_vm_writev`): the kernel wrote it without a fault Armor saw.
 pub fn take_flush() {
