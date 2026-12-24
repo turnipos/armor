@@ -240,9 +240,15 @@ core::arch::global_asm!(
     "  stp  q10, q11, [sp, #256]",
     "  stp  q12, q13, [sp, #288]",
     "  stp  q14, q15, [sp, #320]",
+    // Leave simulation (`W_IN_SIM = 0`) across the Rust helper (`sigactions.lock()` + TLS)
+    // so concurrent cache flushes never treat this thread as running JIT code.
+    "  add  x15, x28, #{w_in_sim}",
+    "  stlr xzr, [x15]",
     "  mov  x0,  x14",
     "  bl   {eintr_helper}",
     "  mov  x7,  x0",
+    "  mov  x15, #1",
+    "  str  x15, [x28, #{w_in_sim}]",
     "  ldp  q0,  q1,  [sp, #96]",
     "  ldp  q2,  q3,  [sp, #128]",
     "  ldp  q4,  q5,  [sp, #160]",

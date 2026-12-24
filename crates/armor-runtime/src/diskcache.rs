@@ -51,7 +51,7 @@
 //! translation only when the live bytes, the hints and the options match,
 //! then tracks its pages like any compile.
 
-use crate::cache::{Config, HEADER, MAX_GUEST, entry_off};
+use crate::cache::{Config, HEADER, MAX_GUEST};
 use crate::glue;
 use crate::hints::PeIdentity;
 use crate::host::{CacheBuf, HostFeatures};
@@ -209,8 +209,6 @@ pub const DEFAULT_BUILD_TAG: u64 = {
     h = fnv1a_const_u64(h, glue::NO_XPWL_COMPACT_PROLOGUE as u64);
     h = fnv1a_const_u64(h, glue::FRAME_BYTES as u64);
     h = fnv1a_const_u64(h, HEADER as u64);
-    h = fnv1a_const_u64(h, entry_off(true));
-    h = fnv1a_const_u64(h, entry_off(false));
     h = fnv1a_const_u64(h, rt::W_L1 as u64);
     h = fnv1a_const_u64(h, rt::W_POLL as u64);
     h = fnv1a_const_u64(h, rt::W_RAS_BASE as u64);
@@ -2452,6 +2450,7 @@ impl LazyExec {
 /// Lock-free handle returned by [`DiskCacheTable::lookup_verified_entry`].
 pub(crate) struct VerifiedLookup {
     pub base: u64,
+    pub identity: PeIdentity,
     pub img_size: u32,
     pub rva: u32,
     pub off: u32,
@@ -2461,6 +2460,7 @@ pub(crate) struct VerifiedLookup {
 /// Candidate cluster returned by [`DiskCacheTable::lookup_lazy_exec_cluster`].
 pub(crate) struct LazyExecCluster {
     pub base: u64,
+    pub identity: PeIdentity,
     pub img_size: u32,
     pub target_rva: u32,
     pub target_off: u32,
@@ -2720,7 +2720,7 @@ impl DiskCacheTable {
         );
     }
 
-    pub fn remove_containing(&mut self, addr: u64) {
+    pub fn remove_containing(&mut self, addr: u64) -> Option<(u64, u64)> {
         let found = self
             .modules
             .range(..=addr)
@@ -2729,6 +2729,7 @@ impl DiskCacheTable {
         if let Some(base) = found
             && let Some(mut m) = self.modules.remove(&base)
         {
+            let end = m.end;
             self.total_staged_bytes = self.total_staged_bytes.saturating_sub(m.bytes());
             if let Some(lazy) = m.lazy.take() {
                 self.retired_lazy.push(lazy.backing);
@@ -2736,12 +2737,14 @@ impl DiskCacheTable {
             if let Some(le) = m.lazy_exec.take() {
                 self.retired_lazy.push(le.backing);
             }
+            return Some((base, end));
         }
+        None
     }
 
-    pub fn remove_overlap(&mut self, lo: u64, hi: u64) {
+    pub fn remove_overlap(&mut self, lo: u64, hi: u64) -> bool {
         if lo >= hi {
-            return;
+            return false;
         }
         let victims: Vec<u64> = self
             .modules
@@ -2749,6 +2752,7 @@ impl DiskCacheTable {
             .filter(|(_, m)| m.end > lo && m.identity.image_base < hi)
             .map(|(&b, _)| b)
             .collect();
+        let any = !victims.is_empty();
         for b in victims {
             if let Some(mut m) = self.modules.remove(&b) {
                 self.total_staged_bytes = self.total_staged_bytes.saturating_sub(m.bytes());
@@ -2760,6 +2764,7 @@ impl DiskCacheTable {
                 }
             }
         }
+        any
     }
 
     /// Drop any staged regions overlapping `[lo, hi)` and remove those pages
@@ -3167,7 +3172,11 @@ impl DiskCacheTable {
             && (self.invalidated_since(disk_seq, rip, rip.saturating_add(len))
                 || c.extra_spans.as_slice().iter().any(|&(epc, elen)| {
                     self.invalidated_since(disk_seq, epc, epc.saturating_add(u64::from(elen)))
-                }))
+                })
+                || (!c.flag_dep_targets.is_empty()
+                    && c.exits.iter().any(|x| {
+                        self.invalidated_since(disk_seq, x.target, x.target.saturating_add(1))
+                    })))
         {
             return None;
         }
@@ -3229,7 +3238,11 @@ impl DiskCacheTable {
                 || r.extra_spans_slice().iter().any(|&(erva, elen)| {
                     let epc = base + u64::from(erva);
                     self.invalidated_since(disk_seq, epc, epc.saturating_add(u64::from(elen)))
-                }))
+                })
+                || (r.used_ext_flags
+                    && r.exits.iter().any(|x| {
+                        self.invalidated_since(disk_seq, x.target, x.target.saturating_add(1))
+                    })))
         {
             return;
         }
@@ -3769,6 +3782,7 @@ impl DiskCacheTable {
         lazy.hits = lazy.hits.saturating_add(1);
         Some(VerifiedLookup {
             base,
+            identity: m.identity,
             img_size: m.identity.size_of_image,
             rva,
             off,
@@ -3778,12 +3792,26 @@ impl DiskCacheTable {
 
     /// Record a lock-free verified mismatch for `(base, rva)`: tombstones the
     /// index entry in O(1), drops `rva` from `persisted_rvas`, and applies
-    /// [`LAZY_FAIL_FAST_STREAK`] fail-fast retirement.
-    pub fn record_verified_mismatch(&mut self, base: u64, rva: u32) {
-        let Some(m) = self.modules.get_mut(&base) else {
+    /// [`LAZY_FAIL_FAST_STREAK`] fail-fast retirement. Guarded by `(identity, backing)`
+    /// against module unload+reload ABA.
+    pub fn record_verified_mismatch(
+        &mut self,
+        base: u64,
+        identity: &PeIdentity,
+        backing: &Arc<CacheBuf>,
+        rva: u32,
+    ) {
+        let Some(m) = self
+            .modules
+            .get_mut(&base)
+            .filter(|m| m.identity == *identity)
+        else {
             return;
         };
         if let Some(lazy) = m.lazy.as_mut() {
+            if !Arc::ptr_eq(&lazy.backing, backing) {
+                return;
+            }
             lazy.hits = lazy.hits.saturating_sub(1);
             if let Ok(i) = lazy.index.binary_search_by_key(&rva, |&(r, _)| r)
                 && lazy.index[i].1 != LAZY_TOMBSTONE
@@ -3893,6 +3921,7 @@ impl DiskCacheTable {
         }
         Some(LazyExecCluster {
             base,
+            identity: m.identity,
             img_size: m.identity.size_of_image,
             target_rva: rva,
             target_off,
@@ -3907,18 +3936,25 @@ impl DiskCacheTable {
         })
     }
 
-    /// Look up additional direct-exit RVAs in `base`'s [`LazyExec`] index.
+    /// Look up additional direct-exit RVAs in `base`'s [`LazyExec`] index,
+    /// guarded by `(identity, backing)` against module unload+reload ABA.
     pub fn lookup_lazy_exec_rvas(
         &self,
         base: u64,
+        identity: &PeIdentity,
+        backing: &Arc<CacheBuf>,
         rvas: &[u32],
         cur_disk_seq: u64,
         out: &mut [(u32, u32); 16],
     ) -> usize {
-        let Some(m) = self.modules.get(&base) else {
+        let Some(m) = self.modules.get(&base).filter(|m| m.identity == *identity) else {
             return 0;
         };
-        let Some(le) = m.lazy_exec.as_ref() else {
+        let Some(le) = m
+            .lazy_exec
+            .as_ref()
+            .filter(|le| Arc::ptr_eq(&le.backing, backing))
+        else {
             return 0;
         };
         let check_inval = cur_disk_seq != le.load_disk_seq;
@@ -3946,17 +3982,31 @@ impl DiskCacheTable {
     }
 
     /// Tombstone published / skipped-RO / rejected records in `base`'s
-    /// [`LazyExec`] index after a demand cluster finishes.
+    /// [`LazyExec`] index after a demand cluster finishes, guarded by
+    /// `(identity, backing)` against module unload+reload ABA.
     pub fn finish_lazy_exec_cluster(
         &mut self,
         base: u64,
+        identity: &PeIdentity,
+        backing: &Arc<CacheBuf>,
         tombstone_only: &[u32],
         rejected_rvas: &[u32],
         rejected_spans: &[(u32, u32)],
     ) {
-        let Some(m) = self.modules.get_mut(&base) else {
+        let Some(m) = self
+            .modules
+            .get_mut(&base)
+            .filter(|m| m.identity == *identity)
+        else {
             return;
         };
+        let same_backing = m
+            .lazy_exec
+            .as_ref()
+            .is_some_and(|le| Arc::ptr_eq(&le.backing, backing));
+        if !same_backing {
+            return;
+        }
         if let Some(le) = m.lazy_exec.as_mut() {
             for &rva in tombstone_only.iter().chain(rejected_rvas.iter()) {
                 if let Ok(i) = le.index.binary_search_by_key(&rva, |&(r, _)| r)

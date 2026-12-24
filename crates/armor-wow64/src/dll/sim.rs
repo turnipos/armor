@@ -1298,7 +1298,8 @@ core::arch::global_asm!(
     "  stp  d12, d13, [x10, #32]",
     "  stp  d14, d15, [x10, #48]",
 
-    // Disarm lazy SSE FP if armed (fold non-zero FPSR into MXCSR, restore host FPCR).
+    // Disarm lazy SSE FP if armed (fold non-zero FPSR including IDC->DE into MXCSR,
+    // clear hardware FPSR so Wine unixlibs never see dirty guest flags, restore host FPCR).
     "  ldr  x24, [x28, #{host_sp}]",
     "  ldr  w10, [x28, #{off_fp_armed}]",
     "  cbz  w10, 1f",
@@ -1308,9 +1309,12 @@ core::arch::global_asm!(
     "  ldr  w4,  [x28, #{mxcsr}]",
     "  and  w5,  w3,  #1",
     "  orr  w4,  w4,  w5",
+    "  ubfx w5,  w3,  #7,  #1",
+    "  orr  w4,  w4,  w5, lsl #1",
     "  and  w5,  w3,  #0x1e",
     "  orr  w4,  w4,  w5, lsl #1",
     "  str  w4,  [x28, #{mxcsr}]",
+    "  msr  fpsr, xzr",
     "2:",
     "  ldr  x3,  [x24, #{host_fp}]",
     "  mrs  x4,  fpcr",
@@ -1486,6 +1490,15 @@ core::arch::global_asm!(
     "  ldr  x30, [x28, #{w_glue_poll}]",
     "  br   x30",
 
+    // Guest fault reading `[esp..esp+20)` before any state mutation: deliver exact
+    // `Reason::Access` (`1`) via `glue_trap` so `simulate()` raises the 32-bit
+    // `STATUS_GUARD_PAGE_VIOLATION` / `STATUS_ACCESS_VIOLATION` (`x16 = bridge+4`).
+    ".globl armor_wow64_unixcall_fault",
+    "armor_wow64_unixcall_fault:",
+    "  mov  x17, #1",
+    "  ldr  x30, [x28, #{glue_trap}]",
+    "  br   x30",
+
     wow64_fast = sym WOW64_FAST,
     park_helper = sym armor_wow64_unixcall_park,
     slow_ret_helper = sym armor_wow64_unixcall_slow_return,
@@ -1496,6 +1509,7 @@ core::arch::global_asm!(
     w_ras_sp = const off(W_RAS_SP),
     w_glue_poll = const off(W_GLUE_POLL),
     w_glue_ret = const off(W_GLUE_RET),
+    glue_trap = const state::GLUE_TRAP,
     off_fp_armed = const OFF_FP_ARMED,
     off_x87_armed = const OFF_X87_ARMED,
     rip = const state::RIP,
@@ -1528,7 +1542,7 @@ unsafe extern "C" {
     fn armor_wow64_unixcall_fast();
     fn armor_wow64_unixcall_flt_lo();
     fn armor_wow64_unixcall_flt_hi();
-    fn armor_wow64_unixcall_slow();
+    fn armor_wow64_unixcall_fault();
 }
 
 /// Deliver a guest exception through wow64 (it builds the 32-bit frame and
@@ -1804,18 +1818,24 @@ pub fn reset_to_consistent_state(ptrs: *mut ExceptionPointers) -> NTSTATUS {
         host::vm_invalidate(addr, 1);
     }
     // Fault reading guest `[esp..esp+20]` inside `armor_wow64_unixcall_fast`
-    // before any state mutation: bounce to `armor_wow64_unixcall_slow` (`glue.poll`)
-    // so `sim::unixcall` handles the bad/guard ESP on Wine's native stack.
+    // before any state mutation: record exact `DataFault` and exit via `glue_trap`
+    // (`Reason::Access`) so `simulate()` delivers `STATUS_GUARD_PAGE_VIOLATION`
+    // (extending `TEB32.StackLimit`) or `STATUS_ACCESS_VIOLATION` as a 32-bit guest exception.
     let uflt_lo = armor_wow64_unixcall_flt_lo as *const () as u64;
     let uflt_hi = armor_wow64_unixcall_flt_hi as *const () as u64;
     if pc >= uflt_lo && pc < uflt_hi {
-        // SAFETY: `arm` is the faulting native context; no guest state was mutated before `uflt_hi`.
-        unsafe {
-            (arm.add(ARM_PC) as *mut u64)
-                .write_unaligned(armor_wow64_unixcall_slow as *const () as u64);
-            NtContinue(arm, 0);
+        let td = this_thread();
+        if !td.is_null() {
+            // SAFETY: this thread's data and faulting native context; no guest state was mutated.
+            unsafe {
+                (*td).thread.state.rt[W_FAULT_ADDR] = addr;
+                (*td).fault = Some(DataFault { code, kind, addr });
+                (arm.add(ARM_PC) as *mut u64)
+                    .write_unaligned(armor_wow64_unixcall_fault as *const () as u64);
+                NtContinue(arm, 0);
+            }
+            rt::fatal("NtContinue (unixcall-fault)", STATUS_NOT_IMPLEMENTED);
         }
-        rt::fatal("NtContinue (unixcall-fixup)", STATUS_NOT_IMPLEMENTED);
     }
     let c = cache();
     let (lo, hi) = c.code_range();

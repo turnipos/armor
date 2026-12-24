@@ -2772,13 +2772,11 @@ impl Lower<'_> {
                             break;
                         }
                     }
-                    Some(Term::BrIf { cond, .. }) => {
-                        if fl_reads_src(*cond, FlagSet::ALL) {
-                            reads = true;
-                            break;
-                        }
+                    Some(Term::BrIf { cond, .. }) if fl_reads_src(*cond, FlagSet::ALL) => {
+                        reads = true;
+                        break;
                     }
-                    None => {}
+                    Some(Term::BrIf { .. }) | None => {}
                 }
             }
             if !reads {
@@ -4117,15 +4115,13 @@ impl Lower<'_> {
                         && let Op::Bin(op @ (BinOp::Add | BinOp::Sub), x, y) = self.f.op(v)
                         && self.f.ty(v) == Ty::I64
                         && let Some(c) = self.konst(y)
+                        && let Some((g, zext32)) = self.inv_gpr_addr_base(x)
+                        && let Some(&(_, _, _, _, r)) =
+                            hoisted_addrs.iter().find(|&&(ho, hg, hz, hc, _)| {
+                                ho == op && hg == g && hz == zext32 && hc == c
+                            })
                     {
-                        if let Some((g, zext32)) = self.inv_gpr_addr_base(x)
-                            && let Some(&(_, _, _, _, r)) =
-                                hoisted_addrs.iter().find(|&&(ho, hg, hz, hc, _)| {
-                                    ho == op && hg == g && hz == zext32 && hc == c
-                                })
-                        {
-                            self.set_vreg(v, r, true);
-                        }
+                        self.set_vreg(v, r, true);
                     }
                 }
             }

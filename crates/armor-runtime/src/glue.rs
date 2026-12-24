@@ -120,11 +120,6 @@ pub const fn poll_back(uses_fp: bool, has_xpwl: bool) -> usize {
     prologue_len_for(uses_fp, has_xpwl)
 }
 
-/// Prologue bytes in front of a region's entry (with `W_XPWL`, see [`prologue_for`]).
-pub const fn prologue_len(uses_fp: bool) -> usize {
-    if uses_fp { PROLOGUE } else { COMPACT_PROLOGUE }
-}
-
 /// Whether the prologue whose last word (at `entry - 4`) is `last` is the
 /// FP one: it ends `cbz w16` (`fp_entry`), the compact one `cbnz x16`
 /// (`poll_entry`). Only the 64-bit `sf` bit is needed to tell them apart.

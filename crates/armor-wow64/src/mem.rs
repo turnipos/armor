@@ -218,15 +218,22 @@ impl VmCache {
         }
     }
 
-    /// Drop every region belonging to the allocation based at `addr` (page-rounded),
-    /// plus any region overlapping that page. Used for `MEM_RELEASE` (`size == 0`) so
-    /// releasing one 32-bit allocation never wipes the entire cache.
-    pub fn remove_alloc(&mut self, addr: u64) {
+    /// Drop every region belonging to the allocation containing `addr`
+    /// (resolving `alloc_base` from any cached interior entry first so interior
+    /// 64 KiB-aligned `UnmapViewOfSection` calls evict the whole view).
+    /// Returns `true` if at least one cached entry matched.
+    pub fn remove_alloc(&mut self, addr: u64) -> bool {
         let page = addr & !0xfff;
+        let target_alloc = self.entries[..self.len]
+            .iter()
+            .find(|e| e.base <= page && page < e.base + e.size)
+            .map_or(page, |e| e.alloc_base);
         let mut dst = 0usize;
         for src in 0..self.len {
             let e = self.entries[src];
-            let matches = e.alloc_base == page || (e.base <= page && page < e.base + e.size);
+            let matches = e.alloc_base == target_alloc
+                || e.alloc_base == page
+                || (e.base <= page && page < e.base + e.size);
             if !matches {
                 if dst != src {
                     self.entries[dst] = e;
@@ -234,7 +241,9 @@ impl VmCache {
                 dst += 1;
             }
         }
+        let removed = dst != self.len;
         self.len = dst;
+        removed
     }
 
     /// Cache `m` (a [`vm_cacheable`] answer), replacing what it overlaps.

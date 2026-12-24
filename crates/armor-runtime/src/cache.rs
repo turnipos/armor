@@ -19,9 +19,7 @@
 //! - Lock order: `ThreadLock → CodeLock` (I11). Every spin is an ack-only
 //!   wait (§5.5).
 
-use crate::glue::{
-    self, FP_CHECK_BYTES, FpPrologue, Glue, poll_back, prologue_len, prologue_len_for,
-};
+use crate::glue::{self, FP_CHECK_BYTES, FpPrologue, Glue, poll_back, prologue_len_for};
 use crate::host::{BarrierMode, CodeMem, Host, HostError, MemInfo, Prot};
 use crate::l2::{EMPTY, Table};
 use crate::rt::{
@@ -46,10 +44,6 @@ use core::sync::atomic::{
 pub const HEADER: usize = 0;
 /// Cold 8-byte `*const RegionInfo` pointer stored immediately after `slow_stub`.
 const COLD_INFO_BYTES: usize = 8;
-/// `entry - block` of a region with or without FP ([`glue::prologue_len`]).
-pub const fn entry_off(uses_fp: bool) -> u64 {
-    (HEADER + prologue_len(uses_fp)) as u64
-}
 
 /// The [`RegionInfo`] of the published region entered at `entry`, resolved in
 /// O(1) with zero hot-header bytes by decoding `poll_entry`'s `cbnz x16, slow`
@@ -1898,6 +1892,10 @@ pub struct Cache<H: Host> {
     /// `release_pages` and later re-inserting it never collides with an
     /// in-flight `pages_unchanged` snapshot (ABA-free).
     page_gen_seed: AtomicU64,
+    /// Monotonic counter bumped on every page-protection/mapping transition
+    /// (including untracked pages) so `track_spans` never caches `known_rx = true`
+    /// from a stale `host.query` that raced with `RX -> RWX`.
+    page_mut_seq: AtomicU64,
     has_single: AtomicBool,
     hints_gen: AtomicU64,
     /// Timestamp (`host.now_ns()`) of the last quiescent `.armorcache` checkpoint.
@@ -2321,7 +2319,7 @@ fn is_fp_insn(w: u32) -> bool {
 /// True when `code` executes any FP-sensitive ARM64 instruction or accesses
 /// `FPCR`/`FPSR`. Pure-integer and integer-NEON regions return `false` so
 /// `glue::enter`/`save` can skip `msr fpcr`/`fpsr` (§5b) and the region gets
-/// the compact prologue ([`glue::prologue_len`]).
+/// the compact prologue ([`glue::prologue_len_for`]).
 pub fn uses_fp_code(code: &[u8]) -> bool {
     code.as_chunks::<4>()
         .0
@@ -2501,6 +2499,9 @@ fn take(x: &mut u64) -> u64 {
 impl<H: Host> Cache<H> {
     #[inline(never)]
     pub fn new(host: H, cfg: Config) -> Result<Cache<H>, Error> {
+        if cfg.arenas < 2 {
+            return Err(Error::Internal("arenas must be >= 2".into()));
+        }
         if cfg.arena_size > u32::MAX as usize {
             return Err(Error::Internal("arena_size exceeds 4 GiB".into()));
         }
@@ -2633,6 +2634,7 @@ impl<H: Host> Cache<H> {
             page_bloom: core::array::from_fn(|_| AtomicU64::new(0)),
             module_bloom: core::array::from_fn(|_| AtomicU64::new(0)),
             page_gen_seed: AtomicU64::new(1),
+            page_mut_seq: AtomicU64::new(0),
             has_single: AtomicBool::new(false),
             hints_gen: AtomicU64::new(0),
             disk_checkpoint_ns: AtomicU64::new(0),
@@ -2785,7 +2787,11 @@ impl<H: Host> Cache<H> {
     /// or `MEM_RELEASE`). Returns the removed module's `(base, end)` if present.
     pub fn remove_pe_hints_at(&self, addr: u64) -> Option<(u64, u64)> {
         if self.cfg.disk_cache {
-            self.cold.disk.lock_with(|| {}).remove_containing(addr);
+            let mut d = self.cold.disk.lock_with(|| {});
+            if let Some((base, end)) = d.remove_containing(addr) {
+                let seq = self.disk_inval_seq.fetch_add(1, Ordering::Release) + 1;
+                d.note_invalidation(seq, base, end);
+            }
         }
         let removed = self.cold.hints.lock_with(|| {}).remove_containing(addr);
         if removed.is_some() {
@@ -2797,7 +2803,7 @@ impl<H: Host> Cache<H> {
     /// Remove hints for any module overlapping `[lo, hi)` (`NotifyMemoryFree`).
     pub fn remove_pe_hints_range(&self, lo: u64, hi: u64) -> bool {
         if self.cfg.disk_cache {
-            self.cold.disk.lock_with(|| {}).remove_overlap(lo, hi);
+            self.disk_invalidate(lo, hi, |d| d.remove_overlap(lo, hi));
         }
         let removed = self.cold.hints.lock_with(|| {}).remove_overlap(lo, hi);
         if removed {
@@ -3780,7 +3786,7 @@ impl<H: Host> Cache<H> {
     }
 
     /// Link a direct exit `site` targeting validated ARM64EC code (`guest_rip`,
-    /// `ec_target`, `entry_thunk_pc`) straight to a persistent 160-byte entry-thunk
+    /// `ec_target`, `entry_thunk_pc`) straight to a persistent 128-byte entry-thunk
     /// stub (bypassing `armor_ec_fast_exit`'s EC bitmap & `[x9, #-4]` walk).
     /// Falls back seamlessly to [`Self::alloc_native_stub`] on `< 128 MiB` arenas
     /// or when the persistent island band is full.
@@ -3867,7 +3873,7 @@ impl<H: Host> Cache<H> {
 
     /// Patch an indirect-branch/call `IcSite` targeting validated ARM64EC code
     /// (`guest_rip`, `ec_target`, `entry_thunk_pc`) directly to a persistent
-    /// 160-byte entry-thunk stub. Falls back seamlessly to [`Self::alloc_native_stub`].
+    /// 128-byte entry-thunk stub. Falls back seamlessly to [`Self::alloc_native_stub`].
     ///
     /// # Safety
     /// `st` is the calling thread's registered state (not currently in simulation).
@@ -5032,6 +5038,12 @@ impl<H: Host> Cache<H> {
             } else {
                 None
             };
+            // In ARM64EC live-FPSR mode, sticky exception bits live in hardware `FPSR`
+            // while masked; strip any bits `glue::save` folded back into `s.mxcsr[5:0]`
+            // during internal `dispatch` turns so fast EC exit paths keep seeing `0x1f80`.
+            if self.cfg.live_fpsr && (s.mxcsr & 0x1f80) == 0x1f80 {
+                s.mxcsr &= !0x3f;
+            }
             // SAFETY: `entry` is a published region; the state holds the glue
             // addresses its exits use.
             unsafe { self.host.enter(self.glue.enter, st) };
@@ -5599,12 +5611,14 @@ impl<H: Host> Cache<H> {
             LAZY_EXEC_CLUSTER_MAX, RecordSpan, record_direct_exit_rvas, record_span_at,
         };
         let pre_seq = self.disk_inval_seq.load(Ordering::Acquire);
+        let ep0 = self.epoch.load(Ordering::Acquire);
         let cluster = self
             .cold
             .disk
             .lock_with(|| {})
             .lookup_lazy_exec_cluster(rip, pre_seq)?;
         let base = cluster.base;
+        let identity = cluster.identity;
         let end = base.saturating_add(u64::from(cluster.img_size));
         let backing = cluster.backing;
         let win_lo = cluster.win_lo;
@@ -5638,6 +5652,8 @@ impl<H: Host> Cache<H> {
         let direct_len = if missing_len > 0 {
             self.cold.disk.lock_with(|| {}).lookup_lazy_exec_rvas(
                 base,
+                &identity,
+                &backing,
                 &missing_exits[..missing_len],
                 pre_seq,
                 &mut direct_hits,
@@ -5722,6 +5738,8 @@ impl<H: Host> Cache<H> {
         }
 
         // Compute tight guest address bounds for concurrent `pre_seq` race check.
+        // Include all `used_ext_flags` exit targets so concurrent invalidation of
+        // any cross-region flag-narrowing target aborts publication cleanly.
         let (mut span_lo, mut span_hi) = (u64::MAX, 0u64);
         for sp in &spans {
             let lo0 = base + u64::from(sp.rip_rva);
@@ -5732,6 +5750,16 @@ impl<H: Host> Cache<H> {
                 let elo = base + u64::from(erva);
                 span_lo = span_lo.min(elo);
                 span_hi = span_hi.max(elo.saturating_add(u64::from(elen)));
+            }
+            if sp.used_ext_flags() {
+                let _ = crate::diskcache::record_all_exits_ok(
+                    &backing[sp.start as usize..sp.end as usize],
+                    |t| {
+                        span_lo = span_lo.min(t);
+                        span_hi = span_hi.max(t.saturating_add(1));
+                        true
+                    },
+                );
             }
         }
 
@@ -5752,22 +5780,31 @@ impl<H: Host> Cache<H> {
             );
             drop(slot);
         }
-        // Release our `Arc<CacheBuf>` clone before touching `self.cold.disk` so
-        // `ProcessTerm` draining never sees a lingering reference.
-        drop(backing);
 
-        if !tombstoned_rvas.is_empty() || !rejected_rvas.is_empty() {
-            let retired = {
-                let mut d = self.cold.disk.lock_with(|| {});
-                d.finish_lazy_exec_cluster(base, &tombstoned_rvas, &rejected_rvas, &rejected_spans);
-                if !d.has_lazy_exec() {
-                    self.has_lazy_exec.store(false, Ordering::Release);
-                }
-                d.take_retired_lazy()
-            };
-            if !retired.is_empty() {
-                self.drain_retired_bufs(retired, false);
+        let retired = if (!tombstoned_rvas.is_empty() || !rejected_rvas.is_empty())
+            && self.epoch.load(Ordering::Acquire) == ep0
+        {
+            let mut d = self.cold.disk.lock_with(|| {});
+            d.finish_lazy_exec_cluster(
+                base,
+                &identity,
+                &backing,
+                &tombstoned_rvas,
+                &rejected_rvas,
+                &rejected_spans,
+            );
+            if !d.has_lazy_exec() {
+                self.has_lazy_exec.store(false, Ordering::Release);
             }
+            d.take_retired_lazy()
+        } else {
+            Vec::new()
+        };
+        // Release our `Arc<CacheBuf>` clone before draining retired views so
+        // `ProcessTerm` / unmap draining never sees a lingering reference.
+        drop(backing);
+        if !retired.is_empty() {
+            self.drain_retired_bufs(retired, false);
         }
 
         let e = self.lookup(rip)?;
@@ -6395,22 +6432,24 @@ impl<H: Host> Cache<H> {
                         |len| fingerprint(&policy_hints, len),
                         &mut s.decode,
                     );
-                    drop(v.backing);
                     if decoded.is_none() {
                         let retired = {
                             let mut d = self.cold.disk.lock_with(|| {});
-                            d.record_verified_mismatch(v.base, v.rva);
+                            d.record_verified_mismatch(v.base, &v.identity, &v.backing, v.rva);
                             if !d.has_lazy() {
                                 self.has_verified.store(false, Ordering::Release);
                             }
                             d.take_retired_lazy()
                         };
+                        drop(v.backing);
                         if !retired.is_empty() {
                             self.drain_retired_bufs(retired, false);
                         }
                         self.stats
                             .disk_verify_misses
                             .fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        drop(v.backing);
                     }
                     decoded
                 } else {
@@ -7817,6 +7856,7 @@ impl<H: Host> Cache<H> {
             let mut snap_len = 0usize;
             let mut any_checked = false;
             let mut all_immutable = true;
+            let mut_seq0 = self.page_mut_seq.load(Ordering::Acquire);
             {
                 let g = self.pages.lock_with(|| {});
                 for &p in &unique[..ulen] {
@@ -7887,9 +7927,12 @@ impl<H: Host> Cache<H> {
             let mut bail = false;
             {
                 let mut g = self.pages.lock_with(|| {});
-                if ask[..ask_len]
-                    .iter()
-                    .any(|&(p, gen0)| g.get(&p).map(|r| r.generation) != gen0)
+                let untracked_raced = ask[..ask_len].iter().any(|&(_, g0)| g0.is_none())
+                    && self.page_mut_seq.load(Ordering::Acquire) != mut_seq0;
+                if untracked_raced
+                    || ask[..ask_len]
+                        .iter()
+                        .any(|&(p, gen0)| g.get(&p).map(|r| r.generation) != gen0)
                 {
                     drop(g);
                     self.host.yield_now();
@@ -8592,6 +8635,7 @@ impl<H: Host> Cache<H> {
         if lo >= hi {
             return;
         }
+        self.page_mut_seq.fetch_add(1, Ordering::Release);
         let mod_hit = Self::bloom_may_hit(&self.module_bloom, lo, hi);
         if self.cfg.smc && !mod_hit && !Self::bloom_may_hit(&self.page_bloom, lo, hi) {
             return;
@@ -8674,6 +8718,7 @@ impl<H: Host> Cache<H> {
         if !self.cfg.smc || lo >= hi {
             return false;
         }
+        self.page_mut_seq.fetch_add(1, Ordering::Release);
         let (first, ps) = self.page_of(lo);
         let hi_aligned = hi.saturating_add(ps - 1) & !(ps - 1);
         if first >= hi_aligned {
@@ -8837,6 +8882,7 @@ impl<H: Host> Cache<H> {
         if !self.cfg.smc || lo >= hi {
             return false;
         }
+        self.page_mut_seq.fetch_add(1, Ordering::Release);
         let (first, ps) = self.page_of(lo);
         let hi_aligned = hi.saturating_add(ps - 1) & !(ps - 1);
         if first >= hi_aligned {
@@ -8951,6 +8997,15 @@ impl<H: Host> Cache<H> {
     /// Drop translations covering `[lo, hi)` because guest execute permission
     /// was removed (`RX -> R` / `RX -> NONE`) without modifying guest bytes.
     pub fn invalidate_nx(&self, lo: u64, hi: u64) -> usize {
+        self.page_mut_seq.fetch_add(1, Ordering::Release);
+        let (first, _) = self.page_of(lo);
+        {
+            let mut g = self.pages.lock_with(|| {});
+            for (_, rec) in g.range_mut(first..hi) {
+                rec.known_rx = false;
+                rec.generation += 1;
+            }
+        }
         self.invalidate_hit_ex(None, lo, hi, None, false).0
     }
 
@@ -8961,6 +9016,7 @@ impl<H: Host> Cache<H> {
     /// arriving via `drain()`, drop `guest` without clobbering the remote
     /// protection and hold off re-protecting RX briefly.
     pub fn begin_protect(&self, lo: u64, hi: u64, from_xproc: bool) {
+        self.page_mut_seq.fetch_add(1, Ordering::Release);
         let (first, ps) = self.page_of(lo);
         let hi_aligned = hi.saturating_add(ps - 1) & !(ps - 1);
         let hold = if from_xproc {
@@ -9029,6 +9085,7 @@ impl<H: Host> Cache<H> {
     /// process made the range writable (e.g. `WriteProcessMemory`'s RWX
     /// protect before its write), and invalidate on success.
     pub fn end_protect(&self, lo: u64, hi: u64, ok: bool, writable_new: bool, from_xproc: bool) {
+        self.page_mut_seq.fetch_add(1, Ordering::Release);
         let (first, ps) = self.page_of(lo);
         let hi_aligned = hi.saturating_add(ps - 1) & !(ps - 1);
         let hold = if ok && from_xproc && writable_new {
@@ -9105,6 +9162,7 @@ impl<H: Host> Cache<H> {
     /// raise `protect_pending` so no compile re-takes it during the commit,
     /// and drop the translations.
     pub fn begin_commit(&self, lo: u64, hi: u64) {
+        self.page_mut_seq.fetch_add(1, Ordering::Release);
         let (first, ps) = self.page_of(lo);
         let mut tracked = false;
         {
@@ -9129,6 +9187,7 @@ impl<H: Host> Cache<H> {
     /// protection: forget any hold (never restore an old protection over
     /// it), bump the generations and drop the translations, as `end_protect`.
     pub fn end_commit(&self, lo: u64, hi: u64, ok: bool, writable_new: bool, from_xproc: bool) {
+        self.page_mut_seq.fetch_add(1, Ordering::Release);
         let (first, _) = self.page_of(lo);
         let hold = if ok && from_xproc && writable_new {
             self.host.now_ns().saturating_add(50_000_000)
@@ -9168,6 +9227,7 @@ impl<H: Host> Cache<H> {
     /// a remote `WriteProcessMemory` finished writing, so clear any cross-process
     /// hold, bump page generations and drop translations in `[lo, hi)`.
     pub fn flush_icache_range(&self, lo: u64, hi: u64) {
+        self.page_mut_seq.fetch_add(1, Ordering::Release);
         // The bytes changed (often by another process, with no protect or
         // write fault Armor saw): the static proofs derived from them go too.
         self.forget_proofs(lo, hi);
@@ -9209,6 +9269,7 @@ impl<H: Host> Cache<H> {
         if lo >= hi {
             return;
         }
+        self.page_mut_seq.fetch_add(1, Ordering::Release);
         let mod_hit = Self::bloom_may_hit(&self.module_bloom, lo, hi);
         if mod_hit {
             self.forget_proofs(lo, hi);

@@ -1547,21 +1547,53 @@ const CHUNK_MIN: usize = 64 << 10;
 /// `NtAllocateVirtualMemory`'s allocation granularity: the alignment of large blocks.
 const PAGES_ALIGN: usize = 64 << 10;
 
-fn madvise_dontneed(addr: u64, len: usize) {
+/// Host Linux kernel page size (probed once via read-only `madvise(MADV_NORMAL)`).
+/// Guarding `madvise(MADV_DONTNEED)` with `size >= host_page_size && addr % host_page_size == 0`
+/// avoids zeroing adjacent live heap blocks on 16 KiB / 64 KiB ARM64 Linux/Android kernels.
+static HOST_PAGE_SIZE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn madvise_raw(addr: u64, len: usize, advice: u64) -> i64 {
     const SYS_MADVISE: u64 = 233;
-    const MADV_DONTNEED: u64 = 4;
-    let _r: i64;
-    // SAFETY: Linux arm64 `madvise(MADV_DONTNEED)` on exclusively owned,
-    // page-aligned anonymous memory holding no live intrusive free-list links.
+    let r: i64;
+    // SAFETY: Linux arm64 `madvise(addr, len, advice)` syscall.
     unsafe {
         asm!(
             "svc #0",
             in("x8") SYS_MADVISE,
-            inlateout("x0") addr => _r,
+            inlateout("x0") addr => r,
             in("x1") len as u64,
-            in("x2") MADV_DONTNEED,
+            in("x2") advice,
             options(nostack),
         );
+    }
+    r
+}
+
+fn host_page_size(probe_block: u64) -> usize {
+    let cached = HOST_PAGE_SIZE.load(core::sync::atomic::Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    // `probe_block` comes from a 64 KiB-aligned chunk; `MADV_NORMAL` (0) is a
+    // read-only no-op that returns 0 iff `start` is aligned to Linux `PAGE_SIZE`.
+    const MADV_NORMAL: u64 = 0;
+    let base64 = probe_block & !0xffff;
+    let ps = if madvise_raw(base64 + 4096, 4096, MADV_NORMAL) == 0 {
+        4096
+    } else if madvise_raw(base64 + 16384, 16384, MADV_NORMAL) == 0 {
+        16384
+    } else {
+        65536
+    };
+    HOST_PAGE_SIZE.store(ps, core::sync::atomic::Ordering::Relaxed);
+    ps
+}
+
+fn madvise_dontneed(addr: u64, len: usize) {
+    const MADV_DONTNEED: u64 = 4;
+    let ps = host_page_size(addr);
+    if len >= ps && (addr as usize).is_multiple_of(ps) {
+        let _ = madvise_raw(addr, len, MADV_DONTNEED);
     }
 }
 
