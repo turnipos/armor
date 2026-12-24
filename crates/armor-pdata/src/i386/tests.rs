@@ -4751,4 +4751,5 @@ fn index_parse_shrinks_all_tables_to_fit() {
     assert_eq!(ix.ro_rel_src.capacity(), ix.ro_rel_src.len());
     assert_eq!(ix.rel_sites.capacity(), ix.rel_sites.len());
     assert_eq!(ix.anch.capacity(), ix.anch.len());
+    assert!(ix.heap_bytes() > core::mem::size_of::<Index>());
 }

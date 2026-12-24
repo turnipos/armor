@@ -2228,10 +2228,8 @@ const PD_MAX_IMAGE: u64 = 256 << 20;
 const PD_MAX_ANALYZED: usize = 32_768;
 /// Resets (exec made writable) before a module is given up.
 const PD_MAX_RESETS: u8 = 8;
-/// Cap simultaneously resident `fp32::Index` tables across all loaded 32-bit
-/// modules (LRU eviction drops the multi-MB index while retaining per-function
-/// `analyzed`/`failed`/`verified` caches so warm hits never rebuild).
-const PD_MAX_BUILT_INDEXES: usize = 4;
+/// Max simultaneous LRU victims evicted in a single install under `PDATA32`.
+const PD_MAX_EVICT_BATCH: usize = 32;
 
 static PD_LRU_CLOCK: AtomicU64 = AtomicU64::new(1);
 
@@ -2245,6 +2243,8 @@ type PdEvicted = (
     Vec<PdAnalyzed>,
     Vec<u32>,
     Vec<u32>,
+    Box<[(u32, u32)]>,
+    Box<[u32]>,
     Option<Arc<fp32::Index>>,
 );
 
@@ -2252,8 +2252,8 @@ enum PdState {
     /// Mapped; the index is built on the first query (after relocation).
     Pending,
     Built(Arc<fp32::Index>),
-    /// Index evicted under [`PD_MAX_BUILT_INDEXES`] LRU cap; `analyzed`,
-    /// `failed`, `verified`, and `exec` remain cached.
+    /// Index evicted under [`engine::PDATA_INDEX_BUDGET_BYTES`] LRU budget;
+    /// `analyzed`, `failed`, `verified`, `exec`, and `roots` remain cached.
     Cold,
     Dead,
 }
@@ -2266,12 +2266,17 @@ struct PdMod {
     /// Bumped on every reset: in-flight builds/analyses of an older epoch are discarded.
     epoch: u32,
     resets: u8,
-    /// Monotonic touch tick for [`PD_MAX_BUILT_INDEXES`] LRU eviction.
+    /// Monotonic touch tick for [`engine::PDATA_INDEX_BUDGET_BYTES`] LRU eviction.
     last_use: u64,
+    /// Allocated bytes of the currently resident `Built(Arc<fp32::Index>)` (`0` otherwise).
+    index_bytes: usize,
     state: PdState,
     /// Executable RVA ranges copied once when first built so `pdata_writable`
     /// stays exact even while `state` is [`PdState::Cold`].
     exec: Box<[(u32, u32)]>,
+    /// Sorted root anchor RVAs preserved while [`PdState::Cold`] so no-candidate
+    /// queries skip rebuilding the full DLL index.
+    roots: Box<[u32]>,
     /// Completed analyses, sorted by entry.
     analyzed: Vec<PdAnalyzed>,
     /// Anchors whose `analyze_fn` bailed (sorted RVAs), so we never re-analyze them.
@@ -2352,8 +2357,10 @@ fn pdata_register(base: u64) {
                 epoch: 0,
                 resets: 0,
                 last_use: 0,
+                index_bytes: 0,
                 state: PdState::Pending,
                 exec: Box::new([]),
+                roots: Box::new([]),
                 analyzed: Vec::new(),
                 failed: Vec::new(),
                 verified: Vec::new(),
@@ -2417,6 +2424,7 @@ fn pdata_writable(lo: u64, hi: u64) {
                     break;
                 }
                 m.epoch = m.epoch.wrapping_add(1);
+                m.index_bytes = 0;
                 let prev = core::mem::replace(&mut m.state, PdState::Pending);
                 match prev {
                     PdState::Built(ix) => {
@@ -2428,6 +2436,8 @@ fn pdata_writable(lo: u64, hi: u64) {
                             core::mem::take(&mut m.analyzed),
                             core::mem::take(&mut m.failed),
                             core::mem::take(&mut m.verified),
+                            core::mem::replace(&mut m.exec, Box::new([])),
+                            core::mem::replace(&mut m.roots, Box::new([])),
                             Some(ix),
                         ));
                     }
@@ -2440,6 +2450,8 @@ fn pdata_writable(lo: u64, hi: u64) {
                             core::mem::take(&mut m.analyzed),
                             core::mem::take(&mut m.failed),
                             core::mem::take(&mut m.verified),
+                            core::mem::replace(&mut m.exec, Box::new([])),
+                            core::mem::replace(&mut m.roots, Box::new([])),
                             None,
                         ));
                     }
@@ -2544,6 +2556,18 @@ pub fn pdata_hints(pc: u64) -> Option<(Vec<AddrRange>, Vec<AddrRange>)> {
                     pd_stat(1);
                     return hit.map(|h| (h.0.to_vec(), h.1.to_vec()));
                 }
+                // Preserved `roots` let us skip a full DLL rebuild whenever every
+                // nearby anchor was already analyzed or bailed.
+                if !engine::pdata_cold_needs_rebuild(
+                    &m.roots,
+                    &m.verified,
+                    &m.analyzed,
+                    |a| a.0,
+                    &m.failed,
+                    rva,
+                ) {
+                    return None;
+                }
                 None
             }
             PdState::Built(ix) => {
@@ -2570,19 +2594,22 @@ pub fn pdata_hints(pc: u64) -> Option<(Vec<AddrRange>, Vec<AddrRange>)> {
         (m.base, m.end, m.epoch, rva, ix)
     };
     // 2. Build the index on first use (or lazily rebuild after LRU eviction),
-    //    evicting the least-recently-used built index outside the lock when
-    //    over `PD_MAX_BUILT_INDEXES`.
+    //    evicting least-recently-used built indexes outside the lock only when
+    //    total resident bytes exceed `engine::PDATA_INDEX_BUDGET_BYTES`.
     let ix = match ix {
         Some(ix) => ix,
         None => {
             let built = pdata_build(base, end).map(|ix| {
+                let ix_bytes = ix.heap_bytes();
                 let exec_copy: Box<[(u32, u32)]> = ix.exec.as_slice().into();
-                (Arc::new(ix), exec_copy)
+                let roots_copy: Box<[u32]> = ix.roots.as_slice().into();
+                (Arc::new(ix), ix_bytes, exec_copy, roots_copy)
             });
             pd_stat(if built.is_ok() { 3 } else { 4 });
             let mut keep = None;
-            let mut evicted_ix: Option<Arc<fp32::Index>> = None;
+            let mut evicted_ix: Vec<Arc<fp32::Index>> = Vec::with_capacity(PD_MAX_EVICT_BATCH);
             let mut old_exec: Option<Box<[(u32, u32)]>> = None;
+            let mut old_roots: Option<Box<[u32]>> = None;
             let mut built_opt = match built {
                 Ok(v) => Ok(Some(v)),
                 Err(e) => Err(e),
@@ -2593,32 +2620,41 @@ pub fn pdata_hints(pc: u64) -> Option<(Vec<AddrRange>, Vec<AddrRange>)> {
                     && matches!(reg[pos].state, PdState::Pending | PdState::Cold)
                 {
                     match &mut built_opt {
-                        Ok(pair) => {
-                            let (ix, exec_copy) = pair.take().expect("just built");
-                            // Enforce `PD_MAX_BUILT_INDEXES` LRU cap (0 alloc/drop under lock).
-                            let built_cnt = reg
-                                .iter()
-                                .filter(|m| matches!(m.state, PdState::Built(_)))
-                                .count();
-                            if built_cnt >= PD_MAX_BUILT_INDEXES
-                                && let Some(vpos) = reg
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|&(i, m)| {
-                                        i != pos && matches!(m.state, PdState::Built(_))
-                                    })
-                                    .min_by_key(|(_, m)| m.last_use)
-                                    .map(|(i, _)| i)
-                                && let PdState::Built(old_ix) =
-                                    core::mem::replace(&mut reg[vpos].state, PdState::Cold)
-                            {
-                                evicted_ix = Some(old_ix);
+                        Ok(tuple) => {
+                            let (ix, ix_bytes, exec_copy, roots_copy) =
+                                tuple.take().expect("just built");
+                            // Enforce total byte budget (`16 MiB`) with zero alloc/drop under lock.
+                            let mut victims = [0usize; PD_MAX_EVICT_BATCH];
+                            let nv = engine::select_pdata_evictions(
+                                &reg,
+                                pos,
+                                ix_bytes,
+                                engine::PDATA_INDEX_BUDGET_BYTES,
+                                |m| {
+                                    matches!(m.state, PdState::Built(_))
+                                        .then_some((m.index_bytes, m.last_use))
+                                },
+                                &mut victims,
+                            );
+                            for &vpos in &victims[..nv] {
+                                if evicted_ix.len() < evicted_ix.capacity()
+                                    && let PdState::Built(old_ix) =
+                                        core::mem::replace(&mut reg[vpos].state, PdState::Cold)
+                                {
+                                    reg[vpos].index_bytes = 0;
+                                    evicted_ix.push(old_ix);
+                                }
                             }
                             let m = &mut reg[pos];
                             m.last_use = PD_LRU_CLOCK.fetch_add(1, Relaxed);
+                            m.index_bytes = ix_bytes;
                             let prev_exec = core::mem::replace(&mut m.exec, exec_copy);
                             if !prev_exec.is_empty() {
                                 old_exec = Some(prev_exec);
+                            }
+                            let prev_roots = core::mem::replace(&mut m.roots, roots_copy);
+                            if !prev_roots.is_empty() {
+                                old_roots = Some(prev_roots);
                             }
                             let (c, n) =
                                 pick_cands(&ix.roots, &m.verified, &m.analyzed, &m.failed, rva);
@@ -2641,6 +2677,7 @@ pub fn pdata_hints(pc: u64) -> Option<(Vec<AddrRange>, Vec<AddrRange>)> {
             }
             drop(evicted_ix);
             drop(old_exec);
+            drop(old_roots);
             drop(built_opt);
             let ix = keep?;
             if n_cands == 0 {
