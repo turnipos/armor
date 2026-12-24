@@ -9219,86 +9219,125 @@ impl<H: Host> Cache<H> {
         }
         let mut race_chunks = [(0u64, 0u64); 64];
         let mut race_len = 0usize;
-        let clean = {
+        // Claim page `p` (`busy = true`) under `PageLock`, then drop `PageLock`
+        // before taking `patch_buf` or calling `host.protect()` so no host
+        // syscall ever runs under `PageLock` (preventing Wine `virtual_mutex`
+        // AB-BA deadlocks and `CodeLock -> PageLock` lock convoys).
+        let (prot, ro) = {
             let mut g = self.pages.lock_with(|| {});
-            let mut snap = self.cold.patch_buf.lock_with(|| {});
-            let (before, after) = snap[..2 * ps as usize].split_at_mut(ps as usize);
             let rec = g.get_mut(&p)?;
             rec.protect_pending = rec.protect_pending.saturating_sub(1);
             rec.generation += 1;
             let guest = rec
                 .guest
                 .filter(|_| rec.generation == generation + 1 && !rec.busy);
-            let ro = match guest {
-                Some(Prot::ReadWrite) => Prot::Read,
-                _ => Prot::ReadExec,
-            };
             let Some(prot) = guest else {
                 // A protect, free, flush or page-path fault got here first.
                 return None;
             };
-            // SAFETY: Armor holds `p` read-only and committed (`guest` is
-            // set, no protect or free in flight under `PageLock`).
+            let ro = match prot {
+                Prot::ReadWrite => Prot::Read,
+                _ => Prot::ReadExec,
+            };
+            rec.busy = true;
+            (prot, ro)
+        };
+        enum PatchOutcome {
+            ProtectRwFailed,
+            ProtectRoFailed,
+            Done(bool),
+        }
+        let outcome = {
+            let mut snap = self.cold.patch_buf.lock_with(|| {});
+            let (before, after) = snap[..2 * ps as usize].split_at_mut(ps as usize);
+            // SAFETY: Armor holds `p` read-only and committed (`guest` is set
+            // and `rec.busy == true` blocks protect/free/fault until cleared).
             unsafe {
                 core::ptr::copy_nonoverlapping(p as *const u8, before.as_mut_ptr(), ps as usize)
             };
             if self.host.protect(p, ps as usize, prot).is_err() {
+                PatchOutcome::ProtectRwFailed
+            } else {
+                // SAFETY: the page is writable now, `fits` holds, and `regs` is
+                // the faulting thread's register file (caller).
+                let (old_b, new_b) = unsafe { crate::patch::run(&store, ea, regs) };
+                if self.host.protect(p, ps as usize, ro).is_err() {
+                    PatchOutcome::ProtectRoFailed
+                } else {
+                    // SAFETY: as for the snapshot.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            p as *const u8,
+                            after.as_mut_ptr(),
+                            ps as usize,
+                        )
+                    };
+                    let (o, n) = ((ea - p) as usize, store_len as usize);
+                    let exact = before[..o] == after[..o]
+                        && before[o + n..] == after[o + n..]
+                        && before[o..o + n] == old_b[..n]
+                        && after[o..o + n] == new_b[..n];
+                    if !exact {
+                        // Compute changed sub-ranges in `ps/64`-byte chunks so a
+                        // concurrent writer only invalidates the bytes it actually touched.
+                        let chunk = (ps as usize / 64).max(1);
+                        let mut i = 0usize;
+                        while i < ps as usize {
+                            let c_end = (i + chunk).min(ps as usize);
+                            let mut diff = false;
+                            for j in i..c_end {
+                                if j >= o && j < o + n {
+                                    if before[j] != old_b[j - o] || after[j] != new_b[j - o] {
+                                        diff = true;
+                                        break;
+                                    }
+                                } else if before[j] != after[j] {
+                                    diff = true;
+                                    break;
+                                }
+                            }
+                            if diff {
+                                let rlo = p + i as u64;
+                                let rhi = p + c_end as u64;
+                                if race_len > 0 && race_chunks[race_len - 1].1 == rlo {
+                                    race_chunks[race_len - 1].1 = rhi;
+                                } else if race_len < race_chunks.len() {
+                                    race_chunks[race_len] = (rlo, rhi);
+                                    race_len += 1;
+                                }
+                            }
+                            i = c_end;
+                        }
+                    }
+                    PatchOutcome::Done(exact)
+                }
+            }
+        };
+        let clean = match outcome {
+            PatchOutcome::ProtectRwFailed => {
+                if let Some(rec) = self.pages.lock_with(|| {}).get_mut(&p) {
+                    rec.busy = false;
+                }
                 return None;
             }
-            // SAFETY: the page is writable now, `fits` holds, and `regs` is
-            // the faulting thread's register file (caller).
-            let (old_b, new_b) = unsafe { crate::patch::run(&store, ea, regs) };
-            if self.host.protect(p, ps as usize, ro).is_err() {
+            PatchOutcome::ProtectRoFailed => {
                 // Leave it writable, as the page path would: the next
                 // compile on the page re-protects it and drops its regions.
-                rec.guest = None;
-                rec.known_rx = false;
-                drop(g);
+                if let Some(rec) = self.pages.lock_with(|| {}).get_mut(&p) {
+                    rec.guest = None;
+                    rec.known_rx = false;
+                    rec.generation += 1;
+                    rec.busy = false;
+                }
                 self.invalidate_st(None, p, p + ps);
                 return Some(ea..end);
             }
-            // SAFETY: as for the snapshot.
-            unsafe {
-                core::ptr::copy_nonoverlapping(p as *const u8, after.as_mut_ptr(), ps as usize)
-            };
-            let (o, n) = ((ea - p) as usize, store_len as usize);
-            let exact = before[..o] == after[..o]
-                && before[o + n..] == after[o + n..]
-                && before[o..o + n] == old_b[..n]
-                && after[o..o + n] == new_b[..n];
-            if !exact {
-                // Compute changed sub-ranges in `ps/64`-byte chunks so a
-                // concurrent writer only invalidates the bytes it actually touched.
-                let chunk = (ps as usize / 64).max(1);
-                let mut i = 0usize;
-                while i < ps as usize {
-                    let c_end = (i + chunk).min(ps as usize);
-                    let mut diff = false;
-                    for j in i..c_end {
-                        if j >= o && j < o + n {
-                            if before[j] != old_b[j - o] || after[j] != new_b[j - o] {
-                                diff = true;
-                                break;
-                            }
-                        } else if before[j] != after[j] {
-                            diff = true;
-                            break;
-                        }
-                    }
-                    if diff {
-                        let rlo = p + i as u64;
-                        let rhi = p + c_end as u64;
-                        if race_len > 0 && race_chunks[race_len - 1].1 == rlo {
-                            race_chunks[race_len - 1].1 = rhi;
-                        } else if race_len < race_chunks.len() {
-                            race_chunks[race_len] = (rlo, rhi);
-                            race_len += 1;
-                        }
-                    }
-                    i = c_end;
+            PatchOutcome::Done(exact) => {
+                if let Some(rec) = self.pages.lock_with(|| {}).get_mut(&p) {
+                    rec.busy = false;
                 }
+                exact
             }
-            exact
         };
         self.stats.smc_patches.fetch_add(1, Ordering::Relaxed);
         if !clean {
@@ -9389,10 +9428,8 @@ impl<H: Host> Cache<H> {
             if code_hit {
                 self.invalidate_st(None, cur, seg_end);
             }
-            let clean = {
+            let ro = {
                 let mut g = self.pages.lock_with(|| {});
-                let mut snap = self.cold.patch_buf.lock_with(|| {});
-                let (before, after) = snap[..2 * ps as usize].split_at_mut(ps as usize);
                 let Some(rec) = g.get_mut(&p) else {
                     return false;
                 };
@@ -9401,41 +9438,81 @@ impl<H: Host> Cache<H> {
                 let guest = rec
                     .guest
                     .filter(|_| rec.generation == generation + 1 && !rec.busy);
-                let ro = match guest {
-                    Some(Prot::ReadWrite) => Prot::Read,
-                    _ => Prot::ReadExec,
-                };
                 let Some(prot) = guest else {
                     return false;
                 };
-                // SAFETY: Armor holds `p` read-only and committed under `PageLock`.
+                let ro = match prot {
+                    Prot::ReadWrite => Prot::Read,
+                    _ => Prot::ReadExec,
+                };
+                // Claim `p` (`busy = true`) before dropping `PageLock` so no
+                // host syscall runs under `PageLock`.
+                rec.busy = true;
+                ro
+            };
+            enum BytesOutcome {
+                ProtectRwFailed,
+                ProtectRoFailed,
+                Done(bool),
+            }
+            let outcome = {
+                let mut snap = self.cold.patch_buf.lock_with(|| {});
+                let (before, after) = snap[..2 * ps as usize].split_at_mut(ps as usize);
+                // SAFETY: Armor holds `p` read-only and committed (`rec.busy == true`).
                 unsafe {
                     core::ptr::copy_nonoverlapping(p as *const u8, before.as_mut_ptr(), ps as usize)
                 };
                 if self.host.protect(p, ps as usize, Prot::ReadWrite).is_err() {
+                    BytesOutcome::ProtectRwFailed
+                } else {
+                    // SAFETY: `p` is writable and `[cur, seg_end)` lies inside `p`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(src.as_ptr(), cur as *mut u8, seg_len);
+                    }
+                    if self.host.protect(p, ps as usize, ro).is_err() {
+                        BytesOutcome::ProtectRoFailed
+                    } else {
+                        // SAFETY: as above.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                p as *const u8,
+                                after.as_mut_ptr(),
+                                ps as usize,
+                            )
+                        };
+                        let o = (cur - p) as usize;
+                        BytesOutcome::Done(
+                            before[..o] == after[..o]
+                                && before[o + seg_len..] == after[o + seg_len..]
+                                && after[o..o + seg_len] == *src,
+                        )
+                    }
+                }
+            };
+            let clean = match outcome {
+                BytesOutcome::ProtectRwFailed => {
+                    if let Some(rec) = self.pages.lock_with(|| {}).get_mut(&p) {
+                        rec.busy = false;
+                    }
                     return false;
                 }
-                let _ = prot;
-                // SAFETY: `p` is writable and `[cur, seg_end)` lies inside `p`.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(src.as_ptr(), cur as *mut u8, seg_len);
-                }
-                if self.host.protect(p, ps as usize, ro).is_err() {
-                    rec.guest = None;
-                    rec.known_rx = false;
-                    drop(g);
+                BytesOutcome::ProtectRoFailed => {
+                    if let Some(rec) = self.pages.lock_with(|| {}).get_mut(&p) {
+                        rec.guest = None;
+                        rec.known_rx = false;
+                        rec.generation += 1;
+                        rec.busy = false;
+                    }
                     self.invalidate_st(None, p, p + ps);
                     off += seg_len;
                     continue;
                 }
-                // SAFETY: as above.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(p as *const u8, after.as_mut_ptr(), ps as usize)
-                };
-                let o = (cur - p) as usize;
-                before[..o] == after[..o]
-                    && before[o + seg_len..] == after[o + seg_len..]
-                    && after[o..o + seg_len] == *src
+                BytesOutcome::Done(exact) => {
+                    if let Some(rec) = self.pages.lock_with(|| {}).get_mut(&p) {
+                        rec.busy = false;
+                    }
+                    exact
+                }
             };
             self.stats.smc_patches.fetch_add(1, Ordering::Relaxed);
             if !clean {
@@ -9567,13 +9644,15 @@ impl<H: Host> Cache<H> {
         }
         let (first, ps) = self.page_of(lo);
         let mut had_tracked = false;
+        let mut restore = Vec::new();
         {
             let mut g = self.lock_pages_quiet(first, hi);
             let mut evict = Vec::new();
             for (&p, rec) in g.range_mut(first..hi) {
                 had_tracked = true;
                 if let Some(prot) = rec.guest.take() {
-                    let _ = self.host.protect(p, ps as usize, prot);
+                    rec.busy = true;
+                    restore.push((p, prot));
                 }
                 rec.checked = false;
                 rec.known_rx = false;
@@ -9592,6 +9671,27 @@ impl<H: Host> Cache<H> {
             }
             for p in evict {
                 g.remove(&p);
+            }
+        }
+        if !restore.is_empty() {
+            for &(p, prot) in &restore {
+                let _ = self.host.protect(p, ps as usize, prot);
+            }
+            let mut g = self.pages.lock_with(|| {});
+            for &(p, _) in &restore {
+                let evict = if let Some(rec) = g.get_mut(&p) {
+                    rec.busy = false;
+                    rec.guest.is_none()
+                        && rec.protect_pending == 0
+                        && !rec.checked
+                        && !rec.known_rx
+                        && rec.xproc_write_until == 0
+                } else {
+                    false
+                };
+                if evict {
+                    g.remove(&p);
+                }
             }
         }
         if had_tracked || !self.cfg.smc || (self.cfg.disk_cache && mod_hit) {
@@ -9958,6 +10058,7 @@ impl<H: Host> Cache<H> {
             return;
         }
         let mut had_tracked = false;
+        let mut restore = Vec::new();
         {
             let mut g = self.lock_pages_quiet(first, hi);
             if from_xproc && hi.saturating_sub(first) <= 16 << 20 {
@@ -9980,12 +10081,13 @@ impl<H: Host> Cache<H> {
                 }
                 had_tracked = true;
             } else {
-                for (p, rec) in g.range_mut(first..hi) {
+                for (&p, rec) in g.range_mut(first..hi) {
                     had_tracked = true;
                     if let Some(prot) = rec.guest.take()
                         && !from_xproc
                     {
-                        let _ = self.host.protect(*p, ps as usize, prot);
+                        rec.busy = true;
+                        restore.push((p, prot));
                     }
                     rec.known_rx = false;
                     if from_xproc {
@@ -9996,6 +10098,17 @@ impl<H: Host> Cache<H> {
                         rec.protect_pending = rec.protect_pending.saturating_add(1);
                     }
                     rec.generation += 1;
+                }
+            }
+        }
+        if !restore.is_empty() {
+            for &(p, prot) in &restore {
+                let _ = self.host.protect(p, ps as usize, prot);
+            }
+            let mut g = self.pages.lock_with(|| {});
+            for &(p, _) in &restore {
+                if let Some(rec) = g.get_mut(&p) {
+                    rec.busy = false;
                 }
             }
         }
@@ -10115,16 +10228,29 @@ impl<H: Host> Cache<H> {
             return;
         }
         let mut tracked = false;
+        let mut restore = Vec::new();
         {
             let mut g = self.lock_pages_quiet(first, hi);
-            for (p, rec) in g.range_mut(first..hi) {
+            for (&p, rec) in g.range_mut(first..hi) {
                 tracked = true;
                 if let Some(prot) = rec.guest.take() {
-                    let _ = self.host.protect(*p, ps as usize, prot);
+                    rec.busy = true;
+                    restore.push((p, prot));
                 }
                 rec.known_rx = false;
                 rec.protect_pending = rec.protect_pending.saturating_add(1);
                 rec.generation += 1;
+            }
+        }
+        if !restore.is_empty() {
+            for &(p, prot) in &restore {
+                let _ = self.host.protect(p, ps as usize, prot);
+            }
+            let mut g = self.pages.lock_with(|| {});
+            for &(p, _) in &restore {
+                if let Some(rec) = g.get_mut(&p) {
+                    rec.busy = false;
+                }
             }
         }
         if tracked || !self.cfg.smc || mod_hit {
@@ -11716,6 +11842,120 @@ mod tests {
         c.pages.lock_with(|| {}).get_mut(&p).unwrap().busy = false;
         assert!(c.prescan(p, &mut buf).held[0].is_some());
         assert!(c.pages_unchanged(&t3.pages[..t3.len]));
+        c.detach(t);
+    }
+
+    /// Every SMC notification and patch path (`release_pages`, `begin_protect`,
+    /// `begin_commit`, `patch_bytes`, `on_patch_fault`) must release `PageLock`
+    /// before calling `Host::protect()` so no host syscall ever runs under
+    /// `PageLock` (avoiding Wine `virtual_mutex` AB-BA deadlocks and convoys).
+    #[test]
+    fn smc_notifications_and_patch_paths_call_host_outside_page_lock() {
+        #[repr(C, align(4096))]
+        struct AlignedPage([u8; 4096]);
+
+        let c = clock_cache();
+        c.host
+            .pages
+            .store(&c.pages as *const _ as *mut (), Ordering::Relaxed);
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        let prot = |addr: u64| c.host.prots.lock_with(|| {}).get(&addr).copied();
+        let is_busy = |addr: u64| c.pages.lock_with(|| {}).get(&addr).is_some_and(|r| r.busy);
+
+        // 1. `begin_protect` restores guest protection outside `PageLock`.
+        let p1 = 0x50_0000u64;
+        assert!(c.track_pages(st, p1, p1 + 16).is_some());
+        assert_eq!(prot(p1), Some(Prot::ReadExec));
+        c.begin_protect(p1, p1 + 0x1000, false);
+        assert_eq!(prot(p1), Some(Prot::ReadWriteExec));
+        assert!(!is_busy(p1));
+        c.end_protect(p1, p1 + 0x1000, true, true, false);
+
+        // 2. `begin_commit` restores guest protection outside `PageLock`.
+        let p2 = 0x51_0000u64;
+        assert!(c.track_pages(st, p2, p2 + 16).is_some());
+        assert_eq!(prot(p2), Some(Prot::ReadExec));
+        c.begin_commit(p2, p2 + 0x1000);
+        assert_eq!(prot(p2), Some(Prot::ReadWriteExec));
+        assert!(!is_busy(p2));
+        c.end_commit(p2, p2 + 0x1000, true, true, false);
+
+        // 3. `release_pages` restores guest protection outside `PageLock` and evicts.
+        let p3 = 0x52_0000u64;
+        assert!(c.track_pages(st, p3, p3 + 16).is_some());
+        assert_eq!(prot(p3), Some(Prot::ReadExec));
+        c.release_pages(p3, p3 + 0x1000);
+        assert_eq!(prot(p3), Some(Prot::ReadWriteExec));
+        assert!(!c.has_tracked_pages(p3, p3 + 0x1000));
+
+        // 4. `patch_bytes` runs both `protect(RW)` and `protect(RO)` outside `PageLock`.
+        let mut backing = alloc::boxed::Box::new(AlignedPage([0x90u8; 4096]));
+        let p4 = backing.0.as_mut_ptr() as u64;
+        assert!(c.track_pages(st, p4, p4 + 16).is_some());
+        assert_eq!(prot(p4), Some(Prot::ReadExec));
+        assert!(c.patch_bytes(p4 + 64, &[0x11, 0x22, 0x33, 0x44]));
+        assert_eq!(&backing.0[64..68], &[0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(prot(p4), Some(Prot::ReadExec));
+        assert!(!is_busy(p4));
+
+        // 5. `on_patch_fault` runs both `protect(RW)` and `protect(RO)` outside `PageLock`.
+        // Publish a live region whose body contains `str w0, [x1]` (`0xb900_0020`,
+        // translated from `mov [rcx], eax` -> writer guest range `[p4, p4 + 6)`
+        // does not overlap `[p4 + 128, p4 + 132)`).
+        let mut tr = armor_core::translate(&[0x89, 0x01, 0xc3], p4, &Options::default()).unwrap();
+        let entry = {
+            let mut g = c.lock_code(None);
+            let pl = c
+                .alloc(&mut g, region_bytes(&tr, false, false, true, false))
+                .unwrap();
+            c.publish(
+                &mut g,
+                pl,
+                p4,
+                &mut tr,
+                false,
+                true,
+                false,
+                false,
+                false,
+                MXCSR_ALL_MASKED,
+                false,
+                &[],
+                false,
+            )
+        };
+        let entry = entry.expect("published entry");
+        let reg = c.index().region_at(entry).expect("published region");
+        let store_pc = (entry..reg.end)
+            .step_by(4)
+            // SAFETY: `[entry, reg.end)` is our published code memory.
+            .find(|&a| unsafe { crate::patch::decode((a as *const u32).read()) }.is_some())
+            .expect("store instruction in translated region");
+        // SAFETY: `store_pc` is inside our published code memory.
+        let crate::patch::PatchStore::Single(acc) =
+            unsafe { crate::patch::decode((store_pc as *const u32).read()) }.unwrap()
+        else {
+            panic!("expected single store for `mov [rcx], eax`");
+        };
+        let mut regs = [0u64; 32];
+        regs[acc.rn] = (p4 + 128).wrapping_sub(acc.offset as u64);
+        regs[acc.rt] = 0xdead_beef;
+        // SAFETY: `regs` is a valid register snapshot targeting `[p4 + 128, p4 + 132)`.
+        let patched = unsafe { c.on_patch_fault(p4 + 128, store_pc, &mut regs) };
+        assert_eq!(patched, Some((p4 + 128)..(p4 + 132)));
+        assert_eq!(
+            u32::from_le_bytes(backing.0[128..132].try_into().unwrap()),
+            0xdead_beef
+        );
+        assert_eq!(prot(p4), Some(Prot::ReadExec));
+        assert!(!is_busy(p4));
+
+        assert_eq!(
+            c.host.under_lock.load(Ordering::Relaxed),
+            0,
+            "Host::protect/query was called while PageLock was held"
+        );
         c.detach(t);
     }
 
