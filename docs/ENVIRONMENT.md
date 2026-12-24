@@ -39,6 +39,8 @@ The Wine DLLs read variables at `ProcessInit` through `RtlQueryEnvironmentVariab
 | `ARMOR_THP=0` | Wine DLLs, `armor-linux` | Skip `madvise(MADV_HUGEPAGE)` on the 2 MiB-aligned interior of each code arena | on |
 | `ARMOR_BARRIER=fence` | `libarm64ecarmor.dll` | Cache-flush rendezvous with fences instead of `membarrier` | auto |
 | `ARMOR_VDSO=0` | `armor-linux` | No guest vDSO (`AT_SYSINFO_EHDR` left out) | vDSO on |
+| `ARMOR_WOW64_FAST_UNIXCALL=0` | `libwow64armor.dll` | Disable the in-assembly WoW64 unixcall fast trampoline and route every unixcall through the Rust dispatcher | fast trampoline on |
+| `ARMOR_LINUX_FAST_SYSCALL=0` | `armor-linux` | Disable the in-assembly `PASS_LUT` fast syscall trampoline and route every syscall through Rust `dispatch()` | fast trampoline on |
 | `ARMOR_LINUX_PASSTHROUGH=/a:/b` | `armor-linux` | More host-live trees next to the built-in list (`/proc /sys /dev /tmp /run /home /data /media`), never redirected into the RootFS | — |
 
 ## Frontend selection (Wine)

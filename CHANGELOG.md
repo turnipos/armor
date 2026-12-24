@@ -2,6 +2,24 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Performance & Codegen (`armor-core`, `armor-pdata`)
+
+- Reduced realistic-block code-size budget (`verify/codegen/budget.txt`) from **262 → 249 (−5.0%)** and shrank 12-workload `tb_bench` hot-stream bytes by **−10.4% (i386)** and **−9.2% (x86-64)** (`virt` hot stream −15.0% i386 / −16.2% x86-64).
+- Added compiler scratch buffer pooling, flattened `MInst::Edge`, lazy RA use scanning, and single-block dominator skip: `armor-compile-bench` scratch time improved **−4.9% to −11.1%** (`tiny_jit` 8,202 → 7,698 ns, `inner_loop` 23,215 → 21,071 ns, `avx_fp` 21,431 → 19,045 ns) with **−32% to −74%** fewer allocations per compile.
+- Added ISel & flag optimizations: constant-AF identities, half-nibble AF, direct-rotated `RMIF`, `!flagm2` `ccmp`/`rmif` `AXFLAG` (Cortex-X3), `FMulElem` / broadcast `VFmlaElem`, `rshrn` `pmulhrsw`, 1-hop `pmovmskb`, zero-mask shuffles, `csinc`/`csinv`/`csneg`, `cmn`, `sbfx`/`ubfiz`, `adc`/`sbb` `pre_store`, empty same-target direct side-exit forwarding, generalized `sp_rn` + `SyncSp` coalescing, and `SCRATCH0`/`SCRATCH1` exit-target coalescing.
+- Added IR/loop/address optimizations: diamond GVN, `narrow32`-safe loop address & frame+`shufb` LICM, SSA address anchoring, split `hi12+lo` addressing, `FCmp` join-flag deferral fix, loop RA hint prioritization, broadened `CountedChunk`, `LoopX87`, `ymm_zero_mask`, and inverted latches.
+- Added static RO jump-table direct lowering (`B1a`) with per-page `ro_deps_by_page` invalidation, adaptive self-bypassing monomorphic inline caches (`A1`) with delay-load recovery and CMODX safety, compact i386 `patch_direct_ras` (`C1`), and `ret_empty_stub` (`C2`).
+- Extended TSO & `.pdata` provenance proofs: LSE2 mod-16 splitting, cross-width `tso_forward`, diamond stack/TEB/RO proofs, exact `REP`/mask barriers, and extended x64/i386 `.pdata` alignment and spill survival.
+
+### Runtime, `.armorcache` & Frontends (`armor-runtime`, `armor-arm64ec`, `armor-wow64`, `armor-linux`)
+
+- Added demand-paged `LazyExec` for large immutable `.armorcache` modules (> 8,192 regions) with lock-free 32-neighbor cluster decoding outside `CodeLock`, cross-cluster pre-linking, and zero-header hot-stream layout: 20k-function warm compile dropped **20 → 16 ms** (**16.9×** cold-to-warm ratio, **1.6 ms** load), and `LAZY_FAIL_FAST_STREAK` cut all-changed verify misses from 20,000 → 64.
+- Replaced global `by_guest` scans with page-bucketed pooling, added two-entry GPR/NEON `checked_stub`, LRCPC2/RCsc `l2_probe`, and monotonic granule bloom guards.
+- Added in-assembly WoW64 unixcall (`ARMOR_WOW64_FAST_UNIXCALL=0` opt-out) and Linux `PASS_LUT` syscall (`ARMOR_LINUX_FAST_SYSCALL=0` opt-out) fast trampolines, single-probe ARM64EC RAS, direct doorbell check, and shared `VmCache`/`ThreadVmCache`.
+- Scoped `.armorcache` `ro_tainted`, `ro_blocks_by_mod`, and `exec_flushed` per module and decoupled `LazyExec` from bounded process-wide `inval_log` overflow so unrelated DLL unloads and `.data`/`.bss`/IAT `VirtualProtect` calls never invalidate warm caches.
+
 ## [0.2.0] - 2026-12-23
 
 ### Licensing

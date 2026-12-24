@@ -13,7 +13,7 @@
   <a href="https://github.com/turnipos/armor/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/turnipos/armor/actions/workflows/ci.yml/badge.svg?branch=main" /></a>
   <img alt="FEX Corpus 2,388 pass" src="https://img.shields.io/badge/FEX_.asm-2%2C388_pass-2da44e?style=flat-square" />
   <img alt="Rosetta 4,500/4,500" src="https://img.shields.io/badge/Rosetta-4%2C500%2F4%2C500-2da44e?style=flat-square" />
-  <img alt="Warm cache 11.7x" src="https://img.shields.io/badge/warm_cache-11.7%C3%97-0969da?style=flat-square" />
+  <img alt="Warm cache 16.9x" src="https://img.shields.io/badge/warm_cache-16.9%C3%97-0969da?style=flat-square" />
 </p>
 
 <p align="center">
@@ -72,7 +72,7 @@
 <p align="center">
   <img alt="SMC −24% vs FEX" src="https://img.shields.io/badge/SMC_(1_region)-%E2%88%9224%25_vs_FEX-2da44e?style=flat-square" />
   <img alt="Compute 97% native" src="https://img.shields.io/badge/compute-97%25_native_%C2%B7_4.8%C3%97_QEMU-0969da?style=flat-square" />
-  <img alt="Warm compile 29 ms" src="https://img.shields.io/badge/20k_fns_warm-29_ms-0969da?style=flat-square" />
+  <img alt="Warm compile 16 ms" src="https://img.shields.io/badge/20k_fns_warm-16_ms-0969da?style=flat-square" />
   <img alt="Zero FEX fallback" src="https://img.shields.io/badge/Wine_DLLs-standalone_%C2%B7_no__std-57606a?style=flat-square" />
 </p>
 
@@ -89,7 +89,9 @@ Measured on the same 8 GB RP6 (Snapdragon 8 Gen 2, 720p, Balanced, Smart fan, ba
 | **Black Ops II Zombies** | x86-32 · DX11 | **60 FPS** · 4.93 W · 71 °C | **−5.7% power** vs. same-build FEX (`5.23 W`, Town map) |
 | **Muck** | x64 · Unity DX11 | **36 FPS** · 6.81 W | **−7.3% power** at identical FPS vs. same-build FEX (`7.35 W`) |
 | **Fallout 3 GOTY** | x86-32 · DX9 | **60 FPS** · 53.3 1% low · 49 °C · 1.89 W | **+18% 1% low, −3.6 °C** vs. same-build FEX (`45.2` · `52 °C`) |
-| **Tails Noir** | x64 · UE4 DX11 | **60 FPS** · 59.3 1% low · 5.42 W · 59 °C | **+8.9 1% low, −0.73 W, −4.8 °C** vs. prior ARMOR |
+| **Tails Noir** | x64 · UE4 DX11 | **60 FPS** · 0 stalls · 1,448 MB RAM · 289 warm compiles | **−92.5% warm compiles, 4.6× lower max compile hitch, −23.6% hot code** vs. `v0.2.0` (`4737b95`) |
+| **Hero's Hour** | x86-32 · CPU-bound | **106.2 FPS** · 41.1 1% low · 17 ms p99 | **+3.6% FPS, +2.9 1% low, −35% p99** (`26 → 17 ms`) vs. `v0.2.0` (`4737b95`) |
+| **LEGO Star Wars III** | x86-32 · DX9 | **57.2 FPS** · 29.3 1% low · 5.1 s warm start | **−32.7% warm start (`7.6 → 5.1 s`), +1.0 1% low** vs. `v0.2.0` (`4737b95`) |
 | **Aperture Desk Job** | x64 · Source 2 DX11 | **55 FPS** · 6.92 W · 73 °C | **+6 FPS, −0.58 W, −8.3 °C** vs. prior ARMOR |
 | **DOGWALK** (`.armorcache`) | x64 · Godot Vulkan | **5.2 s warm start** · 98.7% cached | **5.4× faster warm start** (`28.2 s → 5.2 s`), −99.9% warm compiles |
 | **Skyrim SE** | x64 · DX11 | **60 FPS** · 7.07 W · 73 °C · 9.2 s warm start | Wave 2 steady 60 FPS on RP6 (same-build FEX re-test pending) |

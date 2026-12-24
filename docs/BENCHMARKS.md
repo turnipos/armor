@@ -66,11 +66,11 @@ qemu-x86_64 /tmp/t6-x64
 
 | Launch | Compile ms | Translations | Hits | Misses | Load ms |
 |---|---:|---:|---:|---:|---:|
-| Cold | 339 | 20,000 | 0 | 0 | 0 |
-| Warm | **29** | 0 | 20,000 | 0 | 7.1 |
-| Every function changed | 372 | 20,000 | 0 | 20,000 | 5.4 |
+| Cold (`v0.2.0` → `d081895`) | 280 → **270** | 20,000 | 0 | 0 | 0.0 |
+| Warm (`v0.2.0` → `d081895`) | 20 → **16** | 0 | 20,000 | 0 | **1.6** |
+| Every function changed (`d081895`) | **265** | 20,000 | 0 | **64** *(fail-fast)* | 1.5 |
 
-The 11.7× ratio compares cold to warm **compile time** (339 / 29), not total startup time. Replacing every function increased compile time by about 10% over cold. File size was about 390 bytes per record.
+The **16.9×** ratio compares cold to warm **compile time** (`270 / 16` ms on Apple M4, `d081895`; historical `0.1.0` was `339 / 29` ms = `11.7×`), not total startup time. `LAZY_FAIL_FAST_STREAK = 64` retires mismatched verified caches after 64 consecutive misses (0 hits), making all-changed relaunches slightly faster than cold (`265 ms` vs. `270 ms`). File size is `7,441 KiB` (~381 B/record). Mid-run `checkpoint_cost_bench` (`64 MiB` + 64 new regions): `32.5 ms` full merge vs. **`0.10 ms`** append (**341×** faster).
 
 ```sh
 cargo test --release -p armor-exec verified_record_cost_bench -- --ignored --nocapture
@@ -82,12 +82,14 @@ The separate [Wine cache fixture](../verify/wine/src/rwx_armorcache.c) uses 3,00
 
 Historical Apple M4 Pro release results, best thread CPU time per input. **Base** predates the compile-speed work; its revision and command were not recorded here. **Scratch** reuses per-thread buffers. The ratios describe that historical comparison, not a speedup reproducible by toggling buffer reuse today.
 
-| Mix | Inputs | Base ns/input | `Scratch` ns/input | Speedup | Inputs/s | Allocations per compile (base → `Scratch`) |
-|---|---:|---:|---:|---:|---:|---|
-| `tiny_jit` (1–4 instructions) | 535 | 13,380 | 6,756 | 1.98× | 148k | 282 → 16 |
-| `medium_branch` (10–40, branches, calls, memory) | 1,538 | 55,756 | 30,849 | 1.81× | 32k | 964 → 51 |
-| `inner_loop` (self-loops) | 309 | 41,565 | 22,068 | 1.88× | 45k | 899 → 75 |
-| `avx_fp` (SSE/AVX2/FMA/x87) | 1,088 | 33,630 | 18,117 | 1.86× | 55k | 640 → 53 |
+| Mix | Inputs | Hot B/compile | Scratch ns/compile (`44e58b8` → `6847eb7`) | Delta | Scratch allocs/compile |
+|---|---:|---:|---:|---:|---:|
+| `tiny_jit` (1–4 instructions) | 535 | 104 → **101** | 8,202 → **7,698** | **−6.1%** | 7.1 → **4.8** (−32%) |
+| `medium_branch` (10–40, branches, calls, memory) | 1,538 | 453 → **438** | 34,943 → **33,244** | **−4.9%** | 23.3 → **8.7** (−63%) |
+| `inner_loop` (self-loops) | 309 | 311 → **299** | 23,215 → **21,071** | **−9.2%** | 56.9 → **14.9** (−74%) |
+| `avx_fp` (SSE/AVX2/FMA/x87) | 1,088 | 260 → **251** | 21,431 → **19,045** | **−11.1%** | 29.9 → **9.5** (−68%) |
+
+Matched quiescent Apple M4 release comparison (`cargo run --release -p armor-compile-bench -- --rounds 5`, `v0.2.0` `44e58b8` vs. `6847eb7`). On the 12-workload `tb_bench` suite (`TB_FEATURES=baseline TB_RELAX=ro`, Cortex-X3 `!afp`, `TB_N=1 TB_REPS=3`), the same commits shrank total hot-stream bytes by **−10.4% (i386: 286,124 → 256,384 B)** and **−9.2% (x86-64: 201,508 → 183,044 B)**, cut `virt` warm time **−11.7% (i386, 0.3633 → 0.3208 s)** and **−4.9% (x86-64, 0.3148 → 0.2995 s)**, cut `interp` i386 warm time **−5.0% (0.7344 → 0.6976 s)**, and lowered realistic-block `verify/codegen/budget.txt` from **262 → 249 (−5.0%)**.
 
 The [current harness](../verify/compile-bench/src/main.rs#L158-L221) compares fresh and reused buffers **at one revision**. It divides time by all attempted inputs, counting emitted bytes only for successes. It reports best and median for fresh buffers, best only for reuse. The optional [WoW64 PE preset](../verify/compile-bench/src/lib.rs#L385-L400) relaxes vector but not stack accesses, the reverse of the [frontend defaults](../crates/armor-wow64/src/engine.rs#L372-L381). The [golden tests](../verify/compile-bench/tests/golden.rs) compare fingerprints of translation results, including errors.
 
@@ -132,3 +134,17 @@ Measured on a physical 8 GB Retroid Pocket 6 (Snapdragon 8 Gen 2 / Adreno 740, 7
 |---|---:|---:|---:|---:|
 | Prior ARMOR (cold → warm) | 440,739 → 383,095 | 56,322 (12.8%) | 11 | 28.2 s |
 | **ARMOR Wave 2** (cold → warm) | 444,729 → **429** | **438,956 (98.7%)** | **0** | **5.2 s (5.4× faster)** |
+
+### Paired RP6 A/B/A: Wave 3–5 (`6847eb7` / `d081895`) vs. `v0.2.0` (`4737b95`)
+
+Measured on the same 8 GB RP6 (Snapdragon 8 Gen 2, Balanced / F60 / Smart fan, battery-fed measurement mode, no mirror). `Hero's Hour`, `LEGO SW III`, and `20 Small Mazes` measured in paired A1/B/A2 on `6847eb7`; `Tails Noir` and `Muck` verified with clean cgroup restart on `d081895`.
+
+| Game (Arch / Scene) | `v0.2.0` (`4737b95`, A1 / A2) | Wave 3–5 (`6847eb7` / `d081895`) | Delta |
+|---|---|---|---|
+| **Hero's Hour** (x86-32, `main-menu`, CPU-bound `cpu7` 98%) | 103.0 / 102.0 FPS · 37.1 / 39.3 1% low · **26 / 26 ms p99** | **106.2 FPS** · **41.1 1% low** · **17 ms p99** | **+3.6% FPS · +2.9 1% low · −35% p99** |
+| **LEGO Star Wars III** (x86-32, `attract`, rung 0) | 56.7 / 56.9 FPS · 28.3 / 28.4 1% low · 8.1 / 7.1 s warm start | **57.2 FPS** · **29.3 1% low** · **5.1 s warm start** | **+0.4 FPS · +1.0 1% low · −32.7% warm start** |
+| **20 Small Mazes** (x64, `menu`, Godot Vulkan) | 105.5 FPS · 3.68 W · 56.6 °C · 5.1 s start | **106.1 FPS** · **3.57 W** · **52.3 °C** · **4.6 s start** | **−3.0% power · −4.3 °C · −10.5% start** |
+| **Muck** (x64, `creative-12345`, 720p, GPU-bound) | 36.9 FPS · 29.8 1% low · 1,936 MB game RAM | 35.5–36.5 FPS · **30.0 1% low** · **1,705 MB game RAM** · 0 stalls | **−231 MB game RAM · 0 stalls** |
+| **Tails Noir** (x64, `office`, 720p, UE4 DX11) | 60.0 FPS · 37.7 / 40.0 1% low · 174% game CPU · 1,453 / 1,981 MB RAM | **60.0 FPS** · 39.1 1% low · **170% game CPU** · **1,448 MB RAM** · 0 stalls | **−4% CPU · −24.9 MiB code arena · 0 stalls** |
+
+On `Detective-Win64-Shipping.exe` (`Tails Noir`, warm `ARMOR_STATS=1` capture on RP6), `LazyExec` + per-module invalidation (`d081895`) reduced warm compiles from **3,878 → 289 (−92.5%)**, warm compile CPU from **2,408 → 1,670 ms (−30.6%)**, max single-compile hitch from **956 → 208 ms (4.6× lower)**, disk load time from **1,236 → 522 ms (2.37× faster)**, and hot/cold code arena from **65.7 / 98.9 MiB → 50.2 / 89.6 MiB (−23.6% hot, −24.9 MiB total)** while demand-loading 297,318 regions on miss.
