@@ -1163,7 +1163,7 @@ impl Index {
             (size_of_image, size_of_image)
         };
         let scan_ranges = [(hdr, ra.max(hdr)), (rb.max(hdr), size_of_image)];
-        let ptrs = if fixed {
+        let mut ptrs = if fixed {
             ptr_scan(img, base, &exec, scan_ranges)
         } else {
             Vec::new()
@@ -1274,6 +1274,20 @@ impl Index {
         ro_rel_src.sort_unstable();
         rel_sites.sort_unstable();
         rel_sites.dedup();
+        // Trim geometric Vec growth slack (up to ~50% per table on large DLLs)
+        // before publishing the long-lived `Index`.
+        exec.shrink_to_fit();
+        slots.shrink_to_fit();
+        roots.shrink_to_fit();
+        ext.shrink_to_fit();
+        rel32.shrink_to_fit();
+        eh.shrink_to_fit();
+        ptrs.shrink_to_fit();
+        ro.shrink_to_fit();
+        rel_src.shrink_to_fit();
+        ro_rel_src.shrink_to_fit();
+        rel_sites.shrink_to_fit();
+        anch.shrink_to_fit();
         Some(Index {
             base,
             size_of_image,
