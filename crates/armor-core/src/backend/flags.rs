@@ -281,8 +281,8 @@ impl Lower<'_> {
         let op = if sub { AluOp::Subs } else { AluOp::Adds };
         if bits >= 32 {
             let sz = sz_of(ty);
-            let sp_rn = (sz == Sz::X && self.cur_sp_matches(a))
-                .then_some(Reg::P(super::a64::PReg::SP));
+            let sp_rn =
+                (sz == Sz::X && self.cur_sp_matches(a)).then_some(Reg::P(super::a64::PReg::SP));
             let rn_imm = sp_rn.unwrap_or(ra);
             let k_eff = self.konst(b).map(|c| c & ty.mask());
             if let Some((i, lsl12)) = k_eff.and_then(imm12).filter(|_| rn_imm != ZR) {

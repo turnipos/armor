@@ -2581,6 +2581,66 @@ fn encodings_match_llvm_mc() {
             "fmls v16.2d, v17.2d, v18.2d",
         ),
         (
+            VFmlaElem {
+                sub: false,
+                esz: 2,
+                rd: v(1),
+                rn: v(2),
+                rm: v(3),
+                lane: 0,
+            },
+            0,
+            "fmla v1.4s, v2.4s, v3.s[0]",
+        ),
+        (
+            VFmlaElem {
+                sub: false,
+                esz: 2,
+                rd: v(16),
+                rn: v(17),
+                rm: v(20),
+                lane: 3,
+            },
+            0,
+            "fmla v16.4s, v17.4s, v20.s[3]",
+        ),
+        (
+            VFmlaElem {
+                sub: true,
+                esz: 2,
+                rd: v(16),
+                rn: v(17),
+                rm: v(20),
+                lane: 2,
+            },
+            0,
+            "fmls v16.4s, v17.4s, v20.s[2]",
+        ),
+        (
+            VFmlaElem {
+                sub: false,
+                esz: 3,
+                rd: v(1),
+                rn: v(2),
+                rm: v(20),
+                lane: 1,
+            },
+            0,
+            "fmla v1.2d, v2.2d, v20.d[1]",
+        ),
+        (
+            VFmlaElem {
+                sub: true,
+                esz: 3,
+                rd: v(16),
+                rn: v(17),
+                rm: v(31),
+                lane: 0,
+            },
+            0,
+            "fmls v16.2d, v17.2d, v31.d[0]",
+        ),
+        (
             V2 {
                 op: V2Op::Fneg,
                 esz: 2,
@@ -2944,6 +3004,42 @@ fn rejects_unencodable_forms() {
     };
     assert!(not_bitmask.encode(0, &l).is_err());
     assert!(Inst::<PReg>::B(Label(0)).encode(0, &|_| 1 << 28).is_err());
+    assert!(
+        Inst::VFmlaElem {
+            sub: false,
+            esz: 2,
+            rd: v(0),
+            rn: v(1),
+            rm: v(2),
+            lane: 4,
+        }
+        .encode(0, &l)
+        .is_err()
+    );
+    assert!(
+        Inst::VFmlaElem {
+            sub: true,
+            esz: 3,
+            rd: v(0),
+            rn: v(1),
+            rm: v(2),
+            lane: 2,
+        }
+        .encode(0, &l)
+        .is_err()
+    );
+    assert!(
+        Inst::VFmlaElem {
+            sub: false,
+            esz: 1,
+            rd: v(0),
+            rn: v(1),
+            rm: v(2),
+            lane: 0,
+        }
+        .encode(0, &l)
+        .is_err()
+    );
 }
 
 /// ARM `DecodeBitMasks` (wmask only).

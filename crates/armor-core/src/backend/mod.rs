@@ -742,7 +742,7 @@ fn forward_empty_side_exits(
     s: &mut Scratch,
 ) -> bool {
     s.fwd_dropped.clear();
-    if low.cold_direct_side_exits.is_empty() || low.direct_exits.len() < 2 {
+    if low.cold_direct_side_exits.is_empty() || low.direct_stubs.len() < 2 {
         return false;
     }
     let nlbl = low.labels as usize;
@@ -810,35 +810,36 @@ fn forward_empty_side_exits(
         }
     }
 
-    let is_uncond_end = |a: &ra::AInst| {
-        matches!(
-            a,
-            ra::AInst::I(Inst::B(_) | Inst::Br(_) | Inst::Ret(_))
-        )
-    };
+    let is_uncond_end =
+        |a: &ra::AInst| matches!(a, ra::AInst::I(Inst::B(_) | Inst::Br(_) | Inst::Ret(_)));
     let in_exits = |l: Label| low.exits.iter().any(|&(el, _)| el == l);
     let in_ic_or_fb = |l: Label| {
         low.unaligned_fallback == Some(l)
-            || low.ic_sites.iter().any(|&(a, b, c, _)| l == a || l == b || l == c)
+            || low
+                .ic_sites
+                .iter()
+                .any(|&(a, b, c, _)| l == a || l == b || l == c)
     };
 
     s.fwd_drop_mask.clear();
     s.fwd_drop_mask.resize(code.len(), false);
 
     for &(l_side, l_site_side, l_stub_side, target) in &low.cold_direct_side_exits {
-        let Some(&(l_site_main, _, _)) = low.direct_exits.iter().find(|&&(ls, l_stub, t)| {
-            if ls == l_site_side || t != target {
-                return false;
-            }
-            let pos = s
-                .fwd_label_pos
-                .get(ls.0 as usize)
-                .copied()
-                .unwrap_or(u32::MAX) as usize;
-            pos < hot_end
-                && code.get(pos) == Some(&ra::AInst::Label(ls))
-                && code.get(pos + 1) == Some(&ra::AInst::I(Inst::B(l_stub)))
-        }) else {
+        let Some(&(_, l_site_main, _, _)) =
+            low.direct_stubs.iter().find(|&&(l_stub, ls, t, plain)| {
+                if !plain || ls == l_site_side || t != target {
+                    return false;
+                }
+                let pos = s
+                    .fwd_label_pos
+                    .get(ls.0 as usize)
+                    .copied()
+                    .unwrap_or(u32::MAX) as usize;
+                pos < hot_end
+                    && code.get(pos) == Some(&ra::AInst::Label(ls))
+                    && code.get(pos + 1) == Some(&ra::AInst::I(Inst::B(l_stub)))
+            })
+        else {
             continue;
         };
 

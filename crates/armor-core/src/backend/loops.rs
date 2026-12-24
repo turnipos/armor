@@ -1388,8 +1388,7 @@ impl Lower<'_> {
         // Single loop body block `Block(0)`: every other `in_loop` block must be a pure back-edge.
         for (bi, b) in f.blocks.iter().enumerate().skip(1) {
             if in_loop[bi]
-                && (!is_backedge[bi]
-                    || !b.insts.iter().all(|&v| matches!(f.op(v), Op::GuestPc(_))))
+                && (!is_backedge[bi] || !b.insts.iter().all(|&v| matches!(f.op(v), Op::GuestPc(_))))
             {
                 return None;
             }
@@ -2583,10 +2582,7 @@ impl Lower<'_> {
             && els.0 as usize == cmp_bi + 2
         {
             (els.0 as usize, false, false)
-        } else if els.0 as usize == be_bi
-            && be_bi == cmp_bi + 1
-            && then.0 as usize == cmp_bi + 2
-        {
+        } else if els.0 as usize == be_bi && be_bi == cmp_bi + 1 && then.0 as usize == cmp_bi + 2 {
             (then.0 as usize, true, false)
         } else if els.0 as usize == be_bi
             && then.0 as usize == cmp_bi + 1

@@ -75,6 +75,7 @@ pub struct Scratch {
     df_groups: Vec<Value>,
     df_sel_of: Vec<u64>,
     df_consts: Vec<Value>,
+    anchor_insts: Vec<Value>,
 }
 
 impl core::fmt::Debug for Scratch {
@@ -121,6 +122,10 @@ pub struct Cfg {
     /// local-stack ones, and folds i386 `zext32(x + d)` addresses to `(x, d)`
     /// so sibling fields are provably disjoint.
     pub tso_forward: bool,
+    /// i386 `[x + d]` wrap-guard active (`Options::wrap_guard && Mode::X86`):
+    /// allows single-block SSA address anchoring of `zext32(X + C_i)` when
+    /// `-256 <= delta && delta + bytes <= WRAP_GUARD`.
+    pub wrap_guard: bool,
 }
 
 /// Run the Tier 0.5 IR optimization pipeline.
@@ -138,7 +143,7 @@ pub fn run_with(f: &mut Func, s: &mut Scratch) {
 pub fn run_cfg(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
     fold_const_cf_merges(f);
     dce_with(f, s);
-    let opt_changed = optimize(f, s, cfg);
+    let (opt_changed, maybe_anchor) = optimize(f, s, cfg);
     let pruned = prune_snapshots(f, s);
     if opt_changed || pruned {
         dce_with(f, s);
@@ -149,6 +154,323 @@ pub fn run_cfg(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
     if defer_join_flags(f, s) {
         dce_with(f, s);
     }
+    if maybe_anchor && anchor_addresses(f, s, cfg) {
+        dce_with(f, s);
+    }
+}
+
+/// True when `c` encodes as a single ARM64 `add`/`sub` immediate (`imm12` or `imm12 << 12`).
+fn opt_imm12(c: u64) -> bool {
+    c < 4096 || (c & 0xfff == 0 && (c >> 12) < 4096)
+}
+
+/// True when `off` encodes directly in an ARM64 access of `bytes` bytes
+/// (`[-256, 255]` for TSO `ldapur`/`stlur`; also scaled `[0, 4095 * bytes]`
+/// for `Plain` `ldr`/`str`).
+fn anchor_off_fits(off: i64, bytes: u32, plain: bool) -> bool {
+    let b = i64::from(bytes.max(1));
+    (-256..256).contains(&off) || (plain && off >= 0 && off % b == 0 && off / b < 4096)
+}
+
+/// Decompose a memory access address into `(var, off, wrap32)` for single-block
+/// SSA address anchoring:
+/// - `!f.x86`: `X + C` (`Some(X)`, `C`, `false`) or pure `Const(C)` (`None`, `C`, `false`).
+/// - `f.x86`: pure `Const(C)` (`None`, `C`, `false`), or when `cfg.wrap_guard` is set,
+///   `zext32(X + C) [+ guest_base]` (`Some(X)`, `C as i32 as i64`, `true`).
+fn parse_anchor_addr(f: &Func, addr: Value, cfg: Cfg) -> Option<(Option<Value>, i64, bool)> {
+    if !f.x86 {
+        let mut base = addr;
+        let mut off = 0i64;
+        for _ in 0..8 {
+            match f.insts[base.0 as usize].op {
+                Op::Const(k) => return Some((None, k.wrapping_add(off as u64) as i64, false)),
+                Op::Bin(BinOp::Add, x, c) => {
+                    if let Some(k) = konst(f, c) {
+                        off = off.wrapping_add(k as i64);
+                        base = x;
+                    } else if let Some(k) = konst(f, x) {
+                        off = off.wrapping_add(k as i64);
+                        base = c;
+                    } else {
+                        break;
+                    }
+                }
+                Op::Bin(BinOp::Sub, x, c) => {
+                    if let Some(k) = konst(f, c) {
+                        off = off.wrapping_sub(k as i64);
+                        base = x;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        return Some((Some(base), off, false));
+    }
+
+    // `Mode::X86`: pure constant addresses are exact without `wrap_guard`.
+    if let Some(k) = konst(f, addr) {
+        return Some((None, k as i64, false));
+    }
+    if !cfg.wrap_guard {
+        return None;
+    }
+    let gb = f.guest_base;
+    let inner = match f.insts[addr.0 as usize].op {
+        _ if gb == 0 => addr,
+        Op::Bin(BinOp::Add, z, c) if konst(f, c) == Some(gb) => z,
+        Op::Bin(BinOp::Add, c, z) if konst(f, c) == Some(gb) => z,
+        _ => return None,
+    };
+    let Op::Cast(Cast::Zext, t) = f.insts[inner.0 as usize].op else {
+        return None;
+    };
+    if f.insts[t.0 as usize].ty != Ty::I32 {
+        return None;
+    }
+    let mut cur = t;
+    let mut off32 = 0u32;
+    for _ in 0..8 {
+        match f.insts[cur.0 as usize].op {
+            Op::Cast(Cast::Trunc, a) if f.insts[a.0 as usize].ty == Ty::I64 => {
+                let mut a_cur = a;
+                for _ in 0..8 {
+                    match f.insts[a_cur.0 as usize].op {
+                        Op::Bin(BinOp::Add, x, c) => {
+                            if let Some(k) = konst(f, c) {
+                                off32 = off32.wrapping_add(k as u32);
+                                a_cur = x;
+                            } else if let Some(k) = konst(f, x) {
+                                off32 = off32.wrapping_add(k as u32);
+                                a_cur = c;
+                            } else {
+                                break;
+                            }
+                        }
+                        Op::Bin(BinOp::Sub, x, c) => {
+                            if let Some(k) = konst(f, c) {
+                                off32 = off32.wrapping_sub(k as u32);
+                                a_cur = x;
+                            } else {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                return Some((Some(a_cur), i64::from(off32 as i32), true));
+            }
+            Op::Bin(BinOp::Add, x, c) => {
+                if let Some(k) = konst(f, c) {
+                    off32 = off32.wrapping_add(k as u32);
+                    cur = x;
+                } else if let Some(k) = konst(f, x) {
+                    off32 = off32.wrapping_add(k as u32);
+                    cur = c;
+                } else {
+                    break;
+                }
+            }
+            Op::Bin(BinOp::Sub, x, c) => {
+                if let Some(k) = konst(f, c) {
+                    off32 = off32.wrapping_sub(k as u32);
+                    cur = x;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    Some((Some(cur), i64::from(off32 as i32), true))
+}
+
+/// Single-block SSA address anchoring (linear table of `<= 8` anchors):
+/// when `>= 2` accesses within [`GVN_WINDOW`] guest instructions share variable
+/// term `X` (or constant base) with large offsets `|C_i| >= 256` that do not
+/// already fold into the access and `delta = C_i - C_0` fits immediate
+/// displacement, rewrite `addr_i` to `anchor + delta` so `addr_mode` folds it
+/// into `[xAnchor, #delta]`. In `Mode::X86`, variable-base anchoring is strictly
+/// gated on `cfg.wrap_guard` and `-256 <= delta && delta + bytes <= WRAP_GUARD`.
+fn anchor_addresses(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
+    #[derive(Clone, Copy)]
+    struct Anchor {
+        var: Option<Value>,
+        off: i64,
+        wrap32: bool,
+        addr: Value,
+        guest_idx: u32,
+    }
+
+    let mut has_backedge: Option<bool> = None;
+    let mut changed = false;
+    let mut new_insts = empty(&mut s.anchor_insts);
+
+    for bi in 0..f.blocks.len() {
+        let len = f.blocks[bi].insts.len();
+        if len < 2 {
+            continue;
+        }
+        let mut anchors = [Anchor {
+            var: None,
+            off: 0,
+            wrap32: false,
+            addr: Value(0),
+            guest_idx: 0,
+        }; 8];
+        let mut n_anchors = 0usize;
+        let mut guest_idx = 0u32;
+        let mut blk_changed = false;
+        new_insts.clear();
+
+        for pos in 0..len {
+            let v = f.blocks[bi].insts[pos];
+            let op = f.insts[v.0 as usize].op;
+            if matches!(op, Op::GuestPc(_)) {
+                guest_idx += 1;
+                if blk_changed {
+                    new_insts.push(v);
+                }
+                continue;
+            }
+            let access = match op {
+                Op::Load { addr, ord, .. }
+                    if matches!(ord, Ordering::Plain | Ordering::Tso | Ordering::TsoSplit) =>
+                {
+                    let ty = f.insts[v.0 as usize].ty;
+                    let bytes = if ty == Ty::V128 { 16 } else { ty.bits() / 8 };
+                    let plain = ord == Ordering::Plain;
+                    Some((addr, bytes, plain, true))
+                }
+                Op::Store {
+                    addr, v: val, ord, ..
+                } if matches!(ord, Ordering::Plain | Ordering::Tso | Ordering::TsoSplit) => {
+                    let ty = f.insts[val.0 as usize].ty;
+                    let bytes = if ty == Ty::V128 { 16 } else { ty.bits() / 8 };
+                    let plain = ord == Ordering::Plain;
+                    Some((addr, bytes, plain, false))
+                }
+                _ => None,
+            };
+            if let Some((addr, bytes, plain, is_load)) = access
+                && let Some((var, off, wrap32)) = parse_anchor_addr(f, addr, cfg)
+            {
+                // Preserve pure constant `PROOF_READONLY_PAGE` `Plain` loads inside
+                // loops so `select_hoist_ro_loads` can still hoist them to preheader.
+                let skip_ro_const = var.is_none()
+                    && is_load
+                    && plain
+                    && !f.provenance.is_empty()
+                    && *has_backedge.get_or_insert_with(|| {
+                        f.blocks.iter().any(|b| {
+                            matches!(
+                                b.term,
+                                Some(Term::Exit {
+                                    kind: ExitKind::Direct {
+                                        target,
+                                        backedge: true,
+                                    },
+                                    ..
+                                }) if target == f.pc
+                            )
+                        })
+                    })
+                    && f.provenance
+                        .iter()
+                        .any(|r| r.value == v && r.why == Provenance::Proof(PROOF_READONLY_PAGE));
+                let needs_anchor = if var.is_none() {
+                    !skip_ro_const && (off as u64) >= 256
+                } else {
+                    off.unsigned_abs() >= 256 && !anchor_off_fits(off, bytes, plain)
+                };
+                // Only rewrite when the original address costs >= 2 ALU/const insns
+                // (32-bit wrapped base, pure constant, or 64-bit non-`imm12` disp);
+                // still record single-`imm12` accesses as anchors so a nearby
+                // non-`imm12` access (e.g. `0x2000` followed by `0x2004`) reuses them.
+                let worth_rewrite = wrap32 || var.is_none() || !opt_imm12(off.unsigned_abs());
+                if needs_anchor {
+                    let mut matched: Option<(Value, i64)> = None;
+                    if worth_rewrite {
+                        for a in &anchors[..n_anchors] {
+                            if a.var != var
+                                || a.wrap32 != wrap32
+                                || guest_idx.saturating_sub(a.guest_idx) > GVN_WINDOW
+                            {
+                                continue;
+                            }
+                            let delta = if wrap32 {
+                                i64::from((off as u32).wrapping_sub(a.off as u32) as i32)
+                            } else {
+                                off.wrapping_sub(a.off)
+                            };
+                            if delta == 0 || !anchor_off_fits(delta, bytes, plain) {
+                                continue;
+                            }
+                            if wrap32
+                                && (delta < -256
+                                    || delta + i64::from(bytes) > crate::WRAP_GUARD as i64)
+                            {
+                                continue;
+                            }
+                            matched = Some((a.addr, delta));
+                            break;
+                        }
+                    }
+                    if let Some((anchor_addr, delta)) = matched {
+                        if !blk_changed {
+                            blk_changed = true;
+                            new_insts.extend_from_slice(&f.blocks[bi].insts[..pos]);
+                        }
+                        let (bin_op, mag) = if delta < 0 {
+                            (BinOp::Sub, (-delta) as u64)
+                        } else {
+                            (BinOp::Add, delta as u64)
+                        };
+                        let k_val = Value(f.insts.len() as u32);
+                        f.insts.push(crate::ir::InstData {
+                            op: Op::Const(mag),
+                            ty: Ty::I64,
+                        });
+                        let new_addr = Value(f.insts.len() as u32);
+                        f.insts.push(crate::ir::InstData {
+                            op: Op::Bin(bin_op, anchor_addr, k_val),
+                            ty: Ty::I64,
+                        });
+                        match &mut f.insts[v.0 as usize].op {
+                            Op::Load { addr: a, .. } | Op::Store { addr: a, .. } => {
+                                *a = new_addr;
+                            }
+                            _ => unreachable!(),
+                        }
+                        new_insts.push(k_val);
+                        new_insts.push(new_addr);
+                        new_insts.push(v);
+                        changed = true;
+                        continue;
+                    } else if n_anchors < anchors.len() {
+                        anchors[n_anchors] = Anchor {
+                            var,
+                            off,
+                            wrap32,
+                            addr,
+                            guest_idx,
+                        };
+                        n_anchors += 1;
+                    }
+                }
+            }
+            if blk_changed {
+                new_insts.push(v);
+            }
+        }
+        if blk_changed {
+            core::mem::swap(&mut f.blocks[bi].insts, &mut new_insts);
+        }
+    }
+
+    s.anchor_insts = new_insts;
+    changed
 }
 
 /// SimplifyCFG for degenerate diamonds: when `BrIf { then, els }` has both
@@ -2615,13 +2937,13 @@ fn map_term_uses(t: &mut Term, mut f: impl FnMut(Value) -> Value) {
     }
 }
 
-fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
+fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> (bool, bool) {
     let fwd = cfg.tso_forward;
     let wrap32 = fwd && f.x86;
     let n = f.insts.len();
     let nb = f.blocks.len();
     if n == 0 || nb == 0 {
-        return false;
+        return (false, false);
     }
     let [
         cold_trap,
@@ -2843,6 +3165,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
     let mut subst: Vec<Value> = identity(&mut s.subst, n);
     let mut eliminated = filled(eliminated, n, false);
     let mut any_changed = false;
+    let mut maybe_anchor = false;
     let mut gvn: FxMap<GvnKey, (Value, u32)> = s.gvn.take().unwrap_or_else(FxMap::new);
     gvn.clear();
     let mut mem: VecMap<(MemAddr, u8), MemEntry> = s.mem.take().unwrap_or_else(VecMap::new);
@@ -2895,6 +3218,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
         }
 
         let block_had_insts = !f.blocks[bi].insts.is_empty();
+        let mut blk_mem_ops = 0u32;
         for k in 0..f.blocks[bi].insts.len() {
             let v = f.blocks[bi].insts[k];
             let vi = v.0 as usize;
@@ -2907,6 +3231,12 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
             if matches!(op, Op::GuestPc(_)) {
                 guest_idx = guest_idx.saturating_add(1);
                 continue;
+            }
+            if matches!(op, Op::Load { .. } | Op::Store { .. }) {
+                blk_mem_ops += 1;
+                if blk_mem_ops >= 2 {
+                    maybe_anchor = true;
+                }
             }
 
             // 2. Constant folding & algebraic simplification (iterate up to 2 steps).
@@ -3232,7 +3562,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
     s.mem = Some(mem);
     s.dom_snaps = dom_snaps;
     s.dom_snap_pool = dom_snap_pool;
-    any_changed
+    (any_changed, maybe_anchor)
 }
 
 fn map_x87_snapshot(xs: &mut X87Snapshot, mut f: impl FnMut(Value) -> Value) {
@@ -3517,7 +3847,14 @@ mod tests {
             ..crate::policy::Relax::NONE
         };
         crate::policy::apply_with_relax(&mut f, Policy::Proven, hints, relax);
-        run_cfg(&mut f, &mut Scratch::default(), Cfg { tso_forward: fwd });
+        run_cfg(
+            &mut f,
+            &mut Scratch::default(),
+            Cfg {
+                tso_forward: fwd,
+                ..Cfg::default()
+            },
+        );
         crate::ir::verify::verify(&f).unwrap();
         f.blocks
             .iter()
@@ -3774,7 +4111,10 @@ mod tests {
         run_cfg(
             &mut f_hw,
             &mut Scratch::default(),
-            Cfg { tso_forward: true },
+            Cfg {
+                tso_forward: true,
+                ..Cfg::default()
+            },
         );
         assert_eq!(
             count_loads(&f_hw),
@@ -3795,7 +4135,10 @@ mod tests {
         run_cfg(
             &mut f_st,
             &mut Scratch::default(),
-            Cfg { tso_forward: true },
+            Cfg {
+                tso_forward: true,
+                ..Cfg::default()
+            },
         );
         assert_eq!(
             count_loads(&f_st),
