@@ -227,7 +227,7 @@ pub fn vm_cache_invalidate(lo: u64, len: usize) {
     c.remove_overlap(page_lo, page_hi);
 }
 
-/// Drop cached VM metadata belonging to the allocation based at `addr`,
+/// Drop cached VM metadata belonging to the allocation containing `addr`,
 /// without wiping unrelated regions.
 pub fn vm_cache_invalidate_alloc(addr: u64) {
     if addr == 0 {
@@ -236,7 +236,22 @@ pub fn vm_cache_invalidate_alloc(addr: u64) {
     }
     let mut c = VM_CACHE.lock_with(|| {});
     VM_CACHE_GEN.fetch_add(1, Ordering::AcqRel);
-    c.remove_alloc(addr);
+    let _ = c.remove_alloc(addr);
+}
+
+/// Drop cached VM metadata for an `UnmapViewOfSection` address that may be an
+/// interior 64 KiB-aligned address; conservatively clears if no cached entry
+/// resolves its owning allocation.
+pub fn vm_cache_invalidate_view(addr: u64) {
+    if addr == 0 {
+        vm_cache_invalidate_all();
+        return;
+    }
+    let mut c = VM_CACHE.lock_with(|| {});
+    VM_CACHE_GEN.fetch_add(1, Ordering::AcqRel);
+    if !c.remove_alloc(addr) {
+        c.clear();
+    }
 }
 
 /// Drop cached VM metadata overlapping `[lo, lo + len)`, or the allocation at

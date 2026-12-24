@@ -1,7 +1,7 @@
 //! VM metadata query cache, W^X/guard cacheability, view extent walk, and
 //! x64 `ntdll.dll` syscall stub matching.
 
-pub const VM_CACHE_CAP: usize = 2048;
+pub use armor_runtime::vm_cache::VM_CACHE_CAP;
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const PAGE_NOACCESS: u32 = 0x01;
 pub const PAGE_READONLY: u32 = 0x02;
@@ -32,175 +32,90 @@ impl VmEntry {
     };
 }
 
-/// Fixed-capacity sorted interval cache for `NtQueryVirtualMemory` results.
-#[derive(Debug)]
-pub struct VmCache {
-    len: usize,
-    entries: [VmEntry; VM_CACHE_CAP],
-}
-
-impl Default for VmCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+/// Fixed-capacity sorted interval cache for `NtQueryVirtualMemory` results,
+/// backed by [`armor_runtime::vm_cache::VmCache`].
+#[derive(Debug, Default)]
+pub struct VmCache(armor_runtime::vm_cache::VmCache);
 
 impl VmCache {
     pub const fn new() -> Self {
-        Self {
-            len: 0,
-            entries: [VmEntry::EMPTY; VM_CACHE_CAP],
-        }
+        Self(armor_runtime::vm_cache::VmCache::new())
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        self.0.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.0.is_empty()
     }
 
     pub fn clear(&mut self) {
-        self.len = 0;
+        self.0.clear();
     }
 
     pub fn lookup(&self, addr: u64) -> Option<(u64, u64, u32, u32)> {
-        let s = &self.entries[..self.len];
-        let i = s.partition_point(|e| e.base <= addr);
-        let e = s.get(i.checked_sub(1)?)?;
-        (addr < e.end).then_some((e.base, e.end - e.base, e.state, e.protect))
+        self.0
+            .lookup(addr)
+            .map(|m| (m.base, m.size, m.state, m.protect))
     }
 
     pub fn remove_overlap(&mut self, lo: u64, hi: u64) {
-        if self.len == 0 || lo >= hi {
-            return;
-        }
-        // First entry whose `end > lo`.
-        let first = self.entries[..self.len].partition_point(|e| e.end <= lo);
-        let mut last = first;
-        while last < self.len && self.entries[last].base < hi {
-            last += 1;
-        }
-        if first < last {
-            let tail = self.len - last;
-            if tail != 0 {
-                self.entries.copy_within(last..self.len, first);
-            }
-            self.len -= last - first;
-        }
+        self.0.remove_overlap_range(lo, hi);
     }
 
-    /// Drop every region belonging to the allocation based at `addr` (page-rounded),
-    /// plus any region overlapping that page. Used for `MEM_RELEASE` / `UnmapViewOfSection`
-    /// (`size == 0`) so freeing one allocation never wipes the entire cache.
-    pub fn remove_alloc(&mut self, addr: u64) {
-        let page = addr & !0xfff;
-        let mut dst = 0usize;
-        for src in 0..self.len {
-            let e = self.entries[src];
-            let matches =
-                (e.alloc_base != 0 && e.alloc_base == page) || (e.base <= page && page < e.end);
-            if !matches {
-                if dst != src {
-                    self.entries[dst] = e;
-                }
-                dst += 1;
-            }
-        }
-        self.len = dst;
+    /// Drop every region belonging to the allocation containing `addr`
+    /// (resolving `alloc_base` from any cached interior entry first so interior
+    /// 64 KiB-aligned `UnmapViewOfSection` calls evict the whole view), plus
+    /// any region overlapping that page. Returns `true` if any entry matched.
+    pub fn remove_alloc(&mut self, addr: u64) -> bool {
+        self.0.remove_alloc(addr)
     }
 
     pub fn insert(&mut self, entry: VmEntry) {
-        self.remove_overlap(entry.base, entry.end);
-        if self.len == VM_CACHE_CAP {
-            // Retain every even-indexed entry across the address space instead
-            // of wiping the entire cache on capacity overflow.
-            let mut dst = 0usize;
-            let mut src = 0usize;
-            while src < self.len {
-                self.entries[dst] = self.entries[src];
-                dst += 1;
-                src += 2;
-            }
-            self.len = dst;
-        }
-        let pos = self.entries[..self.len].partition_point(|e| e.base < entry.base);
-        if pos < self.len {
-            self.entries.copy_within(pos..self.len, pos + 1);
-        }
-        self.entries[pos] = entry;
-        self.len += 1;
+        let size = entry.end.saturating_sub(entry.base);
+        self.0.insert(armor_runtime::vm_cache::VmInfo {
+            base: entry.base,
+            alloc_base: entry.alloc_base,
+            size,
+            state: entry.state,
+            protect: entry.protect,
+        });
     }
 }
 
 /// 4-entry generation-checked per-thread front-cache in front of the shared
-/// `VM_CACHE` spinlock. Any global invalidation bumps `VM_CACHE_GEN`, causing
-/// lock-free O(1) invalidation on the next lookup.
-#[derive(Clone, Copy, Debug)]
-pub struct ThreadVmCache {
-    epoch: u64,
-    next: usize,
-    slots: [VmEntry; 4],
-}
-
-impl Default for ThreadVmCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+/// `VM_CACHE` spinlock, backed by [`armor_runtime::vm_cache::ThreadVmCache`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ThreadVmCache(armor_runtime::vm_cache::ThreadVmCache);
 
 impl ThreadVmCache {
     pub const fn new() -> Self {
-        Self {
-            epoch: u64::MAX,
-            next: 0,
-            slots: [VmEntry::EMPTY; 4],
-        }
+        Self(armor_runtime::vm_cache::ThreadVmCache::new())
     }
 
     #[inline(always)]
     pub fn lookup(&self, addr: u64, cur_gen: u64) -> Option<(u64, u64, u32, u32)> {
-        if self.epoch != cur_gen {
-            return None;
-        }
-        for e in &self.slots {
-            if e.end != 0 && addr >= e.base && addr < e.end {
-                return Some((e.base, e.end - e.base, e.state, e.protect));
-            }
-        }
-        None
+        self.0
+            .lookup(addr, cur_gen)
+            .map(|m| (m.base, m.size, m.state, m.protect))
     }
 
     #[inline(always)]
     pub fn insert(&mut self, cur_gen: u64, base: u64, size: u64, state: u32, protect: u32) {
-        let Some(end) = base.checked_add(size) else {
-            return;
-        };
-        if size == 0 {
+        if base.checked_add(size).is_none() {
             return;
         }
-        if self.epoch != cur_gen {
-            self.epoch = cur_gen;
-            self.next = 0;
-            self.slots = [VmEntry::EMPTY; 4];
-        }
-        for e in &mut self.slots {
-            if e.end != 0 && e.base == base && e.end == end {
-                e.state = state;
-                e.protect = protect;
-                return;
-            }
-        }
-        let i = self.next & 3;
-        self.slots[i] = VmEntry {
-            base,
-            alloc_base: 0,
-            end,
-            state,
-            protect,
-        };
-        self.next = self.next.wrapping_add(1);
+        self.0.insert(
+            cur_gen,
+            armor_runtime::vm_cache::VmInfo {
+                base,
+                alloc_base: 0,
+                size,
+                state,
+                protect,
+            },
+        );
     }
 }
 
@@ -372,11 +287,37 @@ mod tests {
         });
         c.insert(entry(0x30_0000, 0x1000, PAGE_EXECUTE_READ));
         assert_eq!(c.len(), 3);
-        c.remove_alloc(0x20_0000);
+        assert!(c.remove_alloc(0x20_0000));
         assert_eq!(c.len(), 1);
         assert_eq!(c.lookup(0x20_0000), None);
         assert_eq!(c.lookup(0x20_3000), None);
         assert!(c.lookup(0x30_0000).is_some());
+    }
+
+    #[test]
+    fn vm_cache_remove_alloc_evicts_whole_view_from_interior_address() {
+        let mut c = VmCache::new();
+        c.insert(VmEntry {
+            base: 0x20_0000,
+            alloc_base: 0x20_0000,
+            end: 0x21_0000,
+            state: MEM_COMMIT,
+            protect: PAGE_READONLY,
+        });
+        c.insert(VmEntry {
+            base: 0x21_0000,
+            alloc_base: 0x20_0000,
+            end: 0x23_0000,
+            state: MEM_COMMIT,
+            protect: PAGE_EXECUTE_READ,
+        });
+        c.insert(entry(0x30_0000, 0x1000, PAGE_EXECUTE_READ));
+        assert!(c.remove_alloc(0x22_0000));
+        assert_eq!(c.len(), 1);
+        assert_eq!(c.lookup(0x20_0000), None);
+        assert_eq!(c.lookup(0x21_0000), None);
+        assert!(c.lookup(0x30_0000).is_some());
+        assert!(!c.remove_alloc(0x40_0000));
     }
 
     #[test]

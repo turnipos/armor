@@ -25,6 +25,7 @@ pub mod sampler;
 pub mod sync;
 pub mod thread;
 pub mod unaligned;
+pub mod vm_cache;
 pub mod xstate;
 
 pub use cache::{Cache, CodeIndex, Config, ForkGuard, RegionInfo, Stop};
