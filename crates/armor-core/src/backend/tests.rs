@@ -3505,3 +3505,55 @@ fn wave2_simd_ptest_pmulld_store_group_and_rep_cmp_codegen() {
         "repne scasb:\n{l_scas}"
     );
 }
+
+#[test]
+fn wave3_counted_chunk_countdown_inclusive_and_addr_licm() {
+    let opts = Options {
+        fuel_poll: false,
+        in_region_loops: true,
+        policy: crate::policy::Policy::UnsoundPlain,
+        ..Options::default()
+    };
+    let dis = |code: &[u8]| {
+        let c = translate(code, PC, &opts).unwrap();
+        let words: Vec<u32> = c.code[..c.hot_len as usize]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&w| u32::from_le_bytes(w))
+            .collect();
+        super::a64::tests::disassemble(&words)
+            .unwrap_or_default()
+            .join("\n")
+    };
+    // 1. Countdown `dec rcx; jne loop_top` (pure ALU loop, `LoopFlags::Dead`) uses `CountedChunk`.
+    #[rustfmt::skip]
+    let countdown: &[u8] = &[
+        0x48, 0x01, 0xd0,       // add rax, rdx
+        0x48, 0x83, 0xc2, 0x08, // add rdx, 8
+        0x48, 0xff, 0xc9,       // dec rcx
+        0x75, 0xf4,             // jne -12
+        0x31, 0xdb,             // xor ebx, ebx (overwrites flags on exit)
+        0xc3,                   // ret
+    ];
+    let l1 = dis(countdown);
+    assert!(
+        !l1.contains("cbnz w") && l1.contains("b.ne #-"),
+        "countdown CountedChunk:\n{l1}"
+    );
+
+    // 2. Inclusive `cmp rax, r8; jle loop_top` uses `CountedChunk` (`Sle`).
+    #[rustfmt::skip]
+    let inclusive: &[u8] = &[
+        0x03, 0x1c, 0x82,       // add ebx, [rdx + rax*4]
+        0x48, 0xff, 0xc0,       // inc rax
+        0x4c, 0x39, 0xc0,       // cmp rax, r8
+        0x7e, 0xf5,             // jle -11
+        0xc3,                   // ret
+    ];
+    let l2 = dis(inclusive);
+    assert!(
+        !l2.contains("cbnz w") && l2.contains("b.le #-"),
+        "inclusive CountedChunk:\n{l2}"
+    );
+}

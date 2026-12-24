@@ -51,7 +51,12 @@ impl Lower<'_> {
             Op::GetFlags
             | Op::Param(..)
             | Op::Flags {
-                op: FlagOp::Add | FlagOp::Sub | FlagOp::Logic | FlagOp::FCmp { .. },
+                op:
+                    FlagOp::Add
+                    | FlagOp::Sub
+                    | FlagOp::Logic
+                    | FlagOp::FCmp { .. }
+                    | FlagOp::FCmpCold { .. },
                 ..
             } => true,
             Op::Flags {
@@ -85,14 +90,20 @@ impl Lower<'_> {
             return Ok(());
         }
         self.leave_x87_fp();
-        let Op::Flags {
-            op: FlagOp::FCmp { esz, signal },
-            a,
-            b,
-            ..
-        } = self.f.op(f)
-        else {
-            return Err(internal("not a float compare"));
+        let (esz, signal, a, b) = match self.f.op(f) {
+            Op::Flags {
+                op: FlagOp::FCmp { esz, signal },
+                a,
+                b,
+                ..
+            } => (esz, signal, a, b),
+            Op::Flags {
+                op: FlagOp::FCmpCold { esz },
+                a,
+                b,
+                ..
+            } => (esz, false, a, b),
+            _ => return Err(internal("not a float compare")),
         };
         let (rn, rm) = (self.val(a)?, self.val(b)?);
         self.emit(Inst::Fcmp {
@@ -175,7 +186,7 @@ impl Lower<'_> {
                 Form::Sub
             }
             Op::Flags {
-                op: FlagOp::FCmp { .. },
+                op: FlagOp::FCmp { .. } | FlagOp::FCmpCold { .. },
                 ..
             } => {
                 self.fcmp(f)?;
@@ -320,7 +331,7 @@ impl Lower<'_> {
             let s = self.src(f, Flag::Pf);
             // PF = unordered = ARM V straight after the compare.
             if let Op::Flags {
-                op: FlagOp::FCmp { .. },
+                op: FlagOp::FCmp { .. } | FlagOp::FCmpCold { .. },
                 ..
             } = self.f.op(s)
             {
@@ -684,16 +695,16 @@ impl Lower<'_> {
                     _ => Cond::Hs,
                 })
             }
-            (F::FCmp { .. }, Pf) => {
+            (F::FCmp { .. } | F::FCmpCold { .. }, Pf) => {
                 self.fcmp(s)?;
                 self.cset(Cond::Vs)
             }
-            (F::FCmp { .. }, Sf | Of) => ZR,
-            (F::FCmp { .. }, Cf) => {
+            (F::FCmp { .. } | F::FCmpCold { .. }, Sf | Of) => ZR,
+            (F::FCmp { .. } | F::FCmpCold { .. }, Cf) => {
                 self.fcmp(s)?;
                 self.cset(Cond::Lt)
             }
-            (F::FCmp { .. }, Zf) => {
+            (F::FCmp { .. } | F::FCmpCold { .. }, Zf) => {
                 self.fcmp_axflag(s)?;
                 self.cset(Cond::Eq)
             }
@@ -966,7 +977,7 @@ impl Lower<'_> {
             && matches!(
                 self.f.op(ps),
                 Op::Flags {
-                    op: FlagOp::FCmp { .. },
+                    op: FlagOp::FCmp { .. } | FlagOp::FCmpCold { .. },
                     ..
                 }
             )
@@ -986,7 +997,7 @@ impl Lower<'_> {
     fn store_pf_src(&mut self, ps: Value) -> Result<(), Error> {
         match self.f.op(ps) {
             Op::Flags {
-                op: FlagOp::FCmp { .. },
+                op: FlagOp::FCmp { .. } | FlagOp::FCmpCold { .. },
                 ..
             } => self.store_fcmp_pf(ps)?,
             Op::GetFlags
@@ -1074,7 +1085,7 @@ impl Lower<'_> {
                 self.store_byte(t, state::AF);
             }
             Op::Flags {
-                op: FlagOp::FCmp { .. } | FlagOp::PTest,
+                op: FlagOp::FCmp { .. } | FlagOp::FCmpCold { .. } | FlagOp::PTest,
                 ..
             } => self.store_byte(ZR, state::AF),
             _ => {}
@@ -1231,7 +1242,11 @@ impl Lower<'_> {
             Op::Flags { op, r, .. }
                 if !matches!(
                     op,
-                    FlagOp::Raw | FlagOp::Mul | FlagOp::FCmp { .. } | FlagOp::PTest
+                    FlagOp::Raw
+                        | FlagOp::Mul
+                        | FlagOp::FCmp { .. }
+                        | FlagOp::FCmpCold { .. }
+                        | FlagOp::PTest
                 ) =>
             {
                 self.val(r)?
@@ -1325,7 +1340,9 @@ impl Lower<'_> {
                     None => None,
                 },
                 (F::Shr, Of) => Some((a, bits - 1)),
-                (F::Sar, Of) | (F::Logic, Cf | Of) | (F::FCmp { .. }, Sf | Of) => {
+                (F::Sar, Of)
+                | (F::Logic, Cf | Of)
+                | (F::FCmp { .. } | F::FCmpCold { .. }, Sf | Of) => {
                     return Ok((ZR, 0, mask));
                 }
                 (F::Rol, Cf) => Some((r, 0)),

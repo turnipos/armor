@@ -166,12 +166,20 @@ pub(super) enum CountedKind {
     Ne,
     /// `iv_next < limit` unsigned (`step > 0`).
     Ult,
+    /// `iv_next <= limit` unsigned (`step > 0`).
+    Ule,
     /// `iv_next > limit` unsigned (`step < 0`).
     Ugt,
+    /// `iv_next >= limit` unsigned (`step < 0`).
+    Uge,
     /// `iv_next < limit` signed (`step > 0`).
     Slt,
+    /// `iv_next <= limit` signed (`step > 0`).
+    Sle,
     /// `iv_next > limit` signed (`step < 0`).
     Sgt,
+    /// `iv_next >= limit` signed (`step < 0`).
+    Sge,
 }
 
 /// Preheader-clamped counted loop eliminating per-iteration `trip` decrement
@@ -626,6 +634,7 @@ impl Lower<'_> {
         );
         let hoist_vals = self.select_hoist_vals(
             &in_loop,
+            backedges,
             hoist_x87_fp,
             needs_entry_nzcv,
             needs_iv_init,
@@ -2557,10 +2566,13 @@ impl Lower<'_> {
         let Op::Cond(fl, cc) = f.op(cond) else {
             return None;
         };
-        if !matches!(cc, Cc::Ne | Cc::B | Cc::A | Cc::L | Cc::G) {
+        if !matches!(
+            cc,
+            Cc::Ne | Cc::B | Cc::Be | Cc::A | Cc::Ae | Cc::L | Cc::Le | Cc::G | Cc::Ge
+        ) {
             return None;
         }
-        // All flags read by `cc` must come from one `FlagOp::Sub` producer `fl_src`.
+        // All flags read by `cc` must come from one `FlagOp::Sub` (or countdown `Add`) producer `fl_src`.
         let need = cc.reads();
         let mut fl_src_opt = None;
         for &flag in &Flag::ALL {
@@ -2574,21 +2586,18 @@ impl Lower<'_> {
             }
         }
         let fl_src = fl_src_opt?;
-        let Op::Flags {
-            op: FlagOp::Sub,
-            a,
-            b,
-            r,
-        } = f.op(fl_src)
-        else {
+        let Op::Flags { op: fl_op, a, b, r } = f.op(fl_src) else {
             return None;
         };
+        if !matches!(fl_op, FlagOp::Sub | FlagOp::Add) {
+            return None;
+        }
         let sz = match f.ty(a) {
             Ty::I32 => Sz::W,
             Ty::I64 => Sz::X,
             _ => return None,
         };
-        if self.hot_uses[r.0 as usize] > 1 || self.carry[r.0 as usize].is_some() {
+        if self.carry[r.0 as usize].is_some() {
             return None;
         }
         // Ensure `fl_src` is not consumed by any other hot `Cond`/`FlagsBits`/`FlagsSel` inside `in_loop`.
@@ -2701,24 +2710,67 @@ impl Lower<'_> {
             inv.then_some(CountedLimit::Gpr(g))
         };
 
-        let (iv_on_left, iv_next, iv_gpr, step, lim_val, lim) = if let Some((g, s)) = match_iv(a)
-            && let Some(lim) = match_limit(b, g)
+        // Case 1: Countdown `dec r; jne` / `sub r, k; jne` / `add r, -k; jne` where
+        // `fl_src`'s own result `r` IS `iv_next` and `jne` tests `iv_next != 0`
+        // (only when `LoopFlags::Dead` and `exit_bi` does not read `fl_src`).
+        let exit_reads_fl_src = {
+            let eb = &f.blocks[exit_bi];
+            let mut reads = eb.insts.iter().any(|&v| {
+                let mut hit = false;
+                f.op(v).for_each_arg(|arg| {
+                    if f.ty(arg) == Ty::Flags
+                        && Flag::ALL.iter().any(|&fl| self.src(arg, fl) == fl_src)
+                    {
+                        hit = true;
+                    }
+                });
+                hit
+            });
+            if !reads
+                && let Some(Term::Exit { state, .. }) = &eb.term
+                && state.flags_live.0 != 0
+                && let Some(efl) = state.flags
+            {
+                reads = Flag::ALL
+                    .iter()
+                    .any(|&fl| state.flags_live.has(fl) && self.src(efl, fl) == fl_src);
+            }
+            reads
+        };
+        let (is_result_cmp, iv_on_left, iv_next, iv_gpr, step, lim_val, lim) = if cc == Cc::Ne
+            && matches!(flags, LoopFlags::Dead)
+            && !exit_reads_fl_src
+            && let Some((g, s)) = match_iv(r)
+            && s.unsigned_abs().is_power_of_two()
         {
-            (true, a, g, s, b, lim)
-        } else if let Some((g, s)) = match_iv(b)
-            && let Some(lim) = match_limit(a, g)
-        {
-            (false, b, g, s, a, lim)
+            (true, true, r, g, s, b, CountedLimit::Const(0))
         } else {
-            return None;
+            if fl_op != FlagOp::Sub || self.hot_uses[r.0 as usize] > 1 {
+                return None;
+            }
+            if let Some((g, s)) = match_iv(a)
+                && let Some(lim) = match_limit(b, g)
+            {
+                (false, true, a, g, s, b, lim)
+            } else if let Some((g, s)) = match_iv(b)
+                && let Some(lim) = match_limit(a, g)
+            {
+                (false, false, b, g, s, a, lim)
+            } else {
+                return None;
+            }
         };
 
         let kind = match (cc, iv_on_left, step > 0) {
             (Cc::Ne, _, _) if step.unsigned_abs().is_power_of_two() => CountedKind::Ne,
             (Cc::B, true, true) | (Cc::A, false, true) => CountedKind::Ult,
+            (Cc::Be, true, true) | (Cc::Ae, false, true) => CountedKind::Ule,
             (Cc::A, true, false) | (Cc::B, false, false) => CountedKind::Ugt,
+            (Cc::Ae, true, false) | (Cc::Be, false, false) => CountedKind::Uge,
             (Cc::L, true, true) | (Cc::G, false, true) => CountedKind::Slt,
+            (Cc::Le, true, true) | (Cc::Ge, false, true) => CountedKind::Sle,
             (Cc::G, true, false) | (Cc::L, false, false) => CountedKind::Sgt,
+            (Cc::Ge, true, false) | (Cc::Le, false, false) => CountedKind::Sge,
             _ => return None,
         };
 
@@ -2766,9 +2818,11 @@ impl Lower<'_> {
             }
         }
 
-        // Skip hot emission of `r = Sub(a, b)` (materialized on demand only if a cold exit
-        // reads PF/AF from `fl_src`); hot loop compares directly against `chunk_limit`.
-        self.fold[r.0 as usize] = true;
+        // Skip hot emission of `r = Sub(a, b)` for `cmp` (not countdown `dec` where `r` IS `iv_next`);
+        // always clear `flags_of[r]` so the hot loop compares directly against `chunk_limit`.
+        if !is_result_cmp {
+            self.fold[r.0 as usize] = true;
+        }
         self.flags_of[r.0 as usize] = None;
 
         Some(CountedChunk {
@@ -2866,11 +2920,13 @@ impl Lower<'_> {
         out
     }
 
-    /// Select up to `budget` loop-invariant `ReadHost` / non-immediate `Const`
-    /// values inside `in_loop` to hoist into the preheader.
+    /// Select up to `budget` loop-invariant `ReadHost`, pure invariant address-base
+    /// `Add`/`Sub` (`|disp| > 255`), and non-immediate `Const` values inside `in_loop`
+    /// to hoist into the preheader.
     fn select_hoist_vals(
         &mut self,
         in_loop: &[bool],
+        backedges: &[(usize, &ExitState)],
         hoist_x87_fp: bool,
         needs_entry_nzcv: bool,
         needs_iv_init: bool,
@@ -2878,6 +2934,19 @@ impl Lower<'_> {
     ) -> Vec<Value> {
         let f = self.f;
         let n = f.insts.len();
+        // Bitmask of non-RSP GPRs invariant across every back-edge.
+        let mut inv_gpr = 0u16;
+        for g in 0..16u8 {
+            if g == Gpr::RSP.0 {
+                continue;
+            }
+            if backedges.iter().all(|(_, sb)| match sb.gpr[g as usize] {
+                None => true,
+                Some(bv) => f.op(bv) == Op::GetReg(Gpr(g)),
+            }) {
+                inv_gpr |= 1 << g;
+            }
+        }
         let ro_gpr_count = hoist_ro_loads
             .iter()
             .filter(|&&(_, _, ty, is_x87, _)| ty != Ty::V128 && !is_x87)
@@ -3014,18 +3083,50 @@ impl Lower<'_> {
         lb.hosts.clear();
         lb.consts.clear();
         lb.seen_const.clear();
+        let inv_gpr_of = |x: Value| -> Option<(u8, bool)> {
+            match f.op(x) {
+                Op::GetReg(Gpr(g)) if (inv_gpr >> g) & 1 != 0 => Some((g, false)),
+                Op::Cast(Cast::Zext, inner) if f.ty(inner) == Ty::I32 => match f.op(inner) {
+                    Op::GetReg(Gpr(g)) if (inv_gpr >> g) & 1 != 0 => Some((g, true)),
+                    Op::Cast(Cast::Trunc, gval) => match f.op(gval) {
+                        Op::GetReg(Gpr(g)) if (inv_gpr >> g) & 1 != 0 => Some((g, true)),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let mut seen_addr: Vec<(BinOp, u8, bool, u64)> = Vec::new();
         for (bi, b) in f.blocks.iter().enumerate() {
             if !in_loop[bi] {
                 continue;
             }
             for &v in &b.insts {
-                if !self.hot_live[v.0 as usize] {
+                if !self.hot_live[v.0 as usize] || is_hoisted_ro(v) {
                     continue;
                 }
                 match f.op(v) {
                     Op::ReadHost(HostReg::FsBase) if f.x86 => {}
                     Op::ReadHost(HostReg::FsBase | HostReg::GsBase | HostReg::CounterFreq) => {
                         lb.hosts.push(v);
+                    }
+                    Op::Bin(op @ (BinOp::Add | BinOp::Sub), x, y)
+                        if f.ty(v) == Ty::I64
+                            && !self.fold[v.0 as usize]
+                            && self.flags_of[v.0 as usize].is_none()
+                            && self.carry[v.0 as usize].is_none()
+                            && let Some((g, zext32)) = inv_gpr_of(x)
+                            && let Some(c) = self.konst(y)
+                            && c != 0
+                            && c > 255
+                            && c.wrapping_neg() > 255 =>
+                    {
+                        let key = (op, g, zext32, c);
+                        if !seen_addr.contains(&key) {
+                            seen_addr.push(key);
+                            lb.hosts.push(v);
+                        }
                     }
                     Op::Const(c) if c != 0 && lb.needs_const_reg[v.0 as usize] => {
                         let key = (c, sz_of(f.ty(v)));
@@ -3245,6 +3346,29 @@ impl Lower<'_> {
                         cond: Cond::Lo,
                     });
                 }
+                CountedKind::Ule => {
+                    let t_span_inc = self.mov_const((chunk_val as u64 - 1) * abs_step, sz);
+                    let t_inc = self.alu(AluOp::Add, sz, iv0, t_span_inc);
+                    self.alu_to(AluOp::Adds, sz, ZR, iv0, t_span, Shift::Lsl, 0);
+                    let t_chk = self.new_v();
+                    self.emit(Inst::Csel {
+                        op: CsOp::Csel,
+                        sz,
+                        rd: t_chk,
+                        rn: ZR,
+                        rm: t_inc,
+                        cond: Cond::Hs,
+                    });
+                    self.alu_to(AluOp::Subs, sz, ZR, lim_r, t_chk, Shift::Lsl, 0);
+                    self.emit(Inst::Csel {
+                        op: CsOp::Csel,
+                        sz,
+                        rd: chunk_lim,
+                        rn: lim_r,
+                        rm: t_chk,
+                        cond: Cond::Lo,
+                    });
+                }
                 CountedKind::Ugt => {
                     let t_sub = self.new_v();
                     self.alu_to(AluOp::Subs, sz, t_sub, iv0, t_span, Shift::Lsl, 0);
@@ -3254,6 +3378,29 @@ impl Lower<'_> {
                         sz,
                         rd: t_chk,
                         rn: t_sub,
+                        rm: ZR,
+                        cond: Cond::Hs,
+                    });
+                    self.alu_to(AluOp::Subs, sz, ZR, lim_r, t_chk, Shift::Lsl, 0);
+                    self.emit(Inst::Csel {
+                        op: CsOp::Csel,
+                        sz,
+                        rd: chunk_lim,
+                        rn: lim_r,
+                        rm: t_chk,
+                        cond: Cond::Hi,
+                    });
+                }
+                CountedKind::Uge => {
+                    let t_span_inc = self.mov_const((chunk_val as u64 - 1) * abs_step, sz);
+                    let t_inc = self.alu(AluOp::Sub, sz, iv0, t_span_inc);
+                    self.alu_to(AluOp::Subs, sz, ZR, iv0, t_span, Shift::Lsl, 0);
+                    let t_chk = self.new_v();
+                    self.emit(Inst::Csel {
+                        op: CsOp::Csinv,
+                        sz,
+                        rd: t_chk,
+                        rn: t_inc,
                         rm: ZR,
                         cond: Cond::Hs,
                     });
@@ -3297,6 +3444,37 @@ impl Lower<'_> {
                         cond: Cond::Lt,
                     });
                 }
+                CountedKind::Sle => {
+                    let t_span_inc = self.mov_const((chunk_val as u64 - 1) * abs_step, sz);
+                    let t_inc = self.alu(AluOp::Add, sz, iv0, t_span_inc);
+                    self.alu_to(AluOp::Adds, sz, ZR, iv0, t_span, Shift::Lsl, 0);
+                    let t_min = self.new_v();
+                    self.emit(Inst::MovWide {
+                        op: MovOp::Z,
+                        sz,
+                        rd: t_min,
+                        imm16: 0x8000,
+                        hw: if sz == Sz::W { 1 } else { 3 },
+                    });
+                    let t_chk = self.new_v();
+                    self.emit(Inst::Csel {
+                        op: CsOp::Csel,
+                        sz,
+                        rd: t_chk,
+                        rn: t_min,
+                        rm: t_inc,
+                        cond: Cond::Vs,
+                    });
+                    self.alu_to(AluOp::Subs, sz, ZR, lim_r, t_chk, Shift::Lsl, 0);
+                    self.emit(Inst::Csel {
+                        op: CsOp::Csel,
+                        sz,
+                        rd: chunk_lim,
+                        rn: lim_r,
+                        rm: t_chk,
+                        cond: Cond::Lt,
+                    });
+                }
                 CountedKind::Sgt => {
                     let t_sub = self.new_v();
                     self.alu_to(AluOp::Subs, sz, t_sub, iv0, t_span, Shift::Lsl, 0);
@@ -3313,6 +3491,35 @@ impl Lower<'_> {
                         rd: t_chk,
                         rn: t_max,
                         rm: t_sub,
+                        cond: Cond::Vs,
+                    });
+                    self.alu_to(AluOp::Subs, sz, ZR, lim_r, t_chk, Shift::Lsl, 0);
+                    self.emit(Inst::Csel {
+                        op: CsOp::Csel,
+                        sz,
+                        rd: chunk_lim,
+                        rn: lim_r,
+                        rm: t_chk,
+                        cond: Cond::Gt,
+                    });
+                }
+                CountedKind::Sge => {
+                    let t_span_inc = self.mov_const((chunk_val as u64 - 1) * abs_step, sz);
+                    let t_inc = self.alu(AluOp::Sub, sz, iv0, t_span_inc);
+                    self.alu_to(AluOp::Subs, sz, ZR, iv0, t_span, Shift::Lsl, 0);
+                    let max_val = if sz == Sz::W {
+                        i32::MAX as u64
+                    } else {
+                        i64::MAX as u64
+                    };
+                    let t_max = self.mov_const(max_val, sz);
+                    let t_chk = self.new_v();
+                    self.emit(Inst::Csel {
+                        op: CsOp::Csel,
+                        sz,
+                        rd: t_chk,
+                        rn: t_max,
+                        rm: t_inc,
                         cond: Cond::Vs,
                     });
                     self.alu_to(AluOp::Subs, sz, ZR, lim_r, t_chk, Shift::Lsl, 0);
@@ -3445,8 +3652,10 @@ impl Lower<'_> {
             self.set_vreg(v_rsp, d, true);
         }
 
-        // 5. Hoist loop-invariant `ReadHost` and `Const` values into the preheader.
+        // 5. Hoist loop-invariant `ReadHost`, pure invariant address-base `Add`/`Sub`,
+        //    and `Const` values into the preheader (0 NZCV clobbers).
         let mut hoisted_consts: Vec<(u64, Sz, Reg)> = Vec::new();
+        let mut hoisted_addrs: Vec<(BinOp, u8, bool, u64, Reg)> = Vec::new();
         for &v in &info.hoist_vals {
             match self.f.op(v) {
                 Op::ReadHost(r) => {
@@ -3467,6 +3676,65 @@ impl Lower<'_> {
                     }
                     self.set_vreg(v, d, true);
                 }
+                Op::Bin(op @ (BinOp::Add | BinOp::Sub), x, y) => {
+                    let Some(c) = self.konst(y) else { continue };
+                    let (g, zext32) = match self.f.op(x) {
+                        Op::GetReg(Gpr(g)) => (g, false),
+                        Op::Cast(Cast::Zext, inner) => match self.f.op(inner) {
+                            Op::GetReg(Gpr(g)) => (g, true),
+                            Op::Cast(Cast::Trunc, gval) => match self.f.op(gval) {
+                                Op::GetReg(Gpr(g)) => (g, true),
+                                _ => continue,
+                            },
+                            _ => continue,
+                        },
+                        _ => continue,
+                    };
+                    let base = if zext32 {
+                        let z = self.new_v();
+                        self.alu_to(
+                            AluOp::Orr,
+                            Sz::W,
+                            z,
+                            ZR,
+                            Reg::P(HOMES[g as usize]),
+                            Shift::Lsl,
+                            0,
+                        );
+                        z
+                    } else {
+                        Reg::P(HOMES[g as usize])
+                    };
+                    let sub = op == BinOp::Sub;
+                    let d = if let Some((imm, lsl12)) = imm12(c) {
+                        let d = self.new_v();
+                        self.emit(Inst::AddImm {
+                            op: if sub { AddOp::Sub } else { AddOp::Add },
+                            sz: Sz::X,
+                            rd: d,
+                            rn: base,
+                            imm12: imm,
+                            lsl12,
+                        });
+                        d
+                    } else if let Some((imm, lsl12)) = imm12(c.wrapping_neg()) {
+                        let d = self.new_v();
+                        self.emit(Inst::AddImm {
+                            op: if sub { AddOp::Add } else { AddOp::Sub },
+                            sz: Sz::X,
+                            rd: d,
+                            rn: base,
+                            imm12: imm,
+                            lsl12,
+                        });
+                        d
+                    } else {
+                        let kc = self.mov_const(c, Sz::X);
+                        self.alu(if sub { AluOp::Sub } else { AluOp::Add }, Sz::X, base, kc)
+                    };
+                    self.set_vreg(v, d, true);
+                    hoisted_addrs.push((op, g, zext32, c, d));
+                }
                 Op::Const(c) => {
                     let sz = sz_of(self.f.ty(v));
                     let r = self.mov_const(c, sz);
@@ -3474,6 +3742,43 @@ impl Lower<'_> {
                     hoisted_consts.push((c, sz, r));
                 }
                 _ => {}
+            }
+        }
+        // Share hoisted invariant address bases across duplicate `Add`/`Sub` nodes in the loop.
+        if !hoisted_addrs.is_empty() {
+            for (bi, b) in self.f.blocks.iter().enumerate() {
+                if !info.in_loop[bi] {
+                    continue;
+                }
+                for &v in &b.insts {
+                    if self.vreg[v.0 as usize].is_none()
+                        && self.flags_of[v.0 as usize].is_none()
+                        && let Op::Bin(op @ (BinOp::Add | BinOp::Sub), x, y) = self.f.op(v)
+                        && self.f.ty(v) == Ty::I64
+                        && let Some(c) = self.konst(y)
+                    {
+                        let key = match self.f.op(x) {
+                            Op::GetReg(Gpr(g)) => Some((g, false)),
+                            Op::Cast(Cast::Zext, inner) => match self.f.op(inner) {
+                                Op::GetReg(Gpr(g)) => Some((g, true)),
+                                Op::Cast(Cast::Trunc, gval) => match self.f.op(gval) {
+                                    Op::GetReg(Gpr(g)) => Some((g, true)),
+                                    _ => None,
+                                },
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some((g, zext32)) = key
+                            && let Some(&(_, _, _, _, r)) =
+                                hoisted_addrs.iter().find(|&&(ho, hg, hz, hc, _)| {
+                                    ho == op && hg == g && hz == zext32 && hc == c
+                                })
+                        {
+                            self.set_vreg(v, r, true);
+                        }
+                    }
+                }
             }
         }
         // Share hoisted constant registers across duplicate `Op::Const(c)` nodes in the loop.
@@ -5096,9 +5401,13 @@ impl Lower<'_> {
             let arm_cc = match (kind, iv_on_left) {
                 (CountedKind::Ne, _) => Cond::Ne,
                 (CountedKind::Ult, true) | (CountedKind::Ugt, false) => Cond::Lo,
+                (CountedKind::Ule, true) | (CountedKind::Uge, false) => Cond::Ls,
                 (CountedKind::Ugt, true) | (CountedKind::Ult, false) => Cond::Hi,
+                (CountedKind::Uge, true) | (CountedKind::Ule, false) => Cond::Hs,
                 (CountedKind::Slt, true) | (CountedKind::Sgt, false) => Cond::Lt,
+                (CountedKind::Sle, true) | (CountedKind::Sge, false) => Cond::Le,
                 (CountedKind::Sgt, true) | (CountedKind::Slt, false) => Cond::Gt,
+                (CountedKind::Sge, true) | (CountedKind::Sle, false) => Cond::Ge,
             };
             // Hot back-edge compare against preheader-clamped `chunk_limit` (0 `LoopDec`!).
             let (hot_lhs, hot_rhs) = if iv_on_left {
