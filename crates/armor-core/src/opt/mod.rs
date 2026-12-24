@@ -76,6 +76,10 @@ pub struct Scratch {
     df_sel_of: Vec<u64>,
     df_consts: Vec<Value>,
     anchor_insts: Vec<Value>,
+    brif_pred_cnt: Vec<u32>,
+    brif_reach: Vec<bool>,
+    brif_stack: Vec<usize>,
+    brif_remap: Vec<u32>,
 }
 
 impl core::fmt::Debug for Scratch {
@@ -148,7 +152,7 @@ pub fn run_cfg(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
     if opt_changed || pruned {
         dce_with(f, s);
     }
-    if fold_trivial_brif(f) {
+    if fold_trivial_brif(f, s) {
         dce_with(f, s);
     }
     if defer_join_flags(f, s) {
@@ -478,7 +482,7 @@ fn anchor_addresses(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
 /// instance after folding a no-op arm like `add rax, 0` once dead flags are
 /// eliminated), replace `BrIf` with `Br`, prune unreachable blocks, and merge
 /// single-predecessor `Br` continuations.
-fn fold_trivial_brif(f: &mut Func) -> bool {
+fn fold_trivial_brif(f: &mut Func, s: &mut Scratch) -> bool {
     let nb = f.blocks.len();
     if nb < 3 {
         return false;
@@ -494,7 +498,7 @@ fn fold_trivial_brif(f: &mut Func) -> bool {
             changed = true;
             continue;
         }
-        let trivial_br = |idx: usize| -> Option<(crate::ir::Block, Vec<Value>)> {
+        let trivial_br = |idx: usize| -> Option<(crate::ir::Block, &[Value])> {
             let blk = &f.blocks[idx];
             if !blk.params.is_empty()
                 || !blk
@@ -506,7 +510,7 @@ fn fold_trivial_brif(f: &mut Func) -> bool {
                 return None;
             }
             match &blk.term {
-                Some(Term::Br(t, args)) => Some((*t, args.clone())),
+                Some(Term::Br(t, args)) => Some((*t, args.as_slice())),
                 _ => None,
             }
         };
@@ -539,7 +543,7 @@ fn fold_trivial_brif(f: &mut Func) -> bool {
             continue;
         }
         let replacement = match (trivial_br(ti), trivial_br(ei)) {
-            (Some((t1, a1)), Some((t2, a2))) if t1 == t2 && a1 == a2 => Some((t1, a1)),
+            (Some((t1, a1)), Some((t2, a2))) if t1 == t2 && a1 == a2 => Some((t1, a1.to_vec())),
             (Some((t1, a1)), None) if t1 == els && a1.is_empty() => Some((els, Vec::new())),
             (None, Some((t2, a2))) if t2 == then && a2.is_empty() => Some((then, Vec::new())),
             _ => None,
@@ -557,44 +561,50 @@ fn fold_trivial_brif(f: &mut Func) -> bool {
     // (preserving forward numbering and eliminating redundant join params).
     loop {
         let nb = f.blocks.len();
-        let mut pred_cnt = alloc::vec![0u32; nb];
-        let mut reach = alloc::vec![false; nb];
-        let mut stack = alloc::vec![0usize];
-        reach[0] = true;
-        while let Some(bi) = stack.pop() {
+        s.brif_pred_cnt.clear();
+        s.brif_pred_cnt.resize(nb, 0);
+        s.brif_reach.clear();
+        s.brif_reach.resize(nb, false);
+        s.brif_stack.clear();
+        s.brif_stack.push(0);
+        s.brif_reach[0] = true;
+        while let Some(bi) = s.brif_stack.pop() {
             if let Some(t) = &f.blocks[bi].term {
-                for s in t.succs() {
-                    let si = s.0 as usize;
-                    pred_cnt[si] += 1;
-                    if !reach[si] {
-                        reach[si] = true;
-                        stack.push(si);
+                for succ in t.succs() {
+                    let si = succ.0 as usize;
+                    s.brif_pred_cnt[si] += 1;
+                    if !s.brif_reach[si] {
+                        s.brif_reach[si] = true;
+                        s.brif_stack.push(si);
                     }
                 }
             }
         }
         let mut merged = false;
-        for (bi, &is_reach) in reach.iter().enumerate() {
-            if !is_reach {
+        for bi in 0..nb {
+            if !s.brif_reach[bi] {
                 continue;
             }
-            let Some(Term::Br(target, args)) = f.blocks[bi].term.clone() else {
+            let Some((target, args_len)) = (match &f.blocks[bi].term {
+                Some(Term::Br(target, args)) => Some((*target, args.len())),
+                _ => None,
+            }) else {
                 continue;
             };
             let ti = target.0 as usize;
             if ti == 0
                 || ti == bi
-                || pred_cnt[ti] != 1
+                || s.brif_pred_cnt[ti] != 1
+                || f.blocks[ti].params.len() != args_len
                 || f.x87_exit(crate::ir::Block(bi as u32)).is_some()
                 || f.x87_exit(target).is_some()
             {
                 continue;
             }
+            let Some(Term::Br(_, args)) = f.blocks[bi].term.take() else {
+                unreachable!();
+            };
             let params = core::mem::take(&mut f.blocks[ti].params);
-            if params.len() != args.len() {
-                f.blocks[ti].params = params;
-                continue;
-            }
             if !params.is_empty() {
                 let subst = |v: Value| -> Value {
                     params.iter().position(|&p| p == v).map_or(v, |k| args[k])
@@ -626,31 +636,38 @@ fn fold_trivial_brif(f: &mut Func) -> bool {
         }
     }
 
-    // Compact reachable blocks and remap `Block` indices everywhere.
+    // Compact reachable blocks in place and remap `Block` indices everywhere.
     let nb = f.blocks.len();
-    let mut reach = alloc::vec![false; nb];
-    let mut stack = alloc::vec![0usize];
-    reach[0] = true;
-    while let Some(bi) = stack.pop() {
+    s.brif_reach.clear();
+    s.brif_reach.resize(nb, false);
+    s.brif_stack.clear();
+    s.brif_stack.push(0);
+    s.brif_reach[0] = true;
+    while let Some(bi) = s.brif_stack.pop() {
         if let Some(t) = &f.blocks[bi].term {
-            for s in t.succs() {
-                let si = s.0 as usize;
-                if !reach[si] {
-                    reach[si] = true;
-                    stack.push(si);
+            for succ in t.succs() {
+                let si = succ.0 as usize;
+                if !s.brif_reach[si] {
+                    s.brif_reach[si] = true;
+                    s.brif_stack.push(si);
                 }
             }
         }
     }
-    let mut remap = alloc::vec![u32::MAX; nb];
-    let mut new_blocks = Vec::with_capacity(nb);
-    for (bi, blk) in core::mem::take(&mut f.blocks).into_iter().enumerate() {
-        if reach[bi] {
-            remap[bi] = new_blocks.len() as u32;
-            new_blocks.push(blk);
+    s.brif_remap.clear();
+    s.brif_remap.resize(nb, u32::MAX);
+    let mut write_idx = 0usize;
+    for bi in 0..nb {
+        if s.brif_reach[bi] {
+            s.brif_remap[bi] = write_idx as u32;
+            if write_idx != bi {
+                f.blocks.swap(write_idx, bi);
+            }
+            write_idx += 1;
         }
     }
-    f.blocks = new_blocks;
+    f.blocks.truncate(write_idx);
+    let remap = &s.brif_remap;
     for blk in &mut f.blocks {
         match &mut blk.term {
             Some(Term::Br(t, _)) => *t = crate::ir::Block(remap[t.0 as usize]),

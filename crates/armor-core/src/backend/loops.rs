@@ -51,6 +51,16 @@ pub(super) struct LoopBufs {
     hosts: Vec<Value>,
     consts: Vec<Value>,
     seen_const: Vec<(u64, Sz)>,
+    def_block: Vec<usize>,
+    skipped_brif: Vec<bool>,
+    to_dec: Vec<(Value, Value)>,
+    deferred: Vec<bool>,
+    in_b0: Vec<bool>,
+    post_bound: Vec<bool>,
+    in_live: Vec<bool>,
+    post_pure_b0: Vec<bool>,
+    out_live: Vec<bool>,
+    x87_work: Vec<u32>,
 }
 
 /// How cold `FaultStub` / `Trap` / yield sites reconstruct `PF`/`AF` from
@@ -272,6 +282,39 @@ pub(super) struct LoopInfo {
     pub shufb_masks: Vec<(u8, Reg)>,
 }
 
+impl Default for LoopInfo {
+    fn default() -> Self {
+        Self {
+            in_loop: Vec::new(),
+            is_backedge: Vec::new(),
+            loop_top: Label(0),
+            trip: 0,
+            trip_sz: Sz::W,
+            fuel_base: None,
+            counted: None,
+            flags: LoopFlags::Dead,
+            entry_flags: None,
+            entry_nzcv: None,
+            hoist_x87_fp: false,
+            x87_env: None,
+            x87: None,
+            preheader_align: Vec::new(),
+            deferred_align: Vec::new(),
+            backedge_unwritten: Vec::new(),
+            hoist_vals: Vec::new(),
+            hoist_ro_loads: Vec::new(),
+            ymm_homes: Vec::new(),
+            ymm_zero_mask: 0,
+            post_unwritten_ymm_zero: 0,
+            hoist_ymm_hi: Vec::new(),
+            post_unwritten_ymm: Vec::new(),
+            saved_scalar_xmm: Vec::new(),
+            post_restore_upper: Vec::new(),
+            shufb_masks: Vec::new(),
+        }
+    }
+}
+
 impl Lower<'_> {
     /// Inspect `self.f` after `analyse()` and build [`LoopInfo`] when the region
     /// is eligible for in-region inner-loop compilation.
@@ -300,8 +343,41 @@ impl Lower<'_> {
             return None;
         }
 
+        // Reuse the pooled `Box<LoopInfo>` and its backing `Vec`s (0 allocs steady-state).
+        let mut li = self
+            .loop_info_pool
+            .take()
+            .unwrap_or_else(|| Box::new(LoopInfo::default()));
+        li.is_backedge.clear();
+        li.is_backedge.resize(nb, false);
+        li.in_loop.clear();
+        li.in_loop.resize(nb, false);
+        li.backedge_unwritten.clear();
+        li.ymm_homes.clear();
+        li.hoist_ymm_hi.clear();
+        li.post_unwritten_ymm.clear();
+        li.preheader_align.clear();
+        li.deferred_align.clear();
+        li.hoist_vals.clear();
+        li.hoist_ro_loads.clear();
+        li.saved_scalar_xmm.clear();
+        li.post_restore_upper.clear();
+        li.shufb_masks.clear();
+        li.x87 = None;
+        li.counted = None;
+        li.x87_env = None;
+        li.fuel_base = None;
+        li.entry_nzcv = None;
+
         // 1. Collect all direct back-edges targeting `f.pc` (Block(0)) — zero `unsafe`, zero alloc <= 16.
-        let mut is_backedge = vec![false; nb];
+        let mut is_backedge = core::mem::take(&mut li.is_backedge);
+        let mut in_loop = core::mem::take(&mut li.in_loop);
+        let mut backedge_unwritten = core::mem::take(&mut li.backedge_unwritten);
+        let mut ymm_homes = core::mem::take(&mut li.ymm_homes);
+        let mut hoist_ymm_hi = core::mem::take(&mut li.hoist_ymm_hi);
+        let mut post_unwritten_ymm = core::mem::take(&mut li.post_unwritten_ymm);
+        let mut hoist_vals = core::mem::take(&mut li.hoist_vals);
+
         let mut backedges_idx = [0usize; 16];
         let mut n_be = 0usize;
         let mut backedges_overflow: Vec<(usize, &ExitState)> = Vec::new();
@@ -338,6 +414,14 @@ impl Lower<'_> {
             }
         }
         if n_be == 0 {
+            li.is_backedge = is_backedge;
+            li.in_loop = in_loop;
+            li.backedge_unwritten = backedge_unwritten;
+            li.ymm_homes = ymm_homes;
+            li.hoist_ymm_hi = hoist_ymm_hi;
+            li.post_unwritten_ymm = post_unwritten_ymm;
+            li.hoist_vals = hoist_vals;
+            self.loop_info_pool = Some(li);
             return None;
         }
         let first_state = state_of(backedges_idx[0]);
@@ -355,7 +439,6 @@ impl Lower<'_> {
         };
 
         // 2. Compute `in_loop`: every block that can reach a back-edge to `f.pc`.
-        let mut in_loop = vec![false; nb];
         let mut stack_buf = [0usize; 32];
         let mut sp = 0usize;
         let mut stack_vec: Vec<usize> = Vec::new();
@@ -397,19 +480,31 @@ impl Lower<'_> {
             }
         }
         if !in_loop[0] {
+            li.is_backedge = is_backedge;
+            li.in_loop = in_loop;
+            li.backedge_unwritten = backedge_unwritten;
+            li.ymm_homes = ymm_homes;
+            li.hoist_ymm_hi = hoist_ymm_hi;
+            li.post_unwritten_ymm = post_unwritten_ymm;
+            li.hoist_vals = hoist_vals;
+            self.loop_info_pool = Some(li);
             return None;
         }
 
         // 3. Reject forbidden instructions inside the loop body and non-zero RSP delta (I2).
         let mut has_x87_fp = false;
         let mut has_x87_blocker = false;
+        let mut rejected = false;
         for (bi, b) in f.blocks.iter().enumerate() {
             if !in_loop[bi] {
                 continue;
             }
             for &v in &b.insts {
                 match f.op(v) {
-                    Op::SetMxcsr(_) | Op::SetSegBase(_, _) => return None,
+                    Op::SetMxcsr(_) | Op::SetSegBase(_, _) => {
+                        rejected = true;
+                        break;
+                    }
                     Op::X87Bin { .. } | Op::X87Cmp { .. } | Op::X87CmpCond { .. } => {
                         has_x87_fp = true
                     }
@@ -441,16 +536,32 @@ impl Lower<'_> {
                     _ => {}
                 }
             }
-        }
-        for &(_, state) in backedges {
-            let want = self.canonical_rsp(state.gpr[Gpr::RSP.0 as usize]);
-            if self.sp_delta(want, SpState::Entry) != Some(0) {
-                return None;
+            if rejected {
+                break;
             }
+        }
+        if !rejected {
+            for &(_, state) in backedges {
+                let want = self.canonical_rsp(state.gpr[Gpr::RSP.0 as usize]);
+                if self.sp_delta(want, SpState::Entry) != Some(0) {
+                    rejected = true;
+                    break;
+                }
+            }
+        }
+        if rejected {
+            li.is_backedge = is_backedge;
+            li.in_loop = in_loop;
+            li.backedge_unwritten = backedge_unwritten;
+            li.ymm_homes = ymm_homes;
+            li.hoist_ymm_hi = hoist_ymm_hi;
+            li.post_unwritten_ymm = post_unwritten_ymm;
+            li.hoist_vals = hoist_vals;
+            self.loop_info_pool = Some(li);
+            return None;
         }
 
         // 4. Homes left unwritten on at least one back-edge must stay reserved across the loop.
-        let mut backedge_unwritten = Vec::new();
         for (g, &home) in HOMES.iter().enumerate() {
             if g == Gpr::RSP.0 as usize || super::dead_gpr(f, g) {
                 continue;
@@ -479,7 +590,6 @@ impl Lower<'_> {
         //     so AVX/AVX2 loops keep `(lo, hi)` pairs in registers with 0 `CpuState` spills.
         //     128-bit VEX ops write `vzero` to `ymm_hi[y]` on every back-edge: never pin a
         //     NEON register for a known-zero half (zero lazily via `ymm_zero_mask` on exit/yield).
-        let mut ymm_homes: Vec<(u8, PReg)> = Vec::new();
         let mut ymm_zero_mask: u16 = 0;
         let mut ymm_written = [false; 16];
         for y in 0..16u8 {
@@ -518,7 +628,6 @@ impl Lower<'_> {
         }
         // Hoist loop-invariant `GetYmmHi(m)` values in `Block(0)` into remaining `v16..v26`.
         let hoist_ymm_budget = 11usize.saturating_sub(ymm_homes.len());
-        let mut hoist_ymm_hi: Vec<(Value, u8)> = Vec::new();
         if hoist_ymm_budget > 0 {
             for &v in &f.blocks[0].insts {
                 if hoist_ymm_hi.len() >= hoist_ymm_budget {
@@ -535,7 +644,6 @@ impl Lower<'_> {
         }
         // Track which `ymm_homes` are left `None` on any `!in_loop` exit or snapshot
         // so `leave_loop_to_post()` flushes only those before releasing `v16..v25`.
-        let mut post_unwritten_ymm: Vec<(u8, PReg)> = Vec::new();
         for &(y, home) in &ymm_homes {
             let mut needed = false;
             for (bi, b) in f.blocks.iter().enumerate() {
@@ -659,45 +767,43 @@ impl Lower<'_> {
             ymm_homes.len() + hoist_ymm_hi.len() + shufb_masks.len(),
             x87.is_some(),
         );
-        let hoist_vals = self.select_hoist_vals(
+        self.select_hoist_vals(
             &in_loop,
             backedges,
             hoist_x87_fp,
             needs_entry_nzcv,
             needs_iv_init,
             &hoist_ro_loads,
+            &mut hoist_vals,
         );
 
         let loop_top = self.label();
         let trip_sz = if self.fuel_poll { Sz::X } else { Sz::W };
-        Some(Box::new(LoopInfo {
-            in_loop,
-            is_backedge,
-            loop_top,
-            trip: 0,
-            trip_sz,
-            fuel_base: None,
-            counted,
-            flags,
-            entry_flags,
-            entry_nzcv: None,
-            hoist_x87_fp,
-            x87_env: None,
-            x87,
-            preheader_align,
-            deferred_align,
-            backedge_unwritten,
-            hoist_vals,
-            hoist_ro_loads,
-            ymm_homes,
-            ymm_zero_mask,
-            post_unwritten_ymm_zero,
-            hoist_ymm_hi,
-            post_unwritten_ymm,
-            saved_scalar_xmm: Vec::new(),
-            post_restore_upper: Vec::new(),
-            shufb_masks,
-        }))
+        li.in_loop = in_loop;
+        li.is_backedge = is_backedge;
+        li.loop_top = loop_top;
+        li.trip = 0;
+        li.trip_sz = trip_sz;
+        li.fuel_base = None;
+        li.counted = counted;
+        li.flags = flags;
+        li.entry_flags = entry_flags;
+        li.entry_nzcv = None;
+        li.hoist_x87_fp = hoist_x87_fp;
+        li.x87_env = None;
+        li.x87 = x87;
+        li.preheader_align = preheader_align;
+        li.deferred_align = deferred_align;
+        li.backedge_unwritten = backedge_unwritten;
+        li.hoist_vals = hoist_vals;
+        li.hoist_ro_loads = hoist_ro_loads;
+        li.ymm_homes = ymm_homes;
+        li.ymm_zero_mask = ymm_zero_mask;
+        li.post_unwritten_ymm_zero = post_unwritten_ymm_zero;
+        li.hoist_ymm_hi = hoist_ymm_hi;
+        li.post_unwritten_ymm = post_unwritten_ymm;
+        li.shufb_masks = shufb_masks;
+        Some(li)
     }
 
     /// Classify whether `Op::GetFlags` is dead, cold-only reconstructible, NZCV-only, or hot-live.
@@ -1947,154 +2053,166 @@ impl Lower<'_> {
     fn recompute_loop_x87_hot_live(&mut self, lx: &LoopX87, in_loop: &[bool]) {
         let f = self.f;
         let n = f.insts.len();
-        let mut deferred = vec![false; n];
+        let mut lb = self
+            .loop_bufs
+            .take()
+            .unwrap_or_else(|| Box::new(LoopBufs::default()));
+        lb.deferred.clear();
+        lb.deferred.resize(n, false);
         if let Some(fsw0) = lx.fsw0 {
-            deferred[fsw0.0 as usize] = true;
+            lb.deferred[fsw0.0 as usize] = true;
         }
         if let Some(ftw0) = lx.ftw0 {
-            deferred[ftw0.0 as usize] = true;
+            lb.deferred[ftw0.0 as usize] = true;
         }
         if let Some(mmx0) = lx.mmx0 {
-            deferred[mmx0.0 as usize] = true;
+            lb.deferred[mmx0.0 as usize] = true;
         }
         if let Some((si, _, _)) = lx.defer_fsw {
-            deferred[si.0 as usize] = true;
+            lb.deferred[si.0 as usize] = true;
         }
         if let Some((si, _, _, _)) = lx.defer_ftw {
-            deferred[si.0 as usize] = true;
+            lb.deferred[si.0 as usize] = true;
         }
         if let Some((si, _)) = lx.defer_fip {
-            deferred[si.0 as usize] = true;
+            lb.deferred[si.0 as usize] = true;
         }
         if let Some((si, _, _)) = lx.defer_mmx {
-            deferred[si.0 as usize] = true;
+            lb.deferred[si.0 as usize] = true;
         }
         for &(_, _, si, _) in &lx.st_homes {
-            deferred[si.0 as usize] = true;
+            lb.deferred[si.0 as usize] = true;
         }
         for (_, gvs) in &lx.ro_slots {
             for &gv in gvs {
-                deferred[gv.0 as usize] = true;
+                lb.deferred[gv.0 as usize] = true;
             }
         }
         for &(gv, _, _) in &lx.get_st_home {
-            deferred[gv.0 as usize] = true;
+            lb.deferred[gv.0 as usize] = true;
         }
 
-        let mut cold_trap_block = vec![false; f.blocks.len()];
+        lb.cold_trap.clear();
+        lb.cold_trap.resize(f.blocks.len(), false);
         for b in &f.blocks {
             if let Some(Term::BrIf { then, .. }) = &b.term
                 && self.is_trap_exit(*then)
             {
-                cold_trap_block[then.0 as usize] = true;
+                lb.cold_trap[then.0 as usize] = true;
             }
         }
 
-        let mut in_b0 = vec![false; n];
+        lb.in_b0.clear();
+        lb.in_b0.resize(n, false);
         for &v in &f.blocks[0].insts {
-            in_b0[v.0 as usize] = true;
+            lb.in_b0[v.0 as usize] = true;
         }
 
         // Values `leave_loop_to_post()` materializes at `!in_loop` entry.
-        let mut post_bound = vec![false; n];
+        lb.post_bound.clear();
+        lb.post_bound.resize(n, false);
         if let Some(bt) = lx.base_top_val {
-            post_bound[bt.0 as usize] = true;
+            lb.post_bound[bt.0 as usize] = true;
         }
         if let Some((_, fe, _)) = lx.defer_fsw {
-            post_bound[fe.0 as usize] = true;
+            lb.post_bound[fe.0 as usize] = true;
         }
         if let Some((_, fe, _, _)) = lx.defer_ftw {
-            post_bound[fe.0 as usize] = true;
+            lb.post_bound[fe.0 as usize] = true;
         }
         if let Some((_, me, _)) = lx.defer_mmx {
-            post_bound[me.0 as usize] = true;
+            lb.post_bound[me.0 as usize] = true;
         }
 
         // 1. In-loop hot liveness (excluding deferred x87 effects, seeding `st_homes` `end_val`s).
-        let mut in_live = vec![false; n];
-        let mut work: Vec<u32> = Vec::new();
+        lb.in_live.clear();
+        lb.in_live.resize(n, false);
+        lb.x87_work.clear();
         for (bi, b) in f.blocks.iter().enumerate() {
             if !in_loop[bi] {
                 continue;
             }
             for &v in &b.insts {
-                if f.op(v).has_effect() && !deferred[v.0 as usize] {
-                    work.push(v.0);
+                if f.op(v).has_effect() && !lb.deferred[v.0 as usize] {
+                    lb.x87_work.push(v.0);
                 }
             }
-            if !cold_trap_block[bi]
+            if !lb.cold_trap[bi]
                 && let Some(t) = &b.term
             {
-                t.for_each_use(|a| work.push(a.0));
+                t.for_each_use(|a| lb.x87_work.push(a.0));
             }
-            work.extend(b.params.iter().map(|p| p.0));
+            lb.x87_work.extend(b.params.iter().map(|p| p.0));
         }
         for &(_, _, _, end_val) in &lx.st_homes {
-            work.push(end_val.0);
+            lb.x87_work.push(end_val.0);
         }
-        while let Some(v) = work.pop() {
-            if core::mem::replace(&mut in_live[v as usize], true) {
+        while let Some(v) = lb.x87_work.pop() {
+            if core::mem::replace(&mut lb.in_live[v as usize], true) {
                 continue;
             }
-            if deferred[v as usize] {
+            if lb.deferred[v as usize] {
                 continue;
             }
             for a in f.insts[v as usize].op.args() {
-                work.push(a.0);
+                lb.x87_work.push(a.0);
             }
         }
 
         // 2. Post-loop (`!in_loop`) liveness, stopping at `post_bound` values and sinking
         //    pure `Block(0)` chains rooted purely in `post_bound` + `Const` (e.g. `slot_phys`).
-        let mut post_pure_b0 = vec![false; n];
+        lb.post_pure_b0.clear();
+        lb.post_pure_b0.resize(n, false);
         for &v in &f.blocks[0].insts {
-            if post_bound[v.0 as usize] {
-                post_pure_b0[v.0 as usize] = true;
+            if lb.post_bound[v.0 as usize] {
+                lb.post_pure_b0[v.0 as usize] = true;
             } else if Self::is_deferrable_pure(f.op(v)) && self.flags_of[v.0 as usize].is_none() {
                 let all_derived = f
                     .op(v)
                     .args()
-                    .all(|a| post_pure_b0[a.0 as usize] || matches!(f.op(a), Op::Const(_)));
+                    .all(|a| lb.post_pure_b0[a.0 as usize] || matches!(f.op(a), Op::Const(_)));
                 if all_derived {
-                    post_pure_b0[v.0 as usize] = true;
+                    lb.post_pure_b0[v.0 as usize] = true;
                 }
             }
         }
 
-        let mut out_live = vec![false; n];
+        lb.out_live.clear();
+        lb.out_live.resize(n, false);
         for (bi, b) in f.blocks.iter().enumerate() {
             if in_loop[bi] {
                 continue;
             }
             for &v in &b.insts {
                 if f.op(v).has_effect() {
-                    work.push(v.0);
+                    lb.x87_work.push(v.0);
                 }
             }
-            if !cold_trap_block[bi]
+            if !lb.cold_trap[bi]
                 && let Some(t) = &b.term
             {
-                t.for_each_use(|a| work.push(a.0));
+                t.for_each_use(|a| lb.x87_work.push(a.0));
             }
-            work.extend(b.params.iter().map(|p| p.0));
+            lb.x87_work.extend(b.params.iter().map(|p| p.0));
         }
-        while let Some(v) = work.pop() {
-            if core::mem::replace(&mut out_live[v as usize], true) {
+        while let Some(v) = lb.x87_work.pop() {
+            if core::mem::replace(&mut lb.out_live[v as usize], true) {
                 continue;
             }
-            if in_b0[v as usize] && post_pure_b0[v as usize] {
+            if lb.in_b0[v as usize] && lb.post_pure_b0[v as usize] {
                 continue;
             }
             for a in f.insts[v as usize].op.args() {
-                work.push(a.0);
+                lb.x87_work.push(a.0);
             }
         }
 
         for i in 0..n {
-            if in_b0[i] {
-                self.hot_live[i] = in_live[i] || (out_live[i] && !post_pure_b0[i]);
+            if lb.in_b0[i] {
+                self.hot_live[i] = lb.in_live[i] || (lb.out_live[i] && !lb.post_pure_b0[i]);
             }
         }
+        self.loop_bufs = Some(lb);
     }
 
     /// Detect a preheader-hoistable 16-byte or 32-byte alignment check at the start of `Block(0)`
@@ -2395,13 +2513,22 @@ impl Lower<'_> {
         let f = self.f;
         let nb = f.blocks.len();
         let n = f.insts.len();
-        let mut def_block = vec![0usize; n];
+        let mut lb = self
+            .loop_bufs
+            .take()
+            .unwrap_or_else(|| Box::new(LoopBufs::default()));
+        let Some(li) = &self.loop_info else {
+            self.loop_bufs = Some(lb);
+            return;
+        };
+        lb.def_block.clear();
+        lb.def_block.resize(n, 0);
         for (bi, b) in f.blocks.iter().enumerate() {
             for &p in &b.params {
-                def_block[p.0 as usize] = bi;
+                lb.def_block[p.0 as usize] = bi;
             }
             for &v in &b.insts {
-                def_block[v.0 as usize] = bi;
+                lb.def_block[v.0 as usize] = bi;
             }
         }
         let matches_hoisted = |a: Value, mask: u8| -> bool {
@@ -2418,8 +2545,9 @@ impl Lower<'_> {
                     }
                 })
         };
-        let mut skipped_brif = vec![false; nb];
-        let mut to_dec: Vec<(Value, Value)> = Vec::new();
+        lb.skipped_brif.clear();
+        lb.skipped_brif.resize(nb, false);
+        lb.to_dec.clear();
         for (bi, b) in f.blocks.iter().enumerate() {
             if !li.in_loop[bi] {
                 continue;
@@ -2433,21 +2561,25 @@ impl Lower<'_> {
             {
                 let and_v = if self.konst(y) == Some(0) { x } else { y };
                 if self.uses[and_v.0 as usize] == 1 && self.flags_of[and_v.0 as usize].is_none() {
-                    skipped_brif[bi] = true;
-                    to_dec.push((addr, and_v));
+                    lb.skipped_brif[bi] = true;
+                    lb.to_dec.push((addr, and_v));
                 }
             }
         }
-        if to_dec.is_empty() {
+        if lb.to_dec.is_empty() {
+            self.loop_bufs = Some(lb);
             return;
         }
-        for (addr, and_v) in to_dec {
+        for &(addr, and_v) in &lb.to_dec {
             self.fold[and_v.0 as usize] = true;
             self.uses[addr.0 as usize] = self.uses[addr.0 as usize].saturating_sub(1);
         }
         let Some(li) = &self.loop_info else {
+            self.loop_bufs = Some(lb);
             return;
         };
+        let skipped_brif = &lb.skipped_brif;
+        let def_block = &lb.def_block;
         let same_hoisted_spine = |mut cur: usize, target_def: usize| -> bool {
             let mut steps = 0usize;
             while cur != target_def && steps < nb {
@@ -2545,6 +2677,7 @@ impl Lower<'_> {
                 }
             }
         }
+        self.loop_bufs = Some(lb);
     }
 
     /// Detect a single-backedge counted loop whose exit compare can be clamped in the
@@ -3644,6 +3777,7 @@ impl Lower<'_> {
     /// Select up to `budget` loop-invariant `ReadHost`, pure invariant address-base
     /// `Add`/`Sub` (`|disp| > 255`), and non-immediate `Const` values inside `in_loop`
     /// to hoist into the preheader.
+    #[allow(clippy::too_many_arguments)]
     fn select_hoist_vals(
         &mut self,
         in_loop: &[bool],
@@ -3652,7 +3786,9 @@ impl Lower<'_> {
         needs_entry_nzcv: bool,
         needs_iv_init: bool,
         hoist_ro_loads: &[HoistLoad],
-    ) -> Vec<Value> {
+        out: &mut Vec<Value>,
+    ) {
+        out.clear();
         let f = self.f;
         let n = f.insts.len();
         // Bitmask of non-RSP GPRs invariant across every back-edge.
@@ -3686,7 +3822,7 @@ impl Lower<'_> {
         let cap = 5 + extra_dead.min(4);
         let budget = cap.saturating_sub(used_pre);
         if budget == 0 {
-            return Vec::new();
+            return;
         }
 
         let is_hoisted_ro = |v: Value| {
@@ -3879,11 +4015,6 @@ impl Lower<'_> {
             }
             lb.consts[j] = v;
         }
-        let mut out = if lb.hosts.is_empty() && lb.consts.is_empty() {
-            Vec::new()
-        } else {
-            Vec::with_capacity(budget.min(lb.hosts.len() + lb.consts.len()))
-        };
         for &v in lb.hosts.iter().chain(lb.consts.iter()) {
             if out.len() >= budget {
                 break;
@@ -3891,7 +4022,6 @@ impl Lower<'_> {
             out.push(v);
         }
         self.loop_bufs = Some(lb);
-        out
     }
 
     /// Active in-region loop yield chunk `(movz_imm16, sub_imm12, sub_lsl12)`:

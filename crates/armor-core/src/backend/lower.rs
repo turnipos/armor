@@ -145,6 +145,7 @@ pub(super) struct LowerBufs {
     preds_list: Vec<Vec<usize>>,
     ab: Option<Box<AnalyseBufs>>,
     loop_bufs: Option<Box<super::loops::LoopBufs>>,
+    loop_info_pool: Option<Box<super::loops::LoopInfo>>,
     mark_stack: Vec<(Value, FlagSet)>,
 }
 
@@ -528,6 +529,7 @@ pub(super) struct Lower<'a> {
     upper_post_restore: Vec<bool>,
     ab: Option<Box<AnalyseBufs>>,
     pub(super) loop_bufs: Option<Box<super::loops::LoopBufs>>,
+    pub(super) loop_info_pool: Option<Box<super::loops::LoopInfo>>,
     mark_stack: Vec<(Value, FlagSet)>,
 }
 
@@ -703,6 +705,7 @@ impl<'a> Lower<'a> {
             upper_post_restore: empty(&mut bufs.upper_post_restore),
             ab: bufs.ab.take(),
             loop_bufs: bufs.loop_bufs.take(),
+            loop_info_pool: bufs.loop_info_pool.take(),
             mark_stack: empty(&mut bufs.mark_stack),
         }
     }
@@ -831,6 +834,7 @@ pub(super) fn lower(
     bufs.uses = l.uses;
     bufs.ab = l.ab;
     bufs.loop_bufs = l.loop_bufs;
+    bufs.loop_info_pool = l.loop_info.or(l.loop_info_pool);
     bufs.mark_stack = l.mark_stack;
     bufs.block_labels = block_labels;
     bufs.preds = preds;
@@ -11177,42 +11181,52 @@ impl<'a> Lower<'a> {
         if self.f.ty(t) != Ty::I32 {
             return Ok(None);
         }
-        // `d` = the 32-bit displacement, signed. Match `Zext(Trunc(Add/Sub(x, k)))`
-        // (`ea_with_delta`), `Zext(Add/Sub(Trunc(x), k))` (`esp_plus`), and
-        // `Zext(Trunc(x))` (`fs:[0]` / bare 32-bit base).
-        let (x, d) = match self.f.op(t) {
-            Op::Cast(Cast::Trunc, a) if self.f.ty(a) == Ty::I64 => match self.f.op(a) {
-                Op::Bin(BinOp::Add, x, c) if let Some(k) = self.konst(c) => (x, k as u32 as i32),
-                Op::Bin(BinOp::Add, c, x) if let Some(k) = self.konst(c) => (x, k as u32 as i32),
-                Op::Bin(BinOp::Sub, x, c) if let Some(k) = self.konst(c) => {
-                    (x, (k as u32).wrapping_neg() as i32)
+        // `d` = the 32-bit displacement, signed. Peel chained constant Add/Sub
+        // steps both outside (`I32`) and inside (`I64`) `Trunc`, keeping any
+        // intermediate `below_4g` anchor if peeling further would lose it.
+        let mut cur = t;
+        let mut d_u32 = 0u32;
+        for _ in 0..4 {
+            match self.f.op(cur) {
+                Op::Bin(BinOp::Add, a, c) if let Some(k) = self.konst(c) => {
+                    d_u32 = d_u32.wrapping_add(k as u32);
+                    cur = a;
                 }
-                _ => (a, 0),
-            },
-            Op::Bin(BinOp::Add, xt, c)
-                if let Op::Cast(Cast::Trunc, x) = self.f.op(xt)
-                    && self.f.ty(x) == Ty::I64
-                    && let Some(k) = self.konst(c) =>
-            {
-                (x, k as u32 as i32)
+                Op::Bin(BinOp::Add, c, a) if let Some(k) = self.konst(c) => {
+                    d_u32 = d_u32.wrapping_add(k as u32);
+                    cur = a;
+                }
+                Op::Bin(BinOp::Sub, a, c) if let Some(k) = self.konst(c) => {
+                    d_u32 = d_u32.wrapping_sub(k as u32);
+                    cur = a;
+                }
+                _ => break,
             }
-            Op::Bin(BinOp::Add, c, xt)
-                if let Op::Cast(Cast::Trunc, x) = self.f.op(xt)
-                    && self.f.ty(x) == Ty::I64
-                    && let Some(k) = self.konst(c) =>
-            {
-                (x, k as u32 as i32)
-            }
-            Op::Bin(BinOp::Sub, xt, c)
-                if let Op::Cast(Cast::Trunc, x) = self.f.op(xt)
-                    && self.f.ty(x) == Ty::I64
-                    && let Some(k) = self.konst(c) =>
-            {
-                (x, (k as u32).wrapping_neg() as i32)
-            }
-            _ => return Ok(None),
+        }
+        let Op::Cast(Cast::Trunc, mut x) = self.f.op(cur) else {
+            return Ok(None);
         };
-        let d = i64::from(d);
+        if self.f.ty(x) != Ty::I64 {
+            return Ok(None);
+        }
+        for _ in 0..4 {
+            let (next, delta) = match self.f.op(x) {
+                Op::Bin(BinOp::Add, a, c) if let Some(k) = self.konst(c) => (a, k as u32),
+                Op::Bin(BinOp::Add, c, a) if let Some(k) = self.konst(c) => (a, k as u32),
+                Op::Bin(BinOp::Sub, a, c) if let Some(k) = self.konst(c) => {
+                    (a, (k as u32).wrapping_neg())
+                }
+                _ => break,
+            };
+            let cur_ok = self.narrow32[x.0 as usize] || self.below4g[x.0 as usize];
+            let next_ok = self.narrow32[next.0 as usize] || self.below4g[next.0 as usize];
+            if cur_ok && !next_ok {
+                break;
+            }
+            d_u32 = d_u32.wrapping_add(delta);
+            x = next;
+        }
+        let d = i64::from(d_u32 as i32);
         if d < -256 || d + i64::from(bytes) > crate::WRAP_GUARD as i64 || !off_fits(d, bytes, plain)
         {
             return Ok(None);
@@ -11278,6 +11292,15 @@ impl<'a> Lower<'a> {
                         f.ty(x).bits() + u32::from(lsb) <= 32 && lt[base.0 as usize]
                     }
                     Op::Bin(BinOp::And, a, b) => lt[a.0 as usize] || lt[b.0 as usize],
+                    Op::Bin(BinOp::Or | BinOp::Xor, a, b) => lt[a.0 as usize] && lt[b.0 as usize],
+                    Op::Bin(BinOp::Lshr, a, b) => {
+                        lt[a.0 as usize] || matches!(f.op(b), Op::Const(k) if (k & 63) >= 32)
+                    }
+                    Op::Bin(BinOp::Udiv, a, _) => lt[a.0 as usize],
+                    Op::Bin(BinOp::Urem, a, b) => {
+                        lt[a.0 as usize]
+                            || matches!(f.op(b), Op::Const(k) if k != 0 && (k >> 32) == 0)
+                    }
                     Op::Select(_, a, b) => lt[a.0 as usize] && lt[b.0 as usize],
                     _ => continue,
                 };
