@@ -1665,7 +1665,7 @@ fuzz:mxcsr:62 ef246492 8ac42b02 ef246492 0e6ad72d 53f1193b 932bfa6f 37ddc8f1
 fuzz:mxcsr:63:top 19f34d89 f2352f24 676b1c25 47e22c8b 6bc3d779 fcce4794 6d84bcf0
 fuzz:mxcsr:63 1db7453d f780827d 1db7453d da2392a5 4ef81dac 76d5b50e 87b1d7fb
 fuzz:mxcsr:64 7f5706b2 01c3e3b3 7f5706b2 46fea465 af69bff6 b13ebaaa b13ebaaa
-fuzz:mxcsr:65:top 077af653 5ac04bba 56c9dbbb f1ae4c6d 91e1c1ff 700bc4de 5050284b
+fuzz:mxcsr:65:top 077af653 a4b1ce57 debdff50 f1ae4c6d 91e1c1ff 700bc4de 5050284b
 fuzz:mxcsr:65 ea90a2d0 a49c691c ea90a2d0 ea90a2d0 6c2a08ad b59430f6 35860b9a
 fuzz:mxcsr:66 e99590cf e99590cf e99590cf ed0e8296 773b3137 8cef315c 8cef315c
 fuzz:mxcsr:67 eeb47f40 00336bd7 eeb47f40 62823387 5562c980 9bee2b32 e90cc1c6

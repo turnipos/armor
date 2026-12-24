@@ -110,16 +110,21 @@ impl VmCache {
     /// cached entry matched.
     pub fn remove_alloc(&mut self, addr: u64) -> bool {
         let page = addr & !0xfff;
-        let target_alloc = self
+        let resolved_alloc = self
             .lookup(page)
             .filter(|e| e.alloc_base != 0)
-            .map_or(page, |e| e.alloc_base);
+            .map(|e| e.alloc_base);
+        let target_alloc = resolved_alloc.unwrap_or(page);
         let mut dst = 0usize;
+        let mut matched_alloc = resolved_alloc.is_some();
         for src in 0..self.len {
             let e = self.entries[src];
-            let matches = (e.alloc_base != 0
-                && (e.alloc_base == target_alloc || e.alloc_base == page))
-                || (e.base <= page && page - e.base < e.size);
+            let by_alloc =
+                e.alloc_base != 0 && (e.alloc_base == target_alloc || e.alloc_base == page);
+            let matches = by_alloc || (e.base <= page && page - e.base < e.size);
+            if by_alloc {
+                matched_alloc = true;
+            }
             if !matches {
                 if dst != src {
                     self.entries[dst] = e;
@@ -129,7 +134,7 @@ impl VmCache {
         }
         let removed = dst != self.len;
         self.len = dst;
-        removed
+        removed && matched_alloc
     }
 
     /// Cache `m`, replacing any overlapping entries. When full, retains every

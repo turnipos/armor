@@ -1550,7 +1550,7 @@ fn parse_record_header(c: &mut Cursor<'_>, base: u64, img_size: u32) -> Option<R
     {
         return None;
     }
-    base.checked_add(rip_rva as u64)?;
+    base.checked_add(u64::from(img_size))?;
     Some(RecordHeader {
         rec_start,
         rip_rva,

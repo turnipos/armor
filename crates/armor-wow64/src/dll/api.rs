@@ -316,7 +316,7 @@ pub extern "system" fn BTCpuNotifyMemoryFree(
             if len > 0 {
                 host::vm_invalidate(addr, len);
             } else {
-                host::vm_invalidate_alloc(addr);
+                host::vm_invalidate_view(addr);
             }
             sim::unregister_module_hints_free(addr, len);
             sim::release(addr, len);
@@ -324,7 +324,7 @@ pub extern "system" fn BTCpuNotifyMemoryFree(
             if s > 0 {
                 host::vm_invalidate(addr, s as u64);
             } else {
-                host::vm_invalidate_alloc(addr);
+                host::vm_invalidate_view(addr);
             }
             sim::invalidate(addr, len);
         }

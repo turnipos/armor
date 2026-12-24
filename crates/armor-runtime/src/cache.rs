@@ -2934,13 +2934,13 @@ impl<H: Host> Cache<H> {
         let last = hi.saturating_sub(1) >> 20;
         if last.saturating_sub(first) >= 512 {
             for w in bloom {
-                w.store(u64::MAX, Ordering::Release);
+                w.store(u64::MAX, Ordering::SeqCst);
             }
             return;
         }
         for g in first..=last {
             let bit = (g & 511) as usize;
-            bloom[bit >> 6].fetch_or(1u64 << (bit & 63), Ordering::Release);
+            bloom[bit >> 6].fetch_or(1u64 << (bit & 63), Ordering::SeqCst);
         }
     }
 
@@ -2951,11 +2951,11 @@ impl<H: Host> Cache<H> {
         let first = lo >> 20;
         let last = hi.saturating_sub(1) >> 20;
         if last.saturating_sub(first) >= 512 {
-            return bloom.iter().any(|w| w.load(Ordering::Acquire) != 0);
+            return bloom.iter().any(|w| w.load(Ordering::SeqCst) != 0);
         }
         for g in first..=last {
             let bit = (g & 511) as usize;
-            if (bloom[bit >> 6].load(Ordering::Acquire) >> (bit & 63)) & 1 != 0 {
+            if (bloom[bit >> 6].load(Ordering::SeqCst) >> (bit & 63)) & 1 != 0 {
                 return true;
             }
         }
@@ -3022,12 +3022,17 @@ impl<H: Host> Cache<H> {
     /// executable ranges for a mapped module so `Policy::Proven` and `.armorcache`
     /// can optimize and persist translations for it.
     pub fn add_pe_hints(&self, mut module: crate::hints::ModuleHints) {
-        let bloom_lo = if module.identity.image_base != 0 {
-            module.base.min(module.identity.image_base)
-        } else {
-            module.base
-        };
-        Self::bloom_mark(&self.module_bloom, bloom_lo, module.end);
+        // Mark `module.base..module.end` directly (and `image_base` separately
+        // only when relocated, never spanning the gap between them so a distant
+        // relocation cannot saturate all 512 bits of `module_bloom`).
+        Self::bloom_mark(&self.module_bloom, module.base, module.end);
+        if module.identity.image_base != 0 && module.identity.image_base != module.base {
+            let img_end = module
+                .identity
+                .image_base
+                .saturating_add(u64::from(module.identity.size_of_image));
+            Self::bloom_mark(&self.module_bloom, module.identity.image_base, img_end);
+        }
         if !self.cfg.volatile_metadata {
             // Nothing relaxes on metadata, so nothing needs its fences.
             module.metadata_ranges.clear();
@@ -5983,6 +5988,7 @@ impl<H: Host> Cache<H> {
             MAX_MODULE_CACHE_BYTES, RecordSpan, index_module,
         };
         let load_disk_seq = self.disk_inval_seq.load(Ordering::Acquire);
+        let load_epoch = self.epoch.load(Ordering::Acquire);
         let expected = CacheKey::for_module(
             self.cfg.build_tag,
             &self.cfg,
@@ -6155,6 +6161,7 @@ impl<H: Host> Cache<H> {
                     ro_hints_gen,
                     &mut slot.batch,
                     Some((load_disk_seq, base, end)),
+                    load_epoch,
                     true,
                     None,
                 );
@@ -6407,6 +6414,7 @@ impl<H: Host> Cache<H> {
                 cluster.ro_hints_gen,
                 &mut slot.batch,
                 Some((pre_seq, span_lo, span_hi)),
+                ep0,
                 false,
                 Some(&mut tombstoned_rvas),
             );
@@ -6472,6 +6480,7 @@ impl<H: Host> Cache<H> {
         ro_hints_gen: Option<u64>,
         batch: &mut DecodeBatch,
         check_inval: Option<(u64, u64, u64)>,
+        ep0: u64,
         enforce_half_cap: bool,
         mut tombstoned_out: Option<&mut Vec<u32>>,
     ) -> (usize, u64) {
@@ -6525,6 +6534,9 @@ impl<H: Host> Cache<H> {
         // and pre-link intra-batch + cross-cluster direct exits before one
         // batched `flush_icache`.
         let mut g = self.lock_code(Some(st));
+        if self.epoch.load(Ordering::Acquire) != ep0 {
+            return (0, 0);
+        }
         if let Some((seq0, check_lo, check_hi)) = check_inval
             && self.disk_inval_seq.load(Ordering::Acquire) != seq0
             && self
@@ -8706,7 +8718,14 @@ impl<H: Host> Cache<H> {
             let mut snap_len = 0usize;
             let mut any_checked = false;
             let mut all_immutable = true;
-            let mut_seq0 = self.page_mut_seq.load(Ordering::Acquire);
+            // Dekker pair with `page_mut_seq.fetch_add(SeqCst) -> bloom_may_hit(SeqCst)`:
+            // mark `page_bloom` BEFORE sampling `mut_seq0` so no concurrent
+            // protect/commit/release can observe an unset bloom bit and skip
+            // `PageLock` while we pass the `mut_seq0` check with stale `query` info.
+            for &p in &unique[..ulen] {
+                Self::bloom_mark(&self.page_bloom, p, p.saturating_add(ps));
+            }
+            let mut_seq0 = self.page_mut_seq.load(Ordering::SeqCst);
             {
                 let g = self.pages.lock_with(|| {});
                 for &p in &unique[..ulen] {
@@ -8778,7 +8797,7 @@ impl<H: Host> Cache<H> {
             {
                 let mut g = self.pages.lock_with(|| {});
                 let untracked_raced = ask[..ask_len].iter().any(|&(_, g0)| g0.is_none())
-                    && self.page_mut_seq.load(Ordering::Acquire) != mut_seq0;
+                    && self.page_mut_seq.load(Ordering::SeqCst) != mut_seq0;
                 if untracked_raced
                     || ask[..ask_len]
                         .iter()
@@ -9456,9 +9475,11 @@ impl<H: Host> Cache<H> {
         self.cold.single.lock_with(|| {}).insert(rip);
         self.has_single.store(true, Ordering::Release);
         if self.cfg.disk_cache {
-            self.disk_invalidate(rip, rip.saturating_add(1), |d| {
-                d.taint_writable_range(rip, rip.saturating_add(1))
-            });
+            let hi = rip.saturating_add(1);
+            let mut d = self.cold.disk.lock_with(|| {});
+            let _ = d.taint_writable_range(rip, hi);
+            let seq = self.disk_inval_seq.fetch_add(1, Ordering::Release) + 1;
+            d.note_invalidation(seq, rip, hi);
         }
         self.invalidate_st(None, rip, rip.saturating_add(1));
     }
@@ -9485,7 +9506,7 @@ impl<H: Host> Cache<H> {
         if lo >= hi {
             return;
         }
-        self.page_mut_seq.fetch_add(1, Ordering::Release);
+        self.page_mut_seq.fetch_add(1, Ordering::SeqCst);
         let mod_hit = Self::bloom_may_hit(&self.module_bloom, lo, hi);
         if self.cfg.smc && !mod_hit && !Self::bloom_may_hit(&self.page_bloom, lo, hi) {
             return;
@@ -9568,7 +9589,7 @@ impl<H: Host> Cache<H> {
         if !self.cfg.smc || lo >= hi {
             return false;
         }
-        self.page_mut_seq.fetch_add(1, Ordering::Release);
+        self.page_mut_seq.fetch_add(1, Ordering::SeqCst);
         let (first, ps) = self.page_of(lo);
         let hi_aligned = hi.saturating_add(ps - 1) & !(ps - 1);
         if first >= hi_aligned {
@@ -9732,7 +9753,7 @@ impl<H: Host> Cache<H> {
         if !self.cfg.smc || lo >= hi {
             return false;
         }
-        self.page_mut_seq.fetch_add(1, Ordering::Release);
+        self.page_mut_seq.fetch_add(1, Ordering::SeqCst);
         let (first, ps) = self.page_of(lo);
         let hi_aligned = hi.saturating_add(ps - 1) & !(ps - 1);
         if first >= hi_aligned {
@@ -9847,7 +9868,7 @@ impl<H: Host> Cache<H> {
     /// Drop translations covering `[lo, hi)` because guest execute permission
     /// was removed (`RX -> R` / `RX -> NONE`) without modifying guest bytes.
     pub fn invalidate_nx(&self, lo: u64, hi: u64) -> usize {
-        self.page_mut_seq.fetch_add(1, Ordering::Release);
+        self.page_mut_seq.fetch_add(1, Ordering::SeqCst);
         let (first, _) = self.page_of(lo);
         {
             let mut g = self.pages.lock_with(|| {});
@@ -9866,7 +9887,7 @@ impl<H: Host> Cache<H> {
     /// arriving via `drain()`, drop `guest` without clobbering the remote
     /// protection and hold off re-protecting RX briefly.
     pub fn begin_protect(&self, lo: u64, hi: u64, from_xproc: bool) {
-        self.page_mut_seq.fetch_add(1, Ordering::Release);
+        self.page_mut_seq.fetch_add(1, Ordering::SeqCst);
         let (first, ps) = self.page_of(lo);
         let hi_aligned = hi.saturating_add(ps - 1) & !(ps - 1);
         let hold = if from_xproc {
@@ -9941,7 +9962,7 @@ impl<H: Host> Cache<H> {
     /// process made the range writable (e.g. `WriteProcessMemory`'s RWX
     /// protect before its write), and invalidate on success.
     pub fn end_protect(&self, lo: u64, hi: u64, ok: bool, writable_new: bool, from_xproc: bool) {
-        self.page_mut_seq.fetch_add(1, Ordering::Release);
+        self.page_mut_seq.fetch_add(1, Ordering::SeqCst);
         let (first, ps) = self.page_of(lo);
         let hi_aligned = hi.saturating_add(ps - 1) & !(ps - 1);
         if !from_xproc && self.cfg.smc && !Self::bloom_may_hit(&self.page_bloom, first, hi) {
@@ -10033,9 +10054,13 @@ impl<H: Host> Cache<H> {
     /// raise `protect_pending` so no compile re-takes it during the commit,
     /// and drop the translations.
     pub fn begin_commit(&self, lo: u64, hi: u64) {
-        self.page_mut_seq.fetch_add(1, Ordering::Release);
+        self.page_mut_seq.fetch_add(1, Ordering::SeqCst);
         let (first, ps) = self.page_of(lo);
+        let mod_hit = self.cfg.disk_cache && Self::bloom_may_hit(&self.module_bloom, lo, hi);
         if self.cfg.smc && !Self::bloom_may_hit(&self.page_bloom, first, hi) {
+            if mod_hit {
+                self.invalidate_st(None, lo, hi);
+            }
             return;
         }
         let mut tracked = false;
@@ -10051,7 +10076,7 @@ impl<H: Host> Cache<H> {
                 rec.generation += 1;
             }
         }
-        if tracked || !self.cfg.smc {
+        if tracked || !self.cfg.smc || mod_hit {
             self.invalidate_st(None, lo, hi);
         }
     }
@@ -10061,9 +10086,13 @@ impl<H: Host> Cache<H> {
     /// protection: forget any hold (never restore an old protection over
     /// it), bump the generations and drop the translations, as `end_protect`.
     pub fn end_commit(&self, lo: u64, hi: u64, ok: bool, writable_new: bool, from_xproc: bool) {
-        self.page_mut_seq.fetch_add(1, Ordering::Release);
+        self.page_mut_seq.fetch_add(1, Ordering::SeqCst);
         let (first, _) = self.page_of(lo);
-        if self.cfg.smc && !Self::bloom_may_hit(&self.page_bloom, first, hi) {
+        let mod_hit = self.cfg.disk_cache && Self::bloom_may_hit(&self.module_bloom, lo, hi);
+        if !from_xproc && self.cfg.smc && !Self::bloom_may_hit(&self.page_bloom, first, hi) {
+            if ok && mod_hit {
+                self.invalidate_st(None, lo, hi);
+            }
             return;
         }
         let hold = if ok && from_xproc && writable_new {
@@ -10095,7 +10124,7 @@ impl<H: Host> Cache<H> {
         // With SMC tracking every translated page has a record: a commit of
         // untracked (fresh) memory has nothing to drop, so heap growth never
         // takes the code lock.
-        if ok && (tracked || !self.cfg.smc) {
+        if ok && (tracked || from_xproc || !self.cfg.smc || mod_hit) {
             self.invalidate_st(None, lo, hi);
         }
     }
@@ -10104,7 +10133,7 @@ impl<H: Host> Cache<H> {
     /// a remote `WriteProcessMemory` finished writing, so clear any cross-process
     /// hold, bump page generations and drop translations in `[lo, hi)`.
     pub fn flush_icache_range(&self, lo: u64, hi: u64) {
-        self.page_mut_seq.fetch_add(1, Ordering::Release);
+        self.page_mut_seq.fetch_add(1, Ordering::SeqCst);
         // The bytes changed (often by another process, with no protect or
         // write fault Armor saw): the static proofs derived from them go too.
         self.forget_proofs(lo, hi);
@@ -10146,7 +10175,7 @@ impl<H: Host> Cache<H> {
         if lo >= hi {
             return;
         }
-        self.page_mut_seq.fetch_add(1, Ordering::Release);
+        self.page_mut_seq.fetch_add(1, Ordering::SeqCst);
         let mod_hit = Self::bloom_may_hit(&self.module_bloom, lo, hi);
         if mod_hit {
             self.forget_proofs(lo, hi);
@@ -10195,8 +10224,14 @@ impl<H: Host> Cache<H> {
             self.has_unaligned.store(true, Ordering::Release);
             self.stats.unaligned.fetch_add(1, Ordering::Relaxed);
             if self.cfg.disk_cache {
-                // Persisted with the module's file (`.armorcache` trailer).
-                self.cold.disk.lock_with(|| {}).note_unaligned(rip);
+                // Persisted with the module's file (`.armorcache` trailer), and
+                // bump `disk_inval_seq` so an in-flight `publish_cached_batch`
+                // cannot race and publish a non-split disk region over `rip`.
+                let hi = rip.saturating_add(1);
+                let mut d = self.cold.disk.lock_with(|| {});
+                d.note_unaligned(rip);
+                let seq = self.disk_inval_seq.fetch_add(1, Ordering::Release) + 1;
+                d.note_invalidation(seq, rip, hi);
             }
         }
         self.invalidate_st(None, rip, rip.saturating_add(1));

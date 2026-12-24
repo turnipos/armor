@@ -227,21 +227,10 @@ pub fn vm_cache_invalidate(lo: u64, len: usize) {
     c.remove_overlap(page_lo, page_hi);
 }
 
-/// Drop cached VM metadata belonging to the allocation containing `addr`,
-/// without wiping unrelated regions.
-pub fn vm_cache_invalidate_alloc(addr: u64) {
-    if addr == 0 {
-        vm_cache_invalidate_all();
-        return;
-    }
-    let mut c = VM_CACHE.lock_with(|| {});
-    VM_CACHE_GEN.fetch_add(1, Ordering::AcqRel);
-    let _ = c.remove_alloc(addr);
-}
-
-/// Drop cached VM metadata for an `UnmapViewOfSection` address that may be an
-/// interior 64 KiB-aligned address; conservatively clears if no cached entry
-/// resolves its owning allocation.
+/// Drop cached VM metadata for an `UnmapViewOfSection` or `len == 0`
+/// `MEM_DECOMMIT`/`MEM_RELEASE` address that may be an interior 64 KiB-aligned
+/// address; conservatively clears if no cached entry resolves its owning
+/// allocation.
 pub fn vm_cache_invalidate_view(addr: u64) {
     if addr == 0 {
         vm_cache_invalidate_all();
@@ -255,11 +244,12 @@ pub fn vm_cache_invalidate_view(addr: u64) {
 }
 
 /// Drop cached VM metadata overlapping `[lo, lo + len)`, or the allocation at
-/// `lo` when `len == 0` (e.g. `MEM_RELEASE` or unmap where the kernel derives
-/// size), falling back to a full clear only if `lo == 0`.
+/// `lo` when `len == 0` (e.g. `MEM_RELEASE`/`MEM_DECOMMIT` or unmap where the
+/// kernel derives size), conservatively clearing if `lo`'s allocation isn't
+/// resolved in `VM_CACHE`.
 pub fn vm_cache_invalidate_range_or_all(lo: u64, len: usize) {
     if len == 0 {
-        vm_cache_invalidate_alloc(lo);
+        vm_cache_invalidate_view(lo);
     } else {
         vm_cache_invalidate(lo, len);
     }
