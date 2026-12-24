@@ -150,6 +150,20 @@ struct ThreadData {
     /// Stack of outer non-fast state saved when `BTCpuSimulate` is entered
     /// recursively while an outer `unixcall` has `sync.is_stale() == true`.
     nested_fast: Vec<SavedNonFast>,
+    /// 4-entry generation-checked front-cache for `host::query_cached` (lock-free).
+    vm_cache: mem::ThreadVmCache,
+}
+
+/// Pointer to this thread's private `ThreadVmCache`, or `None` before
+/// `BTCpuThreadInit` / after `BTCpuThreadTerm`.
+pub(super) fn thread_vm_cache() -> Option<*mut mem::ThreadVmCache> {
+    let p = this_thread();
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: `p` is this thread's live `ThreadData`; callers never hold
+    // `&mut ThreadData` across `query_cached`.
+    Some(unsafe { core::ptr::addr_of_mut!((*p).vm_cache) })
 }
 
 /// Per-thread host stack for the runtime glue (`CpuState.gpr[4]` -> SP).
@@ -319,12 +333,12 @@ pub fn process_init() -> Result<(), &'static str> {
         barrier: host::barrier_probe(),
         cache_dir,
     };
-    // 2 x 256 MiB arenas + 256K-entry L2: fewer arena reuses and L2 collisions
-    // in big 32-bit games (Fallout 3, BO2); reserved above 4 GiB, committed lazily.
+    // 2 x 256 MiB arenas + 16K-entry L2 (256 KiB; `Table::grown_for` pre-sizes
+    // on warm `.armorcache` loads); reserved above 4 GiB, committed lazily.
     let cfg = Config {
         arena_size: 256 << 20,
         arenas: 2,
-        l2_log2: 18,
+        l2_log2: 14,
         max_threads: 512,
         opts,
         smc: true,
@@ -642,6 +656,7 @@ pub fn thread_init() {
         retry: false,
         host_stack,
         nested_fast: Vec::new(),
+        vm_cache: mem::ThreadVmCache::new(),
     });
     // The doorbell is the low half of the runtime's poll word (rt.rs `DOORBELL`).
     td.cpu_area.suspend_doorbell = core::ptr::addr_of_mut!(td.thread.state.rt[W_POLL]).cast();
@@ -823,16 +838,18 @@ pub extern "C" fn simulate() {
     let c = cache();
     loop {
         let stop = {
-            // SAFETY: this thread's own data; no nested callback can run inside `c.run`.
-            let td = unsafe { &mut *p };
+            // SAFETY: project only `thread` (never `&mut ThreadData`) so
+            // `query_cached` inside `fetch` / `Host::query` can access
+            // `(*p).vm_cache` without aliasing `&mut ThreadData`.
+            let thread = unsafe { &mut (*p).thread };
             if armor_runtime::sampler::on() {
-                let st: *mut CpuState = &mut *td.thread.state;
+                let st: *mut CpuState = &mut *thread.state;
                 // SAFETY: this thread's registered state, back from a stop.
                 if unsafe { armor_runtime::sampler::at_stop(c, st) } {
                     print_samples();
                 }
             }
-            c.run(&mut td.thread, &fetch, None)
+            c.run(thread, &fetch, None)
         };
         match stop {
             // A `call` to the bridge page: never compiled (Host::is_native).
@@ -859,6 +876,10 @@ pub extern "C" fn simulate() {
                 core::mem::take(&mut td.retry)
             } => {}
             Stop::Fault { reason, rip } => {
+                // Fetch before borrowing `&mut ThreadData` so `query_cached` can
+                // access `(*p).vm_cache` without aliasing `&mut ThreadData`.
+                let mut b = [0u8; 2];
+                let insn = (fetch(rip, &mut b) == 2).then_some(b);
                 let r = {
                     // SAFETY: this thread's own data.
                     let td = unsafe { &mut *p };
@@ -866,8 +887,6 @@ pub extern "C" fn simulate() {
                         td.thread.state.eflags_sys &= !armor_runtime::cache::EFLAGS_TF;
                     }
                     let fault = td.fault.take();
-                    let mut b = [0u8; 2];
-                    let insn = (fetch(rip, &mut b) == 2).then_some(b);
                     if reason == Reason::Protection && insn == Some([0xcd, 0x29]) {
                         line("armor: __fastfail(")
                             .x(td.thread.state.gpr[gpr::ECX] & 0xffff_ffff)
@@ -1911,7 +1930,7 @@ pub fn pdata_hints(pc: u64) -> Option<(Vec<AddrRange>, Vec<AddrRange>)> {
     // every unmap/free/protect that could change that evicts or resets it.
     let img = unsafe { core::slice::from_raw_parts(base as *const u8, (end - base) as usize) };
     let cfg = armor_pdata::Config {
-        max_insts: 8_192,
+        max_insts: 2_048,
         ..if PDATA_WHOLE.load(Acquire) {
             armor_pdata::Config::WHOLE_FRAME
         } else {

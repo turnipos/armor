@@ -44,6 +44,7 @@ const SECTION_QUERY: u32 = 0x0001;
 const SECTION_MAP_READ: u32 = 0x0004;
 const PAGE_READONLY: u32 = 0x02;
 const SEC_COMMIT: u32 = 0x0800_0000;
+const MEM_TOP_DOWN: u32 = 0x0010_0000;
 const VIEW_UNMAP: u32 = 2;
 
 const IO_CHUNK: usize = 4 << 20;
@@ -387,8 +388,10 @@ pub fn map_file(nt_dir: &[u16], name: &str, max_bytes: usize) -> Option<armor_ru
         let mut base: PVOID = core::ptr::null_mut();
         let mut off: i64 = 0;
         let mut view_size: usize = 0;
+        // Map top-down first so read-only `.armorcache` views stay out of the
+        // low VA space needed by guest stacks/images, falling back to `0`.
         // SAFETY: maps a read-only private view of `sec` into the current process.
-        let mst = unsafe {
+        let mut mst = unsafe {
             NtMapViewOfSection(
                 sec,
                 (-1isize) as HANDLE,
@@ -398,10 +401,30 @@ pub fn map_file(nt_dir: &[u16], name: &str, max_bytes: usize) -> Option<armor_ru
                 &mut off,
                 &mut view_size,
                 VIEW_UNMAP,
-                0,
+                MEM_TOP_DOWN,
                 PAGE_READONLY,
             )
         };
+        if mst < 0 {
+            base = core::ptr::null_mut();
+            off = 0;
+            view_size = 0;
+            // SAFETY: fallback mapping with allocation_type = 0.
+            mst = unsafe {
+                NtMapViewOfSection(
+                    sec,
+                    (-1isize) as HANDLE,
+                    &mut base,
+                    0,
+                    0,
+                    &mut off,
+                    &mut view_size,
+                    VIEW_UNMAP,
+                    0,
+                    PAGE_READONLY,
+                )
+            };
+        }
         // SAFETY: section handle is no longer needed after mapping the view.
         unsafe { NtClose(sec) };
         if mst < 0 || base.is_null() || view_size < size {

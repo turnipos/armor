@@ -13,9 +13,10 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 pub const HEAP_RESERVE: usize = 256 << 20;
 const HEAP_GROWABLE: u32 = 2;
 /// Threshold above which allocations go directly through `virt_alloc_high`
-/// (keeps `Thread`'s 16 KiB `l1`/`ras` buffers and larger tables strictly
-/// above 4 GiB and off the small-block heap).
-const LARGE_ALLOC: usize = 16 << 10;
+/// (keeps 16–64 KiB allocations like `Thread`'s 16 KiB `l1` table on the
+/// 256 MiB high `RtlHeap` instead of burning 64 KiB syscalls, while sending
+/// large tables like L2 directly to `virt_alloc_high`).
+const LARGE_ALLOC: usize = 128 << 10;
 /// `RtlAllocateHeap`'s alignment on 64-bit.
 const HEAP_ALIGN: usize = 16;
 

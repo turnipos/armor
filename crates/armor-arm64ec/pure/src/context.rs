@@ -194,6 +194,49 @@ pub fn pack_arm_context(st: &CpuState, rip: u64, teb: u64, avx: bool) -> (ArmCon
     (c, flags)
 }
 
+/// Fold all 6 ARM64EC hardware `FPSR` cumulative sticky bits
+/// (`IOC=0 -> IE=0`, `IDC=7 -> DE=1`, `DZC=1 -> ZE=2`, `OFC=2 -> OE=3`,
+/// `UFC=3 -> UE=4`, `IXC=4 -> PE=5`) into `mxcsr`.
+#[inline(always)]
+pub const fn fold_fpsr_to_mxcsr(mxcsr: u32, fpsr: u64) -> u32 {
+    mxcsr
+        | ((fpsr & 1) as u32)
+        | ((((fpsr >> 7) & 1) as u32) << 1)
+        | ((((fpsr >> 1) & 0xf) as u32) << 2)
+}
+
+/// Convert `mxcsr[5:0]` into ARM64EC `FPSR` cumulative sticky bits (`const` twin
+/// of `ec_fp_env(mxcsr).1`).
+#[inline(always)]
+pub const fn mxcsr_sticky_to_fpsr(mxcsr: u32) -> u64 {
+    ((mxcsr & 1) as u64)
+        | ((((mxcsr >> 1) & 1) as u64) << 7)
+        | ((((mxcsr >> 2) & 0xf) as u64) << 1)
+}
+
+/// Compute `(stored_mxcsr, want_fpsr)` when entering live-FPSR simulation mode.
+///
+/// When all SSE exceptions are masked (`(mxcsr & 0x1f80) == 0x1f80`), hardware
+/// `FPSR` becomes the single live home for sticky status bits `[5:0]`, and
+/// `stored_mxcsr` clears `[5:0]` so default `0x1f80` stays `0x1f80` (keeping
+/// `direct_ec_stub`, `armor_ec_ret_fast`, `armor_ec_fast_enter`, and
+/// `armor_ec_fast_exit` on their zero-ping-pong fast path). `Op::GetMxcsr`
+/// still returns `stored_mxcsr | fold(FPSR)` exactly, while any explicit guest
+/// `ldmxcsr` writing non-zero sticky bits leaves `CpuState.mxcsr != 0x1f80` and
+/// triggers the exact slow sync.
+///
+/// When any SSE exception is unmasked (`(mxcsr & 0x1f80) != 0x1f80`), `glue::enter`
+/// runs in `OFF_FP_ARMED = 1` save/zero/restore mode, so sticky bits stay in
+/// `stored_mxcsr` and `want_fpsr` starts at `0`.
+#[inline(always)]
+pub const fn prepare_live_fpsr_entry(mxcsr: u32) -> (u32, u64) {
+    if (mxcsr & 0x1f80) == 0x1f80 {
+        (mxcsr & !0x3f, mxcsr_sticky_to_fpsr(mxcsr))
+    } else {
+        (mxcsr, 0)
+    }
+}
+
 /// Decode unmasked MXCSR status flags into the Windows NTSTATUS code per
 /// Windows x64 / Wine `signal_x86_64.c`.
 pub fn decode_simd_fp_exception(mxcsr: u32) -> u32 {
@@ -774,5 +817,42 @@ mod tests {
         assert!(is_emulator_stack_fault(0x1_001f_daf0, limit, base));
         assert!(!is_emulator_stack_fault(0x0165_f000, limit, base));
         assert!(!is_emulator_stack_fault(0x1_001f_daf0, 0, base));
+    }
+
+    #[test]
+    fn live_fpsr_entry_preserves_sticky_bits_and_keeps_default_mxcsr_fast() {
+        // Exhaustive check: `mxcsr_sticky_to_fpsr` agrees with `ec_fp_env(mx).1`
+        // and `fold_fpsr_to_mxcsr` is an exact inverse across all 6 sticky bits.
+        for sticky in 0..=0x3fu32 {
+            let mx = 0x1f80 | sticky;
+            let (_, ec_fpsr) = ec_fp_env(mx);
+            assert_eq!(mxcsr_sticky_to_fpsr(mx), ec_fpsr, "sticky={sticky:#x}");
+            let (stored, want_fpsr) = prepare_live_fpsr_entry(mx);
+            // Default MXCSR stays `0x1f80` so fast-path `eor w12, w11, #0x1f80` hits!
+            assert_eq!(stored, 0x1f80, "sticky={sticky:#x}");
+            assert_eq!(want_fpsr, ec_fpsr, "sticky={sticky:#x}");
+            // `Op::GetMxcsr` (`stored | fold(FPSR)`) recovers the exact sticky bits.
+            assert_eq!(fold_fpsr_to_mxcsr(stored, want_fpsr), mx);
+        }
+        // Persistent EC stub SEH fault path: folding `arm.Fpsr` (including IDC->DE
+        // and IXC->PE) into stripped `st.mxcsr == 0x1f80` reconstructs exact MXCSR.
+        let arm_fpsr = (1u64 << 0) | (1u64 << 4) | (1u64 << 7); // IOC | IXC | IDC
+        assert_eq!(fold_fpsr_to_mxcsr(0x1f80, arm_fpsr), 0x1f80 | 0x23);
+        // Explicit `ldmxcsr` with non-zero sticky bits sets `CpuState.mxcsr = 0x1fa0`
+        // and clears hardware `FPSR = 0`: `mxcsr != 0x1f80` forces the exact slow
+        // boundary sync, and folding `FPSR = 0` preserves `0x1fa0`.
+        let explicit_ldmxcsr = 0x1fa0u32;
+        assert_ne!(explicit_ldmxcsr, 0x1f80);
+        assert_eq!(fold_fpsr_to_mxcsr(explicit_ldmxcsr, 0), explicit_ldmxcsr);
+        // Non-default rounding/FTZ/DAZ with all masked: strips sticky bits into FPSR
+        // while keeping `stored != 0x1f80` so FPCR slow sync still runs.
+        let (stored_ftz, fpsr_ftz) = prepare_live_fpsr_entry(0x9fa5);
+        assert_eq!(stored_ftz, 0x9f80);
+        assert_eq!(fold_fpsr_to_mxcsr(stored_ftz, fpsr_ftz), 0x9fa5);
+        // Unmasked exceptions (`(mx & 0x1f80) != 0x1f80`): keep sticky bits in
+        // `CpuState.mxcsr` and start host FPSR at 0 for `OFF_FP_ARMED = 1`.
+        let (stored_unmasked, fpsr_unmasked) = prepare_live_fpsr_entry(0x1f00 | 0x25);
+        assert_eq!(stored_unmasked, 0x1f25);
+        assert_eq!(fpsr_unmasked, 0);
     }
 }

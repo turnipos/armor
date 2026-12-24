@@ -3,14 +3,15 @@
 
 use alloc::vec::Vec;
 
-/// Power-of-two size classes (32 B..=64 KiB) of the DLL's allocator: each a free
-/// list refilled from chunks of direct-syscall pages (no ntdll heap).
-pub const BIN_CLASSES: usize = 12;
+/// Power-of-two size classes (32 B..=16 KiB) of the DLL's allocator: each a free
+/// list refilled from 64 KiB chunks of direct-syscall pages (no ntdll heap).
+/// Allocations > 16 KiB get their own pages and are released directly on free.
+pub const BIN_CLASSES: usize = 10;
 pub const BIN_MIN_SHIFT: u32 = 5; // 32 B
-pub const BIN_MAX_SIZE: usize = 1 << (BIN_MIN_SHIFT + BIN_CLASSES as u32 - 1); // 64 KiB
+pub const BIN_MAX_SIZE: usize = 1 << (BIN_MIN_SHIFT + BIN_CLASSES as u32 - 1); // 16 KiB
 
 /// Map an allocation size to `(bin_index, rounded_alloc_size)` for the size
-/// classes, or `None` for zero-sized / > 64 KiB allocations (their own pages).
+/// classes, or `None` for zero-sized / > 16 KiB allocations (their own pages).
 #[inline(always)]
 pub fn bin_class(size: usize) -> Option<(usize, usize)> {
     if size == 0 || size > BIN_MAX_SIZE {
@@ -19,6 +20,19 @@ pub fn bin_class(size: usize) -> Option<(usize, usize)> {
     let pow = size.max(1 << BIN_MIN_SHIFT).next_power_of_two();
     let idx = (pow.trailing_zeros() - BIN_MIN_SHIFT) as usize;
     Some((idx, pow))
+}
+
+/// Cap on hot intrusive free-list entries for page-sized bins (4K: 16, 8K: 8,
+/// 16K: 4 = 64 KiB hot per class) before excess freed blocks move to the
+/// out-of-band cold ring and unpin physical pages via `MADV_DONTNEED`.
+#[inline(always)]
+pub const fn bin_hot_cap(size: usize) -> usize {
+    match size {
+        4096 => 16,
+        8192 => 8,
+        16384 => 4,
+        _ => usize::MAX,
+    }
 }
 
 pub fn env_is(v: &[u16], s: &str) -> bool {
@@ -108,6 +122,7 @@ mod tests {
 
     #[test]
     fn bin_class_covers_boundaries_and_rejects_out_of_range() {
+        assert_eq!(BIN_MAX_SIZE, 16384);
         assert_eq!(bin_class(0), None);
         assert_eq!(bin_class(1), Some((0, 32)));
         assert_eq!(bin_class(32), Some((0, 32)));
@@ -116,9 +131,16 @@ mod tests {
         assert_eq!(bin_class(2049), Some((7, 4096)));
         assert_eq!(bin_class(4096), Some((7, 4096)));
         assert_eq!(bin_class(4097), Some((8, 8192)));
-        assert_eq!(bin_class(65536), Some((11, 65536)));
-        assert_eq!(bin_class(65537), None);
+        assert_eq!(bin_class(8192), Some((8, 8192)));
+        assert_eq!(bin_class(8193), Some((9, 16384)));
+        assert_eq!(bin_class(16384), Some((9, 16384)));
+        assert_eq!(bin_class(16385), None);
+        assert_eq!(bin_class(65536), None);
         assert_eq!(bin_class(usize::MAX), None);
+        assert_eq!(bin_hot_cap(2048), usize::MAX);
+        assert_eq!(bin_hot_cap(4096), 16);
+        assert_eq!(bin_hot_cap(8192), 8);
+        assert_eq!(bin_hot_cap(16384), 4);
     }
 
     #[test]

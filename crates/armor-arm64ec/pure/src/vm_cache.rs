@@ -134,6 +134,76 @@ impl VmCache {
     }
 }
 
+/// 4-entry generation-checked per-thread front-cache in front of the shared
+/// `VM_CACHE` spinlock. Any global invalidation bumps `VM_CACHE_GEN`, causing
+/// lock-free O(1) invalidation on the next lookup.
+#[derive(Clone, Copy, Debug)]
+pub struct ThreadVmCache {
+    epoch: u64,
+    next: usize,
+    slots: [VmEntry; 4],
+}
+
+impl Default for ThreadVmCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ThreadVmCache {
+    pub const fn new() -> Self {
+        Self {
+            epoch: u64::MAX,
+            next: 0,
+            slots: [VmEntry::EMPTY; 4],
+        }
+    }
+
+    #[inline(always)]
+    pub fn lookup(&self, addr: u64, cur_gen: u64) -> Option<(u64, u64, u32, u32)> {
+        if self.epoch != cur_gen {
+            return None;
+        }
+        for e in &self.slots {
+            if e.end != 0 && addr >= e.base && addr < e.end {
+                return Some((e.base, e.end - e.base, e.state, e.protect));
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub fn insert(&mut self, cur_gen: u64, base: u64, size: u64, state: u32, protect: u32) {
+        let Some(end) = base.checked_add(size) else {
+            return;
+        };
+        if size == 0 {
+            return;
+        }
+        if self.epoch != cur_gen {
+            self.epoch = cur_gen;
+            self.next = 0;
+            self.slots = [VmEntry::EMPTY; 4];
+        }
+        for e in &mut self.slots {
+            if e.end != 0 && e.base == base && e.end == end {
+                e.state = state;
+                e.protect = protect;
+                return;
+            }
+        }
+        let i = self.next & 3;
+        self.slots[i] = VmEntry {
+            base,
+            alloc_base: 0,
+            end,
+            state,
+            protect,
+        };
+        self.next = self.next.wrapping_add(1);
+    }
+}
+
 /// Page-aligned half-open `[page_lo, page_hi)` covering `[lo, lo + len)`.
 /// Returns `None` when `len == 0`.
 pub fn page_aligned_range(lo: u64, len: usize) -> Option<(u64, u64)> {
@@ -393,5 +463,33 @@ mod tests {
         let mut hooked_tail = stub;
         hooked_tail[18] = 0x90;
         assert!(!is_unpatched_x64_syscall_stub(&hooked_tail));
+    }
+
+    #[test]
+    fn thread_vm_cache_hits_evicts_and_invalidates_on_gen_bump() {
+        let mut tc = ThreadVmCache::new();
+        assert_eq!(tc.lookup(0x10000, 0), None);
+        tc.insert(0, 0x10000, 0x4000, MEM_COMMIT, PAGE_EXECUTE_READ);
+        assert_eq!(
+            tc.lookup(0x12345, 0),
+            Some((0x10000, 0x4000, MEM_COMMIT, PAGE_EXECUTE_READ))
+        );
+        // Any generation bump invalidates all slots immediately.
+        assert_eq!(tc.lookup(0x12345, 1), None);
+        // Inserting under the new generation resets old slots.
+        tc.insert(1, 0x20000, 0x2000, MEM_COMMIT, PAGE_READWRITE);
+        assert_eq!(tc.lookup(0x10000, 1), None);
+        assert_eq!(
+            tc.lookup(0x21000, 1),
+            Some((0x20000, 0x2000, MEM_COMMIT, PAGE_READWRITE))
+        );
+        // Ring wraps cleanly across 4 slots.
+        for i in 0..4u64 {
+            tc.insert(1, 0x30000 + i * 0x10000, 0x1000, MEM_COMMIT, PAGE_READONLY);
+        }
+        assert_eq!(tc.lookup(0x20000, 1), None);
+        for i in 0..4u64 {
+            assert!(tc.lookup(0x30000 + i * 0x10000, 1).is_some());
+        }
     }
 }

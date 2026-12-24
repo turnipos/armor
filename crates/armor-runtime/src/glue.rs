@@ -2275,375 +2275,201 @@ pub fn ic_miss_stub(stub: u64, lit: u64, branch: u64) -> Option<[u8; IC_MISS_STU
     Some(out)
 }
 
-/// Bytes of the shared island-header SSE disarm leaf helper ([`ec_disarm_sse`]).
-pub const EC_DISARM_SSE: usize = 80;
-/// Bytes of one persistent per-target direct ARM64EC entry-thunk stub ([`direct_ec_stub`]).
-pub const DIRECT_EC_STUB: usize = 160;
+/// Bytes of one persistent per-target direct ARM64EC entry-thunk stub ([`direct_ec_stub`]):
+/// exactly 128 bytes (2 cache lines) on both `!afp` and `+afp`.
+pub const DIRECT_EC_STUB: usize = 128;
+/// Byte offset of `.Llit_guest_rip` inside [`direct_ec_stub`] (read lock-free on SEH faults).
+pub const DIRECT_EC_GUEST_RIP_OFF: usize = 120;
 /// Byte offset of `.Lfallback` inside [`direct_ec_stub`].
-const DIRECT_EC_FALLBACK_OFF: u32 = 112;
-/// CMODX-safe `b .Lfallback` (`+112`) patched over `+0` (`nop`) on stub invalidation.
+const DIRECT_EC_FALLBACK_OFF: u32 = 96;
+/// CMODX-safe `b .Lfallback` (`+96`) patched over `+0` (`nop`) on stub invalidation.
 pub const DIRECT_EC_FALLBACK_PATCH: u32 = 0x1400_0000 | (DIRECT_EC_FALLBACK_OFF / 4);
+/// Exact instruction at `+4` inside every [`direct_ec_stub`] (`ldr w14, [x28, #OFF_FP_ARMED]`):
+/// never emitted by translated code or region prologues, so `armor_ec_fast_enter`
+/// uses it to distinguish a polymorphic L1 `direct_ec_stub` from translated code.
+pub const DIRECT_EC_SIG: u32 = 0xb940_0000 | ((OFF_FP_ARMED / 4) << 10) | (28 << 5) | 14;
 /// Offset of `TEB->ChpeV2CpuAreaInfo` on Windows ARM64EC (`x18`).
 const TEB_CHPE_CPU_AREA_OFF: u32 = 0x1788;
 
-/// Shared 80-byte leaf helper written into an island header (`+64..+144`) for
-/// direct ARM64EC stubs when SSE live-FPSR mode is armed (`OFF_FP_ARMED != 0`,
-/// x87 bit 8 clear, default MXCSR `0x1f80` masks/rounding): folds hardware FPSR
-/// into `CpuState.mxcsr`, synchronizes EC FPSR if needed, clears `OFF_FP_ARMED`,
-/// and clears FPCR on AFP hosts. 100% flag-free.
-///
-/// Inputs: `x28 = CpuState*`, `w11 = CpuState.mxcsr`.
-/// Clobbers: `x9, x10, x11, x12`.
-pub fn ec_disarm_sse(afp: bool) -> [u8; EC_DISARM_SSE] {
-    let mut a = Asm::new();
-    let check_fpsr = a.label();
-    let check_fpcr = a.label();
-    let done = a.label();
-    a.push(str32(PReg::ZR, STATE, OFF_FP_ARMED));
-    a.push(Inst::MrsFp {
-        reg: FpReg::Fpsr,
-        rd: x(9),
-    });
-    a.push(Inst::Cbz {
-        nz: false,
-        sz: Sz::X,
-        rt: x(9),
-        target: check_fpsr,
-    });
-    a.push(Inst::LogImm {
-        op: LogOp::And,
-        sz: Sz::W,
-        rd: x(12),
-        rn: x(9),
-        imm: 1,
-    });
-    a.push(Inst::Alu {
-        op: AluOp::Orr,
-        sz: Sz::W,
-        rd: x(11),
-        rn: x(11),
-        rm: x(12),
-        shift: Shift::Lsl,
-        amt: 0,
-    });
-    a.push(Inst::LogImm {
-        op: LogOp::And,
-        sz: Sz::W,
-        rd: x(12),
-        rn: x(9),
-        imm: 0x1e,
-    });
-    a.push(Inst::Alu {
-        op: AluOp::Orr,
-        sz: Sz::W,
-        rd: x(11),
-        rn: x(11),
-        rm: x(12),
-        shift: Shift::Lsl,
-        amt: 1,
-    });
-    a.push(str32(x(11), STATE, state::MXCSR));
-    a.bind(check_fpsr);
-    a.push(Inst::LogImm {
-        op: LogOp::And,
-        sz: Sz::W,
-        rd: x(10),
-        rn: x(11),
-        imm: 1,
-    });
-    a.push(Inst::Bitfield {
-        op: BfOp::Ubfm,
-        sz: Sz::W,
-        rd: x(12),
-        rn: x(11),
-        immr: 2,
-        imms: 5,
-    });
-    a.push(Inst::Alu {
-        op: AluOp::Orr,
-        sz: Sz::W,
-        rd: x(10),
-        rn: x(10),
-        rm: x(12),
-        shift: Shift::Lsl,
-        amt: 1,
-    });
-    a.push(Inst::Bitfield {
-        op: BfOp::Ubfm,
-        sz: Sz::W,
-        rd: x(12),
-        rn: x(11),
-        immr: 1,
-        imms: 1,
-    });
-    a.push(Inst::Alu {
-        op: AluOp::Orr,
-        sz: Sz::W,
-        rd: x(10),
-        rn: x(10),
-        rm: x(12),
-        shift: Shift::Lsl,
-        amt: 7,
-    });
-    a.push(Inst::Alu {
-        op: AluOp::Eor,
-        sz: Sz::X,
-        rd: x(12),
-        rn: x(9),
-        rm: x(10),
-        shift: Shift::Lsl,
-        amt: 0,
-    });
-    a.push(Inst::Cbz {
-        nz: false,
-        sz: Sz::X,
-        rt: x(12),
-        target: check_fpcr,
-    });
-    a.push(Inst::MsrFp {
-        reg: FpReg::Fpsr,
-        rn: x(10),
-    });
-    a.bind(check_fpcr);
-    if afp {
-        a.push(Inst::MrsFp {
-            reg: FpReg::Fpcr,
-            rd: x(12),
-        });
-        a.push(Inst::Cbz {
-            nz: false,
-            sz: Sz::X,
-            rt: x(12),
-            target: done,
-        });
-        a.push(Inst::MsrFp {
-            reg: FpReg::Fpcr,
-            rn: PReg::ZR,
-        });
-        a.bind(done);
-        a.push(Inst::Ret(PReg::LR));
-    } else {
-        a.bind(done);
-        a.push(Inst::Ret(PReg::LR));
-        a.push(Inst::Nop);
-        a.push(Inst::Nop);
-        a.push(Inst::Nop);
-    }
-    let code = a.finish().expect("ec_disarm_sse encodes");
-    debug_assert_eq!(code.len(), EC_DISARM_SSE);
-    let mut out = [0u8; EC_DISARM_SSE];
-    out.copy_from_slice(&code);
-    out
-}
+const _: () = {
+    assert!(off(W_IN_SIM) - off(W_POLL) == 40);
+};
 
-/// Persistent 160-byte per-target direct ARM64EC entry-thunk stub placed in an
-/// island's non-discarded EC band (`[ISLAND_HDR, PERSIST_EC_BYTES)`).
+/// Persistent 128-byte (2-cache-line) per-target direct ARM64EC entry-thunk
+/// stub placed in an island's non-discarded EC band (`[ISLAND_HDR, PERSIST_EC_BYTES)`).
 ///
-/// Saves pinned `x23 = RAS_SP` to `CpuState` before clearing `W_IN_SIM = 0`,
-/// leaves simulation via `stlrb wzr, [CpuArea]`, checks the suspend doorbell
-/// (`W_POLL`), and executes a monomorphic `br x16` straight to `entry_thunk_pc`.
-/// Patching `+0` from `nop` to [`DIRECT_EC_FALLBACK_PATCH`] atomically routes
-/// all callers back through `armor_ec_fast_exit`.
+/// Supports zero-ping-pong FP boundary on both `!afp` and `+afp`: when
+/// `CpuState.mxcsr == 0x1f80` and x87 bit 8 is clear, hardware `FPSR` already
+/// holds all cumulative guest sticky bits, so `+afp` only clears `OFF_FP_ARMED`
+/// and `FPCR = 0` inline when `OFF_FP_ARMED != 0` (zero `mrs`/`msr fpsr`, zero
+/// `msr fpcr` for integer-only paths). Any non-`0x1f80` `mxcsr` (explicit
+/// `ldmxcsr` with sticky bits, non-default rounding/FTZ/DAZ, or unmasked) or
+/// x87 mode falls back to `ec_slow_addr` (`armor_ec_fast_exit`).
+///
+/// Saves pinned `x23 = RAS_SP` to `CpuState`, clears `W_IN_SIM = 0` via LRCPC2
+/// `stlur` (sharing `x15 = &W_POLL`), leaves simulation via RCsc
+/// `stlrb wzr, [CpuArea]` -> `ldar w17, [W_POLL]`, loads `ARMOR_X64_RET` via
+/// PC-relative `ldr lr` from `island_x64_ret_addr` (`±1 MiB`), and executes a
+/// monomorphic `br x16` straight to `entry_thunk_pc`. Patching `+0` from `nop`
+/// to [`DIRECT_EC_FALLBACK_PATCH`] atomically routes all callers back through
+/// `armor_ec_fast_exit`.
 #[allow(clippy::too_many_arguments)]
 pub fn direct_ec_stub(
     stub_addr: u64,
     ec_slow_addr: u64,
     ec_late_addr: u64,
-    ec_disarm_addr: u64,
+    island_x64_ret_addr: u64,
     guest_rip: u64,
     ec_target: u64,
     entry_thunk_pc: u64,
-    armor_x64_ret: u64,
     afp: bool,
 ) -> Option<[u8; DIRECT_EC_STUB]> {
-    let bl_disarm = branch_like(0x9400_0000, stub_addr + 100, ec_disarm_addr)?;
-    let b_late = branch(stub_addr + 108, ec_late_addr)?;
-    let b_slow = branch(stub_addr + 116, ec_slow_addr)?;
+    let b_slow = branch(stub_addr + 100, ec_slow_addr)?;
 
-    let ldr_lit64 = |rt: u32, delta_bytes: u32| -> u32 {
-        debug_assert_eq!(delta_bytes % 4, 0);
-        0x5800_0000u32 | (((delta_bytes >> 2) & 0x7_ffff) << 5) | rt
+    let ldr_lit64_signed = |rt: u32, delta_bytes: i64| -> Option<u32> {
+        if delta_bytes % 4 != 0 || !(-(1 << 20)..(1 << 20)).contains(&delta_bytes) {
+            return None;
+        }
+        Some(0x5800_0000u32 | ((((delta_bytes >> 2) as u32) & 0x7_ffff) << 5) | rt)
     };
+    let cbnz_w_signed = |rt: u32, delta_bytes: i64| -> Option<u32> {
+        if delta_bytes % 4 != 0 || !(-(1 << 20)..(1 << 20)).contains(&delta_bytes) {
+            return None;
+        }
+        Some(0x3500_0000u32 | ((((delta_bytes >> 2) as u32) & 0x7_ffff) << 5) | rt)
+    };
+    let w_ldr_x64_ret =
+        ldr_lit64_signed(30, island_x64_ret_addr.wrapping_sub(stub_addr + 60) as i64)?;
+    let w_cbnz_late = cbnz_w_signed(17, ec_late_addr.wrapping_sub(stub_addr + 88) as i64)?;
     // `ldr lr, [x4], #8` (post-index 64-bit load: Rt=30, Rn=4, imm9=+8)
     const LDR_LR_X4_POST8: u32 = 0xf840_849e;
-    // RCsc instructions (must be `stlr`/`stlrb`/`ldar`, NOT LRCPC2 `stlur`/`ldapur`,
-    // so `stlrb wzr, [CpuArea]` -> `ldar w17, [W_POLL]` enforces the SC Dekker late
-    // suspend check without a `dmb ish`).
-    const STLR_XZR_X15: u32 = 0xc89f_fdff; // stlr xzr, [x15]
+    // RCsc instructions (`stlrb`/`ldar`, NOT LRCPC2) so `stlrb wzr, [CpuArea]`
+    // -> `ldar w17, [W_POLL]` enforces the SC Dekker late suspend check without
+    // a `dmb ish`.
     const STLRB_WZR_X17: u32 = 0x089f_fe3f; // stlrb wzr, [x17]
-    const LDAR_W17_X17: u32 = 0x88df_fe31; // ldar w17, [x17]
+    const LDAR_W17_X15: u32 = 0x88df_fdf1; // ldar w17, [x15]
 
     let mut a = Asm::new();
     let fp_ready = a.label();
     let commit_exit = a.label();
-    let sp_aligned16 = a.label();
-    let disarm_sse = a.label();
-    let late = a.label();
     let fallback = a.label();
 
     // +0: CMODX invalidation gate (`nop` -> `b .Lfallback`)
     a.push(Inst::Nop);
-    // +4..+28: verify default MXCSR (0x1f80) and no x87 lazy mode (bit 8).
-    // On `!afp` hosts, hardware FPCR is already 0 and hardware FPSR holds all
-    // cumulative sticky status bits when `CpuState.mxcsr == 0x1f80`, so we clear
-    // `OFF_FP_ARMED` inline with zero `mrs`/`msr`/`bl ec_disarm_sse`.
+    // +4..+20: verify default MXCSR (0x1f80) and no x87 lazy mode (bit 8).
     a.push(ldr32(x(14), STATE, OFF_FP_ARMED));
     a.push(ldr32(x(11), STATE, state::MXCSR));
+    a.push(Inst::LogImm {
+        op: LogOp::Eor,
+        sz: Sz::W,
+        rd: x(12),
+        rn: x(11),
+        imm: 0x1f80,
+    });
+    a.push(Inst::Alu {
+        op: AluOp::Orr,
+        sz: Sz::W,
+        rd: x(12),
+        rn: x(12),
+        rm: x(14),
+        shift: Shift::Lsr,
+        amt: 8,
+    });
+    a.push(Inst::Cbz {
+        nz: true,
+        sz: Sz::W,
+        rt: x(12),
+        target: fallback,
+    });
+    // +24..+32: inline FP disarm (same 12-byte footprint on `+afp` and `!afp`).
+    // Hardware FPSR stays live across the boundary; only `+afp` resets FPCR=0.
+    a.push(Inst::Cbz {
+        nz: false,
+        sz: Sz::W,
+        rt: x(14),
+        target: fp_ready,
+    });
+    a.push(str32(PReg::ZR, STATE, OFF_FP_ARMED));
     if afp {
-        a.push(Inst::LogImm {
-            op: LogOp::And,
-            sz: Sz::W,
-            rd: x(12),
-            rn: x(11),
-            imm: 0xffc0,
-        });
-        a.push(Inst::LogImm {
-            op: LogOp::Eor,
-            sz: Sz::W,
-            rd: x(12),
-            rn: x(12),
-            imm: 0x1f80,
-        });
-        a.push(Inst::Alu {
-            op: AluOp::Orr,
-            sz: Sz::W,
-            rd: x(12),
-            rn: x(12),
-            rm: x(14),
-            shift: Shift::Lsr,
-            amt: 8,
-        });
-        a.push(Inst::Cbz {
-            nz: true,
-            sz: Sz::W,
-            rt: x(12),
-            target: fallback,
-        });
-        a.push(Inst::Cbz {
-            nz: true,
-            sz: Sz::W,
-            rt: x(14),
-            target: disarm_sse,
+        a.push(Inst::MsrFp {
+            reg: FpReg::Fpcr,
+            rn: PReg::ZR,
         });
     } else {
-        a.push(Inst::LogImm {
-            op: LogOp::Eor,
-            sz: Sz::W,
-            rd: x(12),
-            rn: x(11),
-            imm: 0x1f80,
-        });
-        a.push(Inst::Alu {
-            op: AluOp::Orr,
-            sz: Sz::W,
-            rd: x(12),
-            rn: x(12),
-            rm: x(14),
-            shift: Shift::Lsr,
-            amt: 8,
-        });
-        a.push(Inst::Cbz {
-            nz: true,
-            sz: Sz::W,
-            rt: x(12),
-            target: fallback,
-        });
-        a.push(str32(PReg::ZR, STATE, OFF_FP_ARMED));
         a.push(Inst::Nop);
     }
-    // +32: .Lfp_ready — save pinned `x23 = RAS_SP` before leaving simulation!
+    // +36: .Lfp_ready — save pinned `x23 = RAS_SP` before leaving simulation!
     a.bind(fp_ready);
     a.push(str(RAS_SP_REG, STATE, off(W_RAS_SP)));
-    // +36..+40: W_IN_SIM = 0 (safe: persistent EC band is never discarded)
+    // +40..+44: x15 = &W_POLL; W_IN_SIM = 0 (Release via baseline LRCPC2 `stlur`).
     a.push(Inst::AddImm {
         op: AddOp::Add,
         sz: Sz::X,
         rd: x(15),
         rn: STATE,
-        imm12: off(W_IN_SIM) as u16,
+        imm12: off(W_POLL) as u16,
         lsl12: false,
     });
-    // +40: spliced `stlr xzr, [x15]`
+    a.push(Inst::St {
+        sz: MSz::X,
+        rt: PReg::ZR,
+        rn: x(15),
+        off: (off(W_IN_SIM) - off(W_POLL)) as i32,
+        rel: true,
+    });
+    // +48: spliced `ldr x9, +56` (.Llit_ec_target at +104)
     a.push(Inst::Nop);
-    // +44: spliced `ldr x9, +76` (.Llit_ec_target at +120)
+    // +52: spliced `ldr x16, +60` (.Llit_entry_thunk at +112)
     a.push(Inst::Nop);
-    // +48: spliced `ldr x16, +80` (.Llit_entry_thunk at +128)
-    a.push(Inst::Nop);
-    // +52..+64: prepare entry-thunk ABI (x4 = guest RSP, 16B-aligned SP, LR)
+    // +56..+72: prepare entry-thunk ABI (x4 = guest RSP, 16B-aligned SP, LR).
     a.push(mov_sp(x(4), PReg::SP));
+    // +60: spliced `ldr lr, island_x64_ret_addr` (PC-relative ±1 MiB)
+    a.push(Inst::Nop);
     a.push(Inst::Tbz {
         nz: false,
         rt: x(4),
         bit: 3,
-        target: sp_aligned16,
+        target: commit_exit,
     });
-    // +60: spliced `ldr lr, [x4], #8`
+    // +68: spliced `ldr lr, [x4], #8` (faultable on invalid/guard guest RSP)
     a.push(Inst::Nop);
     a.push(mov_sp(PReg::SP, x(4)));
-    // +68: .Lcommit_exit — CpuArea.InSimulation = 0 (RCsc Release), RCsc Acquire doorbell, br x16
+    // +76: .Lcommit_exit — CpuArea.InSimulation = 0 (RCsc Release), RCsc Acquire doorbell, br x16
     a.bind(commit_exit);
     a.push(ldr(x(17), x(18), TEB_CHPE_CPU_AREA_OFF));
-    // +72: spliced `stlrb wzr, [x17]`
+    // +80: spliced `stlrb wzr, [x17]`
     a.push(Inst::Nop);
-    a.push(Inst::AddImm {
-        op: AddOp::Add,
-        sz: Sz::X,
-        rd: x(17),
-        rn: STATE,
-        imm12: off(W_POLL) as u16,
-        lsl12: false,
-    });
-    // +80: spliced `ldar w17, [x17]`
+    // +84: spliced `ldar w17, [x15]` (W_POLL)
     a.push(Inst::Nop);
-    a.push(Inst::Cbz {
-        nz: true,
-        sz: Sz::W,
-        rt: x(17),
-        target: late,
-    });
+    // +88: spliced `cbnz w17, ec_late_addr` (PC-relative ±1 MiB)
+    a.push(Inst::Nop);
+    // +92: br x16
     a.push(Inst::Br(x(16)));
-    // +92: .Lsp_aligned16 — load ARMOR_X64_RET into lr and commit exit
-    a.bind(sp_aligned16);
-    // +92: spliced `ldr lr, +44` (.Llit_x64_ret at +136)
-    a.push(Inst::Nop);
-    a.push(Inst::B(commit_exit));
-    // +100: .Ldisarm_sse — 1-hop `bl ec_disarm_sse`, then return to `.Lfp_ready`
-    a.bind(disarm_sse);
-    // +100: spliced `bl ec_disarm_addr`
-    a.push(Inst::Nop);
-    a.push(Inst::B(fp_ready));
-    // +108: .Llate — branch to `ec_late` island trampoline
-    a.bind(late);
-    // +108: spliced `b ec_late_addr`
-    a.push(Inst::Nop);
-    // +112: .Lfallback — load `guest_rip` into x16 and branch to `ec_slow` trampoline
+    // +96: .Lfallback — load `guest_rip` into x16 and branch to `ec_slow` trampoline
     a.bind(fallback);
-    // +112: spliced `ldr x16, +32` (.Llit_guest_rip at +144)
+    // +96: spliced `ldr x16, +24` (.Llit_guest_rip at +120)
     a.push(Inst::Nop);
-    // +116: spliced `b ec_slow_addr`
+    // +100: spliced `b ec_slow_addr`
     a.push(Inst::Nop);
 
     let code = a.finish().ok()?;
-    if code.len() != 120 {
+    if code.len() != 104 {
         return None;
     }
     let mut out = [0u8; DIRECT_EC_STUB];
-    out[..120].copy_from_slice(&code);
-    out[40..44].copy_from_slice(&STLR_XZR_X15.to_le_bytes());
-    out[44..48].copy_from_slice(&ldr_lit64(9, 120 - 44).to_le_bytes());
-    out[48..52].copy_from_slice(&ldr_lit64(16, 128 - 48).to_le_bytes());
-    out[60..64].copy_from_slice(&LDR_LR_X4_POST8.to_le_bytes());
-    out[72..76].copy_from_slice(&STLRB_WZR_X17.to_le_bytes());
-    out[80..84].copy_from_slice(&LDAR_W17_X17.to_le_bytes());
-    out[92..96].copy_from_slice(&ldr_lit64(30, 136 - 92).to_le_bytes());
-    out[100..104].copy_from_slice(&bl_disarm.to_le_bytes());
-    out[108..112].copy_from_slice(&b_late.to_le_bytes());
-    out[112..116].copy_from_slice(&ldr_lit64(16, 144 - 112).to_le_bytes());
-    out[116..120].copy_from_slice(&b_slow.to_le_bytes());
-    out[120..128].copy_from_slice(&ec_target.to_le_bytes());
-    out[128..136].copy_from_slice(&entry_thunk_pc.to_le_bytes());
-    out[136..144].copy_from_slice(&armor_x64_ret.to_le_bytes());
-    out[144..152].copy_from_slice(&guest_rip.to_le_bytes());
+    out[..104].copy_from_slice(&code);
+    out[48..52].copy_from_slice(&ldr_lit64_signed(9, 104 - 48)?.to_le_bytes());
+    out[52..56].copy_from_slice(&ldr_lit64_signed(16, 112 - 52)?.to_le_bytes());
+    out[60..64].copy_from_slice(&w_ldr_x64_ret.to_le_bytes());
+    out[68..72].copy_from_slice(&LDR_LR_X4_POST8.to_le_bytes());
+    out[80..84].copy_from_slice(&STLRB_WZR_X17.to_le_bytes());
+    out[84..88].copy_from_slice(&LDAR_W17_X15.to_le_bytes());
+    out[88..92].copy_from_slice(&w_cbnz_late.to_le_bytes());
+    out[96..100].copy_from_slice(&ldr_lit64_signed(16, 120 - 96)?.to_le_bytes());
+    out[100..104].copy_from_slice(&b_slow.to_le_bytes());
+    out[104..112].copy_from_slice(&ec_target.to_le_bytes());
+    out[112..120].copy_from_slice(&entry_thunk_pc.to_le_bytes());
+    out[120..128].copy_from_slice(&guest_rip.to_le_bytes());
     Some(out)
 }
 
@@ -2968,124 +2794,377 @@ mod tests {
     }
 
     #[test]
-    fn direct_ec_stub_and_disarm_sse_encode_exact_offsets() {
+    fn direct_ec_stub_128b_encodes_exact_offsets_for_afp_and_no_afp() {
         let w = |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
-        let disarm_afp = super::ec_disarm_sse(true);
-        let disarm_no_afp = super::ec_disarm_sse(false);
-        assert_eq!(disarm_afp.len(), super::EC_DISARM_SSE);
-        assert_eq!(disarm_no_afp.len(), super::EC_DISARM_SSE);
-        // +0: str wzr, [x28, #OFF_FP_ARMED]; +4: mrs x9, fpsr; +76: ret (AFP) / +64: ret (non-AFP)
-        assert_eq!(w(&disarm_afp, 4), 0xd53b_4429, "mrs x9, fpsr");
-        assert_eq!(w(&disarm_afp, 60), 0xd51b_442a, "msr fpsr, x10");
-        assert_eq!(w(&disarm_afp, 64), 0xd53b_440c, "mrs x12, fpcr");
-        assert_eq!(w(&disarm_afp, 72), 0xd51b_441f, "msr fpcr, xzr");
-        assert_eq!(w(&disarm_afp, 76), 0xd65f_03c0, "ret");
+        assert_eq!(super::DIRECT_EC_STUB, 128);
+        assert_eq!(super::DIRECT_EC_GUEST_RIP_OFF, 120);
         assert_eq!(
-            w(&disarm_no_afp, 64),
-            0xd65f_03c0,
-            "ret (skip fpcr on !afp)"
+            super::DIRECT_EC_FALLBACK_PATCH,
+            0x1400_0018,
+            "b +96 (.Lfallback)"
         );
 
         let island = 0x1_0000_0000u64;
-        let stub_addr = island + 144;
-        let stub = super::direct_ec_stub(
+        let ec_slow = island + 80;
+        let ec_late = island + 96;
+        let x64_ret_slot = island + 112;
+        let stub_addr = island + 128;
+        let stub_afp = super::direct_ec_stub(
             stub_addr,
-            island + 32,
-            island + 48,
-            island + 64,
+            ec_slow,
+            ec_late,
+            x64_ret_slot,
             0x7ff7_0001_1110,
             0x7ff7_0002_2220,
             0x7ff7_0002_3330,
-            0x7ff7_0003_4440,
             true,
         )
-        .expect("direct EC stub encodes");
+        .expect("+afp direct EC stub encodes");
         let stub_no_afp = super::direct_ec_stub(
             stub_addr,
-            island + 32,
-            island + 48,
-            island + 64,
+            ec_slow,
+            ec_late,
+            x64_ret_slot,
             0x7ff7_0001_1110,
             0x7ff7_0002_2220,
             0x7ff7_0002_3330,
-            0x7ff7_0003_4440,
             false,
         )
-        .expect("non-AFP direct EC stub encodes");
-        assert_eq!(stub_no_afp.len(), super::DIRECT_EC_STUB);
-        // Non-AFP clears OFF_FP_ARMED inline at +24 without branching to ec_disarm_sse.
-        assert_eq!(
-            w(&stub_no_afp, 24),
-            0xb900_0000 | ((super::OFF_FP_ARMED / 4) << 10) | (28 << 5) | 31
+        .expect("!afp direct EC stub encodes");
+        assert_eq!(stub_afp.len(), 128);
+        assert_eq!(stub_no_afp.len(), 128);
+
+        // Both stubs share identical offsets; only +32 differs (`msr fpcr, xzr` vs `nop`).
+        for (stub, is_afp) in [(&stub_afp, true), (&stub_no_afp, false)] {
+            assert_eq!(w(stub, 0), 0xd503_201f, "+0: nop CMODX gate");
+            assert_eq!(
+                w(stub, 4),
+                super::DIRECT_EC_SIG,
+                "+4: ldr w14, [x28, #OFF_FP_ARMED] signature"
+            );
+            // +20: cbnz w12, +76 (20 + 76 = 96 = .Lfallback)
+            assert_eq!(w(stub, 20), 0x3500_000c | ((76 / 4) << 5));
+            // +24: cbz w14, +12 (24 + 12 = 36 = .Lfp_ready)
+            assert_eq!(w(stub, 24), 0x3400_000e | ((12 / 4) << 5));
+            // +28: str wzr, [x28, #OFF_FP_ARMED]
+            assert_eq!(
+                w(stub, 28),
+                0xb900_0000 | ((super::OFF_FP_ARMED / 4) << 10) | (28 << 5) | 31
+            );
+            // +32: `msr fpcr, xzr` on +afp, `nop` on !afp
+            assert_eq!(w(stub, 32), if is_afp { 0xd51b_441f } else { 0xd503_201f });
+            // +36: str x23, [x28, #W_RAS_SP]
+            assert_eq!(
+                w(stub, 36),
+                0xf900_0000 | ((super::off(super::W_RAS_SP) / 8) << 10) | (28 << 5) | 23
+            );
+            // +44: stlur xzr, [x15, #40] (W_IN_SIM = 0, LRCPC2)
+            assert_eq!(w(stub, 44), 0xd900_0000 | (40 << 12) | (15 << 5) | 31);
+            // +48: ldr x9, +56 (+104 = ec_target); +52: ldr x16, +60 (+112 = entry_thunk)
+            assert_eq!(w(stub, 48), 0x5800_0000 | ((56 / 4) << 5) | 9);
+            assert_eq!(w(stub, 52), 0x5800_0000 | ((60 / 4) << 5) | 16);
+            // +56: mov x4, sp; +60: ldr lr, (x64_ret_slot - (stub_addr + 60))
+            assert_eq!(w(stub, 56), 0x9100_03e4, "mov x4, sp");
+            let ret_delta = (x64_ret_slot as i64 - (stub_addr + 60) as i64) >> 2;
+            assert_eq!(
+                w(stub, 60),
+                0x5800_0000 | (((ret_delta as u32) & 0x7_ffff) << 5) | 30
+            );
+            // +64: tbz x4, #3, +12 (+76 = .Lcommit_exit); +68: ldr lr, [x4], #8; +72: mov sp, x4
+            assert_eq!(w(stub, 64), 0x3618_0004 | ((12 / 4) << 5));
+            assert_eq!(w(stub, 68), 0xf840_849e, "ldr lr, [x4], #8");
+            assert_eq!(w(stub, 72), 0x9100_009f, "mov sp, x4");
+            // +76: ldr x17, [x18, #0x1788]; +80: stlrb wzr, [x17]; +84: ldar w17, [x15]
+            assert_eq!(
+                w(stub, 76),
+                0xf940_0000 | ((0x1788 / 8) << 10) | (18 << 5) | 17
+            );
+            assert_eq!(w(stub, 80), 0x089f_fe3f, "stlrb wzr, [x17]");
+            assert_eq!(w(stub, 84), 0x88df_fdf1, "ldar w17, [x15]");
+            // +88: cbnz w17, (ec_late - (stub_addr + 88)); +92: br x16
+            let late_delta = (ec_late as i64 - (stub_addr + 88) as i64) >> 2;
+            assert_eq!(
+                w(stub, 88),
+                0x3500_0000 | (((late_delta as u32) & 0x7_ffff) << 5) | 17
+            );
+            assert_eq!(w(stub, 92), 0xd61f_0200, "br x16");
+            // +96: ldr x16, +24 (+120 = guest_rip); +100: b ec_slow
+            assert_eq!(w(stub, 96), 0x5800_0000 | ((24 / 4) << 5) | 16);
+            assert_eq!(
+                w(stub, 100),
+                super::branch(stub_addr + 100, ec_slow).unwrap()
+            );
+            // Embedded 8-byte literals
+            assert_eq!(
+                u64::from_le_bytes(stub[104..112].try_into().unwrap()),
+                0x7ff7_0002_2220
+            );
+            assert_eq!(
+                u64::from_le_bytes(stub[112..120].try_into().unwrap()),
+                0x7ff7_0002_3330
+            );
+            assert_eq!(
+                u64::from_le_bytes(stub[120..128].try_into().unwrap()),
+                0x7ff7_0001_1110
+            );
+        }
+        // Out-of-range island_x64_ret (> ±1 MiB) cleanly returns None.
+        assert!(
+            super::direct_ec_stub(
+                island + (2 << 20),
+                ec_slow,
+                ec_late,
+                x64_ret_slot,
+                0x1000,
+                0x2000,
+                0x3000,
+                true
+            )
+            .is_none()
         );
-        assert_eq!(w(&stub_no_afp, 28), 0xd503_201f);
-        assert_eq!(w(&stub_no_afp, 32), w(&stub, 32));
-        assert_eq!(stub.len(), super::DIRECT_EC_STUB);
-        assert_eq!(w(&stub, 0), 0xd503_201f, "+0: nop CMODX gate");
-        assert_eq!(
-            super::DIRECT_EC_FALLBACK_PATCH,
-            0x1400_001c,
-            "b +112 (.Lfallback)"
-        );
-        // +24: cbnz w12, +88 (24 + 88 = 112 = .Lfallback)
-        assert_eq!(w(&stub, 24), 0x3500_000c | ((88 / 4) << 5));
-        // +28: cbnz w14, +72 (28 + 72 = 100 = .Ldisarm_sse)
-        assert_eq!(w(&stub, 28), 0x3500_000e | ((72 / 4) << 5));
-        // +32: str x23, [x28, #W_RAS_SP]
-        assert_eq!(
-            w(&stub, 32),
-            0xf900_0000 | ((super::off(super::W_RAS_SP) / 8) << 10) | (28 << 5) | 23
-        );
-        // +40: stlr xzr, [x15]
-        assert_eq!(w(&stub, 40), 0xc89f_fdff, "stlr xzr, [x15]");
-        // +52: mov x4, sp; +60: ldr lr, [x4], #8; +64: mov sp, x4
-        assert_eq!(w(&stub, 52), 0x9100_03e4, "mov x4, sp");
-        assert_eq!(w(&stub, 60), 0xf840_849e, "ldr lr, [x4], #8");
-        assert_eq!(w(&stub, 64), 0x9100_009f, "mov sp, x4");
-        // +68: ldr x17, [x18, #0x1788]; +72: stlrb wzr, [x17]; +80: ldar w17, [x17]; +88: br x16
-        assert_eq!(
-            w(&stub, 68),
-            0xf940_0000 | ((0x1788 / 8) << 10) | (18 << 5) | 17
-        );
-        assert_eq!(w(&stub, 72), 0x089f_fe3f, "stlrb wzr, [x17]");
-        assert_eq!(w(&stub, 80), 0x88df_fe31, "ldar w17, [x17]");
-        assert_eq!(w(&stub, 88), 0xd61f_0200, "br x16");
-        // +96: b -28 (96 - 28 = 68 = .Lcommit_exit)
-        assert_eq!(w(&stub, 96), 0x1400_0000 | ((-7i32 as u32) & 0x03ff_ffff));
-        // +100: bl (island + 64)
-        assert_eq!(
-            w(&stub, 100),
-            super::branch_like(0x9400_0000, stub_addr + 100, island + 64).unwrap()
-        );
-        // +104: b -72 (104 - 72 = 32 = .Lfp_ready)
-        assert_eq!(w(&stub, 104), 0x1400_0000 | ((-18i32 as u32) & 0x03ff_ffff));
-        // +108: b (island + 48)
-        assert_eq!(
-            w(&stub, 108),
-            super::branch(stub_addr + 108, island + 48).unwrap()
-        );
-        // +112: ldr x16, +32 (+144 = guest_rip); +116: b (island + 32)
-        assert_eq!(w(&stub, 112), 0x5800_0000 | ((32 / 4) << 5) | 16);
-        assert_eq!(
-            w(&stub, 116),
-            super::branch(stub_addr + 116, island + 32).unwrap()
-        );
-        // Literals
-        assert_eq!(
-            u64::from_le_bytes(stub[120..128].try_into().unwrap()),
-            0x7ff7_0002_2220
-        );
-        assert_eq!(
-            u64::from_le_bytes(stub[128..136].try_into().unwrap()),
-            0x7ff7_0002_3330
-        );
-        assert_eq!(
-            u64::from_le_bytes(stub[136..144].try_into().unwrap()),
-            0x7ff7_0003_4440
-        );
-        assert_eq!(
-            u64::from_le_bytes(stub[144..152].try_into().unwrap()),
-            0x7ff7_0001_1110
-        );
+    }
+
+    /// Execute the 128-byte [`super::direct_ec_stub`] in a small interpreter for
+    /// both `+afp` and `!afp`: verifies default `mxcsr == 0x1f80` fast path
+    /// (with `OFF_FP_ARMED == 0` skipping `msr fpcr`, and `OFF_FP_ARMED == 2`
+    /// clearing `FPCR = 0` on `+afp` only), explicit `ldmxcsr` non-zero sticky
+    /// bits (`0x1fa0`) taking `.Lfallback`, x87 bit 8 taking `.Lfallback`,
+    /// 8-mod-16 vs 16-aligned SP handling, late doorbell, and CMODX retirement.
+    #[test]
+    fn direct_ec_stub_128b_behavior_covers_afp_mxcsr_and_fallback() {
+        const ISLAND: u64 = 0x1_0000_0000;
+        const EC_SLOW: u64 = ISLAND + 80;
+        const EC_LATE: u64 = ISLAND + 96;
+        const X64_RET_SLOT: u64 = ISLAND + 112;
+        const STUB_ADDR: u64 = ISLAND + 128;
+        const GUEST_RIP: u64 = 0x7ff7_0001_1110;
+        const EC_TARGET: u64 = 0x7ff7_0002_2220;
+        const ENTRY_THUNK: u64 = 0x7ff7_0002_3330;
+        const X64_RET_VAL: u64 = 0x7ff7_0003_4440;
+        const RET_ON_STACK: u64 = 0x7ff7_0009_8765;
+        const STATE_BASE: u64 = 0x5000_0000;
+        const TEB_BASE: u64 = 0x6000_0000;
+        const AREA_BASE: u64 = 0x6001_0000;
+        const STACK_8: u64 = 0x7000_0008;
+        const STACK_16: u64 = 0x7000_0010;
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct Res {
+            exit: &'static str,
+            pc: u64,
+            x9: u64,
+            x16: u64,
+            lr: u64,
+            sp: u64,
+            fp_armed: u32,
+            fpcr_cleared: bool,
+            in_sim: u64,
+            area_in_sim: u8,
+            ras_sp: u64,
+        }
+
+        let run = |stub: &[u8; super::DIRECT_EC_STUB],
+                   mxcsr: u32,
+                   mut fp_armed: u32,
+                   sp_init: u64,
+                   doorbell: u32|
+         -> Res {
+            let mut x = [0u64; 32];
+            x[18] = TEB_BASE;
+            x[23] = 0x4000_1230;
+            x[28] = STATE_BASE;
+            x[31] = sp_init;
+            let mut in_sim = 1u64;
+            let mut area_in_sim = 1u8;
+            let mut ras_sp = 0u64;
+            let mut fpcr_cleared = false;
+            let mut pc = STUB_ADDR;
+            let sext = |v: u64, bits: u32| (v << (64 - bits)) as i64 >> (64 - bits);
+            for _ in 0..64 {
+                if pc == EC_SLOW {
+                    return Res {
+                        exit: "fallback",
+                        pc,
+                        x9: x[9],
+                        x16: x[16],
+                        lr: x[30],
+                        sp: x[31],
+                        fp_armed,
+                        fpcr_cleared,
+                        in_sim,
+                        area_in_sim,
+                        ras_sp,
+                    };
+                }
+                if pc == EC_LATE {
+                    return Res {
+                        exit: "late",
+                        pc,
+                        x9: x[9],
+                        x16: x[16],
+                        lr: x[30],
+                        sp: x[31],
+                        fp_armed,
+                        fpcr_cleared,
+                        in_sim,
+                        area_in_sim,
+                        ras_sp,
+                    };
+                }
+                if pc == ENTRY_THUNK {
+                    return Res {
+                        exit: "entry_thunk",
+                        pc,
+                        x9: x[9],
+                        x16: x[16],
+                        lr: x[30],
+                        sp: x[31],
+                        fp_armed,
+                        fpcr_cleared,
+                        in_sim,
+                        area_in_sim,
+                        ras_sp,
+                    };
+                }
+                let o = (pc - STUB_ADDR) as usize;
+                let w = u32::from_le_bytes(stub[o..o + 4].try_into().unwrap());
+                let (rt, rn) = ((w & 31) as usize, ((w >> 5) & 31) as usize);
+                let mut next = pc + 4;
+                if w == 0xd503_201f {
+                    // nop
+                } else if w == 0xd51b_441f {
+                    fpcr_cleared = true;
+                } else if w == 0xf840_849e {
+                    // ldr lr, [x4], #8
+                    assert_eq!(x[4], STACK_8);
+                    x[30] = RET_ON_STACK;
+                    x[4] += 8;
+                } else if w == 0x089f_fe3f {
+                    assert_eq!(x[17], AREA_BASE);
+                    area_in_sim = 0;
+                } else if w == 0x88df_fdf1 {
+                    assert_eq!(x[15], STATE_BASE + u64::from(super::off(super::W_POLL)));
+                    x[17] = u64::from(doorbell);
+                } else if w == 0xd61f_0200 {
+                    next = x[16];
+                } else if w & 0xffc0_0000 == 0xb940_0000 {
+                    let off = ((w >> 10) & 0xfff) * 4;
+                    assert_eq!(rn, 28);
+                    x[rt] = if off == super::OFF_FP_ARMED {
+                        u64::from(fp_armed)
+                    } else if off == super::state::MXCSR {
+                        u64::from(mxcsr)
+                    } else {
+                        panic!("unexpected 32-bit ldr off {off:#x}");
+                    };
+                } else if w & 0xffc0_0000 == 0xb900_0000 {
+                    let off = ((w >> 10) & 0xfff) * 4;
+                    assert_eq!((rn, rt, off), (28, 31, super::OFF_FP_ARMED));
+                    fp_armed = 0;
+                } else if w & 0xffc0_0000 == 0xf900_0000 {
+                    let off = ((w >> 10) & 0xfff) * 8;
+                    assert_eq!((rn, rt, off), (28, 23, super::off(super::W_RAS_SP)));
+                    ras_sp = x[23];
+                } else if w & 0xffc0_0000 == 0xf940_0000 {
+                    let off = ((w >> 10) & 0xfff) * 8;
+                    assert_eq!((rn, off), (18, 0x1788));
+                    x[rt] = AREA_BASE;
+                } else if w & 0xffe0_0c00 == 0xd900_0000 {
+                    // stlur xzr, [x15, #40]
+                    let imm9 = sext(u64::from((w >> 12) & 0x1ff), 9);
+                    assert_eq!((rn, rt, imm9), (15, 31, 40));
+                    assert_eq!(x[15], STATE_BASE + u64::from(super::off(super::W_POLL)));
+                    in_sim = 0;
+                } else if w & 0xff80_0000 == 0x9100_0000 {
+                    let imm12 = u64::from((w >> 10) & 0xfff);
+                    x[rt] = x[rn].wrapping_add(imm12);
+                } else if w == 0x5219_156c {
+                    // eor w12, w11, #0x1f80
+                    x[12] = (x[11] ^ 0x1f80) & 0xffff_ffff;
+                } else if w & 0xff20_0000 == 0x2a00_0000 {
+                    // orr w12, w12, w14, lsr #8
+                    let rm = ((w >> 16) & 31) as usize;
+                    let amt = (w >> 10) & 63;
+                    x[rt] = ((x[rn] as u32) | ((x[rm] as u32) >> amt)) as u64;
+                } else if w & 0xff00_0000 == 0x5800_0000 {
+                    let target =
+                        pc.wrapping_add((sext(u64::from((w >> 5) & 0x7_ffff), 19) * 4) as u64);
+                    x[rt] = if target == X64_RET_SLOT {
+                        X64_RET_VAL
+                    } else {
+                        let lo = (target - STUB_ADDR) as usize;
+                        u64::from_le_bytes(stub[lo..lo + 8].try_into().unwrap())
+                    };
+                } else if w & 0x7e00_0000 == 0x3400_0000 {
+                    let v = x[rt] & 0xffff_ffff;
+                    if (v == 0) != ((w & (1 << 24)) != 0) {
+                        next =
+                            pc.wrapping_add((sext(u64::from((w >> 5) & 0x7_ffff), 19) * 4) as u64);
+                    }
+                } else if w & 0x7f00_0000 == 0x3600_0000 {
+                    let bit = (w >> 19) & 31;
+                    if ((x[rt] >> bit) & 1) == 0 {
+                        next = pc.wrapping_add((sext(u64::from((w >> 5) & 0x3fff), 14) * 4) as u64);
+                    }
+                } else if w & 0xfc00_0000 == 0x1400_0000 {
+                    next = pc.wrapping_add((sext(u64::from(w & 0x3ff_ffff), 26) * 4) as u64);
+                } else {
+                    panic!("unexpected word {w:#010x} at offset {o}");
+                }
+                pc = next;
+            }
+            panic!("direct_ec_stub did not terminate");
+        };
+
+        for afp in [true, false] {
+            let stub = super::direct_ec_stub(
+                STUB_ADDR,
+                EC_SLOW,
+                EC_LATE,
+                X64_RET_SLOT,
+                GUEST_RIP,
+                EC_TARGET,
+                ENTRY_THUNK,
+                afp,
+            )
+            .unwrap();
+            // 1. Default mxcsr 0x1f80, armed SSE (`OFF_FP_ARMED = 2`), 8-mod-16 SP:
+            //    pops return addr, clears `fp_armed`, clears `FPCR` iff `+afp`.
+            let r = run(&stub, 0x1f80, 2, STACK_8, 0);
+            assert_eq!(r.exit, "entry_thunk");
+            assert_eq!(
+                (r.x9, r.x16, r.lr, r.sp),
+                (EC_TARGET, ENTRY_THUNK, RET_ON_STACK, STACK_16)
+            );
+            assert_eq!(
+                (r.fp_armed, r.fpcr_cleared, r.in_sim, r.area_in_sim),
+                (0, afp, 0, 0)
+            );
+            assert_eq!(r.ras_sp, 0x4000_1230);
+
+            // 2. Default mxcsr 0x1f80, unarmed (`OFF_FP_ARMED = 0`), 16B-aligned SP:
+            //    loads `ARMOR_X64_RET` from `ISLAND_HDR`, skips `msr fpcr` even on `+afp`.
+            let r = run(&stub, 0x1f80, 0, STACK_16, 0);
+            assert_eq!(r.exit, "entry_thunk");
+            assert_eq!((r.lr, r.sp, r.fpcr_cleared), (X64_RET_VAL, STACK_16, false));
+
+            // 3. Explicit `ldmxcsr(0x1fa0)` (non-zero sticky bit): MUST take `.Lfallback`!
+            let r = run(&stub, 0x1fa0, 2, STACK_8, 0);
+            assert_eq!((r.exit, r.x16, r.in_sim), ("fallback", GUEST_RIP, 1));
+
+            // 4. x87 lazy FP armed (`0x0100`): MUST take `.Lfallback`!
+            let r = run(&stub, 0x1f80, 0x0100, STACK_8, 0);
+            assert_eq!((r.exit, r.x16, r.in_sim), ("fallback", GUEST_RIP, 1));
+
+            // 5. Late suspend doorbell set: branches directly to `EC_LATE`.
+            let r = run(&stub, 0x1f80, 0, STACK_8, 1);
+            assert_eq!((r.exit, r.area_in_sim, r.in_sim), ("late", 0, 0));
+
+            // 6. CMODX retired (`+0` patched to `DIRECT_EC_FALLBACK_PATCH`): routes to `.Lfallback`.
+            let mut retired = stub;
+            retired[0..4].copy_from_slice(&super::DIRECT_EC_FALLBACK_PATCH.to_le_bytes());
+            let r = run(&retired, 0x1f80, 0, STACK_8, 0);
+            assert_eq!((r.exit, r.x16, r.in_sim), ("fallback", GUEST_RIP, 1));
+        }
     }
 }

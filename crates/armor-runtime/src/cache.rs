@@ -90,7 +90,7 @@ const ISLAND_MID: usize = 125 << 20;
 /// Reserved size of each island (2 MiB, window-aligned).
 const ISLAND_SIZE: usize = 2 << 20;
 /// Persistent non-discarded prefix of every 2 MiB island (256 KiB, page-aligned):
-/// holds the 144-byte island header plus persistent 160-byte direct ARM64EC
+/// holds the 128-byte island header plus persistent 128-byte direct ARM64EC
 /// entry-thunk stubs (never discarded by `flush_st`, safe across `W_IN_SIM = 0`
 /// and SEH unwind).
 const PERSIST_EC_BYTES: usize = 256 << 10;
@@ -102,9 +102,9 @@ const PERSIST_EC_BYTES: usize = 256 << 10;
 ///   +64:  16-byte `ret` trampoline (`ldr x30, .+8; br x30; .quad glue.ret`)
 ///   +80:  16-byte `ec_slow` trampoline (`ldr x30, .+8; br x30; .quad armor_ec_fast_exit`)
 ///   +96:  16-byte `ec_late` trampoline (`ldr x17, .+8; br x17; .quad armor_ec_late`)
-///   +112: 80-byte shared `ec_disarm_sse` leaf helper
+///   +112: 8-byte `armor_x64_ret` literal (+8-byte pad; keeps `ISLAND_HDR == 128`)
 const ISLAND_CORE_HDR: usize = 80;
-const ISLAND_HDR: usize = 112 + glue::EC_DISARM_SSE;
+const ISLAND_HDR: usize = 128;
 const ISLAND_ARM_FP_OFF: u64 = 0;
 const ISLAND_INDIRECT_EXIT_OFF: u64 = 16;
 const ISLAND_ARM_X87_OFF: u64 = 32;
@@ -112,7 +112,7 @@ const ISLAND_RAS_PUSH_OFF: u64 = 48;
 const ISLAND_RET_OFF: u64 = 64;
 const ISLAND_EC_SLOW_OFF: u64 = 80;
 const ISLAND_EC_LATE_OFF: u64 = 96;
-const ISLAND_EC_DISARM_SSE_OFF: u64 = 112;
+const ISLAND_EC_X64_RET_OFF: u64 = 112;
 
 fn island_count(arena_size: usize) -> usize {
     if arena_size < (128 << 20) {
@@ -3014,11 +3014,18 @@ impl<H: Host> Cache<H> {
         self.island_inited[k].fetch_or(bit, Ordering::Release);
     }
 
-    /// Lazily write the persistent ARM64EC section of island `idx` (`+32..+144`:
-    /// `ec_slow`, `ec_late`, and shared `ec_disarm_sse`) once per `(k, idx)`.
+    /// Lazily write the persistent ARM64EC section of island `idx` (`+80..+128`:
+    /// `ec_slow`, `ec_late`, and `armor_x64_ret` literal) once per `(k, idx)`.
     /// Never discarded by `flush_st` once set.
     #[inline(never)]
-    fn ensure_island_ec(&self, k: usize, idx: usize, fast_exit: u64, ec_late: u64) {
+    fn ensure_island_ec(
+        &self,
+        k: usize,
+        idx: usize,
+        fast_exit: u64,
+        ec_late: u64,
+        armor_x64_ret: u64,
+    ) {
         if idx >= 32 {
             return;
         }
@@ -3027,17 +3034,16 @@ impl<H: Host> Cache<H> {
             return;
         }
         let mut buf = [0u8; ISLAND_HDR - ISLAND_CORE_HDR];
-        // +32 (buf+0): ec_slow trampoline: ldr x30, .+8; br x30; .quad fast_exit
+        // +80 (buf+0): ec_slow trampoline: ldr x30, .+8; br x30; .quad fast_exit
         buf[0..4].copy_from_slice(&0x5800_005eu32.to_le_bytes());
         buf[4..8].copy_from_slice(&0xd61f_03c0u32.to_le_bytes());
         buf[8..16].copy_from_slice(&fast_exit.to_le_bytes());
-        // +48 (buf+16): ec_late trampoline: ldr x17, .+8; br x17; .quad ec_late
+        // +96 (buf+16): ec_late trampoline: ldr x17, .+8; br x17; .quad ec_late
         buf[16..20].copy_from_slice(&0x5800_0051u32.to_le_bytes());
         buf[20..24].copy_from_slice(&0xd61f_0220u32.to_le_bytes());
         buf[24..32].copy_from_slice(&ec_late.to_le_bytes());
-        // +64 (buf+32..112): shared `ec_disarm_sse` leaf helper
-        let afp = self.cfg.opts.features.afp && self.host.features().afp;
-        buf[32..32 + glue::EC_DISARM_SSE].copy_from_slice(&glue::ec_disarm_sse(afp));
+        // +112 (buf+32..40): shared `armor_x64_ret` literal (reached via ±1 MiB PC-rel `ldr lr`)
+        buf[32..40].copy_from_slice(&armor_x64_ret.to_le_bytes());
         let arena_base = self.arena_base(k);
         let (start, _) = island_range(idx, self.cfg.arena_size);
         let addr = arena_base + start as u64 + ISLAND_EC_SLOW_OFF;
@@ -3106,9 +3112,12 @@ impl<H: Host> Cache<H> {
                 let stub_off = ISLAND_HDR
                     + ((in_band - ISLAND_HDR) / glue::DIRECT_EC_STUB) * glue::DIRECT_EC_STUB;
                 let stub_base = self.arena_base(k) + (start + stub_off) as u64;
-                // SAFETY: `stub_base` is a committed 160-byte persistent EC stub;
-                // `.Llit_guest_rip` sits at `+144`.
-                let rip = unsafe { ((stub_base + 144) as *const u64).read_unaligned() };
+                // SAFETY: `stub_base` is a committed 128-byte persistent EC stub;
+                // `.Llit_guest_rip` sits at `DIRECT_EC_GUEST_RIP_OFF` (+120).
+                let rip = unsafe {
+                    ((stub_base + glue::DIRECT_EC_GUEST_RIP_OFF as u64) as *const u64)
+                        .read_unaligned()
+                };
                 return (rip != 0).then_some(rip);
             }
         }
@@ -3349,7 +3358,7 @@ impl<H: Host> Cache<H> {
         Some((addr, seq, reused))
     }
 
-    /// Allocate or reuse a 160-byte persistent direct ARM64EC entry-thunk stub
+    /// Allocate or reuse a 128-byte persistent direct ARM64EC entry-thunk stub
     /// inside `site`'s island's non-discarded `[ISLAND_HDR, PERSIST_EC_BYTES)`
     /// band. Returns `None` on `< 128 MiB` arenas (no islands) or if the band
     /// is full (caller falls back seamlessly to [`Self::alloc_native_stub`]).
@@ -3366,10 +3375,35 @@ impl<H: Host> Cache<H> {
         ec_late: u64,
     ) -> Option<(DirectEcKey, u64, u64, bool)> {
         let k = g.active;
+        let off = site.checked_sub(self.arena_base(k))? as usize;
+        let idx = island_for_off(off, self.cfg.arena_size)?;
+        self.alloc_direct_ec_stub_in(
+            g,
+            idx,
+            guest_rip,
+            ec_target,
+            entry_thunk_pc,
+            armor_x64_ret,
+            fast_exit,
+            ec_late,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_direct_ec_stub_in(
+        &self,
+        g: &mut Inner,
+        idx: usize,
+        guest_rip: u64,
+        ec_target: u64,
+        entry_thunk_pc: u64,
+        armor_x64_ret: u64,
+        fast_exit: u64,
+        ec_late: u64,
+    ) -> Option<(DirectEcKey, u64, u64, bool)> {
+        let k = g.active;
         let reused = g.arenas[k].reused;
         let base = self.arena_base(k);
-        let off = site.checked_sub(base)? as usize;
-        let idx = island_for_off(off, self.cfg.arena_size)?;
         let key = (k as u16, idx as u16, guest_rip);
         if let Some(existing) = g.direct_ec_stubs.get(&key) {
             if existing.ec_target == ec_target && existing.entry_thunk_pc == entry_thunk_pc {
@@ -3393,17 +3427,16 @@ impl<H: Host> Cache<H> {
             stub_addr,
             island_base + ISLAND_EC_SLOW_OFF,
             island_base + ISLAND_EC_LATE_OFF,
-            island_base + ISLAND_EC_DISARM_SSE_OFF,
+            island_base + ISLAND_EC_X64_RET_OFF,
             guest_rip,
             ec_target,
             entry_thunk_pc,
-            armor_x64_ret,
             afp,
         )?;
-        self.ensure_island_ec(k, idx, fast_exit, ec_late);
+        self.ensure_island_ec(k, idx, fast_exit, ec_late, armor_x64_ret);
         g.arenas[k].persist_ec[idx] = next;
         let seq = self.shared.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        // SAFETY: freshly allocated 160-byte persistent slot in arena `k`'s island.
+        // SAFETY: freshly allocated 128-byte persistent slot in arena `k`'s island.
         unsafe {
             self.host.write_code(stub_addr as *const u8, &buf);
             self.host.flush_icache(stub_addr as *const u8, buf.len());
@@ -3992,6 +4025,48 @@ impl<H: Host> Cache<H> {
         }
         e.host.store(host, Ordering::Relaxed);
         e.guest.store(rip, Ordering::Release);
+    }
+
+    /// Allocate or reuse a persistent 128-byte direct ARM64EC entry-thunk stub
+    /// for polymorphic indirect calls (`site == 0`) and install it in `st`'s L1
+    /// for `guest_rip`, falling back to `fast_exit` on `< 128 MiB` arenas or
+    /// when the persistent band is full.
+    ///
+    /// # Safety
+    /// `st` is the calling thread's registered state (not currently in simulation).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn fill_l1_native_direct(
+        &self,
+        st: *mut CpuState,
+        guest_rip: u64,
+        ec_target: u64,
+        entry_thunk_pc: u64,
+        armor_x64_ret: u64,
+        fast_exit: u64,
+        ec_late: u64,
+    ) {
+        let host = {
+            let mut g = self.lock_code(None);
+            if island_count(self.cfg.arena_size) > 0
+                && let Some((_, stub, stub_seq, reused)) = self.alloc_direct_ec_stub_in(
+                    &mut g,
+                    0,
+                    guest_rip,
+                    ec_target,
+                    entry_thunk_pc,
+                    armor_x64_ret,
+                    fast_exit,
+                    ec_late,
+                )
+                && (!reused || !self.request_isb_if_behind(st, stub_seq))
+            {
+                stub
+            } else {
+                fast_exit
+            }
+        };
+        // SAFETY: `st` is the calling thread's registered state.
+        unsafe { self.fill_l1_native(st, guest_rip, host) };
     }
 
     // ---- threads ----
@@ -10717,5 +10792,37 @@ mod tests {
         c.detach(t1);
         // `t2` was pruned as a dead parent thread; drop it directly.
         drop(t2);
+    }
+
+    #[test]
+    fn fill_l1_native_direct_falls_back_on_small_arena_and_tracks_128b_stubs() {
+        // Small arena (< 128 MiB -> 0 islands): `fill_l1_native_direct` falls back
+        // seamlessly to installing `fast_exit` in L1.
+        let c = jit_cache();
+        let mut t = c.attach().unwrap();
+        let st = &mut *t.state as *mut CpuState;
+        let rip = 0x7ff7_0010_0000u64;
+        let fast_exit = 0x7ff8_0000_1234u64;
+        // SAFETY: `st` is this thread's registered state (not in simulation).
+        unsafe {
+            c.fill_l1_native_direct(
+                st,
+                rip,
+                rip,
+                rip + 0x100,
+                0x7ff8_0000_9999,
+                fast_exit,
+                0x7ff8_0000_5678,
+            );
+        }
+        let base = l1_set_index(rip) * 2;
+        let found = (0..2).any(|w| {
+            let e = &t.l1.0[base + w];
+            e.guest.load(Ordering::Relaxed) == rip && e.host.load(Ordering::Relaxed) == fast_exit
+        });
+        assert!(found, "small arena must fall back to fast_exit in L1");
+        assert!(!c.is_persistent_ec_stub(fast_exit));
+        assert_eq!(c.persistent_ec_stub_guest_rip(fast_exit), None);
+        c.detach(t);
     }
 }

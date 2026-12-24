@@ -24,12 +24,13 @@ use armor_arm64ec_pure::access::{
     try_emulate_native_unaligned,
 };
 use armor_arm64ec_pure::context::{
-    ARM_CTX_SIZE, ARM_PC, ARM_SP, ARM_V0, ARM_X0, ASM_HOMES, ArmContext, CTX_EFLAGS, CTX_FLAGS,
-    CTX_GPR, CTX_RIP, EXCEPTION_EXECUTE_FAULT, KiFrame, STATUS_DATATYPE_MISALIGNMENT,
+    ARM_CTX_SIZE, ARM_FPSR, ARM_PC, ARM_SP, ARM_V0, ARM_X0, ASM_HOMES, ArmContext, CTX_EFLAGS,
+    CTX_FLAGS, CTX_GPR, CTX_RIP, EXCEPTION_EXECUTE_FAULT, KiFrame, STATUS_DATATYPE_MISALIGNMENT,
     STATUS_EMULATION_SYSCALL, STATUS_GUARD_PAGE_VIOLATION, STATUS_STACK_OVERFLOW,
     WINE_EXC_FRAME_SIZE, WINE_EXC_REC_OFF, context_defaults, decode_simd_fp_exception,
-    is_ec_code_raw_bounded, is_emulator_stack_fault,
-    load_context as load_context_pure, pack_arm_context, validate_outer_jit_av_frame,
+    fold_fpsr_to_mxcsr, is_ec_code_raw_bounded, is_emulator_stack_fault,
+    load_context as load_context_pure, pack_arm_context, prepare_live_fpsr_entry,
+    validate_outer_jit_av_frame,
 };
 use armor_arm64ec_pure::cpu::{feature_present_for, processor_feature_bits};
 use armor_arm64ec_pure::pdata::{
@@ -38,6 +39,7 @@ use armor_arm64ec_pure::pdata::{
     collect_readable_spans_with, drop_step, lookup_module, pe64_meta_with, protect_is_harmful,
     publish_module, register_step, span_contains, touch_step,
 };
+use armor_arm64ec_pure::vm_cache::ThreadVmCache;
 use armor_core::backend::HOMES;
 use armor_core::state::{self, CpuState, Reason};
 use armor_core::{MXCSR_ALL_MASKED, mxcsr_masks_of};
@@ -86,6 +88,26 @@ struct WineThread {
     /// VEH edits to `AF` (`0x10`) and non-CPSR flags survive Wine's
     /// `NtSetContextThread` `cpsr_user_mask` truncation.
     exc_ctxs: armor_runtime::flags::ExceptionContexts,
+    /// 4-entry generation-checked front-cache for `syscall::query` (lock-free).
+    vm_cache: ThreadVmCache,
+}
+
+/// Pointer to this thread's private `ThreadVmCache`, or `None` before
+/// `ThreadInit` / after `ThreadTerm`.
+pub(crate) fn thread_vm_cache() -> Option<*mut ThreadVmCache> {
+    let a = cpu_area();
+    if a.is_null() {
+        return None;
+    }
+    // SAFETY: this thread's CPU area; `emulator_data[1]` is null before
+    // `ThreadInit` and after `ThreadTerm`, else points to our `WineThread`.
+    let wt = unsafe { (*a).emulator_data[1] as *mut WineThread };
+    if wt.is_null() {
+        return None;
+    }
+    // SAFETY: `vm_cache` is exclusively accessed by this thread (never covered
+    // by `&mut Thread` projections of `WineThread`).
+    Some(unsafe { core::ptr::addr_of_mut!((*wt).vm_cache) })
 }
 
 static LIVE_THREADS: SpinLock<Vec<usize>> = SpinLock::new(Vec::new());
@@ -114,20 +136,31 @@ pub fn data_counts() -> [u64; 4] {
     out
 }
 
-/// Read-only-after-init flags consulted by `armor_ec_fast_enter` / `armor_ec_fast_exit`:
-/// bit 0 = trace active, bit 1 = barrier fence mode, bit 2 = `!afp` zero-ping-pong
-/// live-FPSR mode, bit 3 = per-thread stats counters enabled.
+/// Read-only-after-init hot dispatch globals packed into a single 64-byte
+/// cache line for `armor_route`, `armor_ec_fast_enter`, `armor_ec_ret_fast`,
+/// and `armor_ec_fast_exit`:
+/// - `flags`: bit 0 = trace active, bit 1 = barrier fence mode, bit 2 = `!afp`
+///   host (FPCR=0 matches SSE default), bit 3 = per-thread stats counters enabled.
+/// - `has_reused_ptr`: `&Cache.shared.has_reused`.
+/// - `pub_seq_ptr`: `&Cache.shared.pub_seq`.
+/// - `ec_bitmap_va_limit`: exact VA upper bound (`<= 1 << 47`) for `PEB->EcCodeBitMap`.
+#[repr(C, align(64))]
+struct ArmorFastGlobals {
+    flags: AtomicU32,
+    _pad: u32,
+    has_reused_ptr: AtomicUsize,
+    pub_seq_ptr: AtomicUsize,
+    ec_bitmap_va_limit: AtomicU64,
+}
+
 #[unsafe(no_mangle)]
-static ARMOR_FAST_FLAGS: AtomicU32 = AtomicU32::new(0);
-#[unsafe(no_mangle)]
-static ARMOR_HAS_REUSED_PTR: AtomicUsize = AtomicUsize::new(0);
-#[unsafe(no_mangle)]
-static ARMOR_PUB_SEQ_PTR: AtomicUsize = AtomicUsize::new(0);
-/// Exact VA upper bound (`<= 1 << 47`) for `PEB->EcCodeBitMap`, derived from
-/// its mapped extent at `process_init` so 39-bit and 48-bit hosts never read
-/// past the bitmap and never floor non-power-of-two bitmap sizes.
-#[unsafe(no_mangle)]
-static EC_BITMAP_VA_LIMIT: AtomicU64 = AtomicU64::new(1u64 << 47);
+static ARMOR_FAST: ArmorFastGlobals = ArmorFastGlobals {
+    flags: AtomicU32::new(0),
+    _pad: 0,
+    has_reused_ptr: AtomicUsize::new(0),
+    pub_seq_ptr: AtomicUsize::new(0),
+    ec_bitmap_va_limit: AtomicU64::new(1u64 << 47),
+};
 
 /// 1024-entry write-once-until-ntdll-protect table mapping unpatched x64
 /// `ntdll.dll` syscall stub RIPs to their native ARM64EC `#Nt*$hp_target`
@@ -249,7 +282,7 @@ pub fn with_syscall_callback<R>(f: impl FnOnce() -> R) -> R {
 
 /// The EC bitmap bit for `rip`: native ARM64EC code.
 pub fn is_ec_code(rip: u64) -> bool {
-    let lim = EC_BITMAP_VA_LIMIT.load(Ordering::Acquire);
+    let lim = ARMOR_FAST.ec_bitmap_va_limit.load(Ordering::Acquire);
     // SAFETY: TEB.Peb is always valid; `lim` bounds `[0, lim >> 15)` to mapped bitmap bytes.
     unsafe {
         let peb = *((teb() + TEB_PEB) as *const usize);
@@ -292,7 +325,9 @@ fn init_ec_bitmap_bounds() {
     // below `va_lim`; never clamp below our own loaded VA range.
     let self_addr = init_ec_bitmap_bounds as *const () as usize as u64;
     if va_lim > self_addr {
-        EC_BITMAP_VA_LIMIT.store(va_lim, Ordering::Release);
+        ARMOR_FAST
+            .ec_bitmap_va_limit
+            .store(va_lim, Ordering::Release);
     }
 }
 
@@ -683,7 +718,10 @@ pub struct Entries {
 
 /// Create the shared code cache and the x64 `ret` page.
 #[inline(never)]
-pub fn process_init(host: WineHost) -> Result<Entries, &'static str> {
+pub fn process_init(
+    host: WineHost,
+    k: &armor_runtime::knobs::Knobs,
+) -> Result<Entries, &'static str> {
     if HOMES != ASM_HOMES {
         return Err("register homes changed: update ec.rs");
     }
@@ -691,9 +729,6 @@ pub fn process_init(host: WineHost) -> Result<Entries, &'static str> {
     init_ec_bitmap_bounds();
     let fence_mode = host.barrier == BarrierMode::Fence;
     let tracing = TRACE.load(Ordering::Relaxed) != 0;
-    // ARMOR_* switches, then FEX-compatible `FEX_*` settings (a launcher's
-    // per-game presets): one table for every frontend (`armor_runtime::knobs`).
-    let k = armor_runtime::knobs::Knobs::from_env(&super::env_string);
     // The generic timer must be visible to `armor_runtime` built for arm64ec.
     const _: () = assert!(
         armor_runtime::sampler::SUPPORTED,
@@ -724,13 +759,14 @@ pub fn process_init(host: WineHost) -> Result<Entries, &'static str> {
     }
     let disk_cache = host.cache_dir.is_some();
     let cfg = Config {
-        // A full arena flushes every translation. CEF's browser process
-        // (EA app) translates ~300 MiB of hot+cold code in its first minute:
-        // at 128 MiB it flushed 2-3 times and recompiled ~600k regions on its
-        // UI thread. Pages are committed lazily, so small processes pay nothing.
+        // A full arena flushes every translation. Large Chromium-embedded
+        // processes translate ~300 MiB of hot+cold code in their first minute:
+        // at 128 MiB they flushed 2-3 times and recompiled ~600k regions.
+        // Pages are committed lazily, so small processes pay nothing.
+        // L2 starts at 2^14 (256 KiB) and `Table::grown_for` pre-sizes on warm load.
         arena_size: 512 << 20,
         arenas: 2,
-        l2_log2: 18,
+        l2_log2: 14,
         max_threads: 512,
         opts: armor_core::Options {
             policy,
@@ -760,7 +796,7 @@ pub fn process_init(host: WineHost) -> Result<Entries, &'static str> {
         pdata_whole: k.pdata_whole,
         volatile_metadata: k.volatile_metadata,
         stats_log: k.stats,
-        // Strictly off on Wine/Proton DLLs: native ARM64 DXVK/audio/wineserver
+        // Strictly off on Wine/Proton DLLs: native ARM64 graphics/audio/server
         // threads can share guest memory even when only 1 guest thread exists.
         st_tso: false,
         ..Config::default()
@@ -771,13 +807,18 @@ pub fn process_init(host: WineHost) -> Result<Entries, &'static str> {
     // stray guest writes cannot silently overwrite `glue::enter` / dispatch glue.
     let (code_base, _) = cache.code_range();
     let _ = crate::syscall::protect(code_base, 4096, PAGE_EXECUTE_READ);
-    let fast_flags = u32::from(TRACE.load(Ordering::Relaxed) != 0)
+    let stats_on = k.stats || tracing;
+    let fast_flags = u32::from(tracing)
         | (u32::from(fence_mode) << 1)
         | (u32::from(no_afp) << 2)
-        | (u32::from(k.stats || tracing) << 3);
-    ARMOR_FAST_FLAGS.store(fast_flags, Ordering::Release);
-    ARMOR_HAS_REUSED_PTR.store(cache.has_reused_ptr() as usize, Ordering::Release);
-    ARMOR_PUB_SEQ_PTR.store(cache.pub_seq_ptr() as usize, Ordering::Release);
+        | (u32::from(stats_on) << 3);
+    ARMOR_FAST.flags.store(fast_flags, Ordering::Release);
+    ARMOR_FAST
+        .has_reused_ptr
+        .store(cache.has_reused_ptr() as usize, Ordering::Release);
+    ARMOR_FAST
+        .pub_seq_ptr
+        .store(cache.pub_seq_ptr() as usize, Ordering::Release);
     CACHE.store(cache as *mut Cache<WineHost>, Ordering::Release);
     scan_loaded_modules();
     let ret = virt_alloc(4096, PAGE_EXECUTE_READWRITE, false).map_err(|_| "ret page")?;
@@ -787,9 +828,21 @@ pub fn process_init(host: WineHost) -> Result<Entries, &'static str> {
     ARMOR_X64_RET.store(ret as usize, Ordering::Release);
     Ok(Entries {
         begin_simulation: label!("armor_BeginSimulation"),
-        exit_to_x64: label!("armor_ExitToX64"),
-        dispatch_jump: label!("armor_DispatchJump"),
-        ret_to_entry_thunk: label!("armor_RetToEntryThunk"),
+        exit_to_x64: if stats_on {
+            label!("armor_ExitToX64")
+        } else {
+            label!("armor_ExitToX64_nostats")
+        },
+        dispatch_jump: if stats_on {
+            label!("armor_DispatchJump")
+        } else {
+            label!("armor_DispatchJump_nostats")
+        },
+        ret_to_entry_thunk: if stats_on {
+            label!("armor_RetToEntryThunk")
+        } else {
+            label!("armor_RetToEntryThunk_nostats")
+        },
     })
 }
 
@@ -821,6 +874,7 @@ pub fn thread_init() -> NTSTATUS {
         c_ret: 0,
         parked: armor_runtime::flags::ParkedFlags::new(),
         exc_ctxs: armor_runtime::flags::ExceptionContexts::new(),
+        vm_cache: ThreadVmCache::new(),
     }));
     let st: *mut CpuState = &mut *wt.thread.state;
     // Pre-initialize the permanent `glue::save` return frame at the top 256 bytes
@@ -1169,11 +1223,49 @@ pub fn drain() {
     }
 }
 
+/// Read live hardware `FPSR` at EL0.
+#[inline(always)]
+fn read_hw_fpsr() -> u64 {
+    let fpsr: u64;
+    // SAFETY: FPSR is readable at EL0.
+    unsafe { asm!("mrs {}, fpsr", out(reg) fpsr, options(nomem, nostack, preserves_flags)) };
+    fpsr
+}
+
+/// Synchronize hardware `FPCR = 0` and `FPSR` from the complete guest `st.mxcsr`
+/// and clear `st.mxcsr[5:0]` when all SSE exceptions are masked so `st.mxcsr`
+/// stays `0x1f80` on the zero-ping-pong fast paths while hardware `FPSR` holds
+/// the live sticky bits.
+fn sync_live_fpsr_from_state(st: &mut CpuState) {
+    let (stored_mxcsr, want_fpsr) = prepare_live_fpsr_entry(st.mxcsr);
+    st.mxcsr = stored_mxcsr;
+    // SAFETY: EL0 access to FPCR/FPSR; skip serializing `msr` when already equal.
+    unsafe {
+        asm!(
+            "mrs x15, fpcr",
+            "cbz x15, 1f",
+            "msr fpcr, xzr",
+            "1:",
+            "mrs x15, fpsr",
+            "cmp x15, {want}",
+            "b.eq 2f",
+            "msr fpsr, {want}",
+            "2:",
+            want = in(reg) want_fpsr,
+            out("x15") _,
+            options(nomem, nostack),
+        );
+    }
+}
+
 /// Wine's suspend reached a guest boundary (spec §5.5): leave the
 /// simulation and continue the exact x64 context through the `NtContinue`
 /// export. Wine parks the thread on that syscall and later resumes the
 /// context through `BeginSimulation`.
-pub fn suspend(st: &CpuState) -> ! {
+pub fn suspend(st: &mut CpuState) -> ! {
+    if mxcsr_masks_of(st.mxcsr) == MXCSR_ALL_MASKED {
+        st.mxcsr = fold_fpsr_to_mxcsr(st.mxcsr, read_hw_fpsr());
+    }
     let mut ctx = packed_context(st, st.rip);
     let a = cpu_area();
     // SAFETY: this thread's CPU area; direct syscall on the guest stack (I10, §5.5).
@@ -1287,22 +1379,6 @@ unsafe extern "C" fn armor_begin(ctx: *const u8, entry_sp: u64) -> ! {
         if flags != ctx_flags {
             load_flags(&mut *st, flags);
         }
-        // Sync hardware FPCR=0 and FPSR=ec_fp_env(mxcsr).1 for live-FPSR mode.
-        let (_, want_fpsr) = ec_fp_env((*st).mxcsr);
-        asm!(
-            "mrs x15, fpcr",
-            "cbz x15, 1f",
-            "msr fpcr, xzr",
-            "1:",
-            "mrs x15, fpsr",
-            "cmp x15, {want}",
-            "b.eq 2f",
-            "msr fpsr, {want}",
-            "2:",
-            want = in(reg) want_fpsr,
-            out("x15") _,
-            options(nomem, nostack),
-        );
         trace("begin", (*st).rip, (*st).gpr[4]);
         armor_dispatch(st, u64::MAX, 0, 2)
     }
@@ -1318,6 +1394,13 @@ unsafe extern "C" fn armor_dispatch_after_fast(st: *mut CpuState) -> ! {
     let a = cpu_area();
     // SAFETY: this thread's CPU area and WineThread (offset 0 == Thread).
     let t = unsafe { &mut *((*a).emulator_data[1] as *mut Thread) };
+    // `glue::save` folds hardware FPSR into `st.mxcsr` on SSE exits; move sticky
+    // bits back into live hardware FPSR and strip `st.mxcsr[5:0]` before
+    // `run_after_exit` enters the next region so `direct_ec_stub` stays fast.
+    if mxcsr_masks_of(t.state.mxcsr) == MXCSR_ALL_MASKED {
+        t.state.mxcsr = fold_fpsr_to_mxcsr(t.state.mxcsr, read_hw_fpsr());
+        sync_live_fpsr_from_state(&mut t.state);
+    }
     let first = cache().run_after_exit(t, &fetch, None);
     // SAFETY: as above.
     unsafe { armor_run_loop(a, t, st, Some(first)) }
@@ -1355,11 +1438,6 @@ unsafe extern "C" fn armor_dispatch(st: *mut CpuState, fpcr: u64, fpsr: u64, ent
     }
     if fpcr != u64::MAX {
         t.state.mxcsr = mxcsr_from_ec(t.state.mxcsr, fpcr, fpsr);
-        // SAFETY: the dispatcher runs with the default FP environment; skip the
-        // serializing `msr fpcr` when EC already had FPCR == 0 (spec §5b).
-        if fpcr != 0 {
-            unsafe { asm!("msr fpcr, xzr", options(nomem, nostack)) };
-        }
     }
     // SAFETY: as above.
     unsafe { armor_run_loop(a, t, st, None) }
@@ -1388,9 +1466,15 @@ unsafe fn armor_run_loop(
                 {
                     print_samples();
                 }
+                sync_live_fpsr_from_state(&mut t.state);
                 cache().run(t, &fetch, None)
             }
         };
+        // Reconstruct complete guest MXCSR from live hardware FPSR (covers
+        // integer-only stops where `glue::save` skipped folding and FPSR.IDC->DE).
+        if mxcsr_masks_of(t.state.mxcsr) == MXCSR_ALL_MASKED {
+            t.state.mxcsr = fold_fpsr_to_mxcsr(t.state.mxcsr, read_hw_fpsr());
+        }
         match stop {
             // SAFETY: `st` holds the exact guest state; rip is EC code or an ntdll syscall stub.
             Stop::Native { rip } => {
@@ -1404,8 +1488,7 @@ unsafe fn armor_run_loop(
                             && TRACE.load(Ordering::Relaxed) == 0
                             && ntdll_redir_insert(rip, dst)
                         {
-                            if site != 0
-                                && x64_ret != 0
+                            if x64_ret != 0
                                 && let Some(entry_thunk) = resolve_direct_ec_entry_thunk(dst)
                             {
                                 if site & 1 != 0 {
@@ -1419,10 +1502,20 @@ unsafe fn armor_run_loop(
                                         fast_exit,
                                         ec_late,
                                     );
-                                } else {
+                                } else if site != 0 {
                                     cache().link_native_direct(
                                         st,
                                         site,
+                                        rip,
+                                        dst,
+                                        entry_thunk,
+                                        x64_ret,
+                                        fast_exit,
+                                        ec_late,
+                                    );
+                                } else {
+                                    cache().fill_l1_native_direct(
+                                        st,
                                         rip,
                                         dst,
                                         entry_thunk,
@@ -1446,8 +1539,7 @@ unsafe fn armor_run_loop(
                         && mxcsr_masks_of((*st).mxcsr) == MXCSR_ALL_MASKED
                         && TRACE.load(Ordering::Relaxed) == 0
                     {
-                        if site != 0
-                            && x64_ret != 0
+                        if x64_ret != 0
                             && let Some(entry_thunk) = resolve_direct_ec_entry_thunk(rip)
                         {
                             if site & 1 != 0 {
@@ -1461,10 +1553,20 @@ unsafe fn armor_run_loop(
                                     fast_exit,
                                     ec_late,
                                 );
-                            } else {
+                            } else if site != 0 {
                                 cache().link_native_direct(
                                     st,
                                     site,
+                                    rip,
+                                    rip,
+                                    entry_thunk,
+                                    x64_ret,
+                                    fast_exit,
+                                    ec_late,
+                                );
+                            } else {
+                                cache().fill_l1_native_direct(
+                                    st,
                                     rip,
                                     rip,
                                     entry_thunk,
@@ -1484,10 +1586,16 @@ unsafe fn armor_run_loop(
                         cache().disable_ic(st, site & !1);
                     }
                     trace("ec", (*st).rip, (*st).gpr[4]);
-                    let (fpcr, fpsr) = ec_fp_env((*st).mxcsr);
+                    let full_mxcsr = (*st).mxcsr;
+                    let (fpcr, fpsr) = ec_fp_env(full_mxcsr);
+                    // Hardware FPSR is about to receive all 6 sticky bits for EC;
+                    // clear `st.mxcsr[5:0]` when all exceptions are masked so the
+                    // next `armor_ec_fast_enter` stays on the `0x1f80` fast path.
+                    if mxcsr_masks_of(full_mxcsr) == MXCSR_ALL_MASKED {
+                        (*st).mxcsr = full_mxcsr & !0x3f;
+                    }
                     // Lazy FPCR/FPSR switch (§5b): skip serializing `msr` writes when
-                    // hardware FPCR/FPSR already match the EC environment (the common
-                    // 0 -> 0 case for default MXCSR 0x1f80).
+                    // hardware FPCR/FPSR already match the EC environment.
                     asm!(
                         "mrs x15, fpcr",
                         "cmp x15, x10",
@@ -1573,50 +1681,65 @@ global_asm!(
     // ExitToX64: an exit thunk's `blr x16`; x9 = x64 target, lr = EC return.
     ".balign 16",
     "armor_ExitToX64:",
-    "  str lr, [sp, #-8]!",
-    "  adrp x16, ARMOR_FAST_FLAGS",
-    "  ldr w16, [x16, :lo12:ARMOR_FAST_FLAGS]",
-    "  tbz w16, #3, 10f",
     "  ldr x17, [x18, #{teb_area}]",
     "  ldr x16, [x17, #{area_thread}]",
-    "  cbz x16, 10f",
+    "  cbz x16, armor_ExitToX64_nostats",
     "  ldr x15, [x16, #{wt_exit}]",
     "  add x15, x15, #1",
     "  str x15, [x16, #{wt_exit}]",
-    "10:",
+    ".balign 16",
+    "armor_ExitToX64_nostats:",
+    "  str lr, [sp, #-8]!",
     "  mov x10, #2",
     "  b armor_ec_fast_enter",
     // DispatchJump: jump to x9 as if called from lr.
     ".balign 16",
     "armor_DispatchJump:",
-    "  str lr, [sp, #-8]!",
-    "  adrp x16, ARMOR_FAST_FLAGS",
-    "  ldr w16, [x16, :lo12:ARMOR_FAST_FLAGS]",
-    "  tbz w16, #3, 11f",
     "  ldr x17, [x18, #{teb_area}]",
     "  ldr x16, [x17, #{area_thread}]",
-    "  cbz x16, 11f",
+    "  cbz x16, armor_DispatchJump_nostats",
     "  ldr x15, [x16, #{wt_dispatch}]",
     "  add x15, x15, #1",
     "  str x15, [x16, #{wt_dispatch}]",
-    "11:",
+    ".balign 16",
+    "armor_DispatchJump_nostats:",
+    "  str lr, [sp, #-8]!",
     "  mov x10, #0",
     "  b armor_route",
     // RetToEntryThunk: an entry thunk returning to its x64 caller at lr.
     ".balign 16",
     "armor_RetToEntryThunk:",
-    "  adrp x16, ARMOR_FAST_FLAGS",
-    "  ldr w16, [x16, :lo12:ARMOR_FAST_FLAGS]",
-    "  tbz w16, #3, 12f",
     "  ldr x17, [x18, #{teb_area}]",
     "  ldr x16, [x17, #{area_thread}]",
-    "  cbz x16, 12f",
+    "  cbz x16, armor_RetToEntryThunk_nostats",
     "  ldr x15, [x16, #{wt_ret}]",
     "  add x15, x15, #1",
     "  str x15, [x16, #{wt_ret}]",
-    "12:",
+    ".balign 16",
+    "armor_RetToEntryThunk_nostats:",
     "  mov x9, lr",
     "  mov x10, #1",
+    // RAS-first fast path: peek top of RAS using only volatile scratch x11..x17
+    // (preserving callee-saved x23/x28 in case we fall back to `armor_route` ->
+    // `armor_ec_call`). If `tag == lr ^ (W_RAS_EPOCH << 48)` and `host != 0 &&
+    // host != armor_ec_ret_fast`, bypass `PEB->EcCodeBitMap` completely!
+    "  ldr x17, [x18, #{teb_area}]",
+    "  cbz x17, armor_route",
+    "  ldr x16, [x17, #{area_state}]",
+    "  cbz x16, armor_route",
+    "  ldr x11, [x16, #{w_ras_sp}]",
+    "  ldp x13, x14, [x11, #-16]",
+    "  cbz x14, armor_route",
+    "  ldr x15, [x16, #{w_ras_epoch}]",
+    "  eor x15, x9, x15, lsl #48",
+    "  eor x13, x13, x15",
+    "  cbnz x13, armor_route",
+    "  adrp x15, armor_ec_ret_fast",
+    "  add x15, x15, :lo12:armor_ec_ret_fast",
+    "  eor x15, x14, x15",
+    "  cbz x15, armor_route",
+    "  mov x28, x16",
+    "  b armor_ec_fast_enter_have_state",
     "armor_route:",
     "  ldr x16, [x18, #{teb_peb}]",
     "  cbz x16, armor_ec_fast_enter",
@@ -1624,8 +1747,9 @@ global_asm!(
     "  cbz x16, armor_ec_fast_enter",
     "  lsr x17, x9, #47",
     "  cbnz x17, armor_ec_fast_enter",
-    "  adrp x17, EC_BITMAP_VA_LIMIT",
-    "  ldr x17, [x17, :lo12:EC_BITMAP_VA_LIMIT]",
+    "  adrp x17, ARMOR_FAST",
+    "  add x17, x17, :lo12:ARMOR_FAST",
+    "  ldr x17, [x17, #{fast_ec_limit}]",
     "  sub x17, x9, x17",
     "  tbz x17, #63, armor_ec_fast_enter",
     "  lsr x17, x9, #15",
@@ -1637,23 +1761,23 @@ global_asm!(
     // x9 = x64 target, x10 = entry_kind (0 = dispatch jump, 1 = ret, 2 = exit-thunk callback).
     "armor_ec_fast_enter:",
     "  ldr x17, [x18, #{teb_area}]",
+    "  ldr x28, [x17, #{area_state}]",
+    "armor_ec_fast_enter_have_state:",
     "  mov w16, #1",
     "  strb w16, [x17]",
-    "  ldr x28, [x17, #{area_state}]",
     "  mov x11, #1",
     "  str x11, [x28, #{w_in_sim}]",
-    "  adrp x11, ARMOR_FAST_FLAGS",
-    "  ldr w16, [x11, :lo12:ARMOR_FAST_FLAGS]",
+    "  adrp x15, ARMOR_FAST",
+    "  add x15, x15, :lo12:ARMOR_FAST",
+    "  ldr w16, [x15, #{fast_flags}]",
     "  tbnz w16, #0, 28f",
     "  tbz w16, #1, 21f",
     "  dmb ish",
     "21:",
-    "  adrp x11, ARMOR_HAS_REUSED_PTR",
-    "  ldr x11, [x11, :lo12:ARMOR_HAS_REUSED_PTR]",
+    "  ldr x11, [x15, #{fast_has_reused}]",
     "  ldarb w11, [x11]",
     "  cbz w11, 22f",
-    "  adrp x11, ARMOR_PUB_SEQ_PTR",
-    "  ldr x11, [x11, :lo12:ARMOR_PUB_SEQ_PTR]",
+    "  ldr x11, [x15, #{fast_pub_seq}]",
     "  ldar x11, [x11]",
     "  ldr x12, [x28, #{w_isb_seq}]",
     "  eor x13, x11, x12",
@@ -1668,16 +1792,17 @@ global_asm!(
     "  orr x11, x11, x12",
     "  cbnz x11, 28f",
     "  ldr w11, [x28, #{mxcsr}]",
-    // Zero-ping-pong `!afp` live-FPSR fast path: when `!afp` (w16 bit 2),
-    // `mxcsr == 0x1f80`, and hardware `fpcr == 0`, skip `mrs fpsr` and the
-    // 25-insn unpack completely and arm `OFF_FP_ARMED = 2` directly!
-    "  tbz w16, #2, 220f",
+    // Zero-ping-pong live-FPSR fast path (both `!afp` and `+afp`):
+    // when `mxcsr == 0x1f80` and hardware `fpcr == 0`, skip `mrs fpsr` and
+    // unpack completely. On `!afp` (w16 bit 2 = 1), `OFF_FP_ARMED = 2` (`4 << 31`);
+    // on `+afp` (w16 bit 2 = 0), `OFF_FP_ARMED = 0` so integer callbacks skip
+    // `msr fpcr` and FP regions arm `AH|NEP` lazily via `glue.arm_fp`.
     "  eor w12, w11, #0x1f80",
     "  cbnz w12, 220f",
     "  mrs x12, fpcr",
     "  cbnz x12, 221f",
-    "  mov x14, #2",
-    "  lsl x14, x14, #32",
+    "  and x14, x16, #4",
+    "  lsl x14, x14, #31",
     "  b 23f",
     "220:",
     "  and w12, w11, #0x1f80",
@@ -1685,18 +1810,9 @@ global_asm!(
     "  cbnz w12, 28f",
     "  mrs x12, fpcr",
     "221:",
-    "  mrs x13, fpsr",
-    "  orr x14, x12, x13",
-    "  cbnz x14, 290f",
+    // Keep `CpuState.mxcsr[5:0] == 0` because hardware FPSR stays live across
+    // the EC boundary; unpack only FPCR control bits into `w14 | 0x1f80`.
     "  mov w14, #0x1f80",
-    "  b 29f",
-    "290:",
-    "  and w14, w13, #1",
-    "  ubfx w15, w13, #1, #4",
-    "  orr w14, w14, w15, lsl #2",
-    "  ubfx w15, w13, #7, #1",
-    "  orr w14, w14, w15, lsl #1",
-    "  orr w14, w14, #0x1f80",
     "  cbz x12, 29f",
     "  and x15, x12, #0xfffffffffe3fffff",
     "  and x15, x15, #0xfffffffffff7ffff",
@@ -1751,6 +1867,14 @@ global_asm!(
     "  eor x14, x30, x14",
     "  cbz x14, 28f",
     "  tbz x10, #1, 26f",
+    // Skip RAS push when `x30` is a polymorphic L1 `direct_ec_stub` (identified
+    // by `[+4] == ldr w14, [x28, #OFF_FP_ARMED]`, which no translated region or
+    // prologue emits): it exits straight back to EC without executing x64 `ret`.
+    "  ldr w14, [x30, #4]",
+    "  movz w13, #{direct_ec_sig_lo}",
+    "  movk w13, #{direct_ec_sig_hi}, lsl #16",
+    "  eor w14, w14, w13",
+    "  cbz w14, 26f",
     // SP is 8 mod 16 after `armor_ExitToX64`'s `str lr, [sp, #-8]!`; dereference
     // via a GPR so AArch64 SCTLR_EL1.SA0 never raises an SP alignment fault.
     "  mov x13, sp",
@@ -1825,17 +1949,21 @@ global_asm!(
     // Fast inline x64 callback return to an ARM64EC exit thunk via RAS hit:
     // x16 = EC exit-thunk return PC (right after `blr x16`), x23 = popped RAS_SP,
     // x28 = CpuState*, sp = 16B-aligned guest RSP, all homes & NZCV live.
+    // Zero-ping-pong on both `!afp` and `+afp`.
     ".balign 16",
     "armor_ec_ret_fast:",
-    "  adrp x15, ARMOR_FAST_FLAGS",
-    "  ldr w15, [x15, :lo12:ARMOR_FAST_FLAGS]",
-    "  tbz w15, #2, armor_ec_fast_exit",
     "  ldr w14, [x28, #{off_fp_armed}]",
     "  ldr w11, [x28, #{mxcsr}]",
     "  eor w12, w11, #0x1f80",
     "  orr w12, w12, w14, lsr #8",
     "  cbnz w12, armor_ec_fast_exit",
+    "  cbz w14, 40f",
     "  str wzr, [x28, #{off_fp_armed}]",
+    "  adrp x15, ARMOR_FAST",
+    "  ldr w15, [x15, :lo12:ARMOR_FAST]",
+    "  tbnz w15, #2, 40f",
+    "  msr fpcr, xzr",
+    "40:",
     "  str x23, [x28, #{w_ras_sp}]",
     "  add x15, x28, #{w_in_sim}",
     "  stlr xzr, [x15]",
@@ -1855,8 +1983,9 @@ global_asm!(
     "  cbz x17, 39f",
     "  lsr x15, x16, #47",
     "  cbnz x15, 39f",
-    "  adrp x15, EC_BITMAP_VA_LIMIT",
-    "  ldr x15, [x15, :lo12:EC_BITMAP_VA_LIMIT]",
+    "  adrp x15, ARMOR_FAST",
+    "  add x15, x15, :lo12:ARMOR_FAST",
+    "  ldr x15, [x15, #{fast_ec_limit}]",
     "  sub x15, x16, x15",
     "  tbz x15, #63, 39f",
     "  lsr x15, x16, #15",
@@ -1870,31 +1999,30 @@ global_asm!(
     // `glue::save` folds x87 FPSR.IOC into `x87_fsw.IE` and restores SSE FPSR.
     "  tbnz w14, #8, 39f",
     "  ldr w11, [x28, #{mxcsr}]",
-    // Zero-ping-pong `!afp` fast exit: hardware FPCR is already 0 and FPSR
-    // holds all sticky bits when `mxcsr == 0x1f80`, so skip `mrs`/`msr`.
-    "  adrp x15, ARMOR_FAST_FLAGS",
-    "  ldr w15, [x15, :lo12:ARMOR_FAST_FLAGS]",
-    "  tbz w15, #2, 305f",
+    // Zero-ping-pong fast exit (both `!afp` and `+afp`): when `mxcsr == 0x1f80`,
+    // hardware FPSR already holds all live sticky bits. Skip `mrs`/`msr fpsr`;
+    // clear `OFF_FP_ARMED` and reset `FPCR = 0` only when armed on `+afp`.
     "  eor w12, w11, #0x1f80",
     "  cbnz w12, 305f",
+    "  cbz w14, 38f",
     "  str wzr, [x28, #{off_fp_armed}]",
+    "  adrp x15, ARMOR_FAST",
+    "  ldr w15, [x15, :lo12:ARMOR_FAST]",
+    "  tbnz w15, #2, 38f",
+    "  msr fpcr, xzr",
     "  b 38f",
     "305:",
-    "  cbnz w14, 31f",
-    "  and w12, w11, #0xffc0",
-    "  eor w12, w12, #0x1f80",
-    "  cbz w12, 38f",
-    "  mrs x9, fpsr",
-    "  b 32f",
-    "31:",
+    "  cbz w14, 31f",
     "  str wzr, [x28, #{off_fp_armed}]",
+    "31:",
     "  mrs x9, fpsr",
     "  cbz x9, 32f",
     "  and w12, w9, #1",
     "  orr w11, w11, w12",
     "  and w12, w9, #0x1e",
     "  orr w11, w11, w12, lsl #1",
-    "  str w11, [x28, #{mxcsr}]",
+    "  ubfx w12, w9, #7, #1",
+    "  orr w11, w11, w12, lsl #1",
     "32:",
     "  and w12, w11, #0xffc0",
     "  eor w12, w12, #0x1f80",
@@ -1930,8 +2058,17 @@ global_asm!(
     "  ubfx w12, w11, #1, #1",
     "  orr w10, w10, w12, lsl #7",
     "  cmp x9, x10",
-    "  b.eq 38f",
+    "  b.eq 36f",
     "  msr fpsr, x10",
+    "36:",
+    // Hardware FPSR now holds all 6 sticky bits of w11; clear `mxcsr[5:0]` when
+    // all exceptions are masked so future crossings self-heal onto the fast path.
+    "  and w12, w11, #0x1f80",
+    "  eor w12, w12, #0x1f80",
+    "  cbnz w12, 37f",
+    "  and w11, w11, #0xffffffc0",
+    "37:",
+    "  str w11, [x28, #{mxcsr}]",
     "38:",
     "  str x23, [x28, #{w_ras_sp}]",
     "  add x15, x28, #{w_in_sim}",
@@ -2067,6 +2204,10 @@ global_asm!(
     teb_peb = const TEB_PEB,
     peb_ec_bitmap = const PEB_EC_BITMAP,
     teb_area = const TEB_CPU_AREA,
+    fast_flags = const offset_of!(ArmorFastGlobals, flags),
+    fast_has_reused = const offset_of!(ArmorFastGlobals, has_reused_ptr),
+    fast_pub_seq = const offset_of!(ArmorFastGlobals, pub_seq_ptr),
+    fast_ec_limit = const offset_of!(ArmorFastGlobals, ec_bitmap_va_limit),
     area_stack = const 0x8,
     area_ctx = const 0x18,
     area_doorbell = const 0x20,
@@ -2105,6 +2246,8 @@ global_asm!(
     w_xpwl = const off(W_XPWL),
     w_ras_sp = const off(W_RAS_SP),
     l1_set_mask = const L1_SET_MASK_BYTES,
+    direct_ec_sig_lo = const (armor_runtime::glue::DIRECT_EC_SIG & 0xffff),
+    direct_ec_sig_hi = const (armor_runtime::glue::DIRECT_EC_SIG >> 16),
     dispatch = sym armor_dispatch,
     dispatch_after_fast = sym armor_dispatch_after_fast,
     begin = sym armor_begin,
@@ -3523,10 +3666,11 @@ unsafe extern "C" fn armor_reset_inner(rec: PVOID, x64: PVOID, arm: PVOID) -> NT
         unsafe { try_recover_smc_stack_overflow(a, rec as *const u8, arm, addr, pc, lo, hi) };
     }
     if !(lo..hi).contains(&pc) || cache().is_persistent_ec_stub(pc) {
-        // Persistent direct-EC stub faulting at `+60` (`ldr lr, [x4], #8`) on an
+        // Persistent direct-EC stub faulting at `+68` (`ldr lr, [x4], #8`) on an
         // invalid/guard guest RSP while `InSimulation == 1`: reconstruct guest
-        // `CpuState` from the live ARM64EC homes and raise the exact guest fault
-        // at `guest_rip` instead of returning to Wine with a `.pdata`-less PC.
+        // `CpuState` from the live ARM64EC homes (including folding `arm.Fpsr`
+        // into `st.mxcsr`) and raise the exact guest fault at `guest_rip` instead
+        // of returning to Wine with a `.pdata`-less PC.
         if (code == 0xC000_0005 || code == STATUS_GUARD_PAGE_VIOLATION)
             && !a.is_null()
             && unsafe { (*a).in_simulation } != 0
@@ -3549,7 +3693,9 @@ unsafe extern "C" fn armor_reset_inner(rec: PVOID, x64: PVOID, arm: PVOID) -> NT
                         st.xmm[i] = (arm.add(ARM_V0 + 16 * i) as *const u128).read_unaligned();
                     }
                     let cpsr = (arm.add(4) as *const u32).read_unaligned() as u64;
+                    let arm_fpsr = (arm.add(ARM_FPSR) as *const u32).read_unaligned() as u64;
                     st.nzcv = cpsr & 0xf000_0000;
+                    st.mxcsr = fold_fpsr_to_mxcsr(st.mxcsr, arm_fpsr);
                     st.rip = guest_rip;
                     let info0 = ((rec as *const u8).add(0x20) as *const u64).read_unaligned();
                     raise_record(st, code as u32, guest_rip, &[info0, addr]);
