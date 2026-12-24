@@ -638,37 +638,23 @@ impl Host for Wow64Host {
 
     fn advise_cold_cache(&self, ptr: *const u8, len: usize) {
         const MADVISE: u64 = 233;
-        const MADV_DONTNEED: u64 = 4;
         const MADV_PAGEOUT: u64 = 21;
         if ptr.is_null() || len == 0 {
             return;
         }
-        let r: i64;
-        // SAFETY: advice-only Linux syscall on a read-only `.armorcache` file
-        // mapping owned by this process; pages stay mapped and fault back on demand.
+        let _r: i64;
+        // SAFETY: advice-only Linux `MADV_PAGEOUT` on a read-only `.armorcache`
+        // view owned by this process; no-op if unsupported (never `MADV_DONTNEED`,
+        // which would zero anonymous memory if Wine fell back to an anonymous view).
         unsafe {
             core::arch::asm!(
                 "svc #0",
                 in("x8") MADVISE,
-                inlateout("x0") ptr as u64 => r,
+                inlateout("x0") ptr as u64 => _r,
                 in("x1") len as u64,
                 in("x2") MADV_PAGEOUT,
                 options(nostack),
             );
-        }
-        if r == -22 {
-            let _fb: i64;
-            // SAFETY: fallback on kernels without MADV_PAGEOUT; advice-only on clean file view.
-            unsafe {
-                core::arch::asm!(
-                    "svc #0",
-                    in("x8") MADVISE,
-                    inlateout("x0") ptr as u64 => _fb,
-                    in("x1") len as u64,
-                    in("x2") MADV_DONTNEED,
-                    options(nostack),
-                );
-            }
         }
     }
 
