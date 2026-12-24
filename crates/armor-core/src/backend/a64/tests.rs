@@ -1668,6 +1668,39 @@ fn encodings_match_llvm_mc() {
             "dup v1.8h, v2.h[5]",
         ),
         (
+            FMulElem {
+                esz: 2,
+                rd: v(1),
+                rn: v(2),
+                rm: v(3),
+                lane: 0,
+            },
+            0,
+            "fmul v1.4s, v2.4s, v3.s[0]",
+        ),
+        (
+            FMulElem {
+                esz: 2,
+                rd: v(1),
+                rn: v(2),
+                rm: v(20),
+                lane: 3,
+            },
+            0,
+            "fmul v1.4s, v2.4s, v20.s[3]",
+        ),
+        (
+            FMulElem {
+                esz: 3,
+                rd: v(1),
+                rn: v(2),
+                rm: v(20),
+                lane: 1,
+            },
+            0,
+            "fmul v1.2d, v2.2d, v20.d[1]",
+        ),
+        (
             Ext {
                 rd: v(1),
                 rn: v(2),

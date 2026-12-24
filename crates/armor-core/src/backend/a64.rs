@@ -1114,6 +1114,14 @@ pub enum Inst<R> {
         rn: R,
         si: u8,
     },
+    /// `fmul vd.4s, vn.4s, vm.s[lane]` (`esz == 2`) or `fmul vd.2d, vn.2d, vm.d[lane]` (`esz == 3`).
+    FMulElem {
+        esz: u8,
+        rd: R,
+        rn: R,
+        rm: R,
+        lane: u8,
+    },
     /// `ext vd.16b, vn.16b, vm.16b, #idx`.
     Ext {
         rd: R,
@@ -2086,6 +2094,22 @@ impl<R: Copy> Inst<R> {
                     si,
                 }
             }
+            FMulElem {
+                esz,
+                rd,
+                rn,
+                rm,
+                lane,
+            } => {
+                let (rn, rm) = (f(rn, Use), f(rm, Use));
+                FMulElem {
+                    esz,
+                    rd: f(rd, Def),
+                    rn,
+                    rm,
+                    lane,
+                }
+            }
             Ext { rd, rn, rm, idx } => {
                 let (rn, rm) = (f(rn, Use), f(rm, Use));
                 Ext {
@@ -2360,6 +2384,7 @@ impl<R: Copy> Inst<R> {
             | VLogic { rd, rn, rm, .. }
             | VAdd { rd, rn, rm, .. }
             | V3 { rd, rn, rm, .. }
+            | FMulElem { rd, rn, rm, .. }
             | FcmScalar { rd, rn, rm, .. }
             | MulL { rd, rn, rm, .. }
             | Ext { rd, rn, rm, .. }
@@ -3389,6 +3414,24 @@ impl Inst<PReg> {
                 let imm5 = ((si as u32) << (esz + 1)) | 1 << esz;
                 0x4E00_0400 | imm5 << 16 | q(rn)? << 5 | q(rd)?
             }
+            FMulElem {
+                esz,
+                rd,
+                rn,
+                rm,
+                lane,
+            } => match esz {
+                2 => {
+                    check(lane < 4)?;
+                    let (h, l) = ((lane >> 1) as u32, (lane & 1) as u32);
+                    0x4F80_9000 | (l << 21) | (q(rm)? << 16) | (h << 11) | (q(rn)? << 5) | q(rd)?
+                }
+                3 => {
+                    check(lane < 2)?;
+                    0x4FC0_9000 | (q(rm)? << 16) | ((lane as u32) << 11) | (q(rn)? << 5) | q(rd)?
+                }
+                _ => return Err(EncodeError),
+            },
             Tbl { rd, rn, rm } => 0x4E00_0000 | q(rm)? << 16 | q(rn)? << 5 | q(rd)?,
             Ext { rd, rn, rm, idx } => {
                 check(idx < 16)?;
