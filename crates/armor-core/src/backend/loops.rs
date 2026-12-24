@@ -4491,6 +4491,11 @@ impl Lower<'_> {
             info.x87_env = self.x87_fp;
         }
 
+        // 3b. MXCSR.PE for RCP*/RSQRT* (`recip_exact`), kept across iterations.
+        if self.wants_fp_status(&info.in_loop) {
+            self.load_fp_status();
+        }
+
         // 4. Hoist entry RSP read (since net RSP delta == 0 across iterations).
         if let Some(v_rsp) = self.entry_rsp {
             let d = self.new_v();

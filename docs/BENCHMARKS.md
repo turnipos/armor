@@ -97,6 +97,17 @@ The [current harness](../verify/compile-bench/src/main.rs#L158-L221) compares fr
 cargo run --release -p armor-compile-bench -- --rounds 5
 ```
 
+## Reciprocal estimates without `FEAT_RPRES`
+
+40 million vec3 normalises (load, dot product, estimate, scale, store) in a static x86-64 program, arm64 Linux VM on Apple M4 Pro, `ARMOR_TSO=game ARMOR_ST_TSO=0 ARMOR_HW_TSO=0 ARMOR_NO_AFP=1`, user seconds, best of 7. `ARMOR_NO_AFP=1` selects the Snapdragon 8 Gen 2 lowering; the times are an M4's, not that chip's. FEX-2611.1 (a build with an anti-cheat patch series) ran with `FEX_HOSTFEATURES=disableafp,disablerpres`; it does not preserve the guest's inexact flag here, ARMOR does.
+
+| Estimate | Before | After | FEX |
+|---|---:|---:|---:|
+| `rsqrtss` | 0.256 | **0.034** | 0.056 |
+| `rcpss` | 0.250 | **0.030** | 0.050 |
+| `rsqrtps`, upper lanes zero | 0.861 | 0.062 | **0.058** |
+| `rsqrtps`, four live lanes | 0.245 | 0.063 | **0.046** |
+
 ## Code density (`armor-codegen`)
 
 [`budget.txt`](../verify/codegen/budget.txt) tracks the number of ARM64 instructions emitted for a fixed corpus including MSVC prologues, vtable calls, loops and SSE math. The gate rejects unrecorded changes. Growth requires review and a recorded reason.

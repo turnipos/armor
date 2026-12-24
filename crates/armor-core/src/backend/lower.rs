@@ -330,6 +330,7 @@ pub(super) struct PathState {
     aligned32: Vec<bool>,
     aligned32_keys: Vec<AlignKey>,
     x87_dreg: Vec<Option<Reg>>,
+    fp_status: Option<Reg>,
 }
 
 pub(super) struct Lower<'a> {
@@ -342,6 +343,11 @@ pub(super) struct Lower<'a> {
     pub(super) vreg: Vec<Option<Reg>>,
     /// Per IR value: its register holds the value zero-extended to 64 bits.
     pub(super) zx: Vec<bool>,
+    /// `W` register whose bit 5 (`MXCSR.PE`) is set only if the guest's sticky
+    /// PE is ([`Lower::recip_exact`]); the other bits are unspecified.
+    fp_status: Option<Reg>,
+    /// No op of the region clears status flags, so `fp_status` stays true.
+    fp_status_sticky: bool,
     nv: u32,
     vec: Vec<bool>,
     pub(super) uses: Vec<u32>,
@@ -680,6 +686,8 @@ impl<'a> Lower<'a> {
                     || f.x87_snapshots.iter().any(|(_, xs)| !xs.st.is_empty())),
             pure_x87: opts.x87_fp_armed && Self::is_pure_x87(f),
             x87_sync: Self::needs_x87_sync(f),
+            fp_status: None,
+            fp_status_sticky: Self::fp_status_is_sticky(f),
             skip_l1_poll: Self::is_skip_l1_poll(f),
             has_scalar_fp_ops: false,
             has_v128: false,
@@ -3290,6 +3298,7 @@ impl<'a> Lower<'a> {
         s.aligned32.clone_from(&self.aligned32);
         s.aligned32_keys.clone_from(&self.aligned32_keys);
         s.x87_dreg.clone_from(&self.x87_dreg);
+        s.fp_status = self.fp_status;
         s
     }
 
@@ -3307,6 +3316,7 @@ impl<'a> Lower<'a> {
         self.aligned32.clone_from(&s.aligned32);
         self.aligned32_keys.clone_from(&s.aligned32_keys);
         self.x87_dreg.clone_from(&s.x87_dreg);
+        self.fp_status = s.fp_status;
     }
 
     /// [`Lower::restore_path_state`] from a state nobody needs again: moves
@@ -3325,6 +3335,7 @@ impl<'a> Lower<'a> {
         core::mem::swap(&mut self.aligned32, &mut s.aligned32);
         core::mem::swap(&mut self.aligned32_keys, &mut s.aligned32_keys);
         core::mem::swap(&mut self.x87_dreg, &mut s.x87_dreg);
+        self.fp_status = s.fp_status;
         self.path_pool.push(s);
     }
 
@@ -7194,23 +7205,216 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// Exact `1/x` or `1/sqrt(x)` (scalar `s` when `scalar`, else `.4s`) with
-    /// FPSR put back: x86 raises no flags for RCP*/RSQRT*. Guards `msr fpsr`
-    /// with `mrs; eor; cbz` so unchanged FPSR avoids pipeline serialization.
+    /// No op clears MXCSR status flags: PE, once seen set, stays set to the
+    /// region's end (every other op only adds flags or puts FPSR back).
+    fn fp_status_is_sticky(f: &Func) -> bool {
+        !f.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|&v| matches!(f.op(v), Op::SetMxcsr(_) | Op::FCheckXm { .. }))
+        })
+    }
+
+    /// The region computes RCP*/RSQRT* without RPRES ([`Lower::recip_exact`])
+    /// in a block `in_loop` selects, and can keep [`Lower::fp_status`].
+    pub(super) fn wants_fp_status(&self, in_loop: &[bool]) -> bool {
+        self.fp_status_sticky
+            && !(self.feat.afp && self.feat.rpres)
+            && self.f.blocks.iter().zip(in_loop).any(|(b, &l)| {
+                l && b
+                    .insts
+                    .iter()
+                    .any(|&v| self.live(v) && matches!(self.f.op(v), Op::FRecip { .. }))
+            })
+    }
+
+    /// Load [`Lower::fp_status`]: `CpuState.mxcsr` holds every flag folded at
+    /// an exit, so its PE is set only if the guest's is.
+    pub(super) fn load_fp_status(&mut self) -> Reg {
+        let r = self.new_v();
+        self.emit(Inst::Ld {
+            sz: MSz::W,
+            rt: r,
+            rn: Reg::P(STATE),
+            off: state::MXCSR as i32,
+            acq: false,
+        });
+        if self.fp_status_sticky && !self.undo_active {
+            self.fp_status = Some(r);
+        }
+        r
+    }
+
+    /// A `W` register with bit 31 set unless `1/x` (or `1/sqrt(x)`) of every
+    /// lane used can raise nothing but IXC: `x` is a positive normal for
+    /// `rsqrt`; `2^-126 <= |x| < 2^126` for the reciprocal, whose result is
+    /// then normal too. The other bits are unspecified.
+    fn recip_special(&mut self, rsqrt: bool, scalar: bool, rs: Reg) -> Reg {
+        if !scalar {
+            // `e = x >> 23` (sign and exponent), or the exponent alone; the
+            // unsigned `e - 1` is at most 253 (251) for the inputs above.
+            let (x, amt, max) = if rsqrt {
+                (rs, 23, 253)
+            } else {
+                (self.vshift(VSh::Shl, 2, rs, 1), 24, 251)
+            };
+            let e = self.vshift(VSh::Ushr, 2, x, amt);
+            let m1 = self.movi(!0, true);
+            let e = self.v3(V3Op::Add, 2, e, m1);
+            let lim = self.new_q();
+            self.emit(Inst::Movi32 { rd: lim, imm: max });
+            let bad = self.v3(V3Op::Cmhi, 2, e, lim);
+            let any = self.v2(V2Op::Umaxv, 2, true, bad);
+            let r = self.new_v();
+            self.emit(Inst::FmovFromV {
+                sz: Sz::W,
+                rd: r,
+                rn: any,
+            });
+            return r;
+        }
+        let bits = self.new_v();
+        self.emit(Inst::FmovFromV {
+            sz: Sz::W,
+            rd: bits,
+            rn: rs,
+        });
+        let addsub = |s: &mut Self, op: AddOp, rn: Reg, imm12: u16, lsl12: bool| {
+            let rd = s.new_v();
+            s.emit(Inst::AddImm {
+                op,
+                sz: Sz::W,
+                rd,
+                rn,
+                imm12,
+                lsl12,
+            });
+            rd
+        };
+        let r = self.new_v();
+        if rsqrt {
+            // `bits - 2^23` is negative below the normals, `bits + 2^23` from
+            // infinity up; for a negative `x` one of them always is.
+            let lo = addsub(self, AddOp::Sub, bits, 0x800, true);
+            let hi = addsub(self, AddOp::Add, bits, 0x800, true);
+            self.alu_to(AluOp::Orr, Sz::W, r, lo, hi, Shift::Lsl, 0);
+        } else {
+            // `e - 1` is negative for `e == 0`; bit 8 of `e + 3` is set for `e >= 253`.
+            let e = self.ubfx(Sz::W, bits, 23, 8);
+            let lo = addsub(self, AddOp::Sub, e, 1, false);
+            let hi = addsub(self, AddOp::Add, e, 3, false);
+            self.alu_to(AluOp::Orr, Sz::W, r, lo, hi, Shift::Lsl, 23);
+        }
+        r
+    }
+
+    /// Exact `1/x` or `1/sqrt(x)` (scalar `s` when `scalar`, else `.4s`)
+    /// without a trace in the status flags: x86 raises none for RCP*/RSQRT*.
+    ///
+    /// `fdiv`/`fsqrt` do, but for ordinary inputs ([`Lower::recip_special`])
+    /// only IXC, which changes nothing once the guest's sticky PE is set. So
+    /// the hot path is the plain operations behind one check, and FPSR (`mrs`
+    /// waits for all FP work in flight) is only read out of line: first to
+    /// learn PE, then, if the inputs or a clear PE need it, to put FPSR back.
     fn recip_exact(&mut self, rsqrt: bool, scalar: bool, rs: Reg) -> Reg {
-        let save = self.new_v();
+        let (x16, x17) = (Reg::P(SCRATCH0), Reg::P(SCRATCH1));
+        let status = match self.fp_status {
+            Some(r) => r,
+            None => self.load_fp_status(),
+        };
+        let one = |s: &mut Self| {
+            let k = s.mov_const(0x3f80_0000, Sz::W);
+            let one = s.new_q();
+            s.emit(if scalar {
+                Inst::FmovToV {
+                    sz: Sz::W,
+                    rd: one,
+                    rn: k,
+                }
+            } else {
+                Inst::DupGpr {
+                    esz: 2,
+                    rd: one,
+                    rn: k,
+                }
+            });
+            one
+        };
+        // Lanes a program doesn't use are often +0 (a scalar load, `w`), and
+        // `1/0` raises DZC every time: divide by 1 there, then turn the 1.0
+        // (0x3f80_0000) into +inf (0x7f80_0000) by or-ing its bits in.
+        let packed = (!scalar).then(|| {
+            let one = one(self);
+            let zero = self.v2(V2Op::Cmeq0, 2, true, rs);
+            let fill = self.vlog(VLog::And, zero, one);
+            (one, zero, self.vlog(VLog::Orr, rs, fill))
+        });
+        let rs = packed.map_or(rs, |p| p.2);
+        let special = self.recip_special(rsqrt, scalar, rs);
+        let (protect, run, restore, done) =
+            (self.label(), self.label(), self.label(), self.label());
+        // x17 != 0: `special`, or PE (bit 5) not known set. `special` and
+        // `status` are read last before the branch, so both are in registers
+        // where the cold path reads them (and it defines no other).
+        let check = |s: &mut Self| {
+            s.alu_to(AluOp::Orn, Sz::W, x17, special, status, Shift::Lsl, 26);
+            s.emit(Inst::Bitfield {
+                op: BfOp::Ubfm,
+                sz: Sz::W,
+                rd: x17,
+                rn: x17,
+                immr: 31,
+                imms: 31,
+            });
+        };
+        check(self);
+        self.emit(Inst::Cbz {
+            nz: true,
+            sz: Sz::W,
+            rt: x17,
+            target: protect,
+        });
+        self.out.push(MInst::TrapBegin);
+        self.out.push(MInst::Label(protect));
+        // FPSR.IXC (bit 4) is PE too: add it to `status`, then look again.
         self.emit(Inst::MrsFp {
             reg: FpReg::Fpsr,
-            rd: save,
+            rd: x16,
         });
-        let k = self.mov_const(0x3f80_0000, Sz::W);
-        let one = self.new_q();
-        let q = if scalar {
-            self.emit(Inst::FmovToV {
-                sz: Sz::W,
-                rd: one,
-                rn: k,
-            });
+        self.alu_to(AluOp::Orr, Sz::W, x17, x16, status, Shift::Lsr, 1);
+        self.emit(Inst::Bitfield {
+            op: BfOp::Ubfm,
+            sz: Sz::W,
+            rd: x17,
+            rn: x17,
+            immr: 4,
+            imms: 4,
+        });
+        self.emit(Inst::Bitfield {
+            op: BfOp::Bfm,
+            sz: Sz::W,
+            rd: status,
+            rn: x17,
+            immr: 27,
+            imms: 0,
+        });
+        check(self);
+        self.emit(Inst::B(run));
+        self.out.push(MInst::TrapEnd);
+        self.out.push(MInst::Label(run));
+
+        let q = if let Some((one, zero, _)) = packed {
+            let t = if rsqrt {
+                self.v2(V2Op::Fsqrt, 2, true, rs)
+            } else {
+                rs
+            };
+            let q = self.v3(V3Op::Fdiv, 2, one, t);
+            let inf = self.vshift(VSh::Shl, 2, zero, 24);
+            let inf = self.vshift(VSh::Ushr, 2, inf, 1);
+            self.vlog(VLog::Orr, q, inf)
+        } else {
+            let one = one(self);
             let t = if rsqrt {
                 let s = self.new_q();
                 self.emit(Inst::FScalar1 {
@@ -7233,39 +7437,33 @@ impl<'a> Lower<'a> {
                 rm: t,
             });
             d
-        } else {
-            self.emit(Inst::DupGpr {
-                esz: 2,
-                rd: one,
-                rn: k,
-            });
-            let t = if rsqrt {
-                self.v2(V2Op::Fsqrt, 2, true, rs)
-            } else {
-                rs
-            };
-            self.v3(V3Op::Fdiv, 2, one, t)
         };
-        let cur = self.new_v();
+        self.emit(Inst::Cbz {
+            nz: true,
+            sz: Sz::W,
+            rt: x17,
+            target: restore,
+        });
+        self.out.push(MInst::TrapBegin);
+        self.out.push(MInst::Label(restore));
         self.emit(Inst::MrsFp {
             reg: FpReg::Fpsr,
-            rd: cur,
+            rd: x17,
         });
-        let diff = self.alu(AluOp::Eor, Sz::X, cur, save);
-        let skip = self.label();
+        self.alu_to(AluOp::Eor, Sz::X, x17, x17, x16, Shift::Lsl, 0);
         self.emit(Inst::Cbz {
             nz: false,
             sz: Sz::X,
-            rt: diff,
-            target: skip,
+            rt: x17,
+            target: done,
         });
-        self.out.push(MInst::SkipBegin);
         self.emit(Inst::MsrFp {
             reg: FpReg::Fpsr,
-            rn: save,
+            rn: x16,
         });
-        self.out.push(MInst::SkipEnd);
-        self.out.push(MInst::Label(skip));
+        self.emit(Inst::B(done));
+        self.out.push(MInst::TrapEnd);
+        self.out.push(MInst::Label(done));
         q
     }
 

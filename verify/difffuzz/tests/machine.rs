@@ -3,8 +3,8 @@
 //! its own TSC, so these check Armor against the Phase 2 table instead.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
-use armor_core::cpuid;
-use armor_exec::Armor;
+use armor_core::{Features, cpuid};
+use armor_exec::{Armor, Options};
 use armor_oracle::{CODE_BASE, Case, Executor, FaultKind, MEM_BASE};
 use std::sync::{Mutex, MutexGuard};
 
@@ -271,6 +271,173 @@ fn rcp_and_rsqrt_are_exact_and_raise_no_flags() {
         assert_eq!(s.xmm[3], low(c.xmm[3], recip(lanes[0], false)), "rcpss");
         assert_eq!(s.xmm[4], low(c.xmm[4], recip(lanes[0], true)), "rsqrtss");
         assert_eq!(s.mxcsr, 0x1f80, "no status flags");
+    }
+}
+
+/// [`recip`] on a host with or without AFP: without it (`FPCR.AH`), an invalid
+/// operation gives ARM's default NaN, positive (docs/runtime.md §5b).
+fn recip_on(x: u32, rsqrt: bool, afp: bool) -> u32 {
+    match recip(x, rsqrt) {
+        0xffc0_0000 if !afp && !f32::from_bits(x).is_nan() => 0x7fc0_0000,
+        r => r,
+    }
+}
+
+/// Inputs for RCP*/RSQRT* around every edge of the fast path (normal range,
+/// `2^126`), specials, and random bits.
+fn recip_inputs(n: usize) -> Vec<u32> {
+    let mut v: Vec<u32> = [
+        0u32,
+        1,
+        0x0040_0000,
+        0x007f_ffff,
+        0x0080_0000,
+        0x0080_0001,
+        0x3f80_0000,
+        0x4080_0000,
+        0x7dff_ffff,
+        0x7e00_0000,
+        0x7e7f_ffff,
+        0x7e80_0000,
+        0x7e80_0001,
+        0x7f00_0000,
+        0x7f7f_ffff,
+        0x7f80_0000,
+        0x7f80_0001,
+        0x7fc0_0001,
+    ]
+    .into_iter()
+    .flat_map(|x| [x, x | 0x8000_0000])
+    .collect();
+    let mut seed = 0x0bad_cafe_dead_beefu64;
+    while v.len() < n {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        // Mostly ordinary magnitudes, every fourth any bits.
+        v.push(if v.len().is_multiple_of(4) {
+            seed as u32
+        } else {
+            (seed as u32 & 0x07ff_ffff) + 0x3c00_0000
+        });
+    }
+    v
+}
+
+/// RCP*/RSQRT* leave MXCSR alone whatever flags are already set, and the flags
+/// ordinary SSE ops raise around them stay exact: same MXCSR as Rosetta, exact
+/// results, on hosts with and without AFP.
+#[test]
+fn rcp_and_rsqrt_keep_the_flags_of_the_ops_around_them() {
+    let mut ros = armor_oracle::process::Process::rosetta().unwrap();
+    #[rustfmt::skip]
+    let code = [
+        0x0f, 0xae, 0x13,       // ldmxcsr [rbx]    (own region: clears flags)
+        0xf3, 0x0f, 0x52, 0xe1, // rsqrtss xmm4, xmm1
+        0x0f, 0xae, 0x5b, 0x04, // stmxcsr [rbx+4]
+        0xf3, 0x0f, 0x58, 0xd3, // addss xmm2, xmm3
+        0x0f, 0x53, 0xe9,       // rcpps xmm5, xmm1
+        0x0f, 0x52, 0xf1,       // rsqrtps xmm6, xmm1
+        0x0f, 0xae, 0x5b, 0x08, // stmxcsr [rbx+8]
+        0xf3, 0x0f, 0x5e, 0xd1, // divss xmm2, xmm1
+        0xf3, 0x0f, 0x53, 0xf9, // rcpss xmm7, xmm1
+        0x0f, 0xae, 0x5b, 0x0c, // stmxcsr [rbx+12]
+    ];
+    let xs = recip_inputs(400);
+    for features in [Features::BASELINE, Features::MODERN] {
+        let (_g, mut f) = armor_with(Options {
+            features,
+            ..Options::default()
+        });
+        for (k, w) in xs.windows(4).enumerate() {
+            let pack = |l: &[u32]| l.iter().rev().fold(0u128, |a, &x| a << 32 | x as u128);
+            let mut c = case(&code);
+            c.gpr[RBX] = MEM_BASE + 0x100;
+            // Every combination of the six sticky flags, all exceptions masked.
+            let mxcsr = 0x1f80 | (k as u32 & 0x3f);
+            c.mem[0x100..0x104].copy_from_slice(&mxcsr.to_le_bytes());
+            c.xmm[1] = pack(w);
+            // Exact sums and inexact ones.
+            c.xmm[2] = 1.0f32.to_bits().into();
+            c.xmm[3] = if k % 3 == 0 { 1.0f32 } else { 1e-9 }.to_bits().into();
+            let s = f.run(&c).unwrap();
+            let r = ros.run(&c).unwrap();
+            let at = |m: &[u8], o: usize| u32::from_le_bytes(m[o..o + 4].try_into().unwrap());
+            let tag = format!("{w:x?} mxcsr {mxcsr:#x} afp {}", features.afp);
+            assert_eq!(at(&s.mem, 0x104), mxcsr, "after rsqrtss: {tag}");
+            for o in [0x104, 0x108, 0x10c] {
+                // DE (bit 1) is only modelled with `denormal_flag`.
+                assert_eq!(
+                    (at(&s.mem, o) | mxcsr) & !2,
+                    (at(&r.mem, o) | mxcsr) & !2,
+                    "MXCSR at {o:#x}: {tag}"
+                );
+            }
+            let lanes = |rsqrt| {
+                let l: Vec<u32> = w
+                    .iter()
+                    .map(|&x| recip_on(x, rsqrt, features.afp))
+                    .collect();
+                pack(&l)
+            };
+            assert_eq!(
+                s.xmm[4] as u32,
+                recip_on(w[0], true, features.afp),
+                "rsqrtss {tag}"
+            );
+            assert_eq!(s.xmm[5], lanes(false), "rcpps {tag}");
+            assert_eq!(s.xmm[6], lanes(true), "rsqrtps {tag}");
+            assert_eq!(
+                s.xmm[7] as u32,
+                recip_on(w[0], false, features.afp),
+                "rcpss {tag}"
+            );
+        }
+    }
+}
+
+/// The same inside an in-region loop, which keeps what it learnt about PE
+/// across iterations: special inputs in between never leak a flag or a result.
+#[test]
+fn rsqrt_loops_are_exact_with_special_inputs_in_between() {
+    #[rustfmt::skip]
+    let code = [
+        0xf3, 0x0f, 0x10, 0x04, 0x8b,       // 1: movss xmm0, [rbx+rcx*4]
+        0xf3, 0x0f, 0x52, 0xc8,             // rsqrtss xmm1, xmm0
+        0xf3, 0x0f, 0x53, 0xd0,             // rcpss xmm2, xmm0
+        0xf3, 0x0f, 0x11, 0x0c, 0x8e,       // movss [rsi+rcx*4], xmm1
+        0xf3, 0x0f, 0x11, 0x14, 0x8f,       // movss [rdi+rcx*4], xmm2
+        0x48, 0xff, 0xc1,                   // inc rcx
+        0x48, 0x81, 0xf9, 0x2c, 0x01, 0, 0, // cmp rcx, 300
+        0x75, 0xdd,                         // jne 1b
+    ];
+    let xs = recip_inputs(300);
+    for features in [Features::BASELINE, Features::MODERN] {
+        for (loops, mxcsr) in [(true, 0x1f80u32), (true, 0x1fa0), (false, 0x1f80)] {
+            let (_g, mut f) = armor_with(Options {
+                features,
+                in_region_loops: loops,
+                ..Options::default()
+            });
+            let mut c = case(&code);
+            c.mxcsr = mxcsr;
+            c.gpr[RBX] = MEM_BASE;
+            c.gpr[6] = MEM_BASE + 0x800;
+            c.gpr[7] = MEM_BASE + 0x1000;
+            for (k, x) in xs.iter().enumerate() {
+                c.mem[4 * k..4 * k + 4].copy_from_slice(&x.to_le_bytes());
+            }
+            let s = f.run(&c).unwrap();
+            for (k, &x) in xs.iter().enumerate() {
+                let at = |o: usize| {
+                    u32::from_le_bytes(s.mem[o + 4 * k..o + 4 * k + 4].try_into().unwrap())
+                };
+                let tag = format!("[{k}] {x:#x} loops {loops} afp {}", features.afp);
+                assert_eq!(at(0x800), recip_on(x, true, features.afp), "rsqrtss {tag}");
+                assert_eq!(at(0x1000), recip_on(x, false, features.afp), "rcpss {tag}");
+            }
+            assert_eq!(s.mxcsr, mxcsr, "status flags, loops {loops}");
+        }
     }
 }
 
