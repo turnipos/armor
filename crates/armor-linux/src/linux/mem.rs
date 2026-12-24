@@ -46,7 +46,7 @@ fn vm_rw(nr: libc::c_long, addr: u64, local: *mut u8, len: usize) -> Result<usiz
 // The copy loop and its fixup. A fault at any PC in
 // [`armor_uaccess_copy`, `armor_uaccess_fixup`) resumes at the fixup
 // (`fault.rs`), which returns 1; a finished copy returns 0. x0 = dst, x1 =
-// src, x2 = len; unaligned `ldr`/`str` are fine on normal memory.
+// src, x2 = len; unaligned `ldp`/`stp` and `ldr`/`str` are fine on normal memory.
 core::arch::global_asm!(
     ".text",
     ".balign 16",
@@ -54,19 +54,23 @@ core::arch::global_asm!(
     ".hidden armor_uaccess_copy",
     ".type armor_uaccess_copy, %function",
     "armor_uaccess_copy:",
-    "    cmp x2, #8",
+    "    cmp x2, #16",
     "    b.lo 2f",
-    "1:  ldr x3, [x1], #8",
+    "1:  ldp x3, x4, [x1], #16",
+    "    stp x3, x4, [x0], #16",
+    "    sub x2, x2, #16",
+    "    cmp x2, #16",
+    "    b.hs 1b",
+    "2:  tbz x2, #3, 3f",
+    "    ldr x3, [x1], #8",
     "    str x3, [x0], #8",
     "    sub x2, x2, #8",
-    "    cmp x2, #8",
-    "    b.hs 1b",
-    "2:  cbz x2, 4f",
-    "3:  ldrb w3, [x1], #1",
+    "3:  cbz x2, 5f",
+    "4:  ldrb w3, [x1], #1",
     "    strb w3, [x0], #1",
     "    subs x2, x2, #1",
-    "    b.ne 3b",
-    "4:  mov x0, #0",
+    "    b.ne 4b",
+    "5:  mov x0, #0",
     "    ret",
     ".size armor_uaccess_copy, . - armor_uaccess_copy",
     ".globl armor_uaccess_fixup",
@@ -332,7 +336,25 @@ mod tests {
         ] {
             addrs.push(base + off as u64);
         }
-        let lens = [0usize, 1, 7, 8, 9, 15, 64, P - 1, P, P + 3, 2 * P + 5];
+        let lens = [
+            0usize,
+            1,
+            7,
+            8,
+            9,
+            15,
+            16,
+            17,
+            23,
+            24,
+            31,
+            32,
+            64,
+            P - 1,
+            P,
+            P + 3,
+            2 * P + 5,
+        ];
         for &a in &addrs {
             for &len in &lens {
                 let mut d = vec![0xaa_u8; len];

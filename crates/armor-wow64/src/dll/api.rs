@@ -368,7 +368,8 @@ pub extern "system" fn BTCpuNotifyMemoryProtect(
 #[unsafe(no_mangle)]
 pub extern "system" fn BTCpuNotifyMemoryDirty(a: PVOID, s: usize) {
     if sim::active() {
-        host::vm_invalidate_range_or_all(a as u64, s as u64);
+        // Memory writes cannot change `vm_cacheable` protections; any SMC-held
+        // page invalidated by `sim::release` updates `VM_CACHE` via `protect_raw`.
         return sim::release(a as u64, s as u64);
     }
     forward!(
@@ -382,7 +383,7 @@ pub extern "system" fn BTCpuNotifyMemoryDirty(a: PVOID, s: usize) {
 #[unsafe(no_mangle)]
 pub extern "system" fn BTCpuNotifyMemoryWrite(a: PVOID, s: usize) {
     if sim::active() {
-        host::vm_invalidate_range_or_all(a as u64, s as u64);
+        // Same as `BTCpuNotifyMemoryDirty`: SMC-held pages invalidate via `protect_raw`.
         return sim::release(a as u64, s as u64);
     }
     forward!(
@@ -431,7 +432,7 @@ pub extern "system" fn BTCpuNotifyUnmapViewOfSection(a: PVOID, after: i32, st: N
             sim::unregister_module_hints_at(addr);
             sim::release(addr, len);
         } else if st >= 0 {
-            host::vm_invalidate_all();
+            host::vm_invalidate_alloc(addr);
         }
         return;
     }

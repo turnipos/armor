@@ -162,11 +162,9 @@ fn linux_enable_hw_tso() -> bool {
 }
 
 #[inline(never)]
-pub fn features() -> HostFeatures {
+pub fn features(knobs: &armor_runtime::knobs::Knobs) -> HostFeatures {
     let (i0, i1, m1, m2, i2) = id_regs();
     let mut env_buf = [0u16; 64];
-    // ARMOR_NO_AFP=1, or FEX_HOSTFEATURES=disableafp (`armor_runtime::knobs`).
-    let knobs = armor_runtime::knobs::Knobs::from_env(&super::env_string);
     let no_crypto = matches!(env(w!("ARMOR_NO_CRYPTO"), &mut env_buf), Some(n) if super::env_is(&env_buf[..n], "1"));
     let mut f = parse_features_from_id_regs(i0, i1, m1, m2, i2, knobs.no_afp, no_crypto);
     if knobs.hw_tso && !knobs.strict_tso && linux_enable_hw_tso() {

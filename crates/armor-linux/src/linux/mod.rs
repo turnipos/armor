@@ -90,7 +90,7 @@ thread_local! {
 /// guest mapping covers fall back to what the host can read.
 fn fetch(pc: u64, buf: &mut [u8]) -> usize {
     let exec = host::GUEST_MAPS
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .exec_len(pc, buf.len() as u64);
     let n = match exec {
@@ -229,7 +229,7 @@ fn run_thread(p: &'static Process, init: CpuState, ctx: ThreadCtx) -> i32 {
                 st.exit_site = 0;
                 let next_page = crate::signal::truncated_fetch_page(pc, p.i386);
                 let nx = host::GUEST_MAPS
-                    .lock()
+                    .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .exec_len(next_page, 1)
                     == Some(0);
@@ -655,7 +655,7 @@ pub fn run(opts: &Options) -> i32 {
     let i386 = loaded.layout.class == Class::Elf32;
     ptrace::publish_exe(&loaded.exe);
     // Before the cache exists: `LinuxHost::query` reads the guest's `x` here.
-    *host::GUEST_MAPS.lock().unwrap_or_else(|e| e.into_inner()) = loaded.maps.clone();
+    *host::GUEST_MAPS.write().unwrap_or_else(|e| e.into_inner()) = loaded.maps.clone();
 
     let mut h = LinuxHost::new();
     h.trace = std::env::var_os("ARMOR_TRACE").is_some();

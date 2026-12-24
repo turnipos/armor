@@ -354,28 +354,53 @@ pub fn view_extent(base: u64) -> u64 {
 }
 
 /// Cached `NtQueryVirtualMemory(MemoryBasicInformation)`: `(base, size, state, protect)`.
-/// Invalidated on every Wine memory notification, `protect()`, and `drain()`.
+/// Uses a lock-free 4-entry generation-checked per-thread front-cache in front
+/// of the shared `VM_CACHE` spinlock. Invalidated on every Wine memory
+/// notification, `protect()`, and `drain()`.
 pub fn query(addr: u64) -> Option<(u64, u64, u32, u32)> {
-    {
-        let c = VM_CACHE.lock_with(|| {});
-        if let Some(hit) = c.lookup(addr) {
+    let tvc = crate::ec::thread_vm_cache();
+    let gen0 = VM_CACHE_GEN.load(Ordering::Acquire);
+    if let Some(p) = tvc {
+        // SAFETY: `p` belongs exclusively to this thread; no overlapping borrow is live.
+        if let Some(hit) = unsafe { (*p).lookup(addr, gen0) } {
             return Some(hit);
         }
     }
-    let gen0 = VM_CACHE_GEN.load(Ordering::Acquire);
+    let hit = {
+        let c = VM_CACHE.lock_with(|| {});
+        let g = VM_CACHE_GEN.load(Ordering::Acquire);
+        c.lookup(addr).map(|v| (v, g))
+    };
+    if let Some((res, g)) = hit {
+        if let Some(p) = tvc {
+            // SAFETY: `p` belongs exclusively to this thread.
+            unsafe { (*p).insert(g, res.0, res.1, res.2, res.3) };
+        }
+        return Some(res);
+    }
+    let gen1 = VM_CACHE_GEN.load(Ordering::Acquire);
     let (base, alloc_base, size, state, protect) = query_uncached_full(addr)?;
     let res = (base, size, state, protect);
     if vm_cacheable(state, protect) && size != 0 {
         if let Some(end) = base.checked_add(size) {
-            let mut c = VM_CACHE.lock_with(|| {});
-            if VM_CACHE_GEN.load(Ordering::Acquire) == gen0 {
-                c.insert(VmEntry {
-                    base,
-                    alloc_base,
-                    end,
-                    state,
-                    protect,
-                });
+            let cached = {
+                let mut c = VM_CACHE.lock_with(|| {});
+                if VM_CACHE_GEN.load(Ordering::Acquire) == gen1 {
+                    c.insert(VmEntry {
+                        base,
+                        alloc_base,
+                        end,
+                        state,
+                        protect,
+                    });
+                    true
+                } else {
+                    false
+                }
+            };
+            if cached && let Some(p) = tvc {
+                // SAFETY: `p` belongs exclusively to this thread; `gen1` matched under lock.
+                unsafe { (*p).insert(gen1, base, size, state, protect) };
             }
         }
     }

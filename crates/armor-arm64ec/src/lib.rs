@@ -315,7 +315,7 @@ fn env(name: &[u16], out: &mut [u16; 64]) -> Option<usize> {
     }
 }
 use armor_arm64ec_pure::access::commit_sets_protection;
-use armor_arm64ec_pure::path::{BIN_CLASSES, bin_class, env_is};
+use armor_arm64ec_pure::path::{BIN_CLASSES, bin_class, bin_hot_cap, env_is};
 /// Environment variable `name` as ASCII (`None` when unset, longer than 255
 /// UTF-16 units or not ASCII): the getter `armor_runtime::knobs` reads.
 pub(crate) fn env_string(name: &str) -> Option<alloc::string::String> {
@@ -784,27 +784,30 @@ pub unsafe extern "system" fn ProcessInit() -> NTSTATUS {
         });
         ec::TRACE.store(v, Relaxed);
     }
-    if use_armor && let Some(host) = armor_boot(quiet) {
-        match ec::process_init(host) {
-            Ok(e) => {
-                ARMOR_NO_TRAMP_COUNT.store(1, Relaxed);
-                ARMOR_T_BeginSimulation.store(e.begin_simulation, Relaxed);
-                ARMOR_T_ExitToX64.store(e.exit_to_x64, Relaxed);
-                ARMOR_T_DispatchJump.store(e.dispatch_jump, Relaxed);
-                ARMOR_T_RetToEntryThunk.store(e.ret_to_entry_thunk, Relaxed);
-                // Route ntdll and every later-loaded module straight to Armor's
-                // fast dispatch entries, skipping the counting trampolines.
-                patch_ntdll_dispatch(quiet);
-                // Wine builds with non-image-view notifications (docs/runtime.md) report non-image views only when this is nonzero; there is no FEX to
-                // mirror it from here, and non-PE code views (JIT, shared memory) must reach NotifyUnmapViewOfSection.
-                BTCpu64NotifyNonImageViews.store(1, Ordering::Release);
-                ARMOR.store(true, Relaxed);
-                if !quiet {
-                    line("armor: running x64 code on Armor").out();
+    if use_armor {
+        let knobs = armor_runtime::knobs::Knobs::from_env(&env_string);
+        if let Some(host) = armor_boot(quiet, &knobs) {
+            match ec::process_init(host, &knobs) {
+                Ok(e) => {
+                    ARMOR_NO_TRAMP_COUNT.store(1, Relaxed);
+                    ARMOR_T_BeginSimulation.store(e.begin_simulation, Relaxed);
+                    ARMOR_T_ExitToX64.store(e.exit_to_x64, Relaxed);
+                    ARMOR_T_DispatchJump.store(e.dispatch_jump, Relaxed);
+                    ARMOR_T_RetToEntryThunk.store(e.ret_to_entry_thunk, Relaxed);
+                    // Route ntdll and every later-loaded module straight to Armor's
+                    // fast dispatch entries, skipping the counting trampolines.
+                    patch_ntdll_dispatch(quiet);
+                    // Wine builds with non-image-view notifications (docs/runtime.md) report non-image views only when this is nonzero; there is no FEX to
+                    // mirror it from here, and non-PE code views (JIT, shared memory) must reach NotifyUnmapViewOfSection.
+                    BTCpu64NotifyNonImageViews.store(1, Ordering::Release);
+                    ARMOR.store(true, Relaxed);
+                    if !quiet {
+                        line("armor: running x64 code on Armor").out();
+                    }
+                    return STATUS_SUCCESS;
                 }
-                return STATUS_SUCCESS;
+                Err(e) => line("armor: ").s(e).s(FALLBACK).out(),
             }
-            Err(e) => line("armor: ").s(e).s(FALLBACK).out(),
         }
     }
 
@@ -1350,9 +1353,9 @@ pub unsafe extern "system" fn BTCpu64FlushInstructionCache(a: *const c_void, s: 
 pub unsafe extern "system" fn BTCpu64NotifyMemoryDirty(a: PVOID, s: usize) {
     let f = hit(F::BTCpu64NotifyMemoryDirty);
     if ARMOR.load(Relaxed) {
-        syscall::vm_cache_invalidate_range_or_all(a as u64, s);
-        // A write Armor didn't see (Wine unprotected the page in a syscall):
-        // the page's generation moves too.
+        // Memory writes do not alter `vm_cacheable` protections; if a page is
+        // SMC-held RO, `ec::release` calls `syscall::protect` (which invalidates
+        // `VM_CACHE`), or inside `drain()` `drain()` clears `VM_CACHE` on return.
         ec::release(a as u64, s);
     }
     if f != 0 {
@@ -1368,7 +1371,7 @@ pub unsafe extern "system" fn BTCpu64NotifyMemoryDirty(a: PVOID, s: usize) {
 pub unsafe extern "system" fn BTCpu64NotifyMemoryWrite(a: PVOID, s: usize) {
     let f = hit(F::BTCpu64NotifyMemoryWrite);
     if ARMOR.load(Relaxed) {
-        syscall::vm_cache_invalidate_range_or_all(a as u64, s);
+        // Same as `NotifyMemoryDirty`: SMC-held pages invalidate via `protect()`.
         ec::release(a as u64, s);
         return;
     }
@@ -1451,8 +1454,8 @@ static ARMOR: AtomicBool = AtomicBool::new(false);
 /// the translator. Below the baseline or on a failed self-test, FEX runs the
 /// guest (spec §6.2).
 #[inline(never)]
-fn armor_boot(quiet: bool) -> Option<armor::WineHost> {
-    let f = armor::features();
+fn armor_boot(quiet: bool, knobs: &armor_runtime::knobs::Knobs) -> Option<armor::WineHost> {
+    let f = armor::features(knobs);
     let mut b = line("armor: lse=");
     b.d(f.lse as u64)
         .s(" lse2=")
@@ -1509,33 +1512,60 @@ fn armor_boot(quiet: bool) -> Option<armor::WineHost> {
 /// Wine's heap commits through `#NtAllocateVirtualMemory$hybpatch_thunk`, which honours an x64 hook on that export:
 /// a game's hook then ran inside Armor, from ThreadInit with no `CpuState` yet (an AV in `ExitToX64`, test
 /// `hooked_ntdll`) or under Armor's locks. Pages come from direct syscalls ([`syscall::alloc_pages`]):
-/// - up to `BIN_MAX_SIZE` (64 KiB): power-of-two classes, each a free list refilled from a bump chunk; freed blocks
-///   go back on their list (never to the OS);
-/// - larger: their own pages, released on free.
+/// - up to `BIN_MAX_SIZE` (16 KiB): power-of-two classes, each a free list refilled from a 64 KiB bump chunk;
+///   page-sized classes (4K/8K/16K) cap their hot intrusive free lists and place excess freed blocks into an
+///   out-of-band cold ring after discarding physical pages via raw Linux `madvise(MADV_DONTNEED)`;
+/// - larger (> 16 KiB): their own pages, released immediately on free.
 struct Heap;
+
+const COLD_CAP: usize = 32;
 
 struct Bin {
     free: *mut u8,
+    free_len: usize,
+    cold: [usize; COLD_CAP],
+    cold_len: usize,
     cur: usize,
     end: usize,
 }
-// SAFETY: the free list and chunk hold blocks owned by this allocator only.
+// SAFETY: the free list, cold ring, and chunk hold blocks owned by this allocator only.
 unsafe impl Send for Bin {}
 
 static BINS: [armor_runtime::sync::SpinLock<Bin>; BIN_CLASSES] = [const {
     armor_runtime::sync::SpinLock::new(Bin {
         free: core::ptr::null_mut(),
+        free_len: 0,
+        cold: [0; COLD_CAP],
+        cold_len: 0,
         cur: 0,
         end: 0,
     })
 }; BIN_CLASSES];
 
-/// Smallest chunk a class carves from (a class takes at least 16 blocks per chunk).
-const CHUNK_MIN: usize = 256 << 10;
+/// Smallest chunk a class carves from (64 KiB matches `NtAllocateVirtualMemory` granularity).
+const CHUNK_MIN: usize = 64 << 10;
 /// `NtAllocateVirtualMemory`'s allocation granularity: the alignment of large blocks.
 const PAGES_ALIGN: usize = 64 << 10;
 
-// SAFETY: class blocks are `size`-aligned (chunks are 64 KiB aligned and carved in `size` steps, `size` ≤ 64 KiB)
+fn madvise_dontneed(addr: u64, len: usize) {
+    const SYS_MADVISE: u64 = 233;
+    const MADV_DONTNEED: u64 = 4;
+    let _r: i64;
+    // SAFETY: Linux arm64 `madvise(MADV_DONTNEED)` on exclusively owned,
+    // page-aligned anonymous memory holding no live intrusive free-list links.
+    unsafe {
+        asm!(
+            "svc #0",
+            in("x8") SYS_MADVISE,
+            inlateout("x0") addr => _r,
+            in("x1") len as u64,
+            in("x2") MADV_DONTNEED,
+            options(nostack),
+        );
+    }
+}
+
+// SAFETY: class blocks are `size`-aligned (chunks are 64 KiB aligned and carved in `size` steps, `size` ≤ 16 KiB)
 // and hold `max(size, align)` bytes; large blocks are whole fresh allocations.
 unsafe impl alloc::alloc::GlobalAlloc for Heap {
     // Not inlined: one copy, and big callers (`ProcessInit`) stay under the 4 KiB frame that needs `__chkstk`.
@@ -1547,10 +1577,15 @@ unsafe impl alloc::alloc::GlobalAlloc for Heap {
                 let p = b.free;
                 // SAFETY: a freed block of this class holds the next pointer.
                 b.free = unsafe { *(p as *const *mut u8) };
+                b.free_len -= 1;
                 return p;
             }
+            if b.cold_len > 0 {
+                b.cold_len -= 1;
+                return b.cold[b.cold_len] as *mut u8;
+            }
             if b.end - b.cur < size {
-                let chunk = CHUNK_MIN.max(size * 16);
+                let chunk = CHUNK_MIN.max(size * 4);
                 let Some(base) = syscall::alloc_pages(chunk) else {
                     return core::ptr::null_mut();
                 };
@@ -1569,11 +1604,35 @@ unsafe impl alloc::alloc::GlobalAlloc for Heap {
 
     #[inline(never)]
     unsafe fn dealloc(&self, p: *mut u8, l: core::alloc::Layout) {
-        if let Some((idx, _)) = bin_class(l.size().max(l.align())) {
-            let mut b = BINS[idx].lock_with(|| {});
-            // SAFETY: a block of this class (at least 32 bytes, 16-byte aligned) that the caller gave up.
-            unsafe { *(p as *mut *mut u8) = b.free };
-            b.free = p;
+        if let Some((idx, size)) = bin_class(l.size().max(l.align())) {
+            let discard = {
+                let mut b = BINS[idx].lock_with(|| {});
+                if size < 4096 || b.free_len < bin_hot_cap(size) || b.cold_len >= COLD_CAP {
+                    // SAFETY: a block of this class (at least 32 bytes, 16-byte aligned) that the caller gave up.
+                    unsafe { *(p as *mut *mut u8) = b.free };
+                    b.free = p;
+                    b.free_len += 1;
+                    false
+                } else {
+                    true
+                }
+            };
+            if discard {
+                // `p` is exclusively owned (neither in `free` nor `cold`), page-aligned
+                // (`size` is 4K/8K/16K carved from 64K chunks), and holds no live free-list link.
+                madvise_dontneed(p as u64, size);
+                let mut b = BINS[idx].lock_with(|| {});
+                if b.cold_len < COLD_CAP {
+                    let slot = b.cold_len;
+                    b.cold[slot] = p as usize;
+                    b.cold_len = slot + 1;
+                } else {
+                    // SAFETY: cold ring filled concurrently; `p` is still exclusively ours.
+                    unsafe { *(p as *mut *mut u8) = b.free };
+                    b.free = p;
+                    b.free_len += 1;
+                }
+            }
             return;
         }
         syscall::free_pages(p as u64);

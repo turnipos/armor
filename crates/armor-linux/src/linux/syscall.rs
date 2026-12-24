@@ -300,7 +300,7 @@ pub struct Process {
     pub sigactions: Mutex<[KernelSigaction; 64]>,
     /// The guest's memory map (`/proc/self/maps`; `host::GUEST_MAPS`, which
     /// `LinuxHost::query` and code fetch's NX check read too).
-    pub maps: &'static Mutex<Maps>,
+    pub maps: &'static std::sync::RwLock<Maps>,
     /// `READ_IMPLIES_EXEC` (`Loaded::read_implies_exec`): readable guest
     /// mappings are executable too.
     pub read_implies_exec: bool,
@@ -533,7 +533,7 @@ impl Process {
 
     /// The guest's view of a virtual `/proc/self` file.
     pub(super) fn proc_text(&self, v: VirtualFile) -> String {
-        let maps = self.maps.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let maps = self.maps.read().unwrap_or_else(|e| e.into_inner()).clone();
         let host = |f: &str| std::fs::read_to_string(format!("/proc/self/{f}")).unwrap_or_default();
         match v {
             VirtualFile::Maps => maps.render(),
@@ -1554,7 +1554,7 @@ impl Process {
         if !anon && !shared && prot == flags::mmap::PROT_READ && len > 0 {
             super::register_readonly_range(super::cache(), addr, addr + len);
         }
-        self.maps.lock().unwrap_or_else(|e| e.into_inner()).map(m);
+        self.maps.write().unwrap_or_else(|e| e.into_inner()).map(m);
     }
 
     /// Guest path of an open fd (what `/proc/self/maps` shows).
@@ -1569,7 +1569,7 @@ impl Process {
     pub(super) fn note_unmap(&self, lo: u64, hi: u64) {
         super::vdso_fast::on_map_change(lo, hi);
         self.maps
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner())
             .unmap(lo, hi);
         super::cache().invalidate_readonly_hints(lo, hi);
@@ -1608,7 +1608,7 @@ impl Process {
         // range is RW either way; the guest's `x` must cover the whole stack.
         let gstart = if prot & flags::mmap::PROT_GROWSDOWN != 0 {
             self.maps
-                .lock()
+                .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .find(addr)
                 .map_or(addr, |m| m.start.min(addr))
@@ -1626,7 +1626,7 @@ impl Process {
             && prot & flags::mmap::PROT_WRITE == 0
         {
             self.maps
-                .lock()
+                .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .overlapping(addr, rx_hi)
                 .filter(|m| {
@@ -1646,7 +1646,7 @@ impl Process {
         // no-op (`old == new`), lazy `RX -> RWX`, clean `RWX -> RX`, `R -> RX`,
         // and pure-NX `RX -> R/NONE`.
         let (old_exec_or_ro, fast_class) = {
-            let maps = self.maps.lock().unwrap_or_else(|e| e.into_inner());
+            let maps = self.maps.read().unwrap_or_else(|e| e.into_inner());
             let mut had_exec = false;
             let mut had_ro = false;
             let mut covered = lo;
@@ -1694,7 +1694,7 @@ impl Process {
                 // Host already has `PROT_READ`; only guest `x` turns on.
                 super::vdso_fast::on_map_change(lo, rx_hi);
                 self.maps
-                    .lock()
+                    .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .protect(lo, rx_hi, prot);
                 for m in &to_rx {
@@ -1717,7 +1717,7 @@ impl Process {
                     }
                     super::vdso_fast::on_map_change(lo, rx_hi);
                     self.maps
-                        .lock()
+                        .write()
                         .unwrap_or_else(|e| e.into_inner())
                         .protect(lo, rx_hi, prot);
                     cache.invalidate_nx(lo, rx_hi);
@@ -1742,7 +1742,7 @@ impl Process {
                     }
                     super::vdso_fast::on_map_change(lo, rx_hi);
                     self.maps
-                        .lock()
+                        .write()
                         .unwrap_or_else(|e| e.into_inner())
                         .protect(lo, rx_hi, prot);
                     true
@@ -1770,7 +1770,7 @@ impl Process {
                     }
                     super::vdso_fast::on_map_change(lo, rx_hi);
                     self.maps
-                        .lock()
+                        .write()
                         .unwrap_or_else(|e| e.into_inner())
                         .protect(lo, rx_hi, prot);
                     true
@@ -1805,11 +1805,10 @@ impl Process {
         match r {
             Ok(_) => {
                 super::host::host_maps_changed(lo, rx_hi, MapChange::Protect(hprot as u32));
-                self.maps.lock().unwrap_or_else(|e| e.into_inner()).protect(
-                    gstart.min(lo),
-                    rx_hi,
-                    prot,
-                );
+                self.maps
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .protect(gstart.min(lo), rx_hi, prot);
             }
             // The kernel may have changed the part before a hole.
             Err(_) => super::host::invalidate_host_maps(),
@@ -1827,7 +1826,7 @@ impl Process {
             if prot & flags::mmap::PROT_WRITE != 0 {
                 let touches_shared = self
                     .maps
-                    .lock()
+                    .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .overlapping(lo, rx_hi)
                     .any(|m| m.shared);
@@ -1901,7 +1900,7 @@ impl Process {
 
     pub(super) fn note_remap(&self, old: u64, olen: u64, new: u64, nlen: u64) {
         self.maps
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner())
             .remap(old, page_up(olen), new, nlen);
         super::cache().invalidate_readonly_hints(old, old + page_up(olen));
@@ -1953,14 +1952,14 @@ impl Process {
             Name::File(format!("/SYSV{id:08x} (deleted)")),
         );
         m.shared = true;
-        self.maps.lock().unwrap_or_else(|e| e.into_inner()).map(m);
+        self.maps.write().unwrap_or_else(|e| e.into_inner()).map(m);
         Ok(r)
     }
 
     pub(super) fn shmdt(&self, addr: u64) -> Result<u64, i64> {
         let range = self
             .maps
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .find(addr)
             .map(|m| (m.start, m.end));
@@ -2003,7 +2002,7 @@ impl Process {
             super::host::host_maps_changed(old_end, new_end, MapChange::Map(p as u32));
             let rw = flags::mmap::PROT_READ | flags::mmap::PROT_WRITE;
             self.maps
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .map(Mapping::anon(start, new_end, rw, Name::Heap));
         } else if new_end < old_end {

@@ -264,6 +264,66 @@ impl Default for VmCache {
     }
 }
 
+/// 4-entry generation-checked per-thread front-cache in front of the shared
+/// `VM_CACHE` spinlock. Every invalidation bumps `VM_GEN`, causing lock-free
+/// O(1) invalidation on the next lookup.
+#[derive(Clone, Copy, Debug)]
+pub struct ThreadVmCache {
+    epoch: u64,
+    next: usize,
+    slots: [VmInfo; 4],
+}
+
+impl Default for ThreadVmCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ThreadVmCache {
+    pub const fn new() -> Self {
+        Self {
+            epoch: u64::MAX,
+            next: 0,
+            slots: [VmCache::EMPTY; 4],
+        }
+    }
+
+    #[inline(always)]
+    pub fn lookup(&self, addr: u64, cur_gen: u64) -> Option<VmInfo> {
+        if self.epoch != cur_gen {
+            return None;
+        }
+        for e in &self.slots {
+            if e.size != 0 && addr >= e.base && addr - e.base < e.size {
+                return Some(*e);
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub fn insert(&mut self, cur_gen: u64, m: VmInfo) {
+        if m.size == 0 {
+            return;
+        }
+        if self.epoch != cur_gen {
+            self.epoch = cur_gen;
+            self.next = 0;
+            self.slots = [VmCache::EMPTY; 4];
+        }
+        for e in &mut self.slots {
+            if e.size != 0 && e.base == m.base && e.size == m.size {
+                *e = m;
+                return;
+            }
+        }
+        let i = self.next & 3;
+        self.slots[i] = m;
+        self.next = self.next.wrapping_add(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,5 +500,27 @@ mod tests {
         assert_eq!(c.lookup(0x20_0000), None);
         assert_eq!(c.lookup(0x20_3000), None);
         assert_eq!(c.lookup(0x30_0000), Some(other));
+    }
+
+    #[test]
+    fn thread_vm_cache_hits_evicts_and_invalidates_on_gen_bump() {
+        let mut tc = ThreadVmCache::new();
+        assert_eq!(tc.lookup(0x10_0000, 0), None);
+        let r0 = rw(0x10_0000, 0x4000);
+        tc.insert(0, r0);
+        assert_eq!(tc.lookup(0x10_2345, 0), Some(r0));
+        // Generation bump invalidates immediately.
+        assert_eq!(tc.lookup(0x10_2345, 1), None);
+        let r1 = rw(0x20_0000, 0x2000);
+        tc.insert(1, r1);
+        assert_eq!(tc.lookup(0x10_2345, 1), None);
+        assert_eq!(tc.lookup(0x20_1000, 1), Some(r1));
+        for i in 0..4u64 {
+            tc.insert(1, rw(0x30_0000 + i * 0x1_0000, 0x1000));
+        }
+        assert_eq!(tc.lookup(0x20_1000, 1), None);
+        for i in 0..4u64 {
+            assert!(tc.lookup(0x30_0000 + i * 0x1_0000, 1).is_some());
+        }
     }
 }

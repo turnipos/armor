@@ -212,8 +212,8 @@ fn with_exec(p: Prot) -> Prot {
 /// The guest's memory map: every guest mapping and its guest `PROT_*`
 /// (`Process::maps` points here). `LinuxHost::query` reads the guest's `x`
 /// from it, since the host never has `PROT_EXEC` on guest memory.
-pub static GUEST_MAPS: std::sync::Mutex<crate::maps::Maps> =
-    std::sync::Mutex::new(crate::maps::Maps::new());
+pub static GUEST_MAPS: std::sync::RwLock<crate::maps::Maps> =
+    std::sync::RwLock::new(crate::maps::Maps::new());
 
 /// Host view `(lo, hi, prot)` of the range holding `addr`, with the guest's
 /// `x` bit where a guest mapping covers `addr` (clipped to that mapping).
@@ -242,7 +242,7 @@ fn overlay_guest_exec(host: (u64, u64, Prot), guest: Option<(u64, u64, u32)>) ->
 /// file: Wine processes, with thousands of mappings, spent minutes there
 /// (5c live). Until 2026-12-14 every guest `mmap`/`mprotect` dropped it,
 /// so a JIT or loader interleaving them with compiles still reread it.
-static HOST_MAPS: std::sync::Mutex<Option<Vec<(u64, u64, Prot)>>> = std::sync::Mutex::new(None);
+static HOST_MAPS: std::sync::RwLock<Option<Vec<(u64, u64, Prot)>>> = std::sync::RwLock::new(None);
 
 /// `msr fpsr, xzr` (only when `fpsr != 0`): with `Config::live_fpsr` hardware
 /// FPSR carries guest MXCSR flags between region exits, each exit folds it into
@@ -265,7 +265,7 @@ pub fn clear_fpsr() {
 
 /// Drop the cached host map (reread on the next `query`).
 pub fn invalidate_host_maps() {
-    *HOST_MAPS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *HOST_MAPS.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// What a guest syscall did to `[lo, hi)` on the host.
@@ -299,7 +299,7 @@ fn prot_of_bits(b: u32) -> Prot {
 /// `ARMOR_MAPS_CHECK=1` rereads `/proc/self/maps` after each one and
 /// aborts on a difference around the range.
 pub fn host_maps_changed(lo: u64, hi: u64, change: MapChange) {
-    let mut g = HOST_MAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = HOST_MAPS.write().unwrap_or_else(|e| e.into_inner());
     let Some(v) = g.as_mut() else { return };
     match change {
         MapChange::Map(b) => crate::maps::set_range(v, lo, hi, Some(prot_of_bits(b))),
@@ -519,7 +519,11 @@ impl Host for LinuxHost {
         }
         // The runtime's SMC holds are the hot path: update the cached map
         // in place rather than rereading /proc/self/maps.
-        if let Some(v) = HOST_MAPS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(v) = HOST_MAPS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
             crate::maps::set_covered(v, addr, addr + len as u64, host);
         }
         Ok(Prot::None)
@@ -550,16 +554,25 @@ impl Host for LinuxHost {
 
     fn query(&self, addr: u64) -> Option<MemInfo> {
         let host = {
-            let mut g = HOST_MAPS.lock().unwrap_or_else(|e| e.into_inner());
-            if g.is_none() {
-                let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
-                *g = Some(maps.lines().filter_map(parse_maps_line).collect());
+            let fast = {
+                let g = HOST_MAPS.read().unwrap_or_else(|e| e.into_inner());
+                g.as_deref().map(|v| crate::maps::lookup(v, addr))
+            };
+            match fast {
+                Some(hit) => hit?,
+                None => {
+                    let mut g = HOST_MAPS.write().unwrap_or_else(|e| e.into_inner());
+                    if g.is_none() {
+                        let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+                        *g = Some(maps.lines().filter_map(parse_maps_line).collect());
+                    }
+                    crate::maps::lookup(g.as_deref()?, addr)?
+                }
             }
-            crate::maps::lookup(g.as_deref()?, addr)?
         };
         // Taken after HOST_MAPS is released: no lock order between them.
         let guest = GUEST_MAPS
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .prot_at(addr);
         let (lo, hi, prot) = overlay_guest_exec(host, guest);
@@ -594,6 +607,36 @@ impl Host for LinuxHost {
     }
 
     fn now_ns(&self) -> u64 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            static FRQ: AtomicU64 = AtomicU64::new(0);
+            let mut frq = FRQ.load(Ordering::Relaxed);
+            if frq == 0 {
+                // SAFETY: CNTFRQ_EL0 is readable at EL0 on Linux arm64.
+                unsafe {
+                    core::arch::asm!(
+                        "mrs {}, CNTFRQ_EL0",
+                        out(reg) frq,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+                if frq != 0 {
+                    FRQ.store(frq, Ordering::Relaxed);
+                }
+            }
+            if frq != 0 {
+                let cnt: u64;
+                // SAFETY: CNTVCT_EL0 is readable at EL0 on Linux arm64.
+                unsafe {
+                    core::arch::asm!(
+                        "mrs {}, CNTVCT_EL0",
+                        out(reg) cnt,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+                return ((cnt as u128 * 1_000_000_000) / frq as u128) as u64;
+            }
+        }
         let mut ts = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -828,7 +871,7 @@ mod tests {
         assert_ne!(p, libc::MAP_FAILED);
         let a = p as u64;
         {
-            let mut g = GUEST_MAPS.lock().unwrap();
+            let mut g = GUEST_MAPS.write().unwrap();
             g.map(Mapping::anon(
                 a,
                 a + 4096,
@@ -864,7 +907,7 @@ mod tests {
             Ok(Prot::None)
         );
         assert_eq!(h.query(a + 8192).unwrap().prot, Prot::ReadWriteExec);
-        GUEST_MAPS.lock().unwrap().unmap(a, a + 3 * 4096);
+        GUEST_MAPS.write().unwrap().unmap(a, a + 3 * 4096);
         // SAFETY: our mapping.
         unsafe { libc::munmap(p, 3 * 4096) };
         let _ = std::fs::remove_file(path);

@@ -11,7 +11,29 @@ use alloc::vec::Vec;
 use armor_core::state::CpuState;
 use armor_runtime::sync::SpinLock;
 use armor_runtime::{BarrierMode, CodeMem, Host, HostError, HostFeatures, MemInfo, Prot};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+
+/// Cached result of probing `NtAllocateVirtualMemoryEx` with `mem::HIGH`:
+/// `0` = untested, `1` = supported, `2` = unsupported (skip straight to `MEM_TOP_DOWN`).
+static HIGH_EX_SUPPORTED: AtomicU8 = AtomicU8::new(0);
+
+fn alloc_top_down(len: usize, ty: u32, prot: u32) -> Result<u64, NTSTATUS> {
+    let mut addr: PVOID = core::ptr::null_mut();
+    let mut size = len;
+    // SAFETY: out-pointers to locals; zero extended parameters.
+    let st = unsafe {
+        NtAllocateVirtualMemoryEx(
+            current_process(),
+            &mut addr,
+            &mut size,
+            ty | mem::MEM_TOP_DOWN,
+            prot,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if st < 0 { Err(st) } else { Ok(addr as u64) }
+}
 
 fn alloc_ex(len: usize, ty: u32, prot: u32, req: &MemAddressRequirements) -> Result<u64, NTSTATUS> {
     let mut r = *req;
@@ -47,38 +69,34 @@ pub fn free(addr: u64) {
 
 /// Memory at or above 4 GiB; refuses (and frees) anything that landed lower.
 pub fn virt_alloc_high(len: usize, ty: u32, prot: u32) -> Result<u64, NTSTATUS> {
-    let a = match alloc_ex(len, ty, prot, &mem::HIGH) {
-        Ok(a) => a,
-        Err(_) => {
-            // Wine's WoW64 `get_extended_params` rejects `LowestStartingAddress >= 4 GiB`,
-            // while `MEM_TOP_DOWN` with no extended params allocates from the top of the
-            // 47-bit 64-bit address space (`0x7fff_ffff_0000` downward). `is_high` below
-            // still enforces the strict `>= 4 GiB` invariant.
-            let mut addr: PVOID = core::ptr::null_mut();
-            let mut size = len;
-            // SAFETY: out-pointers to locals; zero extended parameters.
-            let st = unsafe {
-                NtAllocateVirtualMemoryEx(
-                    current_process(),
-                    &mut addr,
-                    &mut size,
-                    ty | mem::MEM_TOP_DOWN,
-                    prot,
-                    core::ptr::null_mut(),
-                    0,
-                )
-            };
-            if st < 0 {
-                return Err(st);
+    let mode = HIGH_EX_SUPPORTED.load(Ordering::Relaxed);
+    let a = if mode != 2 {
+        match alloc_ex(len, ty, prot, &mem::HIGH) {
+            Ok(a) => {
+                if mode == 0 {
+                    HIGH_EX_SUPPORTED.store(1, Ordering::Relaxed);
+                }
+                a
             }
-            addr as u64
+            Err(_) => {
+                // Wine's WoW64 `get_extended_params` rejects `LowestStartingAddress >= 4 GiB`,
+                // while `MEM_TOP_DOWN` with no extended params allocates from the top of the
+                // 47-bit 64-bit address space (`0x7fff_ffff_0000` downward). Cache this so
+                // subsequent high allocations take 1 syscall instead of 2.
+                let a = alloc_top_down(len, ty, prot)?;
+                if mode == 0 && mem::is_high(a, len as u64) {
+                    HIGH_EX_SUPPORTED.store(2, Ordering::Relaxed);
+                }
+                a
+            }
         }
+    } else {
+        alloc_top_down(len, ty, prot)?
     };
     if !mem::is_high(a, len as u64) {
         free(a);
         return Err(STATUS_NOT_IMPLEMENTED);
     }
-    vm_invalidate(a, len as u64);
     Ok(a)
 }
 
@@ -221,20 +239,47 @@ fn vm_info(m: &MemoryBasicInformation) -> mem::VmInfo {
 }
 
 /// Cached `NtQueryVirtualMemory(MemoryBasicInformation)`: the region
-/// holding `addr`. Not for fault paths (use [`query_raw`]).
+/// holding `addr`. Uses a lock-free 4-entry generation-checked per-thread
+/// front-cache before taking `VM_CACHE`. Not for fault paths (use [`query_raw`]).
 pub fn query_cached(addr: u64) -> Option<mem::VmInfo> {
     if addr >= mem::LIMIT_4G {
         return query_raw(addr).map(|m| vm_info(&m));
     }
-    if let Some(hit) = VM_CACHE.lock_with(|| {}).lookup(addr) {
-        return Some(hit);
-    }
+    let tvc = sim::thread_vm_cache();
     let gen0 = VM_GEN.load(Ordering::Acquire);
+    if let Some(p) = tvc {
+        // SAFETY: `p` belongs exclusively to this thread; no `&mut ThreadData` is live.
+        if let Some(hit) = unsafe { (*p).lookup(addr, gen0) } {
+            return Some(hit);
+        }
+    }
+    let hit = {
+        let c = VM_CACHE.lock_with(|| {});
+        let g = VM_GEN.load(Ordering::Acquire);
+        c.lookup(addr).map(|v| (v, g))
+    };
+    if let Some((m, g)) = hit {
+        if let Some(p) = tvc {
+            // SAFETY: `p` belongs exclusively to this thread.
+            unsafe { (*p).insert(g, m) };
+        }
+        return Some(m);
+    }
+    let gen1 = VM_GEN.load(Ordering::Acquire);
     let m = vm_info(&query_raw(addr)?);
     if mem::vm_cacheable(&m) {
-        let mut c = VM_CACHE.lock_with(|| {});
-        if VM_GEN.load(Ordering::Acquire) == gen0 {
-            c.insert(m);
+        let cached = {
+            let mut c = VM_CACHE.lock_with(|| {});
+            if VM_GEN.load(Ordering::Acquire) == gen1 {
+                c.insert(m);
+                true
+            } else {
+                false
+            }
+        };
+        if cached && let Some(p) = tvc {
+            // SAFETY: `p` belongs exclusively to this thread; `gen1` matched under lock.
+            unsafe { (*p).insert(gen1, m) };
         }
     }
     Some(m)
