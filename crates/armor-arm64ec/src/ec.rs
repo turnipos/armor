@@ -30,7 +30,8 @@ use armor_arm64ec_pure::context::{
     WINE_EXC_FRAME_SIZE, WINE_EXC_REC_OFF, context_defaults, decode_simd_fp_exception,
     fold_fpsr_to_mxcsr, is_doorbell_retryable_exception, is_ec_code_raw_bounded,
     is_emulator_stack_fault, is_translated_fault_code, load_context as load_context_pure,
-    pack_arm_context, prepare_live_fpsr_entry, validate_outer_jit_av_frame,
+    pack_arm_context, pack_fault_meta, prepare_live_fpsr_entry, unpack_fault_meta,
+    validate_outer_jit_av_frame,
 };
 use armor_arm64ec_pure::cpu::{feature_present_for, processor_feature_bits};
 use armor_arm64ec_pure::pdata::{
@@ -1113,11 +1114,11 @@ fn raise_guest(st: &mut CpuState, reason: Reason, rip: u64) -> ! {
             if meta == 0 {
                 raise_fetch_fault(st, rip, rip)
             }
-            let code = (meta >> 32) as u32;
-            if code == STATUS_STACK_OVERFLOW as u32 {
+            let (code, kind, has_params) = unpack_fault_meta(meta);
+            if code == STATUS_STACK_OVERFLOW as u32 && !has_params {
                 raise_record(st, code, rip, &[])
             } else {
-                raise_record(st, code, rip, &[meta & 0xffff_ffff, st.rt[W_FAULT_ADDR]])
+                raise_record(st, code, rip, &[kind, st.rt[W_FAULT_ADDR]])
             }
         }
         Reason::Divide => raise_record(st, 0xC000_0094, rip, &[]),
@@ -3677,8 +3678,6 @@ unsafe extern "C" fn armor_reset_inner(rec: PVOID, x64: PVOID, arm: PVOID) -> NT
         unsafe { (*a).in_syscall_callback = prev };
     }
     if code == STATUS_STACK_OVERFLOW {
-        // The kernel cleared the last guard page; drop any cached PAGE_GUARD entry.
-        crate::syscall::vm_cache_invalidate(addr, 4096);
         // SAFETY: on the emulator stack; checks and recovers false stack overflows
         // triggered by Wine's exception frame on small fiber/thread stacks.
         unsafe { try_recover_smc_stack_overflow(a, rec as *const u8, arm, addr, pc, lo, hi) };
@@ -3715,7 +3714,8 @@ unsafe extern "C" fn armor_reset_inner(rec: PVOID, x64: PVOID, arm: PVOID) -> NT
                     st.nzcv = cpsr & 0xf000_0000;
                     st.mxcsr = fold_fpsr_to_mxcsr(st.mxcsr, arm_fpsr);
                     st.rip = guest_rip;
-                    if code == STATUS_STACK_OVERFLOW {
+                    let nparams = ((rec as *const u8).add(0x18) as *const u32).read_unaligned();
+                    if code == STATUS_STACK_OVERFLOW && nparams != 2 {
                         raise_record(st, code as u32, guest_rip, &[]);
                     } else {
                         let info0 = ((rec as *const u8).add(0x20) as *const u64).read_unaligned();
@@ -3818,7 +3818,7 @@ unsafe extern "C" fn armor_reset_inner(rec: PVOID, x64: PVOID, arm: PVOID) -> NT
                     unsafe {
                         let st = (*a).emulator_data[0] as *mut CpuState;
                         (*st).rt[W_FAULT_ADDR] = fault_addr;
-                        (*a).emulator_data[2] = (fault_code << 32) | (fault_kind & 0xffff_ffff);
+                        (*a).emulator_data[2] = pack_fault_meta(fault_code as u32, fault_kind, 2);
                         (arm.add(ARM_PC) as *mut u64).write_unaligned(stub);
                         (*a).in_syscall_callback = prev;
                         crate::syscall::nt_continue(arm);
@@ -3840,9 +3840,14 @@ unsafe extern "C" fn armor_reset_inner(rec: PVOID, x64: PVOID, arm: PVOID) -> NT
         // thread's CPU area and state; then continue at the stub.
         unsafe {
             let st = (*a).emulator_data[0] as *mut CpuState;
-            let kind = ((rec as *const u8).add(0x20) as *const u64).read_unaligned();
+            let nparams = ((rec as *const u8).add(0x18) as *const u32).read_unaligned();
+            let kind = if nparams == 2 {
+                ((rec as *const u8).add(0x20) as *const u64).read_unaligned()
+            } else {
+                0
+            };
             (*st).rt[W_FAULT_ADDR] = addr;
-            (*a).emulator_data[2] = (code << 32) | (kind & 0xffff_ffff);
+            (*a).emulator_data[2] = pack_fault_meta(code as u32, kind, nparams);
             (arm.add(ARM_PC) as *mut u64).write_unaligned(stub);
             (*a).in_syscall_callback = prev;
             crate::syscall::nt_continue(arm);

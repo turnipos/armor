@@ -449,12 +449,14 @@ pub const ACCESS_WRITE: u64 = 1;
 pub const ACCESS_EXECUTE: u64 = 8;
 
 /// A data fault the fault handler recorded before resuming at the
-/// region's recovery stub: NTSTATUS, access kind, address.
+/// region's recovery stub: NTSTATUS, access kind, address, and whether
+/// Wine's `EXCEPTION_RECORD` carried 2 parameters (`[kind, addr]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DataFault {
     pub code: u32,
     pub kind: u64,
     pub addr: u64,
+    pub has_params: bool,
 }
 
 /// The guest exception for a runtime `Stop::Fault { reason, rip }`. An
@@ -489,7 +491,7 @@ pub fn raise_for(
         // The x86 address: a guarded `[x + d]` that wrapped faulted at
         // `2³² + a` or `2⁶⁴ − k` (`armor_core::Options::wrap_guard`).
         Reason::Access => match fault {
-            Some(f) if f.code == STATUS_STACK_OVERFLOW => {
+            Some(f) if f.code == STATUS_STACK_OVERFLOW && !f.has_params => {
                 Raise::Record(ExceptionRecord::new(f.code, eip, &[]))
             }
             Some(f) => Raise::Record(ExceptionRecord::new(
@@ -629,23 +631,48 @@ mod tests {
     }
 
     #[test]
-    fn stack_overflow_fault_routes_to_zero_param_exception_record() {
+    fn stack_overflow_fault_preserves_parameter_count() {
         assert!(is_translated_fault_code(STATUS_ACCESS_VIOLATION));
         assert!(is_translated_fault_code(STATUS_GUARD_PAGE_VIOLATION));
         assert!(is_translated_fault_code(STATUS_STACK_OVERFLOW));
         assert!(!is_translated_fault_code(STATUS_ILLEGAL_INSTRUCTION));
 
-        let r = raise_for(
+        // Native Wine record with NumberParameters == 2 forwards `[kind, addr]`.
+        let r2 = raise_for(
             Reason::Access,
             0x0040_1234,
             Some(DataFault {
                 code: STATUS_STACK_OVERFLOW,
                 kind: ACCESS_WRITE,
                 addr: 0x0001_1ffc,
+                has_params: true,
             }),
             None,
         );
-        match r {
+        match r2 {
+            Raise::Record(rec) => {
+                assert_eq!(rec.code, STATUS_STACK_OVERFLOW);
+                assert_eq!(rec.address, 0x0040_1234);
+                assert_eq!(rec.nparams, 2);
+                assert_eq!((rec.info[0], rec.info[1]), (ACCESS_WRITE, 0x0001_1ffc));
+            }
+            other => panic!("expected Record, got {other:?}"),
+        }
+        assert_eq!(guest_status(&r2), Some(STATUS_STACK_OVERFLOW));
+
+        // 0-parameter / converted STATUS_STACK_OVERFLOW emits 0 parameters.
+        let r0 = raise_for(
+            Reason::Access,
+            0x0040_1234,
+            Some(DataFault {
+                code: STATUS_STACK_OVERFLOW,
+                kind: 0,
+                addr: 0x0001_1ffc,
+                has_params: false,
+            }),
+            None,
+        );
+        match r0 {
             Raise::Record(rec) => {
                 assert_eq!(rec.code, STATUS_STACK_OVERFLOW);
                 assert_eq!(rec.address, 0x0040_1234);
@@ -653,7 +680,7 @@ mod tests {
             }
             other => panic!("expected Record, got {other:?}"),
         }
-        assert_eq!(guest_status(&r), Some(STATUS_STACK_OVERFLOW));
+        assert_eq!(guest_status(&r0), Some(STATUS_STACK_OVERFLOW));
     }
 
     const ESP: u32 = 0x0019_f000;
@@ -923,6 +950,7 @@ mod tests {
             code: STATUS_ACCESS_VIOLATION,
             kind: ACCESS_WRITE,
             addr: 0x1234,
+            has_params: true,
         };
         let Raise::Record(r) = raise_for(Reason::Access, 0x40_1000, Some(f), None) else {
             panic!()
@@ -937,6 +965,7 @@ mod tests {
                 code: STATUS_ACCESS_VIOLATION,
                 kind: ACCESS_READ,
                 addr: host,
+                has_params: true,
             };
             let Raise::Record(r) = raise_for(Reason::Access, 0x40_1000, Some(f), None) else {
                 panic!()

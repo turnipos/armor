@@ -346,6 +346,33 @@ pub const fn is_translated_fault_code(code: u64) -> bool {
     )
 }
 
+/// Bit 31 of `emulator_data[2]` packed fault metadata: set iff Wine's
+/// `EXCEPTION_RECORD.NumberParameters == 2` so `STATUS_STACK_OVERFLOW`
+/// forwards `[kind, addr]` when Wine supplied them and sends 0 parameters
+/// only when converted without parameters.
+pub const FAULT_META_HAS_PARAMS: u64 = 1 << 31;
+
+/// Pack `(code, kind, nparams)` for `emulator_data[2]` across fault-stub
+/// recovery.
+pub const fn pack_fault_meta(code: u32, kind: u64, nparams: u32) -> u64 {
+    ((code as u64) << 32)
+        | if nparams == 2 {
+            FAULT_META_HAS_PARAMS
+        } else {
+            0
+        }
+        | (kind & 0x7fff_ffff)
+}
+
+/// Unpack `(code, kind, has_params)` from `emulator_data[2]`.
+pub const fn unpack_fault_meta(meta: u64) -> (u32, u64, bool) {
+    (
+        (meta >> 32) as u32,
+        meta & 0x7fff_ffff,
+        (meta & FAULT_META_HAS_PARAMS) != 0,
+    )
+}
+
 /// True iff `nt_raise_guest` may divert a pending suspend doorbell into
 /// `NtContinue(ctx, 0)` (re-executing the faulting instruction upon resume).
 ///
@@ -913,5 +940,19 @@ mod tests {
         assert!(!is_doorbell_retryable_exception(0x8000_0004, true)); // SINGLE_STEP
         assert!(!is_doorbell_retryable_exception(0xC000_0409, false)); // __fastfail
         assert!(!is_doorbell_retryable_exception(0xC000_0005, false));
+
+        // Fault metadata preserves 2-param vs 0-param STATUS_STACK_OVERFLOW records.
+        let m2 = pack_fault_meta(STATUS_STACK_OVERFLOW as u32, 1, 2);
+        assert_eq!(
+            unpack_fault_meta(m2),
+            (STATUS_STACK_OVERFLOW as u32, 1, true)
+        );
+        let m0 = pack_fault_meta(STATUS_STACK_OVERFLOW as u32, 0, 0);
+        assert_eq!(
+            unpack_fault_meta(m0),
+            (STATUS_STACK_OVERFLOW as u32, 0, false)
+        );
+        let av = pack_fault_meta(0xC000_0005, 8, 2);
+        assert_eq!(unpack_fault_meta(av), (0xC000_0005, 8, true));
     }
 }
