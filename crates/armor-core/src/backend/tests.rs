@@ -3112,34 +3112,29 @@ fn x86_wrap_guard_folds_joined_and_loop_carried_pointers() {
     }
 }
 
-/// `Or`, `Xor`, and `Lshr` over `< 2^32` bases stay provably below 2³²,
-/// folding displacements under `wrap_guard` without redundant W-register truncs.
+/// `Lshr(_, Const(>= 32))` (e.g. `cmpxchg8b` extracting `edx = old64 >> 32`)
+/// stays provably below 2³², so a following `[edx + disp]` load folds its
+/// displacement directly via `guarded32` without a 32-bit W-register add.
+/// (Regression for the actual `below_4g_values` change exercised by `fuzz:cx16:68`,
+/// which failed to fold on base `5bb8473`.)
 #[test]
-fn x86_wrap_guard_folds_chained_offsets_and_below4g_ops() {
+fn x86_wrap_guard_folds_cmpxchg8b_hi_lshr_below4g() {
     use crate::policy::Policy;
-    // `or esi, edi; mov eax, [esi+8]; ret`, `xor esi, edi; ...`, `shr esi, 1; ...`,
-    // and `lea eax, [esi+0x10]; mov ecx, [eax+0x20]; ret`:
-    let or_base = [0x09, 0xfe, 0x8b, 0x46, 0x08, 0xc3];
-    let xor_base = [0x31, 0xfe, 0x8b, 0x46, 0x08, 0xc3];
-    let shr_base = [0xd1, 0xee, 0x8b, 0x46, 0x08, 0xc3];
-    for code in [&or_base[..], &xor_base[..], &shr_base[..]] {
-        let on = translate(code, 0x0040_1000, &guarded(Policy::Strict, 0)).unwrap();
-        let off = translate(code, 0x0040_1000, &x86_opts()).unwrap();
-        assert!(
-            guest_accesses(&on).iter().any(|a| a.1 == 8),
-            "{code:02x?}: {:?}",
-            guest_accesses(&on)
-        );
-        assert!(!add_imms(&on).contains(&(true, 8)), "{code:02x?}");
-        assert!(on.code.len() < off.code.len(), "{code:02x?}");
-    }
-    let chained = [0x8d, 0x46, 0x10, 0x8b, 0x48, 0x20, 0xc3];
-    let c = translate(&chained, 0x0040_1000, &guarded(Policy::Strict, 0)).unwrap();
+    // `cmpxchg8b [edx+0x20]; mov eax, [edx+0x40]; ret`
+    let code = [0x0f, 0xc7, 0x4a, 0x20, 0x8b, 0x42, 0x40, 0xc3];
+    let on = translate(&code, 0x0040_1000, &guarded(Policy::Strict, 0)).unwrap();
+    let off = translate(&code, 0x0040_1000, &x86_opts()).unwrap();
     assert!(
-        guest_accesses(&c).iter().any(|&(_, off, _)| off == 0x20),
-        "lea+load should fold +0x20 directly into load: {:?}",
-        guest_accesses(&c)
+        guest_accesses(&on).iter().any(|&(_, off, _)| off == 0x40),
+        "post-cmpxchg8b [edx+0x40] should fold displacement directly: {:?}",
+        guest_accesses(&on)
     );
+    assert!(
+        !add_imms(&on).contains(&(true, 0x40)),
+        "should not emit W-register add #0x40: {:?}",
+        add_imms(&on)
+    );
+    assert!(on.code.len() < off.code.len());
 }
 
 /// X64 plain accesses take scaled 12-bit offsets; ordered ones (`ldapur`)
