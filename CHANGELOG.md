@@ -2,7 +2,11 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-23
+
+### Licensing
+
+- Relicensed ARMOR from the Personal-Use License to **GNU General Public License v3.0 (`GPL-3.0-only`)** (commercial / non-GPL licensing available via `ignacio@post.com`).
 
 ### Performance & Codegen (`armor-core`, `armor-runtime`)
 

@@ -105,17 +105,26 @@ cargo test -p armor-codegen
 
 ## Handheld hardware benchmarks (Retroid Pocket 6, 8 GB)
 
-Measured on a physical 8 GB Retroid Pocket 6 (Snapdragon 8 Gen 2 / Adreno 740, 720p, Balanced 60 FPS cap, Smart fan, Wi-Fi off, battery-fed measurement mode, no mirror) comparing ARMOR Wave 2 (`4737b95`) against prior ARMOR (`3152985`) and historical FEX baselines on the same unit. Capped 60 FPS games holding 59–61 are reported as `60 FPS`.
+Measured on a physical 8 GB Retroid Pocket 6 (Snapdragon 8 Gen 2 / Adreno 740, 720p, Balanced 60 FPS cap, Smart fan, Wi-Fi off, battery-fed measurement mode, no mirror). Capped 60 FPS games holding 59–61 are reported as `60 FPS`.
 
-| Game | Arch / API | Baseline | ARMOR Wave 2 (`4737b95`) | Delta |
+### Same-OS matched ARMOR vs. FEX (TurnipOS on RP6)
+
+| Game | Arch / API | Same-build FEX | Same-build ARMOR | Delta |
 |---|---|---|---|---|
-| **Skyrim SE** | x64 · DX11 | FEX: 52 FPS · 29.5 1% low · 7.89 W · 79 °C | **60 FPS** · 7.07 W · 73 °C · 9.2 s warm start | **+16% FPS, −0.82 W, −5.2 °C** |
-| **Black Ops II Zombies** | x86-32 · DX11 | Prior ARMOR: 58 FPS · 34.0 1% low · 3.30 W · 59 °C | **60 FPS** · 57.4 1% low · 3.03 W · 51 °C | **+23.4 1% low, −0.27 W, −7.5 °C** |
-| **Tails Noir** | x64 · UE4 DX11 | Prior ARMOR: 60 FPS · 50.4 1% low · 6.15 W · 64 °C | **60 FPS** · 59.3 1% low · 5.42 W · 59 °C | **+8.9 1% low, −0.73 W, −4.8 °C** |
-| **Aperture Desk Job** | x64 · Source 2 DX11 | Prior ARMOR: 49 FPS · 7.50 W · 81 °C | **55 FPS** · 6.92 W · 73 °C | **+6 FPS, −0.58 W, −8.3 °C** |
-| **Prey** | x64 · CryEngine DX11 | Prior ARMOR: 60 FPS · 21.2 1% low · 2,973 MB RAM | **60 FPS** · 58.7 1% low · 2,160 MB RAM | **+37.5 1% low, −813 MB RAM** |
-| **McOsu** | x64 · OpenGL 4.5 | Prior ARMOR: 60 FPS · 1.99 W · 2,585 MB RAM | **60 FPS** · 1.76 W · 1,967 MB RAM | **−0.23 W, −618 MB RAM** |
-| **20 Small Mazes** | x64 · Godot Vulkan | Prior ARMOR: 60 FPS · 3.96 W · 59 °C · 17.6 s start | **60 FPS** · 3.64 W · 51 °C · 6.2 s start | **2.8× faster start, −0.32 W, −8.3 °C** |
+| **Black Ops II Zombies** (Town) | x86-32 · DX11 | 60 FPS · 40.2 1% low · 5.23 W · 70.5 °C | **60 FPS** · 40.4 1% low · **4.93 W** · 71.3 °C | **−5.7% power** |
+| **Muck** (creative lake) | x64 · Unity DX11 | 36 FPS · 7.35 W | **36 FPS** · **6.81 W** | **−7.3% power** |
+| **Fallout 3 GOTY** (birth scene) | x86-32 · DX9 | 60 FPS · 45.2 1% low · 52.3 °C | **60 FPS** · **53.3 1% low** · **48.7 °C** · 1.89 W | **+18% 1% low, −3.6 °C** |
+
+### Wave 2 (`4737b95`) vs. prior ARMOR (`3152985`) on RP6
+
+| Game | Arch / API | Prior ARMOR (`3152985`) | ARMOR Wave 2 (`4737b95`) | Delta |
+|---|---|---|---|---|
+| **Tails Noir** | x64 · UE4 DX11 | 60 FPS · 50.4 1% low · 6.15 W · 64 °C | **60 FPS** · 59.3 1% low · 5.42 W · 59 °C | **+8.9 1% low, −0.73 W, −4.8 °C** |
+| **Aperture Desk Job** | x64 · Source 2 DX11 | 49 FPS · 7.50 W · 81 °C | **55 FPS** · 6.92 W · 73 °C | **+6 FPS, −0.58 W, −8.3 °C** |
+| **Prey** | x64 · CryEngine DX11 | 60 FPS · 21.2 1% low · 2,973 MB RAM | **60 FPS** · 58.7 1% low · 2,160 MB RAM | **+37.5 1% low, −813 MB RAM** |
+| **McOsu** | x64 · OpenGL 4.5 | 60 FPS · 1.99 W · 2,585 MB RAM | **60 FPS** · 1.76 W · 1,967 MB RAM | **−0.23 W, −618 MB RAM** |
+| **20 Small Mazes** | x64 · Godot Vulkan | 60 FPS · 3.96 W · 59 °C · 17.6 s start | **60 FPS** · 3.64 W · 51 °C · 6.2 s start | **2.8× faster start, −0.32 W, −8.3 °C** |
+| **Skyrim SE** | x64 · DX11 | — | **60 FPS** · 7.07 W · 73 °C · 9.2 s warm start | Locked 60 FPS on Wave 2 |
 
 ### `.armorcache` real-game completeness (DOGWALK, Godot 4.4.1 Vulkan)
 

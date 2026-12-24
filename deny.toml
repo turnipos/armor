@@ -28,7 +28,7 @@ expression = "MIT OR Apache-2.0"
 license-files = []
 
 [licenses.private]
-# Workspace crates are `publish = false` and use the ARMOR Personal-Use License (LICENSE).
+# Workspace crates are `publish = false` and licensed under GPL-3.0-only (LICENSE).
 ignore = true
 
 [bans]

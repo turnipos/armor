@@ -15,3 +15,4 @@
 - [ ] No code copied from FEX-Emu, Box64, Wine, QEMU or other projects (see CONTRIBUTING.md)
 - [ ] Docs updated in the same PR (docs/, README tables, CHANGELOG.md)
 - [ ] Speed claims state the hardware and how they were measured
+- [ ] I agree to the contribution and relicensing terms in CONTRIBUTING.md

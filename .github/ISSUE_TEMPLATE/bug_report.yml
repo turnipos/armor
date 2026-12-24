@@ -39,6 +39,13 @@ body:
     validations:
       required: true
   - type: textarea
+    id: fex_compare
+    attributes:
+      label: Comparison with FEX (required for Wine / game bugs)
+      description: Confirm whether the exact same binary/game passes under FEX with the same Wine/Proton build. Reports without a same-Proton FEX comparison, version tag, and logs will be closed.
+    validations:
+      required: true
+  - type: textarea
     id: host
     attributes:
       label: Host
