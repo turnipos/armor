@@ -12,6 +12,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Added IR/loop/address optimizations: diamond GVN, `narrow32`-safe loop address & frame+`shufb` LICM, SSA address anchoring, split `hi12+lo` addressing, `FCmp` join-flag deferral fix, loop RA hint prioritization, broadened `CountedChunk`, `LoopX87`, `ymm_zero_mask`, and inverted latches.
 - Added static RO jump-table direct lowering (`B1a`) with per-page `ro_deps_by_page` invalidation, adaptive self-bypassing monomorphic inline caches (`A1`) with delay-load recovery and CMODX safety, compact i386 `patch_direct_ras` (`C1`), and `ret_empty_stub` (`C2`).
 - Extended TSO & `.pdata` provenance proofs: LSE2 mod-16 splitting, cross-width `tso_forward`, diamond stack/TEB/RO proofs, exact `REP`/mask barriers, and extended x64/i386 `.pdata` alignment and spill survival.
+- Extended `CountedChunk` countdown loops (`dec`/`sub`/`add -k; jnz`) to loops with live exit flags (using exact zero-result `NZCV`/`PF`/`AF` at loop exit and `Const(0)` exit tightening): `checked_loop_bench` two-block split improved **0.41 → 0.36 ns/iter (−12.2%)** on Apple M4 Pro while shrinking total translated code (`140 → 132 B`), keeping `verify/codegen/budget.txt` at **249**.
+- Implemented user-mode `CLZERO`, `SERIALIZE`, `RDPID`, and 64-bit `FSGSBASE` (`RDFSBASE`/`RDGSBASE`/`WRFSBASE`/`WRGSBASE` with canonical-address `#GP(0)` checks), enabling 17 additional FEX assembly corpus tests (`2,387 → 2,404` pass, `99 → 82` skip, 0 failures).
 
 ### Runtime, `.armorcache` & Frontends (`armor-runtime`, `armor-arm64ec`, `armor-wow64`, `armor-linux`)
 
@@ -19,6 +21,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Replaced global `by_guest` scans with page-bucketed pooling, added two-entry GPR/NEON `checked_stub`, LRCPC2/RCsc `l2_probe`, and monotonic granule bloom guards.
 - Added in-assembly WoW64 unixcall (`ARMOR_WOW64_FAST_UNIXCALL=0` opt-out) and Linux `PASS_LUT` syscall (`ARMOR_LINUX_FAST_SYSCALL=0` opt-out) fast trampolines, single-probe ARM64EC RAS, direct doorbell check, and shared `VmCache`/`ThreadVmCache`.
 - Scoped `.armorcache` `ro_tainted`, `ro_blocks_by_mod`, and `exec_flushed` per module and decoupled `LazyExec` from bounded process-wide `inval_log` overflow so unrelated DLL unloads and `.data`/`.bss`/IAT `VirtualProtect` calls never invalidate warm caches.
+- Routed `STATUS_STACK_OVERFLOW` (`0xC00000FD`) through exact translated-code fault stubs in both `armor-arm64ec` (including `persistent_ec_stub` recovery) and `armor-wow64` with 0-parameter exception records, and guarded `nt_raise_guest` so one-shot exceptions (`PAGE_GUARD`, `STATUS_STACK_OVERFLOW`, `#DB`, second-chance/`__fastfail`) are never diverted to `NtContinue` by a concurrent suspend doorbell.
+- Released `PageLock` before every `Host::protect()` call across all SMC and memory-notification paths (`on_patch_fault`, `patch_bytes`, `release_pages`, `begin_protect`, `begin_commit`), enforcing zero host syscalls under `PageLock`.
 
 ## [0.2.0] - 2026-12-23
 

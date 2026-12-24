@@ -200,6 +200,12 @@ pub(super) struct CountedChunk {
     pub sz: Sz,
     pub step: i64,
     pub is_result_cmp: bool,
+    /// When `is_result_cmp` and `exit_bi` reads `fl_src`, `Some((is_sub, af_nonzero))`:
+    /// at `exit_bi` (`iv_next == 0`), `subs zr, iv, #0` already left exact zero-result
+    /// `NZCV` (`N=0, Z=1, C=1, V=0`) for both `Sub(k, k)` (`Form::Sub`) and
+    /// `Add(-k, k)` (`Form::Add`), so `leave_loop_to_post(exit_bi)` stores exact
+    /// `PF=0`/`AF` and marks `fl_src` stored without reading `iv0_val`.
+    pub result_exit_flags: Option<(bool, bool)>,
     pub needs_iv_init: bool,
     pub chunk_limit: Reg,
     pub iv_init: Option<Reg>,
@@ -2751,14 +2757,28 @@ impl Lower<'_> {
 
         // Case 1: Countdown `dec r; jne` / `sub r, k; jne` / `add r, -k; jne` where
         // `fl_src`'s own result `r` IS `iv_next` and `jne` tests `iv_next != 0`
-        // (only when `LoopFlags::Dead`, `s_back.flags_live == 0`, and no post-loop
-        // block, `Term::Br` arg, exit, or fault snapshot reads `fl_src`).
+        // (`LoopFlags::Dead`, `s_back.flags_live == 0`). Also supported when only
+        // `exit_bi` (where `iv_next == 0`) reads `fl_src` via its `Term::Exit` /
+        // post-loop fault snapshots and nothing post-loop depends on `iv0_val`.
         let fl_reads_src = |arg: Value, mask: FlagSet| -> bool {
             f.ty(arg) == Ty::Flags
                 && Flag::ALL
                     .iter()
                     .any(|&fl| mask.has(fl) && self.src(arg, fl) == fl_src)
         };
+        let mut in_loop_pcs_for_snap = Vec::new();
+        let mut exit_bi_pcs_for_snap = Vec::new();
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            for &v in &blk.insts {
+                if let Op::GuestPc(pc) = f.op(v) {
+                    if in_loop[bi] {
+                        in_loop_pcs_for_snap.push(pc);
+                    } else if bi == exit_bi {
+                        exit_bi_pcs_for_snap.push(pc);
+                    }
+                }
+            }
+        }
         let exit_reads_fl_src = {
             let mut reads = false;
             for (bi, eb) in f.blocks.iter().enumerate() {
@@ -2809,15 +2829,211 @@ impl Lower<'_> {
             }
             reads
         };
-        let (is_result_cmp, iv_on_left, iv_next, iv_gpr, iv0_val, step, lim_val, lim) = if cc
-            == Cc::Ne
+        let can_result_exit_flags = |g: u8, iv0_v: Value| -> bool {
+            if !matches!(f.blocks[exit_bi].term, Some(Term::Exit { .. })) {
+                return false;
+            }
+            // No other `!in_loop` block may read `fl_src`, and `exit_bi` itself must
+            // not execute flag-producing/consuming ops that could overwrite `NZCV`.
+            for (bi, eb) in f.blocks.iter().enumerate() {
+                if in_loop[bi] {
+                    continue;
+                }
+                if bi == exit_bi {
+                    if eb.insts.iter().any(|&v| {
+                        matches!(
+                            f.op(v),
+                            Op::Flags { .. }
+                                | Op::FlagsMerge { .. }
+                                | Op::FlagsSel { .. }
+                                | Op::Cond(..)
+                                | Op::FlagsBits(_)
+                                | Op::FCheckXm { .. }
+                                | Op::FCmpMask { .. }
+                        )
+                    }) {
+                        return false;
+                    }
+                    continue;
+                }
+                if eb.insts.iter().any(|&v| {
+                    let mut hit = false;
+                    f.op(v).for_each_arg(|arg| {
+                        if fl_reads_src(arg, FlagSet::ALL) {
+                            hit = true;
+                        }
+                    });
+                    hit
+                }) {
+                    return false;
+                }
+                match &eb.term {
+                    Some(Term::Br(_, args))
+                        if args.iter().any(|&arg| fl_reads_src(arg, FlagSet::ALL)) =>
+                    {
+                        return false;
+                    }
+                    Some(Term::Exit { state, .. })
+                        if state.flags_live.0 != 0
+                            && state
+                                .flags
+                                .is_some_and(|efl| fl_reads_src(efl, state.flags_live)) =>
+                    {
+                        return false;
+                    }
+                    Some(Term::BrIf { cond, .. }) if fl_reads_src(*cond, FlagSet::ALL) => {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            // Only snapshots belonging to `exit_bi` (where `iv_next == 0`) may read `fl_src`.
+            for &(pc, ref st) in &f.snapshots {
+                if st.flags.is_some_and(|efl| fl_reads_src(efl, FlagSet::ALL))
+                    && (in_loop_pcs_for_snap.contains(&pc) || !exit_bi_pcs_for_snap.contains(&pc))
+                {
+                    return false;
+                }
+            }
+            // Ensure nothing evaluated in `exit_bi` (or its snapshots) reads `iv0_v` /
+            // `GetReg(g)` outside `fl_src` and constant-0 `FlagOp::Logic` `CF`/`OF`.
+            // Values already materialized inside `in_loop` (non-folded, non-flag
+            // `hot_live` values like `v2 = Add(rax, rcx)`) live in their own register
+            // before `iv_next` overwrites `HOMES[g]`, so we stop walking at them.
+            let depends_on_iv0 = |root: Value| -> bool {
+                let mut stack = [Value(0); 32];
+                let mut sp = 0usize;
+                stack[sp] = root;
+                sp += 1;
+                let mut steps = 0usize;
+                while sp > 0 {
+                    sp -= 1;
+                    let cur = stack[sp];
+                    if cur == iv0_v || f.op(cur) == Op::GetReg(Gpr(g)) {
+                        return true;
+                    }
+                    if cur == r {
+                        continue;
+                    }
+                    // Already materialized into a register in the loop body before `iv_next`
+                    // overwrites `HOMES[g]` (unless it's a lazy `Flags` / `Cast` / folded op).
+                    if self.hot_live[cur.0 as usize]
+                        && !self.fold[cur.0 as usize]
+                        && f.ty(cur) != Ty::Flags
+                        && !matches!(f.op(cur), Op::Cast(..) | Op::Const(_))
+                    {
+                        continue;
+                    }
+                    steps += 1;
+                    if steps > 64 {
+                        return true;
+                    }
+                    let mut overflow = false;
+                    f.op(cur).for_each_arg(|arg| {
+                        if arg != r {
+                            if sp < stack.len() {
+                                stack[sp] = arg;
+                                sp += 1;
+                            } else {
+                                overflow = true;
+                            }
+                        }
+                    });
+                    if overflow {
+                        return true;
+                    }
+                }
+                false
+            };
+            let state_ok = |st: &ExitState, live_mask: FlagSet| -> bool {
+                if st.gpr.iter().flatten().any(|&v| depends_on_iv0(v))
+                    || st.xmm.iter().flatten().any(|&v| depends_on_iv0(v))
+                    || st.ymm_hi.iter().flatten().any(|&v| depends_on_iv0(v))
+                {
+                    return false;
+                }
+                if let Some(efl) = st.flags {
+                    for &fl in &Flag::ALL {
+                        if !live_mask.has(fl) {
+                            continue;
+                        }
+                        let src = self.src(efl, fl);
+                        if src == fl_src {
+                            continue;
+                        }
+                        if matches!(
+                            f.op(src),
+                            Op::Flags {
+                                op: FlagOp::Logic,
+                                ..
+                            }
+                        ) && matches!(fl, Flag::Cf | Flag::Of)
+                        {
+                            continue;
+                        }
+                        if depends_on_iv0(src) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            };
+            if f.blocks[exit_bi].insts.iter().any(|&v| {
+                let mut hit = false;
+                f.op(v).for_each_arg(|arg| {
+                    if depends_on_iv0(arg) {
+                        hit = true;
+                    }
+                });
+                hit
+            }) {
+                return false;
+            }
+            if let Some(Term::Exit { state, .. }) = &f.blocks[exit_bi].term
+                && !state_ok(state, state.flags_live)
+            {
+                return false;
+            }
+            for &(pc, ref st) in &f.snapshots {
+                if exit_bi_pcs_for_snap.contains(&pc) && !state_ok(st, FlagSet::ALL) {
+                    return false;
+                }
+            }
+            true
+        };
+        let (
+            is_result_cmp,
+            result_exit_flags,
+            iv_on_left,
+            iv_next,
+            iv_gpr,
+            iv0_val,
+            step,
+            lim_val,
+            lim,
+        ) = if cc == Cc::Ne
             && matches!(flags, LoopFlags::Dead)
             && s_back.flags_live.0 == 0
-            && !exit_reads_fl_src
             && let Some((g, iv0_v, s)) = match_iv(r)
             && s.unsigned_abs().is_power_of_two()
+            && (!exit_reads_fl_src || can_result_exit_flags(g, iv0_v))
         {
-            (true, true, r, g, iv0_v, s, b, CountedLimit::Const(0))
+            let ref_flags = exit_reads_fl_src.then(|| {
+                let is_sub = fl_op == FlagOp::Sub;
+                let af_nonzero = !is_sub && (s.unsigned_abs() & 0xf) != 0;
+                (is_sub, af_nonzero)
+            });
+            (
+                true,
+                ref_flags,
+                true,
+                r,
+                g,
+                iv0_v,
+                s,
+                b,
+                CountedLimit::Const(0),
+            )
         } else {
             if fl_op != FlagOp::Sub || self.hot_uses[r.0 as usize] > 1 {
                 return None;
@@ -2825,11 +3041,11 @@ impl Lower<'_> {
             if let Some((g, iv0_v, s)) = match_iv(a)
                 && let Some(lim) = match_limit(b, g)
             {
-                (false, true, a, g, iv0_v, s, b, lim)
+                (false, None, true, a, g, iv0_v, s, b, lim)
             } else if let Some((g, iv0_v, s)) = match_iv(b)
                 && let Some(lim) = match_limit(a, g)
             {
-                (false, false, b, g, iv0_v, s, a, lim)
+                (false, None, false, b, g, iv0_v, s, a, lim)
             } else {
                 return None;
             }
@@ -3004,6 +3220,7 @@ impl Lower<'_> {
             sz,
             step,
             is_result_cmp,
+            result_exit_flags,
             needs_iv_init,
             chunk_limit: ZR,
             iv_init: None,
@@ -3763,6 +3980,8 @@ impl Lower<'_> {
                     );
                     let t_rem = if counted.step > 0 {
                         self.alu(AluOp::Sub, sz, lim_r, iv0)
+                    } else if lim_r == ZR {
+                        iv0
                     } else {
                         self.alu(AluOp::Sub, sz, iv0, lim_r)
                     };
@@ -5350,15 +5569,20 @@ impl Lower<'_> {
         self.leave_x87_fp();
         self.flush_loop_fuel();
         self.flush_loop_x87_to_post()?;
-        let (to_flush, post_zero, post_upper, at_counted_exit) = match &self.loop_info {
-            Some(li) => (
-                li.post_unwritten_ymm.clone(),
-                li.post_unwritten_ymm_zero,
-                li.post_restore_upper.clone(),
-                li.counted.as_ref().is_some_and(|c| c.exit_bi == target_bi),
-            ),
-            None => (Vec::new(), 0, Vec::new(), false),
-        };
+        let (to_flush, post_zero, post_upper, at_counted_exit, counted_result_flags) =
+            match &self.loop_info {
+                Some(li) => (
+                    li.post_unwritten_ymm.clone(),
+                    li.post_unwritten_ymm_zero,
+                    li.post_restore_upper.clone(),
+                    li.counted.as_ref().is_some_and(|c| c.exit_bi == target_bi),
+                    li.counted
+                        .as_ref()
+                        .filter(|c| c.exit_bi == target_bi)
+                        .and_then(|c| c.result_exit_flags.map(|f| (c.fl_src, f))),
+                ),
+                None => (Vec::new(), 0, Vec::new(), false, None),
+            };
         if !to_flush.is_empty() {
             for &(y, home) in &to_flush {
                 self.emit(Inst::StQ {
@@ -5397,6 +5621,30 @@ impl Lower<'_> {
                 self.emit(Inst::InsLane0 { esz, rd: d, rn: rv });
                 self.set_vreg(v, d, false);
             }
+        }
+        if let Some((fl_src, (is_sub, af_nonzero))) = counted_result_flags {
+            // `iv_next == 0` on both paths entering `exit_bi`: `subs zr, iv, #0`
+            // already populated `NZCV = (0, 1, 1, 0)` (exact `Form::Sub` for
+            // `k - k == 0` and exact `Form::Add` for `(-k) + k == 0`). Publish
+            // exact zero-result `PF`/`AF` once here and mark `fl_src` stored.
+            self.store_byte(ZR, state::PF);
+            if af_nonzero {
+                let t = self.new_v();
+                self.emit(Inst::MovWide {
+                    op: MovOp::Z,
+                    sz: Sz::W,
+                    rd: t,
+                    imm16: 0x10,
+                    hw: 0,
+                });
+                self.store_byte(t, state::AF);
+            } else {
+                self.store_byte(ZR, state::AF);
+            }
+            self.mark_stored(fl_src);
+            let form = if is_sub { Form::Sub } else { Form::Add };
+            self.nzcv = Some((fl_src, form));
+            self.const_zero_flags = Some((fl_src, form, af_nonzero));
         }
         self.out.push(MInst::LoopExit);
         self.in_loop_active = false;
@@ -5967,6 +6215,7 @@ impl Lower<'_> {
                 c.kind,
                 c.sz,
                 c.is_result_cmp,
+                c.result_exit_flags,
                 c.chunk_limit,
             ))
         });
@@ -5984,6 +6233,7 @@ impl Lower<'_> {
             kind,
             sz,
             is_result_cmp,
+            result_exit_flags,
             chunk_limit,
         )) = counted_match
         {
@@ -6057,28 +6307,42 @@ impl Lower<'_> {
             let x17 = Reg::P(SCRATCH1);
             let yield_lbl = self.label();
             self.out.push(MInst::Label(exit_check_lbl));
-            let real_lim = match lim {
-                CountedLimit::Gpr(_) => self.val(lim_val)?,
-                CountedLimit::Const(c) => {
-                    for inst in mov_imm_seq(x17, ZR, c, sz) {
-                        self.emit(inst);
-                    }
-                    x17
+            match lim {
+                CountedLimit::Const(0) => {
+                    self.emit(Inst::Cbz {
+                        nz: false,
+                        sz,
+                        rt: chunk_limit,
+                        target: block_labels[exit_bi],
+                    });
+                    let (real_lhs, real_rhs) = if iv_on_left { (iv_r, ZR) } else { (ZR, iv_r) };
+                    self.alu_to(AluOp::Subs, sz, ZR, real_lhs, real_rhs, Shift::Lsl, 0);
                 }
-            };
-            self.alu_to(AluOp::Eor, sz, x16, chunk_limit, real_lim, Shift::Lsl, 0);
-            self.emit(Inst::Cbz {
-                nz: false,
-                sz,
-                rt: x16,
-                target: block_labels[exit_bi],
-            });
-            let (real_lhs, real_rhs) = if iv_on_left {
-                (iv_r, real_lim)
-            } else {
-                (real_lim, iv_r)
-            };
-            self.alu_to(AluOp::Subs, sz, ZR, real_lhs, real_rhs, Shift::Lsl, 0);
+                _ => {
+                    let real_lim = match lim {
+                        CountedLimit::Gpr(_) => self.val(lim_val)?,
+                        CountedLimit::Const(c) => {
+                            for inst in mov_imm_seq(x17, ZR, c, sz) {
+                                self.emit(inst);
+                            }
+                            x17
+                        }
+                    };
+                    self.alu_to(AluOp::Eor, sz, x16, chunk_limit, real_lim, Shift::Lsl, 0);
+                    self.emit(Inst::Cbz {
+                        nz: false,
+                        sz,
+                        rt: x16,
+                        target: block_labels[exit_bi],
+                    });
+                    let (real_lhs, real_rhs) = if iv_on_left {
+                        (iv_r, real_lim)
+                    } else {
+                        (real_lim, iv_r)
+                    };
+                    self.alu_to(AluOp::Subs, sz, ZR, real_lhs, real_rhs, Shift::Lsl, 0);
+                }
+            }
             self.emit(Inst::Bcond(arm_cc, yield_lbl));
 
             // Cold out-of-line yield stub (1/4096 iterations).
@@ -6109,7 +6373,9 @@ impl Lower<'_> {
             self.in_loop_active = ysaved.2;
             self.in_loop_cold_exit = ysaved.3;
 
-            self.nzcv = if is_result_cmp {
+            self.nzcv = if let Some((is_sub, _)) = result_exit_flags {
+                Some((fl_src, if is_sub { Form::Sub } else { Form::Add }))
+            } else if is_result_cmp {
                 None
             } else {
                 Some((fl_src, Form::Sub))
@@ -6118,6 +6384,7 @@ impl Lower<'_> {
                 self.out.push(MInst::Label(block_labels[exit_bi]));
                 self.leave_loop_to_post(exit_bi)?;
                 self.terminate(exit_blk)?;
+                self.const_zero_flags = None;
                 return Ok((be_bi + 1, false));
             }
             return Ok((exit_bi, true));
