@@ -1244,6 +1244,16 @@ pub enum Inst<R> {
         rn: R,
         rm: R,
     },
+    /// Packed fused multiply-add/sub by element (`fmla`/`fmls` `vd.4s/2d, vn.4s/2d, vm.{s,d}[lane]`):
+    /// `vd = vd +/- vn * vm[lane]` (`rd` is `UseDef`).
+    VFmlaElem {
+        sub: bool,
+        esz: u8,
+        rd: R,
+        rn: R,
+        rm: R,
+        lane: u8,
+    },
     /// Scalar one-source FP op. `merge`: FPCR.NEP keeps `rd`'s other lanes,
     /// so `rd` is read too.
     FScalar1 {
@@ -2281,6 +2291,24 @@ impl<R: Copy> Inst<R> {
                     rm,
                 }
             }
+            VFmlaElem {
+                sub,
+                esz,
+                rd,
+                rn,
+                rm,
+                lane,
+            } => {
+                let (rn, rm) = (f(rn, Use), f(rm, Use));
+                VFmlaElem {
+                    sub,
+                    esz,
+                    rd: f(rd, UseDef),
+                    rn,
+                    rm,
+                    lane,
+                }
+            }
             FScalar1 {
                 op,
                 esz,
@@ -2444,7 +2472,8 @@ impl<R: Copy> Inst<R> {
             | Sha256h { rd, rn, rm }
             | Sha256h2 { rd, rn, rm }
             | Sha256su1 { rd, rn, rm }
-            | VFmla { rd, rn, rm, .. } => {
+            | VFmla { rd, rn, rm, .. }
+            | VFmlaElem { rd, rn, rm, .. } => {
                 f(rn, Use);
                 f(rm, Use);
                 f(rd, UseDef);
@@ -3514,6 +3543,39 @@ impl Inst<PReg> {
                     | q(rm)? << 16
                     | q(rn)? << 5
                     | q(rd)?
+            }
+            VFmlaElem {
+                sub,
+                esz,
+                rd,
+                rn,
+                rm,
+                lane,
+            } => {
+                let opc = if sub { 0x5000u32 } else { 0x1000u32 };
+                match esz {
+                    2 => {
+                        check(lane < 4)?;
+                        let (h, l) = ((lane >> 1) as u32, (lane & 1) as u32);
+                        0x4F80_0000
+                            | opc
+                            | (l << 21)
+                            | (q(rm)? << 16)
+                            | (h << 11)
+                            | (q(rn)? << 5)
+                            | q(rd)?
+                    }
+                    3 => {
+                        check(lane < 2)?;
+                        0x4FC0_0000
+                            | opc
+                            | (q(rm)? << 16)
+                            | ((lane as u32) << 11)
+                            | (q(rn)? << 5)
+                            | q(rd)?
+                    }
+                    _ => return Err(EncodeError),
+                }
             }
             FScalar1 {
                 op, esz, rd, rn, ..

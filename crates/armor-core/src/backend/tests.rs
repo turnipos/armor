@@ -3663,7 +3663,12 @@ fn wave5_empty_side_exit_forwarding_sp_coalesce_and_half_nibble_af() {
         0x4c, 0x89, 0x04, 0xd0, // mov [rax+rdx*8], r8
     ];
     let c_pb = crate::translate(push_back, PC, &opts).unwrap();
-    assert_eq!(c_pb.exits.len(), 1, "expected 1 forwarded ExitSite: {:?}", c_pb.exits);
+    assert_eq!(
+        c_pb.exits.len(),
+        1,
+        "expected 1 forwarded ExitSite: {:?}",
+        c_pb.exits
+    );
     assert_eq!(c_pb.exits[0].target, PC + push_back.len() as u64);
     assert!((c_pb.exits[0].offset as usize) < c_pb.hot());
 
@@ -3676,7 +3681,11 @@ fn wave5_empty_side_exit_forwarding_sp_coalesce_and_half_nibble_af() {
         0x48, 0x83, 0xc0, 0x01, // add rax, 1 (kills cmp flags on fallthrough)
     ];
     let c_fl = crate::translate(side_with_flags, PC, &opts).unwrap();
-    assert_eq!(c_fl.exits.len(), 2, "side exit with flag work must not forward");
+    assert_eq!(
+        c_fl.exits.len(),
+        2,
+        "side exit with flag work must not forward"
+    );
 
     // 1c. Side exit with a DIFFERENT target must NOT forward.
     #[rustfmt::skip]
@@ -3688,7 +3697,11 @@ fn wave5_empty_side_exit_forwarding_sp_coalesce_and_half_nibble_af() {
         0x89, 0x51, 0x10,       // mov [rcx+0x10], edx
     ];
     let c_dt = crate::translate(diff_target, PC, &opts).unwrap();
-    assert_eq!(c_dt.exits.len(), 2, "different-target side exit must not forward");
+    assert_eq!(
+        c_dt.exits.len(),
+        2,
+        "different-target side exit must not forward"
+    );
 
     // 1d. Side exit needing register write-back move (`mov rax, rbx` deferred to
     //     exit ParMove) must NOT forward.
@@ -3701,7 +3714,11 @@ fn wave5_empty_side_exit_forwarding_sp_coalesce_and_half_nibble_af() {
         0x90,                   // nop
     ];
     let c_mv = crate::translate(side_with_move, PC, &opts).unwrap();
-    assert_eq!(c_mv.exits.len(), 2, "side exit needing register move must not forward");
+    assert_eq!(
+        c_mv.exits.len(),
+        2,
+        "side exit needing register move must not forward"
+    );
 
     // 1e. Side exit needing SP update must NOT forward.
     #[rustfmt::skip]
@@ -3714,7 +3731,11 @@ fn wave5_empty_side_exit_forwarding_sp_coalesce_and_half_nibble_af() {
         0x90,                   // nop
     ];
     let c_sp = crate::translate(side_with_sp, PC, &opts).unwrap();
-    assert_eq!(c_sp.exits.len(), 2, "side exit needing SP update must not forward");
+    assert_eq!(
+        c_sp.exits.len(),
+        2,
+        "side exit needing SP update must not forward"
+    );
 
     // 2. Consecutive `push` SyncSp coalescing: 3 pushes -> single `sub sp, sp, #24`.
     #[rustfmt::skip]
@@ -3886,5 +3907,167 @@ fn wave5_counted_chunk_x87_ymm_zero_and_inverted_latch() {
     assert!(
         !hot_inv2.contains("cbnz w") && hot_inv2.contains("b.lo #-"),
         "inverted-latch Shape 2 should use CountedChunk (`b.lo`):\n{hot_inv2}"
+    );
+}
+
+#[test]
+fn wave5_addr_anchoring_hi12_lo_and_vfmla_elem() {
+    let dis_hot = |code: &[u8], opts: &Options| -> String {
+        let c = crate::translate(code, PC, opts).unwrap();
+        let words: Vec<u32> = c.code[..c.hot()]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&w| u32::from_le_bytes(w))
+            .collect();
+        super::a64::tests::disassemble(&words)
+            .unwrap_or_default()
+            .join("\n")
+    };
+
+    // 1a. 64-bit SSA address anchoring: 3 large-disp TSO loads share one anchor.
+    #[rustfmt::skip]
+    let anchor64: &[u8] = &[
+        0x8b, 0x83, 0x40, 0x12, 0x00, 0x00, // mov eax, [rbx + 0x1240]
+        0x03, 0x83, 0x44, 0x12, 0x00, 0x00, // add eax, [rbx + 0x1244]
+        0x03, 0x83, 0x48, 0x12, 0x00, 0x00, // add eax, [rbx + 0x1248]
+        0xc3,                               // ret
+    ];
+    let d_a64 = dis_hot(anchor64, &Options::default());
+    assert!(
+        d_a64.contains("#4]") && d_a64.contains("#8]") && !d_a64.contains("#4676"),
+        "64-bit large-disp anchoring should reuse 0x1240 anchor:\n{d_a64}"
+    );
+
+    // 1b. 32-bit Mode::X86 static-base anchoring gated on `wrap_guard`.
+    #[rustfmt::skip]
+    let anchor32: &[u8] = &[
+        0x8b, 0x04, 0xb5, 0x00, 0x50, 0x40, 0x00, // mov eax, [esi*4 + 0x405000]
+        0x03, 0x04, 0xb5, 0x04, 0x50, 0x40, 0x00, // add eax, [esi*4 + 0x405004]
+        0xc3,                                     // ret
+    ];
+    let opts32_wg = Options {
+        mode: crate::Mode::X86,
+        guest_base: 0x90_0000_0000,
+        wrap_guard: true,
+        ..Options::default()
+    };
+    let opts32_nowg = Options {
+        wrap_guard: false,
+        ..opts32_wg
+    };
+    let d_wg = dis_hot(anchor32, &opts32_wg);
+    let d_nowg = dis_hot(anchor32, &opts32_nowg);
+    assert!(
+        d_wg.contains("#4]") && !d_wg.contains("#20484"),
+        "x86 wrap_guard anchoring should fold +4 onto 0x405000 anchor:\n{d_wg}"
+    );
+    assert!(
+        !d_nowg.contains("ldapur w9, [x") || d_nowg.contains("#20484"),
+        "x86 without wrap_guard must NOT bypass 32-bit wrap (DE-IR-10):\n{d_nowg}"
+    );
+
+    // 2. Split `hi12+lo` in `addr_mode`: TSO +/-0x1008, Plain +/-0x12344, and SA0-safe SP.
+    #[rustfmt::skip]
+    let tso_pos: &[u8] = &[0x8b, 0x83, 0x08, 0x10, 0x00, 0x00, 0xc3]; // mov eax, [rbx+0x1008]; ret
+    let d_tp = dis_hot(tso_pos, &Options::default());
+    assert!(
+        d_tp.contains("add x")
+            && d_tp.contains("lsl #12")
+            && d_tp.contains("ldapur w8, [x")
+            && d_tp.contains("#8]"),
+        "TSO +0x1008 should split hi12+lo:\n{d_tp}"
+    );
+
+    #[rustfmt::skip]
+    let tso_neg: &[u8] = &[0x8b, 0x83, 0xf8, 0xef, 0xff, 0xff, 0xc3]; // mov eax, [rbx-0x1008]; ret
+    let d_tn = dis_hot(tso_neg, &Options::default());
+    assert!(
+        d_tn.contains("sub x")
+            && d_tn.contains("lsl #12")
+            && d_tn.contains("ldapur w8, [x")
+            && d_tn.contains("#-8]"),
+        "TSO -0x1008 should split hi12+lo:\n{d_tn}"
+    );
+
+    let plain_opts = Options {
+        policy: crate::policy::Policy::UnsoundPlain,
+        ..Options::default()
+    };
+    #[rustfmt::skip]
+    let plain_pos: &[u8] = &[0x8b, 0x83, 0x44, 0x23, 0x01, 0x00, 0xc3]; // mov eax, [rbx+0x12344]; ret
+    let d_pp = dis_hot(plain_pos, &plain_opts);
+    assert!(
+        d_pp.contains("add x") && d_pp.contains("#18, lsl #12") && d_pp.contains("#836]"),
+        "Plain +0x12344 should split hi12+lo (2 insns vs 4):\n{d_pp}"
+    );
+
+    #[rustfmt::skip]
+    let plain_neg: &[u8] = &[0x8b, 0x83, 0xbc, 0xdc, 0xfe, 0xff, 0xc3]; // mov eax, [rbx-0x12344]; ret
+    let d_pn = dis_hot(plain_neg, &plain_opts);
+    assert!(
+        d_pn.contains("sub x") && d_pn.contains("#19, lsl #12") && d_pn.contains("#3260]"),
+        "Plain -0x12344 should split hi12+lo (2 insns vs 4):\n{d_pn}"
+    );
+
+    #[rustfmt::skip]
+    let sp_pos: &[u8] = &[0x8b, 0x84, 0x24, 0x08, 0x10, 0x00, 0x00, 0xc3]; // mov eax, [rsp+0x1008]; ret
+    let d_sp = dis_hot(sp_pos, &Options::default());
+    assert!(
+        d_sp.contains("add x") && d_sp.contains("sp, #1, lsl #12") && !d_sp.contains("[sp"),
+        "SP +0x1008 must compute into GPR xT (SA0-safe) and use [xT, #8]:\n{d_sp}"
+    );
+
+    // 3. Broadcast `VFmlaElem` (y broadcast ONLY; x broadcast preserves dual-NaN order).
+    let avx_opts = Options {
+        avx: true,
+        ..Options::default()
+    };
+    #[rustfmt::skip]
+    let fmla_y: &[u8] = &[
+        0xc5, 0xf0, 0xc6, 0xc9, 0xaa, // vshufps xmm1, xmm1, xmm1, 0xaa (lane 2)
+        0xc4, 0xe2, 0x69, 0xb8, 0xc1, // vfmadd231ps xmm0, xmm2, xmm1 (x=xmm2, y=xmm1, z=xmm0)
+        0xc3,                         // ret
+    ];
+    let d_fy = dis_hot(fmla_y, &avx_opts);
+    assert!(
+        d_fy.contains("fmla v0.4s, v2.4s, v1.s[2]"),
+        "expected VFmlaElem for broadcast y:\n{d_fy}"
+    );
+
+    #[rustfmt::skip]
+    let fmls_y: &[u8] = &[
+        0xc5, 0xf0, 0xc6, 0xc9, 0x55, // vshufps xmm1, xmm1, xmm1, 0x55 (lane 1)
+        0xc4, 0xe2, 0x69, 0xbc, 0xc1, // vfnmadd231ps xmm0, xmm2, xmm1
+        0xc3,                         // ret
+    ];
+    let d_fsy = dis_hot(fmls_y, &avx_opts);
+    assert!(
+        d_fsy.contains("fmls v0.4s, v2.4s, v1.s[1]"),
+        "expected VFmlaElem (fmls) for broadcast y:\n{d_fsy}"
+    );
+
+    #[rustfmt::skip]
+    let fmla_y_ddup: &[u8] = &[
+        0xc5, 0xfb, 0x12, 0xc9,       // vmovddup xmm1, xmm1 (broadcast lane 0 f64)
+        0xc4, 0xe2, 0xe9, 0xb8, 0xc1, // vfmadd231pd xmm0, xmm2, xmm1
+        0xc3,                         // ret
+    ];
+    let d_fyd = dis_hot(fmla_y_ddup, &avx_opts);
+    assert!(
+        d_fyd.contains("fmla v0.2d, v2.2d, v1.d[0]"),
+        "expected f64 VFmlaElem for vmovddup y:\n{d_fyd}"
+    );
+
+    #[rustfmt::skip]
+    let fmla_x_bc: &[u8] = &[
+        0xc5, 0xe8, 0xc6, 0xd2, 0xaa, // vshufps xmm2, xmm2, xmm2, 0xaa (x broadcast!)
+        0xc4, 0xe2, 0x69, 0xb8, 0xc1, // vfmadd231ps xmm0, xmm2, xmm1 (x=xmm2, y=xmm1)
+        0xc3,                         // ret
+    ];
+    let d_fx = dis_hot(fmla_x_bc, &avx_opts);
+    assert!(
+        d_fx.contains("dup v2.4s, v2.s[2]") && d_fx.contains("fmla v0.4s, v2.4s, v1.4s"),
+        "broadcast x must NOT swap operands into VFmlaElem (dual-NaN order):\n{d_fx}"
     );
 }

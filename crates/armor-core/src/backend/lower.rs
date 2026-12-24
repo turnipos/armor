@@ -106,7 +106,6 @@ pub(super) struct LowerBufs {
     stored: Vec<bool>,
     pinned: Vec<(u32, PReg)>,
     exits: Vec<(Label, u64)>,
-    direct_exits: Vec<(Label, Label, u64)>,
     cold_direct_side_exits: Vec<(Label, Label, Label, u64)>,
     ic_sites: Vec<(Label, Label, Label, IcKind)>,
     reserved: Vec<(PReg, usize)>,
@@ -120,7 +119,7 @@ pub(super) struct LowerBufs {
     br_if_only: Vec<bool>,
     lane_demand: Vec<u8>,
     deferred_upper: Vec<Option<(u8, UpperSrc)>>,
-    direct_stubs: Vec<(Label, Label, u64)>,
+    direct_stubs: Vec<(Label, Label, u64, bool)>,
     cont_stubs: Vec<(Label, Label)>,
     x87_dreg: Vec<Option<Reg>>,
     x87_fp_use: Vec<bool>,
@@ -199,7 +198,7 @@ impl LowerBufs {
         self.edge_moves = low.edge_moves;
         self.pinned = low.pinned;
         self.exits = low.exits;
-        self.direct_exits = low.direct_exits;
+        self.direct_stubs = low.direct_stubs;
         self.cold_direct_side_exits = low.cold_direct_side_exits;
         self.ic_sites = low.ic_sites;
         self.vec = low.vec;
@@ -217,8 +216,9 @@ pub(super) struct Lowered {
     pub labels: u32,
     /// Patchable branch label and guest target of each direct exit.
     pub exits: Vec<(Label, u64)>,
-    /// Non-backedge `ExitKind::Direct` sites `(site_label, stub_label, target)`.
-    pub direct_exits: Vec<(Label, Label, u64)>,
+    /// Direct-exit stub entries `(stub_label, site_label, target, is_plain_direct)`
+    /// where `is_plain_direct` is true iff `ExitKind::Direct { backedge: false }`.
+    pub direct_stubs: Vec<(Label, Label, u64, bool)>,
     /// Cold out-of-line side exits `(side_label, site_label, stub_label, target)`
     /// eligible for post-RA empty same-target forwarding.
     pub cold_direct_side_exits: Vec<(Label, Label, Label, u64)>,
@@ -390,7 +390,6 @@ pub(super) struct Lower<'a> {
     labels: u32,
     pinned: Vec<(u32, PReg)>,
     exits: Vec<(Label, u64)>,
-    direct_exits: Vec<(Label, Label, u64)>,
     cold_direct_side_exits: Vec<(Label, Label, Label, u64)>,
     ic_sites: Vec<(Label, Label, Label, IcKind)>,
     pub(super) entry_rsp: Option<Value>,
@@ -458,8 +457,8 @@ pub(super) struct Lower<'a> {
     /// the same `Reason` share the reason load as well as `GLUE_TRAP`.
     trap_reason_labels: [(Reason, Label); 8],
     trap_reason_len: usize,
-    /// Direct-exit stub entries `(stub_label, site_label, target)` grouped by target at end.
-    direct_stubs: Vec<(Label, Label, u64)>,
+    /// Direct-exit stub entries `(stub_label, site_label, target, is_plain_direct)` grouped by target at end.
+    direct_stubs: Vec<(Label, Label, u64, bool)>,
     /// Return-continuation stub entries `(stub_label, site_label)` (x16 already set by glue_ret).
     cont_stubs: Vec<(Label, Label)>,
     /// True if any direct/call exit needs `GLUE_EXIT` in `stubs` (so `Indirect` can share it).
@@ -612,7 +611,6 @@ impl<'a> Lower<'a> {
             labels: 0,
             pinned: empty(&mut bufs.pinned),
             exits: empty(&mut bufs.exits),
-            direct_exits: empty(&mut bufs.direct_exits),
             cold_direct_side_exits: empty(&mut bufs.cold_direct_side_exits),
             ic_sites: empty(&mut bufs.ic_sites),
             entry_rsp: None,
@@ -791,7 +789,6 @@ pub(super) fn lower(
     bufs.lane_demand = l.lane_demand;
     bufs.deferred_upper = l.deferred_upper;
     let unaligned_fallback = l.unaligned_fallback;
-    bufs.direct_stubs = l.direct_stubs;
     bufs.cont_stubs = l.cont_stubs;
     bufs.x87_dreg = l.x87_dreg;
     bufs.x87_fp_use = l.x87_fp_use;
@@ -826,7 +823,7 @@ pub(super) fn lower(
         pinned: l.pinned,
         labels: l.labels,
         exits: l.exits,
-        direct_exits: l.direct_exits,
+        direct_stubs: l.direct_stubs,
         cold_direct_side_exits: l.cold_direct_side_exits,
         ic_sites: l.ic_sites,
         vec: l.vec,
@@ -3346,15 +3343,17 @@ impl<'a> Lower<'a> {
             let l_side = block_labels[then.0 as usize];
             self.branch_if_cold(cond, l_side)?;
             let saved = (self.undo_begin(), self.x87_fp, self.in_loop_active);
-            let prev_direct = self.direct_exits.len();
+            let prev_direct = self.direct_stubs.len();
             self.out.push(MInst::TrapBegin);
             self.out.push(MInst::Label(l_side));
             self.terminate(then)?;
             self.out.push(MInst::TrapEnd);
-            if self.direct_exits.len() == prev_direct + 1 {
-                let (site, stub, target) = self.direct_exits[prev_direct];
-                self.cold_direct_side_exits
-                    .push((l_side, site, stub, target));
+            if self.direct_stubs.len() == prev_direct + 1 {
+                let (stub, site, target, plain_direct) = self.direct_stubs[prev_direct];
+                if plain_direct {
+                    self.cold_direct_side_exits
+                        .push((l_side, site, stub, target));
+                }
             }
             self.undo_restore(saved.0);
             self.x87_fp = saved.1;
@@ -4551,6 +4550,14 @@ impl<'a> Lower<'a> {
         let Op::Bin(BinOp::Add, lhs, rhs) = self.f.op(addr) else {
             return Ok(None);
         };
+        // Prefer `addr_mode`'s 2-insn `add/sub #hi12, lsl #12; ldr/str [xT, #lo]`
+        // over a 3+-insn `movz; movk; ldr/str [xBase, xIdx]` when a constant splits cleanly.
+        if let Some(c) = self.konst(rhs).or_else(|| self.konst(lhs))
+            && Self::split_hi12_lo(c as i64, bytes, true).is_some()
+            && mov_imm_seq(Reg::P(SCRATCH0), ZR, c, Sz::X).len() >= 2
+        {
+            return Ok(None);
+        }
         let inspect = |side: Value| -> Option<(Value, MemExt, bool)> {
             if let Op::Bin(BinOp::Shl, inner, k) = self.f.op(side)
                 && self.fold[side.0 as usize]
@@ -9943,8 +9950,8 @@ impl<'a> Lower<'a> {
         y: Value,
         z: Value,
     ) -> Result<Reg, Error> {
-        let (rx, ry, rz) = (self.val(x)?, self.val(y)?, self.val(z)?);
         if scalar {
+            let (rx, ry, rz) = (self.val(x)?, self.val(y)?, self.val(z)?);
             let aop = match op {
                 FmaOp::Madd => FMulAddOp::Fmadd,
                 FmaOp::Msub => FMulAddOp::Fnmsub,
@@ -9980,30 +9987,56 @@ impl<'a> Lower<'a> {
                 Ok(d)
             }
         } else {
+            // Bit-exact `fmla`/`fmls vd.{4s,2d}, vn.{4s,2d}, vm.{s,d}[lane]` ONLY
+            // when `y` is a single-lane broadcast (`x` stays `rn` for exact x86
+            // dual-NaN payload order!).
+            let rx = self.val(x)?;
+            let y_elem = if matches!(esz, 2 | 3)
+                && let Some((src, lane)) = self.broadcast_lane_src(y, esz)
+            {
+                Some((self.val(src)?, lane))
+            } else {
+                None
+            };
+            let ry = if y_elem.is_none() {
+                Some(self.val(y)?)
+            } else {
+                None
+            };
+            let emit_fmla = |l: &mut Self, sub: bool, rd: Reg| {
+                if let Some((rsrc, lane)) = y_elem {
+                    l.emit(Inst::VFmlaElem {
+                        sub,
+                        esz,
+                        rd,
+                        rn: rx,
+                        rm: rsrc,
+                        lane,
+                    });
+                } else {
+                    l.emit(Inst::VFmla {
+                        sub,
+                        esz,
+                        rd,
+                        rn: rx,
+                        rm: ry.unwrap(),
+                    });
+                }
+            };
             match op {
                 FmaOp::Madd | FmaOp::Nmadd => {
                     let d = self.copy_q(z)?;
-                    self.emit(Inst::VFmla {
-                        sub: op == FmaOp::Nmadd,
-                        esz,
-                        rd: d,
-                        rn: rx,
-                        rm: ry,
-                    });
+                    emit_fmla(self, op == FmaOp::Nmadd, d);
                     Ok(d)
                 }
                 FmaOp::Msub | FmaOp::Nmsub => {
+                    let rz = self.val(z)?;
                     let d = self.v2(V2Op::Fneg, esz, true, rz);
-                    self.emit(Inst::VFmla {
-                        sub: op == FmaOp::Nmsub,
-                        esz,
-                        rd: d,
-                        rn: rx,
-                        rm: ry,
-                    });
+                    emit_fmla(self, op == FmaOp::Nmsub, d);
                     Ok(d)
                 }
                 FmaOp::MaddSub | FmaOp::MsubAdd => {
+                    let rz = self.val(z)?;
                     let nz = self.v2(V2Op::Fneg, esz, true, rz);
                     // Even lanes = all-1s, odd lanes = all-0s.
                     let mask = if esz == 2 {
@@ -10021,13 +10054,7 @@ impl<'a> Lower<'a> {
                         rn: even,
                         rm: odd,
                     });
-                    self.emit(Inst::VFmla {
-                        sub: false,
-                        esz,
-                        rd: mask,
-                        rn: rx,
-                        rm: ry,
-                    });
+                    emit_fmla(self, false, mask);
                     Ok(mask)
                 }
             }
@@ -10868,11 +10895,44 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Split a large displacement `|disp| <= 16 MiB` into `(+/- hi12 << 12) + lo`
+    /// where `hi12 in 1..4096` and `off_fits(lo, bytes, plain)`.
+    fn split_hi12_lo(disp: i64, bytes: u32, plain: bool) -> Option<(bool, u16, i32)> {
+        if !(-0x100_0000i64..=0x100_0000i64).contains(&disp) {
+            return None;
+        }
+        // 1. Nearest multiple of 4096 (covers `[-256, 255]` around any `hi << 12`
+        //    for both TSO `ldapur`/`stlur` and `Plain` unaligned offsets).
+        let hi_near = (disp + 256).div_euclid(4096);
+        if hi_near != 0 && hi_near.unsigned_abs() < 4096 {
+            let lo = disp - hi_near * 4096;
+            if off_fits(lo, bytes, plain) {
+                return Some((hi_near < 0, hi_near.unsigned_abs() as u16, lo as i32));
+            }
+        }
+        // 2. Floor multiple of 4096 (covers all aligned `[0, 4095]` remainders
+        //    for `Plain` loads/stores, both positive and negative).
+        if plain {
+            let hi_floor = disp.div_euclid(4096);
+            if hi_floor != 0 && hi_floor.unsigned_abs() < 4096 {
+                let lo = disp - hi_floor * 4096;
+                if off_fits(lo, bytes, plain) {
+                    return Some((hi_floor < 0, hi_floor.unsigned_abs() as u16, lo as i32));
+                }
+            }
+        }
+        None
+    }
+
     /// Base register and offset for a guest access of `bytes` bytes, folding
     /// chained 64-bit constant adds/subs into the offset. Every access takes a
     /// signed 9-bit offset; `plain` ones (`ldr`/`str`, never `ldapur`/`stlur`)
-    /// also a scaled unsigned 12-bit one. With [`CompileOpts::wrap_guard`] an
-    /// i386 `zext32(x + d)` takes `[x, #d]` too ([`Self::guarded32`]).
+    /// also a scaled unsigned 12-bit one. For single-use large displacements up
+    /// to ±16 MiB that split into `hi12 << 12 + lo`, emits `add/sub xT, xBase, #hi12, lsl #12`
+    /// and returns `(xT, lo)` (2 insns vs `movz; movk; add; ldr` = 4 insns, always
+    /// returning a fresh GPR `xT != PReg::SP` for `SA0` safety). With
+    /// [`CompileOpts::wrap_guard`] an i386 `zext32(x + d)` takes `[x, #d]` too
+    /// ([`Self::guarded32`]).
     fn addr_mode(&mut self, addr: Value, bytes: u32, plain: bool) -> Result<(Reg, i32), Error> {
         if let Some(m) = self.guarded32(addr, bytes, plain)? {
             return Ok(m);
@@ -10882,6 +10942,9 @@ impl<'a> Lower<'a> {
         while self.f.ty(base) == Ty::I64 {
             let (x, next) = match self.f.op(base) {
                 Op::Bin(BinOp::Add, x, c) if let Some(k) = self.konst(c) => {
+                    (x, off.wrapping_add(k as i64))
+                }
+                Op::Bin(BinOp::Add, c, x) if let Some(k) = self.konst(c) => {
                     (x, off.wrapping_add(k as i64))
                 }
                 Op::Bin(BinOp::Sub, x, c) if let Some(k) = self.konst(c) => {
@@ -10894,6 +10957,60 @@ impl<'a> Lower<'a> {
             }
             base = x;
             off = next;
+        }
+        // Try splitting a remaining single-use non-imm12 displacement up to ±16 MiB
+        // into `add/sub xT, xBase, #hi12, lsl #12` + `[xT, #lo]`.
+        if self.f.ty(base) == Ty::I64
+            && self.uses[base.0 as usize] == 1
+            && self.flags_of[base.0 as usize].is_none()
+            && self.carry[base.0 as usize].is_none()
+        {
+            let mut sbase = base;
+            let mut soff = off;
+            let mut stepped = false;
+            while self.f.ty(sbase) == Ty::I64
+                && self.uses[sbase.0 as usize] == 1
+                && self.flags_of[sbase.0 as usize].is_none()
+                && self.carry[sbase.0 as usize].is_none()
+            {
+                let (x, next) = match self.f.op(sbase) {
+                    Op::Bin(BinOp::Add, x, c) if let Some(k) = self.konst(c) => {
+                        (x, soff.wrapping_add(k as i64))
+                    }
+                    Op::Bin(BinOp::Add, c, x) if let Some(k) = self.konst(c) => {
+                        (x, soff.wrapping_add(k as i64))
+                    }
+                    Op::Bin(BinOp::Sub, x, c) if let Some(k) = self.konst(c) => {
+                        (x, soff.wrapping_sub(k as i64))
+                    }
+                    _ => break,
+                };
+                sbase = x;
+                soff = next;
+                stepped = true;
+            }
+            if stepped
+                && !off_fits(soff, bytes, plain)
+                && imm12(soff.unsigned_abs()).is_none()
+                && let Some((sub, hi12, lo)) = Self::split_hi12_lo(soff, bytes, plain)
+            {
+                let rn = if self.cur_sp_matches(sbase) {
+                    Reg::P(PReg::SP)
+                } else {
+                    let r = self.val(sbase)?;
+                    self.not_zr(r)
+                };
+                let d = self.new_v();
+                self.emit(Inst::AddImm {
+                    op: if sub { AddOp::Sub } else { AddOp::Add },
+                    sz: Sz::X,
+                    rd: d,
+                    rn,
+                    imm12: hi12,
+                    lsl12: true,
+                });
+                return Ok((d, lo));
+            }
         }
         let r = self.val(base)?;
         Ok((self.not_zr(r), off as i32))
@@ -13243,14 +13360,14 @@ impl<'a> Lower<'a> {
             let exit_lbl = self.exit_glue();
             let direct = core::mem::take(&mut self.direct_stubs);
             // One group per distinct target, in order of first appearance.
-            for (first, &(_, _, target)) in direct.iter().enumerate() {
+            for (first, &(_, _, target, _)) in direct.iter().enumerate() {
                 if direct[..first].iter().any(|d| d.2 == target) {
                     continue;
                 }
                 let tail = self.label();
                 let list = || direct[first..].iter().filter(|d| d.2 == target);
                 let last_idx = list().count() - 1;
-                for (idx, &(stub, site, _)) in list().enumerate() {
+                for (idx, &(stub, site, _, _)) in list().enumerate() {
                     self.stubs.push(MInst::Label(stub));
                     self.stubs.push(MInst::I(Inst::Adr {
                         rd: Reg::P(SCRATCH1),
@@ -13307,10 +13424,7 @@ impl<'a> Lower<'a> {
                 self.out.push(MInst::Label(site));
                 self.emit(Inst::B(stub));
                 self.exits.push((site, target));
-                if !backedge {
-                    self.direct_exits.push((site, stub, target));
-                }
-                self.direct_stubs.push((stub, site, target));
+                self.direct_stubs.push((stub, site, target, !backedge));
             }
             ExitKind::Indirect(_) => {
                 if self.indirect_ic && self.inline_l1 {
@@ -13458,7 +13572,7 @@ impl<'a> Lower<'a> {
                 self.out.push(MInst::Label(cont));
                 self.emit(Inst::B(cont_stub));
                 self.exits.push((cont, ret_pc));
-                self.direct_stubs.push((stub, site, target));
+                self.direct_stubs.push((stub, site, target, false));
                 // `glue_ret` only lands at `cont` with `x16 == ret_pc`.
                 self.cont_stubs.push((cont_stub, cont));
             }

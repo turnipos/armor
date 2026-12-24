@@ -605,6 +605,7 @@ pub fn translate_probed_with(
             &mut s.0.opt,
             opt::Cfg {
                 tso_forward: opts.tso_forward && opts.policy == policy::Policy::Proven,
+                wrap_guard: opts.wrap_guard && opts.mode == Mode::X86,
             },
         );
         check(&f)?;
