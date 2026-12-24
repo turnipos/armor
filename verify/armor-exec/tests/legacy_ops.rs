@@ -1080,3 +1080,147 @@ fn gap_i386_loop16_cx_address_size_override() {
     assert_eq!(st.gpr[RAX], 2);
     assert_eq!(st.gpr[RCX], 0x5678_0000, "a16 loope decrements CX only");
 }
+
+// =========================================================================
+// 9. CLWB, SERIALIZE, RDPID, CLZERO, and FSGSBASE
+// =========================================================================
+
+#[test]
+fn clwb_serialize_rdpid_and_clzero_match_architectural_semantics() {
+    // 1. CLWB [rdx], SERIALIZE, RDPID ebx (64-bit mode):
+    //    CLWB touches valid memory without fault, SERIALIZE preserves regs/flags,
+    //    RDPID writes IA32_TSC_AUX = 0 (zero-extending EBX -> RBX = 0).
+    #[rustfmt::skip]
+    let code = [
+        0x66, 0x0f, 0xae, 0x32, // clwb [rdx]
+        0x0f, 0x01, 0xe8,       // serialize
+        0xf3, 0x0f, 0xc7, 0xfb, // rdpid rbx
+        0xf3, 0x0f, 0xc7, 0xf9, // rdpid rcx
+    ];
+    let st = run64(&code, |c| {
+        c.gpr[RDX] = MEM_BASE + 0x100;
+        c.gpr[RBX] = 0x4142_4344_4546_4748;
+        c.gpr[RCX] = 0xdead_beef_cafe_babe;
+        c.rflags = 0x202 | 0x41; // CF | ZF
+    });
+    assert_eq!(st.gpr[RBX], 0);
+    assert_eq!(st.gpr[RCX], 0);
+    assert_eq!(
+        st.rflags & 0x8d5,
+        0x41,
+        "flags preserved across CLWB/SERIALIZE/RDPID"
+    );
+
+    // 2. CLZERO (64-bit): mid-cacheline pointer zeroes only the 64-byte aligned line.
+    let (stop, st, mem) = run64_stop_at(&[0x0f, 0x01, 0xfc], CODE_BASE + 3, |s, m| {
+        m[0x100..0x1c0].fill(0x5a);
+        // Point inside middle of cache line [0x140..0x180).
+        s.gpr[RAX] = MEM_BASE + 0x168;
+    });
+    assert_eq!(stop, Stop::Done);
+    assert_eq!(st.gpr[RAX], MEM_BASE + 0x168, "CLZERO preserves RAX");
+    assert!(
+        mem[0x100..0x140].iter().all(|&b| b == 0x5a),
+        "line 0 untouched"
+    );
+    assert!(
+        mem[0x140..0x180].iter().all(|&b| b == 0x00),
+        "line 1 zeroed"
+    );
+    assert!(
+        mem[0x180..0x1c0].iter().all(|&b| b == 0x5a),
+        "line 2 untouched"
+    );
+
+    // 3. CLZERO (32-bit mode): mid-cacheline EAX zeroes only the 64-byte aligned line.
+    let _g = lock();
+    let mut x = X86Runner::new();
+    for off in (0x100u32..0x1c0).step_by(4) {
+        x.put32(MEM32 + off, 0x5a5a_5a5a);
+    }
+    let (stop, st) = x.run(&[0x0f, 0x01, 0xfc], |s| {
+        s.gpr[RAX] = u64::from(MEM32 + 0x16c);
+    });
+    assert_eq!(stop, Stop::Done);
+    assert_eq!(st.gpr[RAX], u64::from(MEM32 + 0x16c));
+    for off in (0x100u32..0x140).step_by(4) {
+        assert_eq!(x.get32(MEM32 + off), 0x5a5a_5a5a);
+    }
+    for off in (0x140u32..0x180).step_by(4) {
+        assert_eq!(x.get32(MEM32 + off), 0);
+    }
+    for off in (0x180u32..0x1c0).step_by(4) {
+        assert_eq!(x.get32(MEM32 + off), 0x5a5a_5a5a);
+    }
+}
+
+#[test]
+fn fsgsbase_reads_writes_and_validates_canonical_addresses() {
+    // 1. WRFSBASE/RDFSBASE + WRGSBASE/RDGSBASE (64-bit & 32-bit zero-extend)
+    //    and immediate `[fs:0]` / `[gs:8]` memory loads see updated bases.
+    #[rustfmt::skip]
+    let code = [
+        0xf3, 0x48, 0x0f, 0xae, 0xd0,             // wrfsbase rax
+        0xf3, 0x48, 0x0f, 0xae, 0xd9,             // wrgsbase rcx
+        0x64, 0x4c, 0x8b, 0x04, 0x25, 0, 0, 0, 0, // mov r8, [fs:0]
+        0x65, 0x4c, 0x8b, 0x0c, 0x25, 8, 0, 0, 0, // mov r9, [gs:8]
+        0xf3, 0x0f, 0xae, 0xc2,                   // rdfsbase edx (32-bit zext)
+        0xf3, 0x48, 0x0f, 0xae, 0xc3,             // rdfsbase rbx (64-bit)
+        0xf3, 0x0f, 0xae, 0xd7,                   // wrfsbase edi (32-bit zext)
+        0xf3, 0x48, 0x0f, 0xae, 0xc6,             // rdfsbase rsi (64-bit)
+    ];
+    let (stop, st, _) = run64_stop_at(&code, CODE_BASE + code.len() as u64, |s, m| {
+        m[0x200..0x208].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        m[0x248..0x250].copy_from_slice(&0x8877_6655_4433_2211u64.to_le_bytes());
+        s.gpr[RAX] = MEM_BASE + 0x200;
+        s.gpr[RCX] = MEM_BASE + 0x240;
+        s.gpr[RDX] = u64::MAX;
+        s.gpr[RBX] = u64::MAX;
+        s.gpr[RDI] = 0xffff_ffff_1234_5678;
+        s.gpr[RSI] = u64::MAX;
+    });
+    assert_eq!(stop, Stop::Done);
+    assert_eq!(
+        st.gpr[8], 0x1122_3344_5566_7788,
+        "[fs:0] saw updated FS base"
+    );
+    assert_eq!(
+        st.gpr[9], 0x8877_6655_4433_2211,
+        "[gs:8] saw updated GS base"
+    );
+    assert_eq!(st.gpr[RDX], (MEM_BASE + 0x200) & 0xffff_ffff);
+    assert_eq!(st.gpr[RBX], MEM_BASE + 0x200);
+    assert_eq!(st.gpr[RSI], 0x1234_5678, "32-bit wrfsbase zero-extends");
+    assert_eq!(st.seg_base[0], 0x1234_5678);
+    assert_eq!(st.seg_base[1], MEM_BASE + 0x240);
+
+    // 2. Non-canonical 64-bit WRFSBASE raises #GP(0) (`Reason::Protection`) without mutating seg_base.
+    let (stop, st, _) = run64_stop_at(&[0xf3, 0x48, 0x0f, 0xae, 0xd0], CODE_BASE + 5, |s, _| {
+        s.seg_base[0] = 0x0000_1234_0000_0000;
+        s.gpr[RAX] = 0x0001_0000_0000_0000; // non-canonical (bit 48 != bit 47)
+    });
+    assert_eq!(
+        stop,
+        Stop::Fault {
+            reason: Reason::Protection,
+            rip: CODE_BASE,
+        }
+    );
+    assert_eq!(st.seg_base[0], 0x0000_1234_0000_0000);
+
+    // 3. FSGSBASE is invalid (#UD) in 32-bit mode.
+    let _g = lock();
+    let mut x = X86Runner::new();
+    let (stop, _) = x.run(&[0xf3, 0x0f, 0xae, 0xc0], |_| {});
+    assert!(
+        matches!(
+            stop,
+            Stop::Fault {
+                reason: Reason::InvalidOpcode,
+                ..
+            }
+        ),
+        "rdfsbase must raise #UD in 32-bit mode, got {stop:?}"
+    );
+}
+

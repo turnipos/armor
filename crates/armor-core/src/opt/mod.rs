@@ -2752,6 +2752,7 @@ fn map_op_args(op: &mut Op, mut f: impl FnMut(Value) -> Value) {
         | Op::Fence(_) => {}
         Op::SetDf(a)
         | Op::SetEflagsSys(a)
+        | Op::SetSegBase(_, a)
         | Op::SetMxcsr(a)
         | Op::SyncSp(a)
         | Op::SetYmmHi(_, a)

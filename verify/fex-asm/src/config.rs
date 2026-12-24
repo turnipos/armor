@@ -299,12 +299,7 @@ pub fn skip_reason(cfg: &TestConfig, rel_path: &str) -> Option<&'static str> {
             "AVX_VNNI_INT8" => return Some("unsupported-ext:AVX_VNNI_INT8"),
             "AVX_VNNI_INT16" => return Some("unsupported-ext:AVX_VNNI_INT16"),
             "SHA512" => return Some("unsupported-ext:SHA512"),
-            "CLZERO" => return Some("unsupported-ext:CLZERO"),
-            "SERIALIZE" => return Some("unsupported-ext:SERIALIZE"),
-            "FSGSBASE" => return Some("unsupported-ext:FSGSBASE"),
             "RAND" => return Some("unsupported-ext:RDRAND/RDSEED"),
-            "CLWB" => return Some("unsupported-ext:CLWB"),
-            "RDPID" => return Some("unsupported-ext:RDPID"),
             _ => {}
         }
     }
@@ -314,16 +309,6 @@ pub fn skip_reason(cfg: &TestConfig, rel_path: &str) -> Option<&'static str> {
     match rel_path {
         // Untagged 3DNow! (in FEX Disabled_Tests_host: "# 3DNow!")
         "ASM/modrm_oob/DDD.asm" => Some("unsupported-ext:3DNow"),
-        // Untagged FSGSBASE (execute rdfsbase/rdgsbase/wrfsbase/wrgsbase directly)
-        "ASM/Secondary/15_F3_00.asm"
-        | "ASM/Secondary/15_F3_01.asm"
-        | "ASM/Secondary/15_F3_02.asm"
-        | "ASM/Secondary/15_F3_02_2.asm"
-        | "ASM/Secondary/15_F3_03.asm"
-        | "ASM/Secondary/15_F3_03_2.asm"
-        | "ASM/FEX_bugs/o16_segmentpushpop.asm"
-        | "ASM/FEX_bugs/tls_vector_element.asm"
-        | "ASM/Primary/Primary_D7.asm" => Some("unsupported-ext:FSGSBASE"),
         // Untagged Linux kernel syscalls (int 0x80 / syscall)
         "32Bit_ASM/FEX_bugs/InlineSyscall.asm"
         | "ASM/FEX_bugs/32bit_syscall.asm"

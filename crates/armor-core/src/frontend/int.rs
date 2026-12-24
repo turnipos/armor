@@ -344,6 +344,120 @@ impl Tr {
                     Ty::I8,
                 );
             }
+            // CLZERO (AMD APM): zero the 64-byte cache line containing `[seg:rAX]`.
+            M::Clzero => {
+                let reg = if i.op_count() > 0 && i.op0_kind() == OpKind::Register {
+                    i.op0_register()
+                } else if self.x86 {
+                    Register::EAX
+                } else {
+                    Register::RAX
+                };
+                let raw = self.read_reg(i, reg)?;
+                let mut a = self.cast(Cast::Zext, raw, Ty::I64);
+                match i.segment_prefix() {
+                    Register::FS => {
+                        let base = self.push(Op::ReadHost(crate::ir::HostReg::FsBase), Ty::I64);
+                        a = self.bin(BinOp::Add, a, base);
+                    }
+                    Register::GS => {
+                        let base = self.push(Op::ReadHost(crate::ir::HostReg::GsBase), Ty::I64);
+                        a = self.bin(BinOp::Add, a, base);
+                    }
+                    _ => {}
+                }
+                if self.x86 {
+                    let t = self.cast(Cast::Trunc, a, Ty::I32);
+                    a = self.cast(Cast::Zext, t, Ty::I64);
+                }
+                let mask = self.konst(Ty::I64, !63u64);
+                let mut line = self.bin(BinOp::And, a, mask);
+                if self.x86 && self.guest_base != 0 {
+                    let gb = self.konst(Ty::I64, self.guest_base);
+                    line = self.bin(BinOp::Add, line, gb);
+                }
+                let zero = self.vzero();
+                for off in [0u64, 16, 32, 48] {
+                    let dst = if off == 0 {
+                        line
+                    } else {
+                        let k = self.konst(Ty::I64, off);
+                        self.bin(BinOp::Add, line, k)
+                    };
+                    self.store(dst, zero);
+                }
+            }
+            // SERIALIZE (Intel SDM): architectural serialization without flag effects.
+            M::Serialize => {
+                self.push(Op::Fence(Fence::Full), Ty::Unit);
+                self.push(Op::Fence(Fence::Spin), Ty::Unit);
+            }
+            // RDPID (Intel SDM): read `IA32_TSC_AUX` (0, matching `RDTSCP`).
+            M::Rdpid => {
+                let r = i.op0_register();
+                let ty = Ty::from_bytes(r.size())
+                    .filter(|t| matches!(t, Ty::I32 | Ty::I64))
+                    .ok_or_else(|| unsupported(i, "rdpid operand size"))?;
+                let z = self.konst(ty, 0);
+                self.write_reg(i, r, z)?;
+            }
+            // FSGSBASE (Intel SDM, 64-bit mode only): read/write `CpuState::seg_base[0..2]`.
+            M::Rdfsbase | M::Rdgsbase => {
+                if self.x86 {
+                    return Err(unsupported(i, "FSGSBASE in 32-bit mode"));
+                }
+                let r = i.op0_register();
+                let ty = Ty::from_bytes(r.size())
+                    .filter(|t| matches!(t, Ty::I32 | Ty::I64))
+                    .ok_or_else(|| unsupported(i, "rdfsbase/rdgsbase operand size"))?;
+                let hr = if m == M::Rdfsbase {
+                    crate::ir::HostReg::FsBase
+                } else {
+                    crate::ir::HostReg::GsBase
+                };
+                let base = self.push(Op::ReadHost(hr), Ty::I64);
+                let v = if ty == Ty::I64 {
+                    base
+                } else {
+                    self.cast(Cast::Trunc, base, ty)
+                };
+                self.write_reg(i, r, v)?;
+            }
+            M::Wrfsbase | M::Wrgsbase => {
+                if self.x86 {
+                    return Err(unsupported(i, "FSGSBASE in 32-bit mode"));
+                }
+                let r = i.op0_register();
+                let ty = Ty::from_bytes(r.size())
+                    .filter(|t| matches!(t, Ty::I32 | Ty::I64))
+                    .ok_or_else(|| unsupported(i, "wrfsbase/wrgsbase operand size"))?;
+                let raw = self.read_reg(i, r)?;
+                let v = if ty == Ty::I64 {
+                    // Intel SDM: non-canonical 64-bit base raises #GP(0).
+                    let sh = self.konst(Ty::I64, 16);
+                    let shifted = self.bin(BinOp::Shl, raw, sh);
+                    let canon = self.bin(BinOp::Ashr, shifted, sh);
+                    let bad = self.push(Op::Icmp(IntCc::Ne, canon, raw), Ty::B1);
+                    self.side_exit(
+                        bad,
+                        ExitKind::Trap {
+                            kind: TrapKind::Protection,
+                            pc: i.ip(),
+                        },
+                    );
+                    raw
+                } else {
+                    self.cast(Cast::Zext, raw, Ty::I64)
+                };
+                self.push(Op::SetSegBase(u8::from(m == M::Wrgsbase), v), Ty::Unit);
+                // End the region so subsequent `fs:`/`gs:` accesses observe the
+                // updated base without GVN/CSE or loop-preheader hoisting.
+                self.exit(ExitKind::Direct {
+                    target: i.next_ip(),
+                    backedge: false,
+                });
+                return Ok(Flow::End);
+            }
             M::Pause => {
                 self.push(Op::Fence(Fence::Spin), Ty::Unit);
             }

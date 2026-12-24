@@ -403,7 +403,7 @@ impl Lower<'_> {
             }
             for &v in &b.insts {
                 match f.op(v) {
-                    Op::SetMxcsr(_) => return None,
+                    Op::SetMxcsr(_) | Op::SetSegBase(_, _) => return None,
                     Op::X87Bin { .. } | Op::X87Cmp { .. } | Op::X87CmpCond { .. } => {
                         has_x87_fp = true
                     }
@@ -2123,6 +2123,7 @@ impl Lower<'_> {
                     Op::SyncSp(_)
                         | Op::SetDf(_)
                         | Op::SetEflagsSys(_)
+                        | Op::SetSegBase(_, _)
                         | Op::SetMxcsr(_)
                         | Op::SetYmmHi(..)
                         | Op::SetX87Ctrl(..)

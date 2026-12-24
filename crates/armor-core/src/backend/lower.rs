@@ -5313,6 +5313,16 @@ impl<'a> Lower<'a> {
                     rel: false,
                 });
             }
+            Op::SetSegBase(idx, a) => {
+                let ra = self.val(a)?;
+                self.emit(Inst::St {
+                    sz: MSz::X,
+                    rt: ra,
+                    rn: Reg::P(STATE),
+                    off: (state::SEG_BASE + 8 * u32::from(idx)) as i32,
+                    rel: false,
+                });
+            }
             Op::ReadHost(r) => {
                 if self.vreg[v.0 as usize].is_some() {
                     // Already hoisted to the loop preheader.

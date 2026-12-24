@@ -509,6 +509,13 @@ fn check_types(f: &Func, v: Value) -> Result<(), String> {
             same_ty(ty, Ty::Unit)?;
             same(a, Ty::I64)?;
         }
+        Op::SetSegBase(s, a) => {
+            if s > 1 {
+                return Err("seg_base index out of range".into());
+            }
+            same_ty(ty, Ty::Unit)?;
+            same(a, Ty::I64)?;
+        }
         Op::GetMxcsr => same_ty(ty, Ty::I32)?,
         Op::SetMxcsr(a) => {
             same_ty(ty, Ty::Unit)?;
