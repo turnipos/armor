@@ -4071,3 +4071,65 @@ fn wave5_addr_anchoring_hi12_lo_and_vfmla_elem() {
         "broadcast x must NOT swap operands into VFmlaElem (dual-NaN order):\n{d_fx}"
     );
 }
+
+#[test]
+fn x86_loop_addr_licm_honors_narrow32_wrap() {
+    // 32-bit loop reading `[ebp - 0x400]` (`ea_with_delta` emits `Add(GetReg(EBP), 0xfffffc00)`
+    // in `Ty::I64` followed by `Trunc.I32 + Zext.I64`, marked `narrow32`). Preheader addr LICM
+    // MUST emit a 32-bit W-register add/sub (`sub w.., w29, #1024`) so bits [63:32] stay 0;
+    // emitting 64-bit `add x.., x29, xConst` produces `0x1_xxxx_xxxx` and faults in WoW64.
+    #[rustfmt::skip]
+    let x86_loop: &[u8] = &[
+        0x03, 0x85, 0x00, 0xfc, 0xff, 0xff, // add eax, [ebp - 0x400]
+        0x49,                               // dec ecx
+        0x75, 0xf7,                         // jne loop_top
+        0xc3,                               // ret
+    ];
+    let opts = crate::Options {
+        mode: crate::Mode::X86,
+        in_region_loops: true,
+        wrap_guard: false,
+        ..crate::Options::default()
+    };
+    let compiled = crate::translate(x86_loop, 0x1000, &opts).unwrap();
+    let words: Vec<u32> = compiled.code[..compiled.hot()]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&w| u32::from_le_bytes(w))
+        .collect();
+    let d = super::a64::tests::disassemble(&words)
+        .unwrap_or_default()
+        .join("\n");
+    assert!(
+        d.contains("sub w") && d.contains(", w29, #1024"),
+        "narrow32 hoisted i386 negative-disp base must use 32-bit `sub w.., w29, #1024`:\n{d}"
+    );
+    assert!(
+        !d.contains("x29"),
+        "must not emit 64-bit x29 arithmetic for narrow32 hoisted i386 base:\n{d}"
+    );
+
+    // Large non-imm12 negative displacement `[ebp - 0x123456]` must also wrap in 32-bit W regs.
+    #[rustfmt::skip]
+    let x86_loop_big: &[u8] = &[
+        0x03, 0x85, 0xaa, 0xcb, 0xed, 0xff, // add eax, [ebp - 0x123456]
+        0x49,                               // dec ecx
+        0x75, 0xf7,                         // jne loop_top
+        0xc3,                               // ret
+    ];
+    let c_big = crate::translate(x86_loop_big, 0x2000, &opts).unwrap();
+    let words_big: Vec<u32> = c_big.code[..c_big.hot()]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&w| u32::from_le_bytes(w))
+        .collect();
+    let d_big = super::a64::tests::disassemble(&words_big)
+        .unwrap_or_default()
+        .join("\n");
+    assert!(
+        d_big.contains("add w") && d_big.contains(", w29, w") && !d_big.contains("x29"),
+        "narrow32 hoisted large-disp i386 base must use 32-bit `add w.., w29, w..`:\n{d_big}"
+    );
+}

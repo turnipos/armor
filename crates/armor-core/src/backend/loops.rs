@@ -3568,7 +3568,7 @@ impl Lower<'_> {
             self.inv_gpr_addr_base(x)
                 .filter(|&(g, _)| (inv_gpr >> g) & 1 != 0)
         };
-        let mut seen_addr_buf = [(BinOp::Add, 0u8, false, 0u64); 16];
+        let mut seen_addr_buf = [(BinOp::Add, 0u8, false, false, 0u64); 16];
         let mut n_seen_addr = 0usize;
         for (bi, b) in f.blocks.iter().enumerate() {
             if !in_loop[bi] {
@@ -3589,18 +3589,24 @@ impl Lower<'_> {
                             && self.flags_of[v.0 as usize].is_none()
                             && self.carry[v.0 as usize].is_none()
                             && let Some((g, zext32)) = inv_gpr_of(x)
-                            && let Some(c) = self.konst(y)
-                            && c != 0
-                            && c > 255
-                            && c.wrapping_neg() > 255 =>
+                            && let Some(c) = self.konst(y) =>
                     {
-                        let key = (op, g, zext32, c);
-                        if !seen_addr_buf[..n_seen_addr].contains(&key)
-                            && n_seen_addr < seen_addr_buf.len()
-                        {
-                            seen_addr_buf[n_seen_addr] = key;
-                            n_seen_addr += 1;
-                            lb.hosts.push(v);
+                        let narrow = self.narrow32[v.0 as usize];
+                        let c_eff = if narrow { c as u32 as u64 } else { c };
+                        let c_neg = if narrow {
+                            (c as u32).wrapping_neg() as u64
+                        } else {
+                            c.wrapping_neg()
+                        };
+                        if c_eff != 0 && c_eff > 255 && c_neg > 255 {
+                            let key = (op, g, zext32 && !narrow, narrow, c_eff);
+                            if !seen_addr_buf[..n_seen_addr].contains(&key)
+                                && n_seen_addr < seen_addr_buf.len()
+                            {
+                                seen_addr_buf[n_seen_addr] = key;
+                                n_seen_addr += 1;
+                                lb.hosts.push(v);
+                            }
                         }
                     }
                     Op::Const(c) if c != 0 && lb.needs_const_reg[v.0 as usize] => {
@@ -4130,7 +4136,7 @@ impl Lower<'_> {
         // 5. Hoist loop-invariant `ReadHost`, pure invariant address-base `Add`/`Sub`,
         //    and `Const` values into the preheader (0 NZCV clobbers).
         let mut hoisted_consts: Vec<(u64, Sz, Reg)> = Vec::new();
-        let mut hoisted_addrs: Vec<(BinOp, u8, bool, u64, Reg)> = Vec::new();
+        let mut hoisted_addrs: Vec<(BinOp, u8, bool, bool, u64, Reg)> = Vec::new();
         for &v in &info.hoist_vals {
             match self.f.op(v) {
                 Op::ReadHost(r) => {
@@ -4156,7 +4162,18 @@ impl Lower<'_> {
                     let Some((g, zext32)) = self.inv_gpr_addr_base(x) else {
                         continue;
                     };
-                    let base = if zext32 {
+                    // Honor `narrow32[v]`: i386 `ea_with_delta` relies on 32-bit W-register
+                    // wraparound + zero-extension so `Trunc(I32)+Zext(I64)` stays a no-op.
+                    let narrow = self.narrow32[v.0 as usize];
+                    let sz = if narrow { Sz::W } else { Sz::X };
+                    let eff_zext = zext32 && !narrow;
+                    let c_eff = if narrow { c as u32 as u64 } else { c };
+                    let c_neg = if narrow {
+                        (c as u32).wrapping_neg() as u64
+                    } else {
+                        c.wrapping_neg()
+                    };
+                    let base = if eff_zext {
                         let z = self.new_v();
                         self.alu_to(
                             AluOp::Orr,
@@ -4172,22 +4189,22 @@ impl Lower<'_> {
                         Reg::P(HOMES[g as usize])
                     };
                     let sub = op == BinOp::Sub;
-                    let d = if let Some((imm, lsl12)) = imm12(c) {
+                    let d = if let Some((imm, lsl12)) = imm12(c_eff) {
                         let d = self.new_v();
                         self.emit(Inst::AddImm {
                             op: if sub { AddOp::Sub } else { AddOp::Add },
-                            sz: Sz::X,
+                            sz,
                             rd: d,
                             rn: base,
                             imm12: imm,
                             lsl12,
                         });
                         d
-                    } else if let Some((imm, lsl12)) = imm12(c.wrapping_neg()) {
+                    } else if let Some((imm, lsl12)) = imm12(c_neg) {
                         let d = self.new_v();
                         self.emit(Inst::AddImm {
                             op: if sub { AddOp::Add } else { AddOp::Sub },
-                            sz: Sz::X,
+                            sz,
                             rd: d,
                             rn: base,
                             imm12: imm,
@@ -4195,11 +4212,11 @@ impl Lower<'_> {
                         });
                         d
                     } else {
-                        let kc = self.mov_const(c, Sz::X);
-                        self.alu(if sub { AluOp::Sub } else { AluOp::Add }, Sz::X, base, kc)
+                        let kc = self.mov_const(c_eff, sz);
+                        self.alu(if sub { AluOp::Sub } else { AluOp::Add }, sz, base, kc)
                     };
                     self.set_vreg(v, d, true);
-                    hoisted_addrs.push((op, g, zext32, c, d));
+                    hoisted_addrs.push((op, g, eff_zext, narrow, c_eff, d));
                 }
                 Op::Const(c) => {
                     let sz = sz_of(self.f.ty(v));
@@ -4218,17 +4235,24 @@ impl Lower<'_> {
                 }
                 for &v in &b.insts {
                     if self.vreg[v.0 as usize].is_none()
+                        && !self.fold[v.0 as usize]
                         && self.flags_of[v.0 as usize].is_none()
+                        && self.carry[v.0 as usize].is_none()
                         && let Op::Bin(op @ (BinOp::Add | BinOp::Sub), x, y) = self.f.op(v)
                         && self.f.ty(v) == Ty::I64
                         && let Some(c) = self.konst(y)
                         && let Some((g, zext32)) = self.inv_gpr_addr_base(x)
-                        && let Some(&(_, _, _, _, r)) =
-                            hoisted_addrs.iter().find(|&&(ho, hg, hz, hc, _)| {
-                                ho == op && hg == g && hz == zext32 && hc == c
-                            })
                     {
-                        self.set_vreg(v, r, true);
+                        let narrow = self.narrow32[v.0 as usize];
+                        let eff_zext = zext32 && !narrow;
+                        let c_eff = if narrow { c as u32 as u64 } else { c };
+                        if let Some(&(_, _, _, _, _, r)) = hoisted_addrs.iter().find(
+                            |&&(ho, hg, hz, hn, hc, _)| {
+                                ho == op && hg == g && hz == eff_zext && hn == narrow && hc == c_eff
+                            },
+                        ) {
+                            self.set_vreg(v, r, true);
+                        }
                     }
                 }
             }

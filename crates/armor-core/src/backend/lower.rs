@@ -10962,6 +10962,7 @@ impl<'a> Lower<'a> {
         // into `add/sub xT, xBase, #hi12, lsl #12` + `[xT, #lo]`.
         if self.f.ty(base) == Ty::I64
             && self.uses[base.0 as usize] == 1
+            && !self.narrow32[base.0 as usize]
             && self.flags_of[base.0 as usize].is_none()
             && self.carry[base.0 as usize].is_none()
         {
@@ -10970,6 +10971,7 @@ impl<'a> Lower<'a> {
             let mut stepped = false;
             while self.f.ty(sbase) == Ty::I64
                 && self.uses[sbase.0 as usize] == 1
+                && !self.narrow32[sbase.0 as usize]
                 && self.flags_of[sbase.0 as usize].is_none()
                 && self.carry[sbase.0 as usize].is_none()
             {
