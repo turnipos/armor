@@ -2955,12 +2955,11 @@ pub(crate) struct Lazy {
     hits: u32,
     /// Consecutive mismatches with `hits == 0`.
     miss_streak: u32,
-    /// Last hit (or the load), for [`DiskCacheTable::release_idle_lazy`].
+    /// Last hit (or the load), for [`DiskCacheTable::release_idle_lazy`] and
+    /// idle cold-cache pageout.
     last_use_ns: u64,
-    /// Last periodic `advise_cold_cache` timestamp.
+    /// Last `advise_cold_cache` timestamp.
     last_advise_ns: u64,
-    /// Verified hits handed out since the last cold-cache pageout.
-    consumed_since_advise: u32,
 }
 
 impl Lazy {
@@ -2979,7 +2978,6 @@ impl Lazy {
             miss_streak: 0,
             last_use_ns: 0,
             last_advise_ns: 0,
-            consumed_since_advise: 0,
         })
     }
 }
@@ -3001,10 +2999,8 @@ pub(crate) struct LazyExec {
     ro_tainted: Option<Arc<AtomicBool>>,
     /// Timestamp of the last demand-publish lookup.
     last_use_ns: u64,
-    /// Last periodic `advise_cold_cache` timestamp.
+    /// Last `advise_cold_cache` timestamp.
     last_advise_ns: u64,
-    /// Records consumed (published/rejected) since the last cold-cache pageout.
-    consumed_since_advise: u32,
 }
 
 impl LazyExec {
@@ -3026,7 +3022,6 @@ impl LazyExec {
             ro_tainted,
             last_use_ns: 0,
             last_advise_ns: 0,
-            consumed_since_advise: 0,
         })
     }
 }
@@ -4449,7 +4444,6 @@ impl DiskCacheTable {
         }
         lazy.last_use_ns = now_ns.max(1);
         lazy.hits = lazy.hits.saturating_add(1);
-        lazy.consumed_since_advise = lazy.consumed_since_advise.saturating_add(1);
         Some(VerifiedLookup {
             base,
             identity: m.identity,
@@ -4678,7 +4672,6 @@ impl DiskCacheTable {
                 {
                     le.index[i].1 = LAZY_TOMBSTONE;
                     le.live = le.live.saturating_sub(1);
-                    le.consumed_since_advise = le.consumed_since_advise.saturating_add(1);
                 }
             }
             if le.live == 0
@@ -4788,12 +4781,10 @@ impl DiskCacheTable {
         freed
     }
 
-    /// Collect mapped `Lazy` / `LazyExec` file views that have either consumed
-    /// `>= 512` records since the last pageout or been idle for `>= 15 s` since
-    /// their last demand read, so the caller can invoke `Host::advise_cold_cache`
-    /// outside `Cache::disk` without duplicating decoded code in page-cache RAM.
+    /// Collect mapped `Lazy` / `LazyExec` file views that have been idle for
+    /// `>= 15 s` since their last demand read (never during active warm-up),
+    /// so the caller can invoke `Host::advise_cold_cache` outside `Cache::disk`.
     pub fn take_cold_advise_backings(&mut self, now_ns: u64) -> Vec<Arc<CacheBuf>> {
-        const COLD_ADVISE_CONSUMED: u32 = 512;
         const COLD_ADVISE_IDLE_NS: u64 = 15_000_000_000;
         let mut out: Vec<Arc<CacheBuf>> = Vec::new();
         let mut push_unique = |b: &Arc<CacheBuf>| {
@@ -4803,23 +4794,21 @@ impl DiskCacheTable {
         };
         for m in self.modules.values_mut() {
             if let Some(l) = m.lazy.as_mut() {
-                let due = l.consumed_since_advise >= COLD_ADVISE_CONSUMED
-                    || (l.last_use_ns != 0
-                        && now_ns.saturating_sub(l.last_use_ns) >= COLD_ADVISE_IDLE_NS
-                        && l.last_advise_ns < l.last_use_ns);
-                if due {
-                    l.consumed_since_advise = 0;
+                if l.last_use_ns == 0 {
+                    l.last_use_ns = now_ns.max(1);
+                } else if now_ns.saturating_sub(l.last_use_ns) >= COLD_ADVISE_IDLE_NS
+                    && l.last_advise_ns < l.last_use_ns
+                {
                     l.last_advise_ns = now_ns.max(1);
                     push_unique(&l.backing);
                 }
             }
             if let Some(le) = m.lazy_exec.as_mut() {
-                let due = le.consumed_since_advise >= COLD_ADVISE_CONSUMED
-                    || (le.last_use_ns != 0
-                        && now_ns.saturating_sub(le.last_use_ns) >= COLD_ADVISE_IDLE_NS
-                        && le.last_advise_ns < le.last_use_ns);
-                if due {
-                    le.consumed_since_advise = 0;
+                if le.last_use_ns == 0 {
+                    le.last_use_ns = now_ns.max(1);
+                } else if now_ns.saturating_sub(le.last_use_ns) >= COLD_ADVISE_IDLE_NS
+                    && le.last_advise_ns < le.last_use_ns
+                {
                     le.last_advise_ns = now_ns.max(1);
                     push_unique(&le.backing);
                 }
@@ -7167,6 +7156,73 @@ mod tests {
             new_enc_ms,
             (old_total_bytes - new_total_bytes) as f64 / (1024.0 * 1024.0),
             (1.0 - new_total_bytes as f64 / old_total_bytes as f64) * 100.0,
+        );
+    }
+
+    #[test]
+    fn cold_advise_skips_active_warmup_and_fires_only_after_15s_idle() {
+        static FAKE_PAGE: [u8; 64] = [0u8; 64];
+        unsafe fn noop_unmap(_: *const u8, _: usize) {}
+        // SAFETY: static buffer outlives the test and `noop_unmap` is a no-op.
+        let buf = unsafe { CacheBuf::from_mapped(FAKE_PAGE.as_ptr(), FAKE_PAGE.len(), noop_unmap) };
+        let backing = Arc::new(buf);
+
+        let mut table = DiskCacheTable::default();
+        let base = 0x1000_0000u64;
+        let id = PeIdentity {
+            image_base: base,
+            time_date_stamp: 1,
+            size_of_image: 0x10_0000,
+            checksum: 2,
+            header_hash: 3,
+        };
+        table.register_module(
+            id,
+            base + 0x10_0000,
+            alloc::vec![AddrRange {
+                start: base + 0x1000,
+                end: base + 0x8000,
+            }],
+        );
+        let idx: Vec<(u32, u32)> = (0..1024u32).map(|i| (0x1000 + i * 16, 0)).collect();
+        let le = LazyExec::from_backing(backing, idx, None).unwrap();
+        table.finish_load_indexed(
+            base,
+            Vec::new(),
+            Vec::new(),
+            0,
+            None,
+            Some(le),
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
+        // Active warm-up: 600 lookups spaced 1 s apart (t = 1..600 s) must NEVER page out.
+        let mut t = 1_000_000_000u64;
+        for i in 0..600u32 {
+            let rva = 0x1000 + i * 16;
+            let _ = table.lookup_lazy_exec_cluster(base + u64::from(rva), t);
+            assert!(
+                table.take_cold_advise_backings(t).is_empty(),
+                "must not page out during active warm-up at i={i}"
+            );
+            t += 1_000_000_000;
+        }
+        let last_read = t - 1_000_000_000;
+        // 14 s after last read: still warm, must not page out yet.
+        assert!(
+            table
+                .take_cold_advise_backings(last_read + 14_000_000_000)
+                .is_empty()
+        );
+        // 15 s after last read: fires exactly once.
+        let due = table.take_cold_advise_backings(last_read + 15_000_000_000);
+        assert_eq!(due.len(), 1);
+        // Subsequent ticks while still idle do not re-advise.
+        assert!(
+            table
+                .take_cold_advise_backings(last_read + 30_000_000_000)
+                .is_empty()
         );
     }
 }

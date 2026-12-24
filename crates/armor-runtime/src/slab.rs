@@ -415,16 +415,29 @@ impl SlabHeap {
         let shift = class_size.trailing_zeros();
         {
             let mut b = self.bins[idx].lock_with(|| {});
-            let hdr = if !b.partial_head.is_null() {
-                b.partial_head
-            } else if !b.empty.is_null() {
-                let e = b.empty;
-                b.empty = ptr::null_mut();
-                // SAFETY: `e` is an unlinked chunk owned by this bin.
-                unsafe { b.push_front(e) };
-                e
-            } else {
-                ptr::null_mut()
+            // Prefer chunks with hot slots (including the warm `empty` chunk)
+            // before picking a partial chunk whose hot slots are exhausted,
+            // avoiding `madvise` thrash on steady 8K/16K working sets.
+            // SAFETY: non-null `partial_head` / `empty` point to live chunks
+            // owned by `self.bins[idx]`.
+            let hdr = unsafe {
+                if !b.partial_head.is_null() && (*b.partial_head).hot_mask != 0 {
+                    b.partial_head
+                } else if !b.empty.is_null() && (*b.empty).hot_mask != 0 {
+                    let e = b.empty;
+                    b.empty = ptr::null_mut();
+                    b.push_front(e);
+                    e
+                } else if !b.partial_head.is_null() {
+                    b.partial_head
+                } else if !b.empty.is_null() {
+                    let e = b.empty;
+                    b.empty = ptr::null_mut();
+                    b.push_front(e);
+                    e
+                } else {
+                    ptr::null_mut()
+                }
             };
             if !hdr.is_null() {
                 // SAFETY: `hdr` is live and locked under `self.bins[idx]`.
@@ -443,6 +456,11 @@ impl SlabHeap {
                     (*hdr).live += 1;
                     if (*hdr).hot_mask == 0 && (*hdr).cold_mask == 0 {
                         b.unlink(hdr);
+                    } else if (*hdr).hot_mask == 0 && !(*hdr).next.is_null() {
+                        // Keep hot-slot chunks ahead of cold-only chunks so
+                        // `partial_head` stays hot whenever any chunk has hot slots.
+                        b.unlink(hdr);
+                        b.push_back(hdr);
                     }
                     (hdr as *mut u8).add(slot << shift)
                 };
@@ -978,11 +996,68 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "benchmarks SlabHeap peak-to-steady RSS reclamation vs old fixed-pool model"]
-    fn slab_spike_reclamation_bench() {
+    fn page_alloc_prefers_hot_slots_including_empty_chunk_before_cold() {
+        // 16 KiB class: 3 slots per 64 KiB chunk (slots 1, 2, 3), bin_hot_cap = 4.
         let heap = test_heap();
-        // Simulate a cold boot spike (~48 MiB across sub-page BTree/Vec + 4K/8K/16K + 64K blocks),
-        // then drop 95% (leaving 5% long-lived allocations pinned).
+        let l = Layout::from_size_align(16384, 16384).unwrap();
+        // Fill Chunk A (a1, a2, a3), Chunk B (b1, b2, b3), and 1 slot in Chunk C (c1).
+        let a1 = heap.alloc(l);
+        let a2 = heap.alloc(l);
+        let a3 = heap.alloc(l);
+        let b1 = heap.alloc(l);
+        let b2 = heap.alloc(l);
+        let b3 = heap.alloc(l);
+        let c1 = heap.alloc(l);
+        // Free c1 -> Chunk C becomes warm `b.empty` (hot_mask = bit 1, hot_free = 1).
+        // Free a2, a3, b2 -> hot in partial chunks A & B (hot_free = 4 == bin_hot_cap).
+        // Free b3 -> saturates hot_cap, so b3 is discarded into Chunk B's cold_mask!
+        // SAFETY: all pointers are live blocks from `heap.alloc(l)`.
+        unsafe {
+            heap.dealloc(c1, l);
+            heap.dealloc(a2, l);
+            heap.dealloc(a3, l);
+            heap.dealloc(b2, l);
+            heap.dealloc(b3, l);
+        }
+        assert_eq!(heap.stats().discarded_slots, 1);
+        // Allocate 3 slots -> drains the 3 hot slots in partial chunks (b2, a3, a2),
+        // leaving `partial_head` = Chunk B with hot_mask == 0 & cold_mask == bit(b3),
+        // while `b.empty` = Chunk C still holds 1 hot slot (`c1`)!
+        let r1 = heap.alloc(l);
+        let r2 = heap.alloc(l);
+        let r3 = heap.alloc(l);
+        let discards_before = heap.stats().discarded_slots;
+        // Next alloc MUST prefer hot `c1` from `b.empty` instead of cold `b3` in `partial_head`!
+        let r4 = heap.alloc(l);
+        assert_eq!(
+            r4, c1,
+            "must prefer hot warm empty chunk over cold-only partial_head"
+        );
+        // Cycling `r4` within hot_cap must not trigger additional `madvise` discards.
+        for _ in 0..32 {
+            // SAFETY: `r4` is live.
+            unsafe { heap.dealloc(r4, l) };
+            let r = heap.alloc(l);
+            assert_eq!(r, c1);
+        }
+        assert_eq!(
+            heap.stats().discarded_slots,
+            discards_before,
+            "steady 16K cycle must not thrash madvise"
+        );
+        // Clean up all live blocks.
+        // SAFETY: all blocks are live.
+        unsafe {
+            for p in [a1, b1, r1, r2, r3, r4] {
+                heap.dealloc(p, l);
+            }
+        }
+        assert!(heap.stats().mapped_chunks <= 1);
+    }
+
+    #[test]
+    #[ignore = "benchmarks SlabHeap peak-to-steady mapped-chunk reclamation (contiguous & scattered)"]
+    fn slab_spike_reclamation_bench() {
         let specs: &[(usize, usize)] = &[
             (64, 40_000),  // 2.5 MiB
             (256, 20_000), // 5.0 MiB
@@ -992,55 +1067,57 @@ mod tests {
             (16384, 640),  // 10.0 MiB
             (65536, 128),  // 8.0 MiB large
         ];
-        let mut live: Vec<(*mut u8, Layout)> = Vec::new();
-        let mut spike: Vec<(*mut u8, Layout)> = Vec::new();
-        for &(sz, cnt) in specs {
-            let align = sz.next_power_of_two().min(4096);
-            let l = Layout::from_size_align(sz, align).unwrap();
-            let keep = cnt / 20;
-            for i in 0..cnt {
-                let p = heap.alloc(l);
-                assert!(!p.is_null());
-                // SAFETY: `p` has `sz` writable bytes.
-                unsafe { *p = (i & 0xff) as u8 };
-                if i < keep {
-                    live.push((p, l));
-                } else {
-                    spike.push((p, l));
+        for (label, scattered) in [("contiguous 5% live", false), ("scattered 5% live", true)] {
+            let heap = test_heap();
+            let mut live: Vec<(*mut u8, Layout)> = Vec::new();
+            let mut spike: Vec<(*mut u8, Layout)> = Vec::new();
+            for &(sz, cnt) in specs {
+                let align = sz.next_power_of_two().min(4096);
+                let l = Layout::from_size_align(sz, align).unwrap();
+                let keep = cnt / 20;
+                for i in 0..cnt {
+                    let p = heap.alloc(l);
+                    assert!(!p.is_null());
+                    // SAFETY: `p` has `sz` writable bytes.
+                    unsafe { *p = (i & 0xff) as u8 };
+                    let keep_it = if scattered { i % 20 == 0 } else { i < keep };
+                    if keep_it {
+                        live.push((p, l));
+                    } else {
+                        spike.push((p, l));
+                    }
                 }
             }
+            let peak = heap.stats();
+            let peak_mb = (peak.mapped_chunks * CHUNK_SIZE + peak.large_live_bytes) as f64
+                / (1024.0 * 1024.0);
+            for (p, l) in spike {
+                // SAFETY: live block from `heap.alloc`.
+                unsafe { heap.dealloc(p, l) };
+            }
+            let steady = heap.stats();
+            let steady_mb = (steady.mapped_chunks * CHUNK_SIZE + steady.large_live_bytes) as f64
+                / (1024.0 * 1024.0);
+            for (p, l) in live {
+                // SAFETY: live block from `heap.alloc`.
+                unsafe { heap.dealloc(p, l) };
+            }
+            let idle = heap.stats();
+            let idle_mb = (idle.mapped_chunks * CHUNK_SIZE + idle.large_live_bytes) as f64
+                / (1024.0 * 1024.0);
+            std::println!(
+                "SlabHeap ~55.5 MiB spike ({label}, mapped chunks + large bytes):\n  Peak:   {:.2} MiB ({} chunks + {:.2} MiB large)\n  Steady: {:.2} MiB ({} chunks unmapped, {} partial page slots discarded)\n  Idle:   {:.2} MiB ({} warm chunks <= 640 KiB)\n  Mapped delta on steady: -{:.2} MiB (-{:.1}%)",
+                peak_mb,
+                peak.mapped_chunks,
+                peak.large_live_bytes as f64 / (1024.0 * 1024.0),
+                steady_mb,
+                steady.total_chunks_freed,
+                steady.discarded_slots,
+                idle_mb,
+                idle.mapped_chunks,
+                peak_mb - steady_mb,
+                (1.0 - steady_mb / peak_mb) * 100.0,
+            );
         }
-        let peak = heap.stats();
-        let peak_mb =
-            (peak.mapped_chunks * CHUNK_SIZE + peak.large_live_bytes) as f64 / (1024.0 * 1024.0);
-        // Drop the 95% transient spike.
-        for (p, l) in spike {
-            // SAFETY: live block from `heap.alloc`.
-            unsafe { heap.dealloc(p, l) };
-        }
-        let steady = heap.stats();
-        let steady_mb = (steady.mapped_chunks * CHUNK_SIZE + steady.large_live_bytes) as f64
-            / (1024.0 * 1024.0);
-        // Free remaining live allocations.
-        for (p, l) in live {
-            // SAFETY: live block from `heap.alloc`.
-            unsafe { heap.dealloc(p, l) };
-        }
-        let idle = heap.stats();
-        let idle_mb =
-            (idle.mapped_chunks * CHUNK_SIZE + idle.large_live_bytes) as f64 / (1024.0 * 1024.0);
-        std::println!(
-            "SlabHeap ~55.5 MiB spike -> 5% steady -> 0% idle:\n  Peak:   {:.2} MiB ({} chunks + {:.2} MiB large)\n  Steady: {:.2} MiB ({} chunks unmapped, {} partial page slots discarded)\n  Idle:   {:.2} MiB ({} warm chunks <= 640 KiB)\n  Reclaimed on steady: -{:.2} MiB (-{:.1}%)",
-            peak_mb,
-            peak.mapped_chunks,
-            peak.large_live_bytes as f64 / (1024.0 * 1024.0),
-            steady_mb,
-            steady.total_chunks_freed,
-            steady.discarded_slots,
-            idle_mb,
-            idle.mapped_chunks,
-            peak_mb - steady_mb,
-            (1.0 - steady_mb / peak_mb) * 100.0,
-        );
     }
 }

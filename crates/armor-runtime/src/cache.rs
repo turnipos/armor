@@ -2072,6 +2072,9 @@ pub struct Cache<H: Host> {
     has_limbo_l2: AtomicBool,
     /// Single-owner non-blocking guard for non-flushing `limbo_l2` reclamation.
     l2_reclaim_owner: AtomicBool,
+    /// Rate-limiting counter for periodic maintenance ticks from warm `serve_poll`
+    /// hits (fills alignment padding before `disk_inval_seq`: 0 extra struct bytes).
+    maint_ticks: AtomicU32,
     /// Bumped under the `disk` lock whenever an invalidation touches a
     /// registered module. A compile reads it before fetching guest bytes and
     /// stages its region only if it is unchanged at `record_compiled` (same
@@ -2978,11 +2981,15 @@ impl<H: Host> Cache<H> {
             arena_thp_end: (0..cfg.arenas).map(|_| AtomicUsize::new(0)).collect(),
             has_limbo_l2: AtomicBool::new(false),
             l2_reclaim_owner: AtomicBool::new(false),
+            maint_ticks: AtomicU32::new(0),
             disk_inval_seq: AtomicU64::new(0),
             cold,
             scratch_pool: CachePadded(SpinLock::new(Vec::new())),
             stats: Stats::default(),
         };
+        // Advise band 0 of arena 0 before its very first write so Linux 4K VM
+        // faults 2 MiB THPs from page 0 instead of 4 KiB pages.
+        cache.maybe_advise_huge_code(0, 0);
         Ok(cache)
     }
 
@@ -3575,40 +3582,62 @@ impl<H: Host> Cache<H> {
         }
     }
 
-    /// Lazily advise `MADV_HUGEPAGE` on 2 MiB-aligned code-arena bands once
-    /// arena `k` crosses 2 MiB (tiny `< 2 MiB` helper processes never fault
-    /// 2 MiB THPs). Runs lock-free outside `CodeLock`.
+    /// Advise `MADV_HUGEPAGE` one 2 MiB band ahead of `used_end` so each 2 MiB
+    /// band already has `VM_HUGEPAGE` set before its first page faults
+    /// (`used_end == 0` advises band 0; entering band `N` advises band `N + 1`).
+    /// Runs lock-free outside `CodeLock`.
     fn maybe_advise_huge_code(&self, k: usize, used_end: usize) {
         const HUGE: usize = 2 << 20;
-        if used_end < HUGE {
-            return;
-        }
         let Some(slot) = self.arena_thp_end.get(k) else {
             return;
         };
         let base = self.arena_base(k) as usize;
         let first_aligned = (base + HUGE - 1) & !(HUGE - 1);
         let arena_end = (base + self.cfg.arena_size) & !(HUGE - 1);
-        let want = (base + used_end + HUGE - 1) & !(HUGE - 1);
+        if arena_end <= first_aligned {
+            return;
+        }
+        let end_addr = base.saturating_add(used_end);
+        let want = if end_addr <= first_aligned {
+            // Before the first write into band 0: advise band 0 ahead of fault.
+            first_aligned.saturating_add(HUGE)
+        } else {
+            // Inside band `N`: advise band `N + 1` before its first write.
+            let band_start = (end_addr - 1) & !(HUGE - 1);
+            band_start.saturating_add(2 * HUGE)
+        };
         let target = want.min(arena_end);
         if target <= first_aligned {
             return;
         }
-        let prev = slot.load(Ordering::Relaxed);
-        let start = if prev < first_aligned {
-            first_aligned
-        } else {
-            prev
-        };
-        if target <= start {
+        loop {
+            let prev = slot.load(Ordering::Relaxed);
+            let start = prev.max(first_aligned);
+            if target <= start {
+                return;
+            }
+            if slot
+                .compare_exchange(prev, target, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.host
+                    .advise_huge_code(start as *const u8, target - start);
+                return;
+            }
+        }
+    }
+
+    /// Cheap rate-limited maintenance tick callable from warm `serve_poll` /
+    /// dispatch hits so `limbo_l2` reclamation and 15 s idle `.armorcache`
+    /// page-outs still run when a warmed game stops taking compile misses.
+    #[inline]
+    fn maybe_tick_maintenance(&self, st: *mut CpuState, force: bool) {
+        if !self.cfg.disk_cache && !self.cfg.stats_log && !self.has_limbo_l2.load(Ordering::Relaxed)
+        {
             return;
         }
-        if slot
-            .compare_exchange(prev, target, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            self.host
-                .advise_huge_code(start as *const u8, target - start);
+        if force || (self.maint_ticks.fetch_add(1, Ordering::Relaxed) & 63) == 0 {
+            self.maybe_checkpoint_disk_caches(st);
         }
     }
 
@@ -5410,6 +5439,7 @@ impl<H: Host> Cache<H> {
         let poll = unsafe { word(st, W_POLL) };
         let p = poll.load(Ordering::Acquire);
         if p == 0 {
+            self.maybe_tick_maintenance(st, false);
             return None;
         }
         if p & FLUSH != 0 {
@@ -5465,6 +5495,7 @@ impl<H: Host> Cache<H> {
                 rip,
             });
         }
+        self.maybe_tick_maintenance(st, true);
         None
     }
 
@@ -6416,10 +6447,8 @@ impl<H: Host> Cache<H> {
             drop(exec_spans);
             drop(verified_spans);
             let backing = Arc::new(buf);
-            // `index_module` just read 100% of the `.armorcache` file for CRC
-            // and span validation; page out the cold file view immediately so
-            // only demand-published clusters stay resident in page-cache RAM.
-            self.advise_cold_buf(&backing);
+            // Keep `backing` hot in page cache during warm-up demand cluster
+            // reads; `take_cold_advise_backings` pages it out once 15 s idle.
             let lazy = if any_verified {
                 Lazy::from_backing(Arc::clone(&backing), lazy_index)
             } else {
@@ -6541,14 +6570,13 @@ impl<H: Host> Cache<H> {
             loaded_bytes += sp.byte_len();
             lazy_index.push((sp.rip_rva, sp.start));
         }
-        // Page out the read-only file mapping immediately after eager decode
-        // so its clean file-cache pages do not duplicate the JIT code arena.
-        self.advise_cold_buf(&buf);
-        // Keep the zero-copy `CacheBuf` in `Lazy` iff verified records exist;
-        // otherwise `buf` drops right here (zero lingering file views!).
+        // Keep the zero-copy `CacheBuf` hot in `Lazy` when verified records
+        // remain (paged out after 15 s idle); otherwise advise cold right
+        // before unmapping since eager decode already consumed the whole file.
         let lazy = if any_verified {
             Lazy::from_backing(Arc::new(buf), lazy_index)
         } else {
+            self.advise_cold_buf(&buf);
             drop(buf);
             None
         };
@@ -7346,11 +7374,13 @@ impl<H: Host> Cache<H> {
             !self.cfg.opts.immutable_teb || self.teb_state.load(Ordering::Acquire) == TEB_IMMUTABLE;
         if self.cfg.disk_cache && disk_teb_ok && masks == MXCSR_ALL_MASKED {
             if let Some(hit) = self.try_load_module_cache(st, rip) {
+                self.maybe_checkpoint_disk_caches(st);
                 return Ok(hit);
             }
             if self.has_lazy_exec.load(Ordering::Acquire)
                 && let Some(hit) = self.try_demand_publish_exec(st, rip)
             {
+                self.maybe_checkpoint_disk_caches(st);
                 return Ok(hit);
             }
         }
@@ -11101,7 +11131,7 @@ impl<H: Host> Cache<H> {
             }
         }
         // Step 1, under CodeLock.
-        let e = {
+        let (e, flush_limbo_l2, switched_next) = {
             let mut g = self.lock_code(st);
             let e = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
             if g.st_blocks > 0 {
@@ -11152,12 +11182,22 @@ impl<H: Host> Cache<H> {
             }
             g.branch_veneers.clear();
             g.mxcsr_veneers.clear();
+            // Snapshot every L2 table already retired BEFORE signaling `FLUSH`
+            // so step 5 frees ONLY this snapshot and never frees a table retired
+            // after threads have already acked epoch `e`.
+            let mut flush_limbo_l2 = core::mem::take(&mut g.limbo_l2);
+            flush_limbo_l2.extend(core::mem::take(&mut g.limbo_l2_pending));
             let fresh = Box::into_raw(Box::new(Table::new(self.cfg.l2_log2)));
             let old_l2 = self.shared.l2.swap(fresh, Ordering::AcqRel);
-            g.limbo_l2.push(old_l2);
+            flush_limbo_l2.push(old_l2);
+            self.has_limbo_l2.store(false, Ordering::Release);
             self.signal_all(FLUSH);
-            e
+            (e, flush_limbo_l2, (next != old).then_some(next))
         };
+        if let Some(next) = switched_next {
+            // Advise band 0 of the freshly activated arena before first write.
+            self.maybe_advise_huge_code(next, 0);
+        }
         if self.cfg.disk_cache {
             let retired = {
                 let mut d = self.cold.disk.lock_with(|| {});
@@ -11214,20 +11254,16 @@ impl<H: Host> Cache<H> {
                     to_discard.push((k, self.arena_base(k), ec_mask));
                 }
             }
-            for t in core::mem::take(&mut g.limbo_l2)
-                .into_iter()
-                .chain(core::mem::take(&mut g.limbo_l2_pending))
-            {
-                // SAFETY: unreachable since the swap, and every thread in
-                // simulation acked after it.
-                drop(unsafe { Box::from_raw(t) });
-            }
-            self.has_limbo_l2.store(false, Ordering::Release);
             g.limbo_slabs.clear();
             let limbo_threads = core::mem::take(&mut g.limbo_threads);
             // Drop physical pages of retired arenas before handing them back to
             // `g.free`: keeps JIT RSS bounded to one active arena on Linux/Android.
             drop(g);
+            for t in flush_limbo_l2 {
+                // SAFETY: captured in Step 1 before `signal_all(FLUSH)`, and
+                // every thread in simulation has now acked epoch `e`.
+                drop(unsafe { Box::from_raw(t) });
+            }
             for mut lt in limbo_threads {
                 // SAFETY: all threads acked past the flush epoch; `lt` is unreferenced.
                 unsafe { lt.free_ras(&self.host) };
@@ -11336,6 +11372,7 @@ impl<H: Host> ForkGuard<'_, H> {
         self.cache.threads_hi.store(hi, Ordering::Relaxed);
         self.cache.each_thread_readers.store(0, Ordering::Relaxed);
         self.cache.flush_owner.store(false, Ordering::Relaxed);
+        self.cache.l2_reclaim_owner.store(false, Ordering::Relaxed);
         for rec in self._pages.values_mut() {
             rec.protect_pending = 0;
             rec.generation += 1;
@@ -14122,6 +14159,431 @@ mod tests {
         assert_eq!(c.stats.flushes.load(Ordering::Relaxed), 0);
         c.leave_sim(st2);
         c.detach(t2);
+        c.detach(t1);
+    }
+
+    #[test]
+    fn flush_does_not_free_l2_retired_after_step1() {
+        extern crate std;
+        let c = alloc::sync::Arc::new(clock_cache());
+        let mut t2 = c.attach().unwrap();
+        let mut t3 = c.attach().unwrap();
+        let st2: *mut CpuState = &mut *t2.state;
+        let st3: *mut CpuState = &mut *t3.state;
+
+        c.enter_sim(st2);
+        c.enter_sim(st3);
+
+        // Retire `t_before` into `limbo_l2` BEFORE `flush` starts.
+        {
+            let mut g = c.lock_code(Some(st2));
+            let bigger = Box::into_raw(Box::new(c.l2().grown()));
+            let t_before = c.shared.l2.swap(bigger, Ordering::AcqRel);
+            g.limbo_l2.push(t_before);
+            c.has_limbo_l2.store(true, Ordering::Release);
+        }
+
+        // Start `flush` on a background thread; `t3` stays un-acked so `flush`
+        // pauses deterministically in step 3 after step 1 + step 2 completed.
+        let c_bg = alloc::sync::Arc::clone(&c);
+        let flusher = std::thread::spawn(move || {
+            c_bg.flush(None);
+        });
+
+        // Wait until `t2` observes `FLUSH` (step 1 + step 2 done).
+        loop {
+            // SAFETY: `st2` is registered and live.
+            let p = unsafe { word(st2, W_POLL).load(Ordering::Acquire) };
+            if p & FLUSH != 0 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        // `t2` acks epoch `e` and resumes simulation on the post-flush L2, then
+        // retires `t_after` into `limbo_l2` WHILE `flush` is still in step 3.
+        assert!(c.serve_poll(st2).is_none());
+        let t_after = {
+            let mut g = c.lock_code(Some(st2));
+            let bigger = Box::into_raw(Box::new(c.l2().grown()));
+            let old = c.shared.l2.swap(bigger, Ordering::AcqRel);
+            g.limbo_l2.push(old);
+            c.has_limbo_l2.store(true, Ordering::Release);
+            old
+        };
+
+        // Release `t3` so `flush` executes step 5 and completes.
+        assert!(c.serve_poll(st3).is_none());
+        flusher.join().unwrap();
+
+        // Step 5 MUST NOT have freed `t_after` (which was retired after step 1).
+        {
+            let g = c.lock_code(Some(st2));
+            assert_eq!(g.limbo_l2.len(), 1, "t_after must survive flush step 5");
+            assert_eq!(g.limbo_l2[0], t_after);
+        }
+        assert!(c.has_limbo_l2.load(Ordering::Acquire));
+        // SAFETY: `t_after` is still live and owned by `g.limbo_l2`.
+        let probe = unsafe { (*t_after).get(0xdead_beef) };
+        assert_eq!(probe, None);
+
+        // Next quiesce round cleanly reclaims `t_after`.
+        c.leave_sim(st2);
+        c.leave_sim(st3);
+        c.try_reclaim_limbo_l2(Some(st2));
+        {
+            let g = c.lock_code(Some(st2));
+            assert!(g.limbo_l2.is_empty() && g.limbo_l2_pending.is_empty());
+        }
+        assert!(!c.has_limbo_l2.load(Ordering::Acquire));
+        c.detach(t3);
+        c.detach(t2);
+    }
+
+    #[test]
+    fn huge_code_advise_fires_one_band_ahead_before_first_write() {
+        const HUGE: usize = 2 << 20;
+        #[derive(Clone, Copy, Debug)]
+        enum Ev {
+            Advise(usize, usize),
+            Write(usize),
+        }
+        struct ThpOrderHost {
+            events: SpinLock<Vec<Ev>>,
+        }
+        impl crate::host::Host for ThpOrderHost {
+            fn features(&self) -> crate::host::HostFeatures {
+                crate::host::HostFeatures::default()
+            }
+            fn code_mem(&self, len: usize) -> Result<crate::host::CodeMem, crate::host::HostError> {
+                let layout = core::alloc::Layout::from_size_align(len, HUGE)
+                    .map_err(|_| crate::host::HostError(-1))?;
+                // SAFETY: valid 2 MiB-aligned non-zero layout; leaked intentionally for test lifetime.
+                let p = unsafe { alloc::alloc::alloc_zeroed(layout) };
+                if p.is_null() {
+                    Err(crate::host::HostError(-1))
+                } else {
+                    Ok(crate::host::CodeMem {
+                        exec: p,
+                        write: p,
+                        len,
+                    })
+                }
+            }
+            unsafe fn write_code(&self, exec: *const u8, bytes: &[u8]) {
+                self.events.lock_with(|| {}).push(Ev::Write(exec as usize));
+                // SAFETY: `exec` points to writable memory from `code_mem`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), exec as *mut u8, bytes.len())
+                };
+            }
+            fn advise_huge_code(&self, exec: *const u8, len: usize) {
+                self.events
+                    .lock_with(|| {})
+                    .push(Ev::Advise(exec as usize, len));
+            }
+            unsafe fn flush_icache(&self, _exec: *const u8, _len: usize) {}
+            fn barrier_mode(&self) -> crate::host::BarrierMode {
+                crate::host::BarrierMode::Fence
+            }
+            fn process_barrier(&self) {}
+            fn alloc(&self, len: usize, _prot: Prot) -> Result<*mut u8, crate::host::HostError> {
+                let layout = core::alloc::Layout::from_size_align(len, 4096)
+                    .map_err(|_| crate::host::HostError(-1))?;
+                // SAFETY: valid page-aligned non-zero layout.
+                let p = unsafe { alloc::alloc::alloc_zeroed(layout) };
+                if p.is_null() {
+                    Err(crate::host::HostError(-1))
+                } else {
+                    Ok(p)
+                }
+            }
+            unsafe fn dealloc(&self, addr: *mut u8, len: usize) {
+                if let Ok(layout) = core::alloc::Layout::from_size_align(len, 4096) {
+                    // SAFETY: allocated by `alloc` with matching layout.
+                    unsafe { alloc::alloc::dealloc(addr, layout) };
+                }
+            }
+            fn protect(
+                &self,
+                _addr: u64,
+                _len: usize,
+                _prot: Prot,
+            ) -> Result<Prot, crate::host::HostError> {
+                Ok(Prot::ReadWriteExec)
+            }
+            fn query(&self, addr: u64) -> Option<crate::host::MemInfo> {
+                Some(crate::host::MemInfo {
+                    base: addr & !0xfff,
+                    len: 0x1000,
+                    prot: Prot::ReadWriteExec,
+                    committed: true,
+                })
+            }
+            fn page_size(&self) -> usize {
+                4096
+            }
+            fn yield_now(&self) {}
+            fn now_ns(&self) -> u64 {
+                0
+            }
+            fn log(&self, _bytes: &[u8]) {}
+            fn env(&self, _name: &str, _buf: &mut [u8]) -> Option<usize> {
+                None
+            }
+        }
+
+        let host = ThpOrderHost {
+            events: SpinLock::new(Vec::new()),
+        };
+        let cfg = Config {
+            arenas: 2,
+            arena_size: 6 << 20, // 3 x 2 MiB bands per arena
+            smc: false,
+            ..Config::default()
+        };
+        let c = Cache::new(host, cfg).unwrap();
+        let base = c.arena_base(0) as usize;
+        let first_aligned = (base + HUGE - 1) & !(HUGE - 1);
+        assert!(first_aligned + 2 * HUGE <= base + c.cfg.arena_size);
+
+        // Band 0 MUST already have been advised in `Cache::new` before any write into band 0.
+        {
+            let evs = c.host.events.lock_with(|| {});
+            let advised0 = evs
+                .iter()
+                .position(|&e| matches!(e, Ev::Advise(a, l) if a <= first_aligned && a + l >= first_aligned + HUGE));
+            let wrote0 = evs.iter().position(
+                |&e| matches!(e, Ev::Write(a) if a >= first_aligned && a < first_aligned + HUGE),
+            );
+            assert!(
+                advised0.is_some(),
+                "band 0 must be advised before first write: {evs:?}"
+            );
+            assert!(
+                wrote0.is_none() || advised0.unwrap() < wrote0.unwrap(),
+                "band 0 advise must precede first band 0 write: {evs:?}"
+            );
+        }
+
+        // Write into band 0 (used_end inside band 0): band 1 MUST be advised BEFORE any write into band 1.
+        let band0_off = (first_aligned - base) + 64;
+        // SAFETY: within arena 0 writable memory.
+        unsafe {
+            c.host
+                .write_code((base + band0_off) as *const u8, &[0u8; 4])
+        };
+        c.maybe_advise_huge_code(0, band0_off + 4);
+        let band1 = first_aligned + HUGE;
+        // SAFETY: within arena 0 writable memory.
+        unsafe { c.host.write_code(band1 as *const u8, &[0u8; 4]) };
+        c.maybe_advise_huge_code(0, (band1 - base) + 4);
+
+        let evs = c.host.events.lock_with(|| {});
+        let advised1 = evs
+            .iter()
+            .position(|&e| matches!(e, Ev::Advise(a, l) if a <= band1 && a + l >= band1 + HUGE))
+            .expect("band 1 must be advised");
+        let wrote1 = evs
+            .iter()
+            .position(|&e| matches!(e, Ev::Write(a) if a >= band1 && a < band1 + HUGE))
+            .expect("test wrote band 1");
+        assert!(
+            advised1 < wrote1,
+            "band 1 advise ({advised1}) must fire BEFORE first band 1 write ({wrote1}): {evs:?}"
+        );
+    }
+
+    #[test]
+    fn serve_poll_ticks_reclaim_limbo_l2_and_idle_cold_cache_without_compile_miss() {
+        static FAKE_VIEW: [u8; 64] = [0u8; 64];
+        unsafe fn noop_unmap(_: *const u8, _: usize) {}
+        struct MaintHost {
+            now: AtomicU64,
+            cold_advises: AtomicU64,
+        }
+        impl crate::host::Host for MaintHost {
+            fn features(&self) -> crate::host::HostFeatures {
+                crate::host::HostFeatures::default()
+            }
+            fn code_mem(&self, len: usize) -> Result<crate::host::CodeMem, crate::host::HostError> {
+                let mut v = alloc::vec![0u8; len].into_boxed_slice();
+                let p = v.as_mut_ptr();
+                core::mem::forget(v);
+                Ok(crate::host::CodeMem {
+                    exec: p,
+                    write: p,
+                    len,
+                })
+            }
+            unsafe fn write_code(&self, exec: *const u8, bytes: &[u8]) {
+                // SAFETY: `exec` points to writable memory from `code_mem`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), exec as *mut u8, bytes.len())
+                };
+            }
+            fn advise_cold_cache(&self, _ptr: *const u8, _len: usize) {
+                self.cold_advises.fetch_add(1, Ordering::Relaxed);
+            }
+            unsafe fn flush_icache(&self, _exec: *const u8, _len: usize) {}
+            fn barrier_mode(&self) -> crate::host::BarrierMode {
+                crate::host::BarrierMode::Fence
+            }
+            fn process_barrier(&self) {}
+            fn alloc(&self, len: usize, _prot: Prot) -> Result<*mut u8, crate::host::HostError> {
+                let layout = core::alloc::Layout::from_size_align(len, 4096)
+                    .map_err(|_| crate::host::HostError(-1))?;
+                // SAFETY: valid page-aligned non-zero layout.
+                let p = unsafe { alloc::alloc::alloc_zeroed(layout) };
+                if p.is_null() {
+                    Err(crate::host::HostError(-1))
+                } else {
+                    Ok(p)
+                }
+            }
+            unsafe fn dealloc(&self, addr: *mut u8, len: usize) {
+                if let Ok(layout) = core::alloc::Layout::from_size_align(len, 4096) {
+                    // SAFETY: allocated by `alloc` with matching layout.
+                    unsafe { alloc::alloc::dealloc(addr, layout) };
+                }
+            }
+            fn protect(
+                &self,
+                _addr: u64,
+                _len: usize,
+                _prot: Prot,
+            ) -> Result<Prot, crate::host::HostError> {
+                Ok(Prot::ReadWriteExec)
+            }
+            fn query(&self, addr: u64) -> Option<crate::host::MemInfo> {
+                Some(crate::host::MemInfo {
+                    base: addr & !0xfff,
+                    len: 0x1000,
+                    prot: Prot::ReadWriteExec,
+                    committed: true,
+                })
+            }
+            fn page_size(&self) -> usize {
+                4096
+            }
+            fn yield_now(&self) {}
+            fn now_ns(&self) -> u64 {
+                self.now.load(Ordering::Relaxed)
+            }
+            fn log(&self, _bytes: &[u8]) {}
+            fn env(&self, _name: &str, _buf: &mut [u8]) -> Option<usize> {
+                None
+            }
+        }
+
+        let host = MaintHost {
+            now: AtomicU64::new(1_000_000_000),
+            cold_advises: AtomicU64::new(0),
+        };
+        let cfg = Config {
+            arenas: 2,
+            arena_size: 4 << 20,
+            smc: false,
+            disk_cache: true,
+            ..Config::default()
+        };
+        let c = Cache::new(host, cfg).unwrap();
+        let mut t1 = c.attach().unwrap();
+        let st1: *mut CpuState = &mut *t1.state;
+
+        // Install a retired L2 table and a mapped `LazyExec` backing.
+        {
+            let mut g = c.lock_code(Some(st1));
+            let bigger = Box::into_raw(Box::new(c.l2().grown()));
+            let old = c.shared.l2.swap(bigger, Ordering::AcqRel);
+            g.limbo_l2.push(old);
+            c.has_limbo_l2.store(true, Ordering::Release);
+        }
+        {
+            // SAFETY: static slice outlives test, `noop_unmap` is a no-op.
+            let buf = unsafe {
+                crate::CacheBuf::from_mapped(FAKE_VIEW.as_ptr(), FAKE_VIEW.len(), noop_unmap)
+            };
+            let id = crate::hints::PeIdentity {
+                image_base: 0x2000_0000,
+                time_date_stamp: 1,
+                size_of_image: 0x10_0000,
+                checksum: 2,
+                header_hash: 3,
+            };
+            let mut d = c.cold.disk.lock_with(|| {});
+            d.register_module(
+                id,
+                0x2010_0000,
+                alloc::vec![armor_core::policy::AddrRange {
+                    start: 0x2000_1000,
+                    end: 0x2000_4000,
+                }],
+            );
+            let le = crate::diskcache::LazyExec::from_backing(
+                Arc::new(buf),
+                alloc::vec![(0x1000, 0)],
+                None,
+            )
+            .unwrap();
+            d.finish_load_indexed(
+                0x2000_0000,
+                Vec::new(),
+                Vec::new(),
+                0,
+                None,
+                Some(le),
+                Vec::new(),
+                None,
+                Vec::new(),
+            );
+            // Record one warm read at t = 1 s.
+            let _ = d.lookup_lazy_exec_cluster(0x2000_1000, 1_000_000_000);
+        }
+
+        // First `serve_poll` initializes `disk_checkpoint_ns` at t = 1 s.
+        assert!(c.serve_poll(st1).is_none());
+        assert_eq!(c.host.cold_advises.load(Ordering::Relaxed), 0);
+
+        // Advance clock to t = 20 s (> 15 s idle) and hit warm `serve_poll` 64 times
+        // with ZERO compile misses: must reclaim `limbo_l2` AND advise cold cache!
+        c.host.now.store(20_000_000_000, Ordering::Relaxed);
+        for _ in 0..64 {
+            assert!(c.serve_poll(st1).is_none());
+        }
+        assert!(
+            !c.has_limbo_l2.load(Ordering::Acquire),
+            "warm serve_poll ticks must reclaim limbo_l2"
+        );
+        assert_eq!(
+            c.host.cold_advises.load(Ordering::Relaxed),
+            1,
+            "warm serve_poll ticks must fire 15 s idle cold-cache pageout"
+        );
+        c.detach(t1);
+    }
+
+    #[test]
+    fn after_fork_child_resets_l2_reclaim_owner() {
+        let c = clock_cache();
+        let mut t1 = c.attach().unwrap();
+        let st1: *mut CpuState = &mut *t1.state;
+        // Simulate a parent thread holding `l2_reclaim_owner` at `fork()` time.
+        c.l2_reclaim_owner.store(true, Ordering::Release);
+        {
+            let mut g = c.lock_code(Some(st1));
+            let bigger = Box::into_raw(Box::new(c.l2().grown()));
+            let old = c.shared.l2.swap(bigger, Ordering::AcqRel);
+            g.limbo_l2.push(old);
+            c.has_limbo_l2.store(true, Ordering::Release);
+        }
+        let guard = c.quiesce_for_fork();
+        // SAFETY: single-threaded test simulating post-fork child cleanup.
+        unsafe { guard.after_fork_child(st1) };
+        assert!(!c.l2_reclaim_owner.load(Ordering::Acquire));
+        // Child must be able to reclaim `limbo_l2` immediately.
+        c.try_reclaim_limbo_l2(Some(st1));
+        assert!(!c.has_limbo_l2.load(Ordering::Acquire));
+        assert!(c.lock_code(Some(st1)).limbo_l2.is_empty());
         c.detach(t1);
     }
 }

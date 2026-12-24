@@ -264,17 +264,17 @@ pub trait Host: Sync {
         let _ = (exec, len);
     }
 
-    /// Lazily advise transparent huge pages (`MADV_HUGEPAGE`) on a 2 MiB-aligned
-    /// band `[exec, exec + len)` of a code arena once the arena has grown past
-    /// 2 MiB. Advice-only; tiny helper processes never trigger THP.
+    /// Lazily advise transparent huge pages (`MADV_HUGEPAGE`) one 2 MiB band
+    /// ahead (`[exec, exec + len)`) so each 2 MiB code-arena band has
+    /// `VM_HUGEPAGE` set before its first page faults. Advice-only.
     fn advise_huge_code(&self, exec: *const u8, len: usize) {
         let _ = (exec, len);
     }
 
-    /// Reclaim clean page-cache / resident pages of a read-only file-backed
+    /// Reclaim clean page-cache pages of an idle read-only file-backed
     /// `.armorcache` mapping (`CacheBuf::is_mapped()`) via `MADV_PAGEOUT`
-    /// (falling back to `MADV_DONTNEED`). Advice-only: the mapping stays valid
-    /// and subsequent demand reads transparently fault pages back from disk.
+    /// (no-op if unsupported; never `MADV_DONTNEED` on Linux). Advice-only:
+    /// the mapping stays valid and subsequent reads fault pages back from disk.
     fn advise_cold_cache(&self, ptr: *const u8, len: usize) {
         let _ = (ptr, len);
     }

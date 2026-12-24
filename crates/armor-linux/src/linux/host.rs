@@ -447,12 +447,9 @@ impl Host for LinuxHost {
         if ptr.is_null() || len == 0 {
             return;
         }
-        // SAFETY: advice-only on a read-only file mapping owned by this process.
-        let r = unsafe { libc::madvise(ptr.cast_mut().cast(), len, MADV_PAGEOUT) };
-        if r != 0 && errno() == libc::EINVAL as i64 {
-            // SAFETY: fallback on kernels without MADV_PAGEOUT.
-            unsafe { libc::madvise(ptr.cast_mut().cast(), len, libc::MADV_DONTNEED) };
-        }
+        // SAFETY: advice-only Linux `MADV_PAGEOUT` on a read-only file mapping
+        // owned by this process; no-op if unsupported (never `MADV_DONTNEED`).
+        unsafe { libc::madvise(ptr.cast_mut().cast(), len, MADV_PAGEOUT) };
     }
 
     unsafe fn write_code(&self, exec: *const u8, bytes: &[u8]) {
