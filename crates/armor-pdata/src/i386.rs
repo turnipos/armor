@@ -1309,6 +1309,24 @@ impl Index {
         })
     }
 
+    /// Total heap + struct bytes held by this parsed module index.
+    pub fn heap_bytes(&self) -> usize {
+        use core::mem::size_of;
+        size_of::<Self>()
+            + self.exec.capacity() * size_of::<(u32, u32)>()
+            + self.slots.capacity() * size_of::<(u32, Import, u16)>()
+            + self.roots.capacity() * size_of::<u32>()
+            + self.ext.capacity() * size_of::<u32>()
+            + self.rel32.capacity() * size_of::<(u32, u32)>()
+            + self.eh.capacity() * size_of::<(u32, u32)>()
+            + self.ptrs.capacity() * size_of::<(u32, u32)>()
+            + self.ro.capacity() * size_of::<(u32, u32)>()
+            + self.rel_src.capacity() * size_of::<(u32, u32)>()
+            + self.ro_rel_src.capacity() * size_of::<(u32, u32)>()
+            + self.rel_sites.capacity() * size_of::<u32>()
+            + self.anch.capacity() * size_of::<u32>()
+    }
+
     /// `[rva, rva + len)` lies inside one readable, non-writable section.
     fn in_ro(&self, rva: u32, len: u32) -> bool {
         let Some(e) = rva.checked_add(len) else {

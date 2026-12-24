@@ -71,6 +71,69 @@ pub fn x86_options(base: Options, k: Knobs) -> Option<Options> {
     })
 }
 
+/// Total byte budget across simultaneously resident `fp32::Index` tables in
+/// `PDATA32`. Typical 32-bit game + system DLL working sets (6–8 DLLs) total
+/// ~8 MiB and stay resident with zero rebuild thrashing, while pathological
+/// multi-DLL loads still evict LRU indexes cleanly.
+pub const PDATA_INDEX_BUDGET_BYTES: usize = 16 << 20;
+
+/// Pick up to `out.len()` least-recently-used built module indices (excluding
+/// `skip_idx`) to evict so `sum(resident_bytes) + incoming_bytes <= budget_bytes`.
+/// Never allocates (safe inside the `PDATA32` leaf lock).
+pub fn select_pdata_evictions<T>(
+    items: &[T],
+    skip_idx: usize,
+    incoming_bytes: usize,
+    budget_bytes: usize,
+    bytes_and_tick: impl Fn(&T) -> Option<(usize, u64)>,
+    out: &mut [usize],
+) -> usize {
+    let mut total = incoming_bytes;
+    for (i, item) in items.iter().enumerate() {
+        if i != skip_idx
+            && let Some((bytes, _)) = bytes_and_tick(item)
+        {
+            total = total.saturating_add(bytes);
+        }
+    }
+    let mut n = 0usize;
+    while total > budget_bytes && n < out.len() {
+        let mut best: Option<(usize, usize, u64)> = None;
+        for (i, item) in items.iter().enumerate() {
+            if i == skip_idx || out[..n].contains(&i) {
+                continue;
+            }
+            if let Some((bytes, tick)) = bytes_and_tick(item)
+                && best.is_none_or(|(_, _, bt)| tick < bt)
+            {
+                best = Some((i, bytes, tick));
+            }
+        }
+        let Some((vpos, vbytes, _)) = best else {
+            break;
+        };
+        out[n] = vpos;
+        n += 1;
+        total = total.saturating_sub(vbytes);
+    }
+    n
+}
+
+/// Whether a `Cold` (LRU-evicted) module still has an unanalyzed candidate
+/// anchor for `rva` using its preserved `roots` + `verified` tables. Returning
+/// `false` avoids rebuilding the full `fp32::Index` when nothing remains to
+/// analyze near `rva`.
+pub fn pdata_cold_needs_rebuild<T>(
+    roots: &[u32],
+    verified: &[u32],
+    analyzed: &[T],
+    entry_of: impl Fn(&T) -> u32,
+    failed: &[u32],
+    rva: u32,
+) -> bool {
+    pick_pdata_cands(roots, verified, analyzed, entry_of, failed, rva).1 > 0
+}
+
 /// Pick up to 4 nearest unanalyzed candidate anchors `<= rva` (within 64 KiB)
 /// from `roots` and `verified`. Stops walking earlier anchors once an already-
 /// analyzed function entry is reached (since valid analyzed functions are
@@ -443,5 +506,133 @@ mod tests {
             0x2_0040,
         );
         assert_eq!(&cands3[..n3], &[0x2_0000]);
+    }
+
+    #[test]
+    fn pdata_byte_budget_keeps_active_dlls_without_thrash_and_evicts_over_budget() {
+        #[derive(Clone)]
+        struct Mod {
+            bytes: usize,
+            built: bool,
+            last_use: u64,
+        }
+        // Realistic 6-DLL 32-bit game working set (~8.4 MiB < 16 MiB budget):
+        // t6zm, steamclient, d3d9, ucrtbase, kernelbase, ntdll.
+        let mut mods = [
+            Mod {
+                bytes: 2_800_000,
+                built: false,
+                last_use: 0,
+            },
+            Mod {
+                bytes: 2_000_000,
+                built: false,
+                last_use: 0,
+            },
+            Mod {
+                bytes: 1_200_000,
+                built: false,
+                last_use: 0,
+            },
+            Mod {
+                bytes: 900_000,
+                built: false,
+                last_use: 0,
+            },
+            Mod {
+                bytes: 800_000,
+                built: false,
+                last_use: 0,
+            },
+            Mod {
+                bytes: 700_000,
+                built: false,
+                last_use: 0,
+            },
+        ];
+        let mut clock = 1u64;
+        let mut builds = 0usize;
+        let mut evictions = 0usize;
+        for q in 0..4_000usize {
+            let idx = q % mods.len();
+            clock += 1;
+            if mods[idx].built {
+                mods[idx].last_use = clock;
+                continue;
+            }
+            let incoming = mods[idx].bytes;
+            let mut victims = [0usize; 16];
+            let nv = select_pdata_evictions(
+                &mods,
+                idx,
+                incoming,
+                PDATA_INDEX_BUDGET_BYTES,
+                |m| m.built.then_some((m.bytes, m.last_use)),
+                &mut victims,
+            );
+            for &v in &victims[..nv] {
+                mods[v].built = false;
+                evictions += 1;
+            }
+            mods[idx].built = true;
+            mods[idx].last_use = clock;
+            builds += 1;
+        }
+        assert_eq!(builds, 6, ">4 active DLLs under 16 MiB must never thrash");
+        assert_eq!(evictions, 0);
+
+        // Now add a pathological 12 MiB DLL (total 20.4 MiB > 16 MiB): must evict
+        // the oldest LRU DLLs until resident <= 16 MiB.
+        let mut extended = mods.to_vec();
+        extended.push(Mod {
+            bytes: 12 << 20,
+            built: false,
+            last_use: 0,
+        });
+        let pos = extended.len() - 1;
+        let mut victims = [0usize; 16];
+        let nv = select_pdata_evictions(
+            &extended,
+            pos,
+            extended[pos].bytes,
+            PDATA_INDEX_BUDGET_BYTES,
+            |m| m.built.then_some((m.bytes, m.last_use)),
+            &mut victims,
+        );
+        assert!(nv >= 2, "must evict oldest DLLs to stay within 16 MiB");
+        for &v in &victims[..nv] {
+            extended[v].built = false;
+        }
+        extended[pos].built = true;
+        let total: usize = extended.iter().filter(|m| m.built).map(|m| m.bytes).sum();
+        assert!(
+            total <= PDATA_INDEX_BUDGET_BYTES,
+            "resident {total} exceeded budget {PDATA_INDEX_BUDGET_BYTES}"
+        );
+    }
+
+    #[test]
+    fn pdata_cold_module_skips_rebuild_when_no_candidate_remains() {
+        let roots = [0x1000u32, 0x1200, 0x1400];
+        let verified = [0x1300u32];
+        // Both nearby anchors (0x1400 analyzed, 0x1300 failed) already processed:
+        // querying 0x1480 while Cold must NOT trigger a full DLL rebuild.
+        assert!(!pdata_cold_needs_rebuild(
+            &roots,
+            &verified,
+            &[0x1400u32],
+            |&e| e,
+            &[0x1300u32],
+            0x1480,
+        ));
+        // Querying 0x1280 where 0x1200 is still unanalyzed DOES need a rebuild.
+        assert!(pdata_cold_needs_rebuild(
+            &roots,
+            &verified,
+            &[0x1400u32],
+            |&e| e,
+            &[0x1300u32],
+            0x1280,
+        ));
     }
 }
