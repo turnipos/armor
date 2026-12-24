@@ -4724,3 +4724,31 @@ fn expanded_win32_stdcall_tables_and_spill_survival() {
         "memcpy seeing spilled ptr with arg_lo < top must escape Call"
     );
 }
+
+#[test]
+fn index_parse_shrinks_all_tables_to_fit() {
+    let mut code = Vec::new();
+    for _ in 0..40 {
+        code.extend_from_slice(&asm(|a| {
+            a.push(ebp).unwrap();
+            a.mov(ebp, esp).unwrap();
+            a.call(0x40_1000u64).unwrap();
+            a.pop(ebp).unwrap();
+            a.ret().unwrap();
+        }));
+    }
+    let img = image(&code, &[TEXT], |_| {});
+    let ix = Index::parse(BASE, &img).expect("Index::parse");
+    assert_eq!(ix.exec.capacity(), ix.exec.len());
+    assert_eq!(ix.slots.capacity(), ix.slots.len());
+    assert_eq!(ix.roots.capacity(), ix.roots.len());
+    assert_eq!(ix.ext.capacity(), ix.ext.len());
+    assert_eq!(ix.rel32.capacity(), ix.rel32.len());
+    assert_eq!(ix.eh.capacity(), ix.eh.len());
+    assert_eq!(ix.ptrs.capacity(), ix.ptrs.len());
+    assert_eq!(ix.ro.capacity(), ix.ro.len());
+    assert_eq!(ix.rel_src.capacity(), ix.rel_src.len());
+    assert_eq!(ix.ro_rel_src.capacity(), ix.ro_rel_src.len());
+    assert_eq!(ix.rel_sites.capacity(), ix.rel_sites.len());
+    assert_eq!(ix.anch.capacity(), ix.anch.len());
+}
