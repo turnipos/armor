@@ -2313,6 +2313,183 @@ impl<R: Copy> Inst<R> {
         }
     }
 
+    /// Visit every register in `self` without rebuilding the instruction.
+    /// `f` sees uses before defs in the exact same order as [`Inst::map`].
+    #[inline]
+    pub fn visit_regs(&self, f: &mut impl FnMut(R, Kind)) {
+        use Inst::*;
+        use Kind::*;
+        match *self {
+            Alu { rd, rn, rm, .. }
+            | Extr { rd, rn, rm, .. }
+            | ShiftV { rd, rn, rm, .. }
+            | MulHi { rd, rn, rm, .. }
+            | Div { rd, rn, rm, .. }
+            | Crc32c { rd, rn, rm, .. }
+            | Csel { rd, rn, rm, .. }
+            | Carry { rd, rn, rm, .. }
+            | Tbl { rd, rn, rm }
+            | LdReg { rt: rd, rn, rm, .. }
+            | LdRegQ { rt: rd, rn, rm, .. }
+            | LdRegD { rt: rd, rn, rm, .. }
+            | LdRegS { rt: rd, rn, rm, .. }
+            | VLogic { rd, rn, rm, .. }
+            | VAdd { rd, rn, rm, .. }
+            | V3 { rd, rn, rm, .. }
+            | FcmScalar { rd, rn, rm, .. }
+            | MulL { rd, rn, rm, .. }
+            | Ext { rd, rn, rm, .. }
+            | Pmull { rd, rn, rm }
+            | Pmull2 { rd, rn, rm }
+            | FScalar2 { rd, rn, rm, .. }
+            | Fcsel { rd, rn, rm, .. } => {
+                f(rn, Use);
+                f(rm, Use);
+                f(rd, Def);
+            }
+            Atomic { rs, rt, rn, .. } => {
+                f(rs, Use);
+                f(rn, Use);
+                f(rt, Def);
+            }
+            MulAdd { rd, rn, rm, ra, .. } | FMulAdd { rd, rn, rm, ra, .. } => {
+                f(rn, Use);
+                f(rm, Use);
+                f(ra, Use);
+                f(rd, Def);
+            }
+            AddImm { rd, rn, .. }
+            | LogImm { rd, rn, .. }
+            | Unary { rd, rn, .. }
+            | Ld { rt: rd, rn, .. }
+            | LdSigned { rt: rd, rn, .. }
+            | LdAcq { rt: rd, rn, .. }
+            | LdQ { rt: rd, rn, .. }
+            | LdD { rt: rd, rn, .. }
+            | LdS { rt: rd, rn, .. }
+            | FmovToV { rd, rn, .. }
+            | FmovFromV { rd, rn, .. }
+            | FmovD { rd, rn }
+            | Umov { rd, rn, .. }
+            | DupGpr { rd, rn, .. }
+            | DupElem { rd, rn, .. }
+            | Aesmc { rd, rn }
+            | Aesimc { rd, rn }
+            | Sha1h { rd, rn }
+            | Fcvtzs { rd, rn, .. } => {
+                f(rn, Use);
+                f(rd, Def);
+            }
+            MovWide { op, rd, .. } => f(rd, if op == MovOp::K { UseDef } else { Def }),
+            Bitfield { op, rd, rn, .. } => {
+                f(rn, Use);
+                f(rd, if op == BfOp::Bfm { UseDef } else { Def });
+            }
+            Bsl { rd, rn, rm }
+            | Bit { rd, rn, rm }
+            | Bif { rd, rn, rm }
+            | Sha1c { rd, rn, rm }
+            | Sha1p { rd, rn, rm }
+            | Sha1m { rd, rn, rm }
+            | Sha1su0 { rd, rn, rm }
+            | Sha256h { rd, rn, rm }
+            | Sha256h2 { rd, rn, rm }
+            | Sha256su1 { rd, rn, rm }
+            | VFmla { rd, rn, rm, .. } => {
+                f(rn, Use);
+                f(rm, Use);
+                f(rd, UseDef);
+            }
+            Casal { rs, rt, rn, .. } => {
+                f(rt, Use);
+                f(rn, Use);
+                f(rs, UseDef);
+            }
+            InsLane0 { rd, rn, .. }
+            | InsElem { rd, rn, .. }
+            | InsGpr { rd, rn, .. }
+            | Aese { rd, rn }
+            | Aesd { rd, rn }
+            | Sha1su1 { rd, rn }
+            | Sha256su0 { rd, rn } => {
+                f(rn, Use);
+                f(rd, UseDef);
+            }
+            V2 { op, q, rd, rn, .. } => {
+                f(rn, Use);
+                f(rd, if op.merges(q) { UseDef } else { Def });
+            }
+            VShift { op, rd, rn, .. } => {
+                f(rn, Use);
+                f(rd, if op == VSh::Usra { UseDef } else { Def });
+            }
+            FScalar1 { merge, rd, rn, .. } | Scvtf { merge, rd, rn, .. } => {
+                f(rn, Use);
+                f(rd, if merge { UseDef } else { Def });
+            }
+            LdpX { rt, rt2, rn, .. } | LdpQ { rt, rt2, rn, .. } | Ldaxp { rt, rt2, rn } => {
+                f(rn, Use);
+                f(rt, Def);
+                f(rt2, Def);
+            }
+            St { rt, rn, .. }
+            | StRel { rt, rn, .. }
+            | StQ { rt, rn, .. }
+            | StD { rt, rn, .. }
+            | StS { rt, rn, .. } => {
+                f(rt, Use);
+                f(rn, Use);
+            }
+            StReg { rt, rn, rm, .. }
+            | StRegQ { rt, rn, rm, .. }
+            | StRegD { rt, rn, rm, .. }
+            | StRegS { rt, rn, rm, .. } => {
+                f(rt, Use);
+                f(rn, Use);
+                f(rm, Use);
+            }
+            StpX { rt, rt2, rn, .. } | StpQ { rt, rt2, rn, .. } => {
+                f(rt, Use);
+                f(rt2, Use);
+                f(rn, Use);
+            }
+            StpXPost { rt, rt2, rn, .. } => {
+                f(rt, Use);
+                f(rt2, Use);
+                f(rn, UseDef);
+            }
+            Stlxp { rs, rt, rt2, rn } => {
+                f(rt, Use);
+                f(rt2, Use);
+                f(rn, Use);
+                f(rs, UseDef);
+            }
+            Fcmp { rn, rm, .. } => {
+                f(rn, Use);
+                f(rm, Use);
+            }
+            Rmif { rn, .. }
+            | MsrNzcv { rn }
+            | MsrFp { rn, .. }
+            | LdpD { rn, .. }
+            | StpD { rn, .. }
+            | Cbz { rt: rn, .. }
+            | Tbz { rt: rn, .. }
+            | Br(rn)
+            | Blr(rn)
+            | Ret(rn) => f(rn, Use),
+            MrsNzcv { rd }
+            | MrsSys { rd, .. }
+            | MrsFp { rd, .. }
+            | Adr { rd, .. }
+            | LdrLit { rd, .. }
+            | Movi { rd, .. }
+            | Movi32 { rd, .. }
+            | Movi8 { rd, .. } => f(rd, Def),
+            Cfinv | Dmb(_) | Isb | B(_) | Bl(_) | Bcond(_, _) | Brk(_) | Nop | Axflag => {}
+        }
+    }
+
     /// No effect besides its register results: removable when they are unused.
     pub fn is_pure(&self) -> bool {
         use Inst::*;

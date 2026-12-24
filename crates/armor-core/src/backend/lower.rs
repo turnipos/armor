@@ -24,7 +24,6 @@ use crate::state::{self, Reason};
 use crate::{Error, Features};
 use alloc::boxed::Box;
 use alloc::format;
-use alloc::vec;
 use alloc::vec::Vec;
 
 /// Inline zero-allocation key for [`Lower::align_key`] (at most 12 additive terms).
@@ -53,7 +52,7 @@ impl PartialEq for AlignKey {
 }
 impl Eq for AlignKey {}
 
-/// Lightweight undo marker for `fault_stub_sp` and `FlagsSel` skips.
+/// Lightweight undo marker for `fault_stub_sp`, `FlagsSel` skips, and inline side exits.
 pub(super) struct UndoMark {
     prev_active: bool,
     vreg_len: usize,
@@ -61,6 +60,10 @@ pub(super) struct UndoMark {
     nzcv_len: usize,
     stored_len: usize,
     bits_len: usize,
+    a16_len: usize,
+    a32_len: usize,
+    a16_keys_len: usize,
+    a32_keys_len: usize,
     nzcv: Option<(Value, Form)>,
     cmp0: Option<Value>,
     cur_sp: Option<SpState>,
@@ -77,7 +80,9 @@ pub(crate) const UNWINDLESS_SP_GAP: u32 = 0x2000;
 pub(super) struct LowerBufs {
     out: Vec<MInst>,
     par_moves: Vec<(PReg, Reg)>,
+    edge_moves: Vec<(u32, Reg)>,
     stubs: Vec<MInst>,
+    way1_buf: Vec<MInst>,
     vreg: Vec<Option<Reg>>,
     zx: Vec<bool>,
     vec: Vec<bool>,
@@ -122,16 +127,23 @@ pub(super) struct LowerBufs {
     undo_x87: Vec<(u32, Option<Reg>)>,
     undo_nzcv: Vec<(u32, Option<Reg>)>,
     undo_stored: Vec<(u32, bool)>,
+    undo_a16: Vec<u32>,
+    undo_a32: Vec<u32>,
     dag_idom: Vec<usize>,
     dag_param_vreg: Vec<Option<Reg>>,
     dag_block_out: Vec<Option<PathState>>,
     upper_root: Vec<Option<(u8, u8)>>,
     upper_dem: Vec<u8>,
+    upper_def_in_loop: Vec<bool>,
+    upper_in_loop_pcs: Vec<u64>,
+    upper_blk_preds: Vec<u32>,
+    upper_post_restore: Vec<bool>,
     uses: Vec<u32>,
     block_labels: Vec<Label>,
     preds: Vec<u32>,
     preds_list: Vec<Vec<usize>>,
     ab: Option<Box<AnalyseBufs>>,
+    loop_bufs: Option<Box<super::loops::LoopBufs>>,
     mark_stack: Vec<(Value, FlagSet)>,
 }
 
@@ -150,12 +162,16 @@ pub(super) struct AnalyseBufs {
     memo: Vec<Option<bool>>,
 }
 
-/// `vec![Vec::new(); n]` reusing `v`'s rows.
+/// Ensure `v` has at least `n` cleared rows without truncating extra rows
+/// (so inner `Vec` capacities stay warm across compiles). Callers slice `&v[..n]`.
 fn rows<T>(v: &mut Vec<Vec<T>>, n: usize) -> Vec<Vec<T>> {
     let mut v = core::mem::take(v);
-    v.truncate(n);
-    v.iter_mut().for_each(Vec::clear);
-    v.resize_with(n, Vec::new);
+    if v.len() < n {
+        v.resize_with(n, Vec::new);
+    }
+    for row in &mut v[..n] {
+        row.clear();
+    }
     v
 }
 
@@ -178,6 +194,7 @@ impl LowerBufs {
     pub(super) fn recycle(&mut self, low: Lowered) {
         self.out = low.code;
         self.par_moves = low.par_moves;
+        self.edge_moves = low.edge_moves;
         self.pinned = low.pinned;
         self.exits = low.exits;
         self.ic_sites = low.ic_sites;
@@ -189,6 +206,7 @@ impl LowerBufs {
 pub(super) struct Lowered {
     pub code: Vec<MInst>,
     pub par_moves: Vec<(PReg, Reg)>,
+    pub edge_moves: Vec<(u32, Reg)>,
     pub nvregs: u32,
     /// Virtual registers that start in a fixed register (guest entry values).
     pub pinned: Vec<(u32, PReg)>,
@@ -293,7 +311,9 @@ pub(super) struct Lower<'a> {
     pub f: &'a Func,
     pub out: Vec<MInst>,
     par_moves: Vec<(PReg, Reg)>,
+    edge_moves: Vec<(u32, Reg)>,
     stubs: Vec<MInst>,
+    way1_buf: Vec<MInst>,
     pub(super) vreg: Vec<Option<Reg>>,
     /// Per IR value: its register holds the value zero-extended to 64 bits.
     pub(super) zx: Vec<bool>,
@@ -442,6 +462,8 @@ pub(super) struct Lower<'a> {
     skip_l1_poll: bool,
     /// True when the region contains scalar FP ops that query `dead_upper_lane` on `afp`.
     has_scalar_fp_ops: bool,
+    /// True when the region defines at least one `Ty::V128` value.
+    has_v128: bool,
     /// Active in-region inner-loop metadata (`Options.in_region_loops`).
     pub(super) loop_info: Option<Box<LoopInfo>>,
     /// True while lowering inside `in_loop` blocks (fuel & loop x87_fp still active).
@@ -457,12 +479,19 @@ pub(super) struct Lower<'a> {
     undo_x87: Vec<(u32, Option<Reg>)>,
     undo_nzcv: Vec<(u32, Option<Reg>)>,
     undo_stored: Vec<(u32, bool)>,
+    undo_a16: Vec<u32>,
+    undo_a32: Vec<u32>,
     dag_idom: Vec<usize>,
     dag_param_vreg: Vec<Option<Reg>>,
     dag_block_out: Vec<Option<PathState>>,
     upper_root: Vec<Option<(u8, u8)>>,
     upper_dem: Vec<u8>,
+    upper_def_in_loop: Vec<bool>,
+    upper_in_loop_pcs: Vec<u64>,
+    upper_blk_preds: Vec<u32>,
+    upper_post_restore: Vec<bool>,
     ab: Option<Box<AnalyseBufs>>,
+    pub(super) loop_bufs: Option<Box<super::loops::LoopBufs>>,
     mark_stack: Vec<(Value, FlagSet)>,
 }
 
@@ -513,11 +542,18 @@ impl<'a> Lower<'a> {
     #[inline(never)]
     fn new(f: &'a Func, feat: &Features, opts: CompileOpts, bufs: &mut LowerBufs) -> Lower<'a> {
         let n = f.insts.len();
+        let mut path_pool = core::mem::take(&mut bufs.path_pool);
+        let mut dag_block_out = core::mem::take(&mut bufs.dag_block_out);
+        for ps in dag_block_out.drain(..).flatten() {
+            path_pool.push(ps);
+        }
         Lower {
             f,
             out: empty(&mut bufs.out),
             par_moves: empty(&mut bufs.par_moves),
+            edge_moves: empty(&mut bufs.edge_moves),
             stubs: empty(&mut bufs.stubs),
+            way1_buf: empty(&mut bufs.way1_buf),
             vreg: filled(&mut bufs.vreg, n, None),
             zx: filled(&mut bufs.zx, n, false),
             nv: 0,
@@ -602,21 +638,29 @@ impl<'a> Lower<'a> {
             x87_sync: Self::needs_x87_sync(f),
             skip_l1_poll: Self::is_skip_l1_poll(f),
             has_scalar_fp_ops: false,
+            has_v128: false,
             loop_info: None,
             in_loop_active: false,
             in_loop_cold_exit: false,
-            path_pool: empty(&mut bufs.path_pool),
+            path_pool,
             undo_active: false,
             undo_vreg: empty(&mut bufs.undo_vreg),
             undo_x87: empty(&mut bufs.undo_x87),
             undo_nzcv: empty(&mut bufs.undo_nzcv),
             undo_stored: empty(&mut bufs.undo_stored),
+            undo_a16: empty(&mut bufs.undo_a16),
+            undo_a32: empty(&mut bufs.undo_a32),
             dag_idom: empty(&mut bufs.dag_idom),
             dag_param_vreg: empty(&mut bufs.dag_param_vreg),
-            dag_block_out: empty(&mut bufs.dag_block_out),
+            dag_block_out,
             upper_root: empty(&mut bufs.upper_root),
             upper_dem: empty(&mut bufs.upper_dem),
+            upper_def_in_loop: empty(&mut bufs.upper_def_in_loop),
+            upper_in_loop_pcs: empty(&mut bufs.upper_in_loop_pcs),
+            upper_blk_preds: empty(&mut bufs.upper_blk_preds),
+            upper_post_restore: empty(&mut bufs.upper_post_restore),
             ab: bufs.ab.take(),
+            loop_bufs: bufs.loop_bufs.take(),
             mark_stack: empty(&mut bufs.mark_stack),
         }
     }
@@ -632,10 +676,11 @@ pub(super) fn lower(
 ) -> Result<Lowered, Error> {
     let mut l = Lower::new(f, feat, opts, bufs);
     l.analyse();
+    let nb = f.blocks.len();
     let mut block_labels: Vec<Label> = empty(&mut bufs.block_labels);
-    block_labels.extend((0..f.blocks.len()).map(|_| l.label()));
-    let mut preds = filled(&mut bufs.preds, f.blocks.len(), 0u32);
-    let mut preds_list: Vec<Vec<usize>> = rows(&mut bufs.preds_list, f.blocks.len());
+    block_labels.extend((0..nb).map(|_| l.label()));
+    let mut preds = filled(&mut bufs.preds, nb, 0u32);
+    let mut preds_list: Vec<Vec<usize>> = rows(&mut bufs.preds_list, nb);
     for (bi, b) in f.blocks.iter().enumerate() {
         if let Some(t) = &b.term {
             for s in t.succs() {
@@ -646,8 +691,8 @@ pub(super) fn lower(
     }
     if opts.in_region_loops {
         probe(crate::Stage::Lower);
-        l.loop_info = l.detect_loop(&preds_list);
-        l.refold_preheader_aligned_addrs(&preds_list);
+        l.loop_info = l.detect_loop(&preds_list[..nb]);
+        l.refold_preheader_aligned_addrs(&preds_list[..nb]);
         if l.loop_defers_backedge_flags() {
             // Sink PF/AF/cfinv out of hot loop bodies into cold exits, yields, and fault stubs.
             for (bi, b) in f.blocks.iter().enumerate() {
@@ -660,7 +705,7 @@ pub(super) fn lower(
         }
     }
     let is_loop = l.loop_info.is_some();
-    if !l.feat.afp || l.has_scalar_fp_ops {
+    if (!l.feat.afp && l.has_v128) || l.has_scalar_fp_ops {
         l.analyse_upper_lanes();
     }
     l.emit_x87_top_guard();
@@ -676,7 +721,7 @@ pub(super) fn lower(
     if is_single_trace(f, &preds) {
         l.lower_single_trace(&block_labels, &preds)?;
     } else {
-        l.lower_dag(&block_labels, &preds, &preds_list)?;
+        l.lower_dag(&block_labels, &preds, &preds_list[..nb])?;
     }
     l.emit_collected_stubs();
     let mut code = l.out;
@@ -684,6 +729,7 @@ pub(super) fn lower(
     code.append(&mut l.stubs);
     probe(crate::Stage::Lower);
     bufs.stubs = l.stubs;
+    bufs.way1_buf = l.way1_buf;
     bufs.vreg = l.vreg;
     bufs.zx = l.zx;
     bufs.hot_live = l.hot_live;
@@ -724,13 +770,20 @@ pub(super) fn lower(
     bufs.undo_x87 = l.undo_x87;
     bufs.undo_nzcv = l.undo_nzcv;
     bufs.undo_stored = l.undo_stored;
+    bufs.undo_a16 = l.undo_a16;
+    bufs.undo_a32 = l.undo_a32;
     bufs.dag_idom = l.dag_idom;
     bufs.dag_param_vreg = l.dag_param_vreg;
     bufs.dag_block_out = l.dag_block_out;
     bufs.upper_root = l.upper_root;
     bufs.upper_dem = l.upper_dem;
+    bufs.upper_def_in_loop = l.upper_def_in_loop;
+    bufs.upper_in_loop_pcs = l.upper_in_loop_pcs;
+    bufs.upper_blk_preds = l.upper_blk_preds;
+    bufs.upper_post_restore = l.upper_post_restore;
     bufs.uses = l.uses;
     bufs.ab = l.ab;
+    bufs.loop_bufs = l.loop_bufs;
     bufs.mark_stack = l.mark_stack;
     bufs.block_labels = block_labels;
     bufs.preds = preds;
@@ -738,6 +791,7 @@ pub(super) fn lower(
     Ok(Lowered {
         code,
         par_moves: l.par_moves,
+        edge_moves: l.edge_moves,
         nvregs: l.nv,
         pinned: l.pinned,
         labels: l.labels,
@@ -1936,149 +1990,152 @@ impl<'a> Lower<'a> {
             }
         }
         // Non-AFP (`!afp`) zero-upper-lane tracking for `V128` values (and V128 block params).
-        for (bi, b) in f.blocks.iter().enumerate() {
-            for (pi, &p) in b.params.iter().enumerate() {
-                if f.ty(p) != Ty::V128 || br_preds[bi].is_empty() {
-                    continue;
-                }
-                let mut all_s = true;
-                let mut all_d = true;
-                for &pred in &br_preds[bi] {
-                    if let Some(Term::Br(_, args)) = &f.blocks[pred].term {
-                        let a = args[pi];
-                        all_s &= self.uz_s[a.0 as usize];
-                        all_d &= self.uz_d[a.0 as usize];
-                    } else {
-                        all_s = false;
-                        all_d = false;
+        self.has_v128 = f.insts.iter().any(|i| i.ty == Ty::V128);
+        if self.has_v128 {
+            for (bi, b) in f.blocks.iter().enumerate() {
+                for (pi, &p) in b.params.iter().enumerate() {
+                    if f.ty(p) != Ty::V128 || br_preds[bi].is_empty() {
+                        continue;
                     }
-                }
-                self.uz_s[p.0 as usize] = all_s;
-                self.uz_d[p.0 as usize] = all_d || all_s;
-            }
-            for &v in &b.insts {
-                if f.ty(v) != Ty::V128 {
-                    continue;
-                }
-                let (s, d) = match f.op(v) {
-                    Op::VFromInt(a) => match f.ty(a) {
-                        Ty::I32 => (true, true),
-                        Ty::I64 => {
-                            let s = self.konst(a).is_some_and(|c| c >> 32 == 0)
-                                || matches!(
-                                    f.op(a),
-                                    Op::Cast(Cast::Zext, x) if f.ty(x).bits() <= 32
-                                );
-                            (s, true)
-                        }
-                        _ => (false, false),
-                    },
-                    Op::VZext64(a) => (self.uz_s[a.0 as usize], true),
-                    Op::VBin(vop, a, b) => match vop {
-                        VOp::Xor | VOp::AndNot | VOp::Sub(_) | VOp::SubSat { .. } if a == b => {
-                            (true, true)
-                        }
-                        VOp::And => (
-                            self.uz_s[a.0 as usize] || self.uz_s[b.0 as usize],
-                            self.uz_d[a.0 as usize] || self.uz_d[b.0 as usize],
-                        ),
-                        VOp::AndNot => (self.uz_s[b.0 as usize], self.uz_d[b.0 as usize]),
-                        VOp::Or | VOp::Xor => (
-                            self.uz_s[a.0 as usize] && self.uz_s[b.0 as usize],
-                            self.uz_d[a.0 as usize] && self.uz_d[b.0 as usize],
-                        ),
-                        VOp::Add(e) | VOp::Sub(e) | VOp::MulLo(e) => (
-                            e <= 2 && self.uz_s[a.0 as usize] && self.uz_s[b.0 as usize],
-                            self.uz_d[a.0 as usize] && self.uz_d[b.0 as usize],
-                        ),
-                        VOp::Shift(VShift::Lshr, _) => {
-                            (self.uz_s[a.0 as usize], self.uz_d[a.0 as usize])
-                        }
-                        VOp::Shift(VShift::Ashr, e) => {
-                            (e <= 2 && self.uz_s[a.0 as usize], self.uz_d[a.0 as usize])
-                        }
-                        _ => (false, false),
-                    },
-                    Op::VShiftImm {
-                        kind: VShift::Lshr,
-                        a,
-                        ..
-                    } => (self.uz_s[a.0 as usize], self.uz_d[a.0 as usize]),
-                    Op::VShiftImm {
-                        kind: VShift::Ashr,
-                        esz,
-                        a,
-                        ..
-                    } => (esz <= 2 && self.uz_s[a.0 as usize], self.uz_d[a.0 as usize]),
-                    Op::VByteShift {
-                        left: false,
-                        a,
-                        amt,
-                    } => {
-                        if amt >= 12 {
-                            (true, true)
-                        } else if amt >= 8 {
-                            (self.uz_d[a.0 as usize], true)
+                    let mut all_s = true;
+                    let mut all_d = true;
+                    for &pred in &br_preds[bi] {
+                        if let Some(Term::Br(_, args)) = &f.blocks[pred].term {
+                            let a = args[pi];
+                            all_s &= self.uz_s[a.0 as usize];
+                            all_d &= self.uz_d[a.0 as usize];
                         } else {
-                            (false, false)
+                            all_s = false;
+                            all_d = false;
                         }
                     }
-                    Op::FCvtV {
-                        kind: CvtV::PdToDq { .. } | CvtV::PdToPs,
-                        ..
+                    self.uz_s[p.0 as usize] = all_s;
+                    self.uz_d[p.0 as usize] = all_d || all_s;
+                }
+                for &v in &b.insts {
+                    if f.ty(v) != Ty::V128 {
+                        continue;
                     }
-                    | Op::FCvtPsToPh { hi: None, .. } => (false, true),
-                    Op::VInsLow { base, v: x, esz } => {
-                        if esz == 2 {
-                            (self.uz_s[base.0 as usize], self.uz_d[base.0 as usize])
-                        } else {
-                            (
-                                self.uz_d[base.0 as usize] && self.uz_s[x.0 as usize],
-                                self.uz_d[base.0 as usize],
-                            )
+                    let (s, d) = match f.op(v) {
+                        Op::VFromInt(a) => match f.ty(a) {
+                            Ty::I32 => (true, true),
+                            Ty::I64 => {
+                                let s = self.konst(a).is_some_and(|c| c >> 32 == 0)
+                                    || matches!(
+                                        f.op(a),
+                                        Op::Cast(Cast::Zext, x) if f.ty(x).bits() <= 32
+                                    );
+                                (s, true)
+                            }
+                            _ => (false, false),
+                        },
+                        Op::VZext64(a) => (self.uz_s[a.0 as usize], true),
+                        Op::VBin(vop, a, b) => match vop {
+                            VOp::Xor | VOp::AndNot | VOp::Sub(_) | VOp::SubSat { .. } if a == b => {
+                                (true, true)
+                            }
+                            VOp::And => (
+                                self.uz_s[a.0 as usize] || self.uz_s[b.0 as usize],
+                                self.uz_d[a.0 as usize] || self.uz_d[b.0 as usize],
+                            ),
+                            VOp::AndNot => (self.uz_s[b.0 as usize], self.uz_d[b.0 as usize]),
+                            VOp::Or | VOp::Xor => (
+                                self.uz_s[a.0 as usize] && self.uz_s[b.0 as usize],
+                                self.uz_d[a.0 as usize] && self.uz_d[b.0 as usize],
+                            ),
+                            VOp::Add(e) | VOp::Sub(e) | VOp::MulLo(e) => (
+                                e <= 2 && self.uz_s[a.0 as usize] && self.uz_s[b.0 as usize],
+                                self.uz_d[a.0 as usize] && self.uz_d[b.0 as usize],
+                            ),
+                            VOp::Shift(VShift::Lshr, _) => {
+                                (self.uz_s[a.0 as usize], self.uz_d[a.0 as usize])
+                            }
+                            VOp::Shift(VShift::Ashr, e) => {
+                                (e <= 2 && self.uz_s[a.0 as usize], self.uz_d[a.0 as usize])
+                            }
+                            _ => (false, false),
+                        },
+                        Op::VShiftImm {
+                            kind: VShift::Lshr,
+                            a,
+                            ..
+                        } => (self.uz_s[a.0 as usize], self.uz_d[a.0 as usize]),
+                        Op::VShiftImm {
+                            kind: VShift::Ashr,
+                            esz,
+                            a,
+                            ..
+                        } => (esz <= 2 && self.uz_s[a.0 as usize], self.uz_d[a.0 as usize]),
+                        Op::VByteShift {
+                            left: false,
+                            a,
+                            amt,
+                        } => {
+                            if amt >= 12 {
+                                (true, true)
+                            } else if amt >= 8 {
+                                (self.uz_d[a.0 as usize], true)
+                            } else {
+                                (false, false)
+                            }
                         }
-                    }
-                    Op::FBin {
-                        scalar: true,
-                        esz,
-                        a,
-                        ..
-                    }
-                    | Op::FSqrt {
-                        scalar: true,
-                        esz,
-                        base: a,
-                        ..
-                    }
-                    | Op::FRound {
-                        scalar: true,
-                        esz,
-                        base: a,
-                        ..
-                    }
-                    | Op::FCvt {
-                        to: esz, base: a, ..
-                    }
-                    | Op::FFromInt { esz, base: a, .. }
-                    | Op::FFma {
-                        scalar: true,
-                        esz,
-                        base: a,
-                        ..
-                    }
-                    | Op::FCmpMask {
-                        scalar: true,
-                        esz,
-                        a,
-                        ..
-                    } => (esz == 2 && self.uz_s[a.0 as usize], self.uz_d[a.0 as usize]),
-                    Op::FRecip {
-                        scalar: true, base, ..
-                    } => (self.uz_s[base.0 as usize], self.uz_d[base.0 as usize]),
-                    _ => (false, false),
-                };
-                self.uz_s[v.0 as usize] = s;
-                self.uz_d[v.0 as usize] = d || s;
+                        Op::FCvtV {
+                            kind: CvtV::PdToDq { .. } | CvtV::PdToPs,
+                            ..
+                        }
+                        | Op::FCvtPsToPh { hi: None, .. } => (false, true),
+                        Op::VInsLow { base, v: x, esz } => {
+                            if esz == 2 {
+                                (self.uz_s[base.0 as usize], self.uz_d[base.0 as usize])
+                            } else {
+                                (
+                                    self.uz_d[base.0 as usize] && self.uz_s[x.0 as usize],
+                                    self.uz_d[base.0 as usize],
+                                )
+                            }
+                        }
+                        Op::FBin {
+                            scalar: true,
+                            esz,
+                            a,
+                            ..
+                        }
+                        | Op::FSqrt {
+                            scalar: true,
+                            esz,
+                            base: a,
+                            ..
+                        }
+                        | Op::FRound {
+                            scalar: true,
+                            esz,
+                            base: a,
+                            ..
+                        }
+                        | Op::FCvt {
+                            to: esz, base: a, ..
+                        }
+                        | Op::FFromInt { esz, base: a, .. }
+                        | Op::FFma {
+                            scalar: true,
+                            esz,
+                            base: a,
+                            ..
+                        }
+                        | Op::FCmpMask {
+                            scalar: true,
+                            esz,
+                            a,
+                            ..
+                        } => (esz == 2 && self.uz_s[a.0 as usize], self.uz_d[a.0 as usize]),
+                        Op::FRecip {
+                            scalar: true, base, ..
+                        } => (self.uz_s[base.0 as usize], self.uz_d[base.0 as usize]),
+                        _ => (false, false),
+                    };
+                    self.uz_s[v.0 as usize] = s;
+                    self.uz_d[v.0 as usize] = d || s;
+                }
             }
         }
         self.analyse_x87_fp_params();
@@ -2604,11 +2661,11 @@ impl<'a> Lower<'a> {
         }
 
         let is_loop = self.loop_info.is_some();
-        let mut def_in_loop = vec![false; n];
-        let mut in_loop_pcs: Vec<u64> = Vec::new();
+        let mut def_in_loop = filled(&mut self.upper_def_in_loop, n, false);
+        let mut in_loop_pcs = empty(&mut self.upper_in_loop_pcs);
         let mut has_multi_pred_post_merge = false;
         if let Some(li) = &self.loop_info {
-            let mut blk_preds = vec![0u32; nb];
+            let mut blk_preds = filled(&mut self.upper_blk_preds, nb, 0u32);
             for b in &f.blocks {
                 if let Some(t) = &b.term {
                     for s in t.succs() {
@@ -2631,6 +2688,7 @@ impl<'a> Lower<'a> {
                     has_multi_pred_post_merge = true;
                 }
             }
+            self.upper_blk_preds = blk_preds;
         }
         let mut loop_cand: [Option<u8>; 16] = [None; 16];
         if let Some(li) = &self.loop_info {
@@ -2714,7 +2772,7 @@ impl<'a> Lower<'a> {
         // once in `leave_loop_to_post()` so `!in_loop` ops like `cvtss2sd` never poison
         // the hot loop body's `saved_scalar_xmm` analysis).
         let mut dem = core::mem::take(&mut self.upper_dem);
-        let mut post_restore = vec![false; n];
+        let mut post_restore = filled(&mut self.upper_post_restore, n, false);
         let run_pass_b =
             |loop_saved: &[Option<u8>; 16], dem: &mut Vec<u8>, post_restore: &mut Vec<bool>| {
                 let is_eligible_root = |r: Option<(u8, u8)>| -> Option<(u8, u8)> {
@@ -3010,6 +3068,9 @@ impl<'a> Lower<'a> {
         }
         self.upper_root = root;
         self.upper_dem = dem;
+        self.upper_def_in_loop = def_in_loop;
+        self.upper_in_loop_pcs = in_loop_pcs;
+        self.upper_post_restore = post_restore;
     }
 
     /// Two operands of the same binary op represent the same value (including
@@ -3153,12 +3214,12 @@ impl<'a> Lower<'a> {
                 return Ok((els.0 as usize, true));
             }
             self.branch_if_cold(cond, block_labels[then.0 as usize])?;
-            let saved = (self.save_path_state(), self.x87_fp, self.in_loop_active);
+            let saved = (self.undo_begin(), self.x87_fp, self.in_loop_active);
             self.out.push(MInst::TrapBegin);
             self.out.push(MInst::Label(block_labels[then.0 as usize]));
             self.terminate(then)?;
             self.out.push(MInst::TrapEnd);
-            self.restore_saved_path_state(saved.0);
+            self.undo_restore(saved.0);
             self.x87_fp = saved.1;
             self.in_loop_active = saved.2;
             self.note_not_taken_aligned16(cond);
@@ -3183,12 +3244,12 @@ impl<'a> Lower<'a> {
             // Hot back-edge exit (when compiled without in-region loops): keep inline
             // so the hot loop iteration falls through without jumping to cold code.
             self.branch_unless(cond, block_labels[els.0 as usize])?;
-            let saved = (self.save_path_state(), self.x87_fp, self.in_loop_active);
+            let saved = (self.undo_begin(), self.x87_fp, self.in_loop_active);
             self.out.push(MInst::SideExitBegin);
             self.out.push(MInst::Label(block_labels[then.0 as usize]));
             self.terminate(then)?;
             self.out.push(MInst::SideExitEnd);
-            self.restore_saved_path_state(saved.0);
+            self.undo_restore(saved.0);
             self.x87_fp = saved.1;
             self.in_loop_active = saved.2;
             Ok((els.0 as usize, true))
@@ -3198,12 +3259,12 @@ impl<'a> Lower<'a> {
             // so the straight-line continuation `els` falls through with zero jump-over
             // branch and compact hot I-cache.
             self.branch_if_cold(cond, block_labels[then.0 as usize])?;
-            let saved = (self.save_path_state(), self.x87_fp, self.in_loop_active);
+            let saved = (self.undo_begin(), self.x87_fp, self.in_loop_active);
             self.out.push(MInst::TrapBegin);
             self.out.push(MInst::Label(block_labels[then.0 as usize]));
             self.terminate(then)?;
             self.out.push(MInst::TrapEnd);
-            self.restore_saved_path_state(saved.0);
+            self.undo_restore(saved.0);
             self.x87_fp = saved.1;
             self.in_loop_active = saved.2;
             Ok((els.0 as usize, true))
@@ -3427,7 +3488,7 @@ impl<'a> Lower<'a> {
                         self.leave_x87_fp();
                     }
                     let params = &f.block(*t).params;
-                    let mut moves: Vec<(u32, Reg)> = Vec::with_capacity(args.len());
+                    let edge_start = self.edge_moves.len() as u32;
                     let mut fl_edge: Option<(Value, Value)> = None;
                     // Materialise all non-flags args BEFORE setting flags so deferred
                     // `Cond`/`Icmp` materialisation cannot clobber NZCV.
@@ -3440,15 +3501,20 @@ impl<'a> Lower<'a> {
                             } else {
                                 self.val(a)?
                             };
-                            moves.push((pv, ra));
+                            self.edge_moves.push((pv, ra));
                         }
                     }
+                    let edge_len = (self.edge_moves.len() as u32 - edge_start) as u16;
                     if let Some((p_fl, arg_fl)) = fl_edge {
                         let demand = self.flag_demand[p_fl.0 as usize];
                         self.flags_edge_for_demand(arg_fl, demand)?;
                     }
                     block_out[bi] = Some(self.save_path_state());
-                    self.out.push(MInst::Edge { to: t.0, moves });
+                    self.out.push(MInst::Edge {
+                        to: t.0,
+                        start: edge_start,
+                        len: edge_len,
+                    });
                     if t.0 as usize != bi + 1 {
                         self.emit(Inst::B(block_labels[t.0 as usize]));
                     }
@@ -3727,6 +3793,10 @@ impl<'a> Lower<'a> {
             nzcv_len: self.undo_nzcv.len(),
             stored_len: self.undo_stored.len(),
             bits_len: self.bits.len(),
+            a16_len: self.undo_a16.len(),
+            a32_len: self.undo_a32.len(),
+            a16_keys_len: self.aligned16_keys.len(),
+            a32_keys_len: self.aligned32_keys.len(),
             nzcv: self.nzcv,
             cmp0: self.cmp0,
             cur_sp: self.cur_sp,
@@ -3747,6 +3817,14 @@ impl<'a> Lower<'a> {
         for (i, b) in self.undo_stored.drain(m.stored_len..).rev() {
             self.stored[i as usize] = b;
         }
+        for i in self.undo_a16.drain(m.a16_len..).rev() {
+            self.aligned16[i as usize] = false;
+        }
+        for i in self.undo_a32.drain(m.a32_len..).rev() {
+            self.aligned32[i as usize] = false;
+        }
+        self.aligned16_keys.truncate(m.a16_keys_len);
+        self.aligned32_keys.truncate(m.a32_keys_len);
         self.bits.truncate(m.bits_len);
         self.nzcv = m.nzcv;
         self.cmp0 = m.cmp0;
@@ -4656,7 +4734,7 @@ impl<'a> Lower<'a> {
                 if let Reg::V(k) = d {
                     self.pinned.push((k, x87_home(p)));
                 }
-                self.x87_dreg[v.0 as usize] = Some(d);
+                self.set_x87_dreg(v, d);
             }
             Op::GetYmmHi(n) => {
                 if self.vreg[v.0 as usize].is_some() {
@@ -5713,7 +5791,7 @@ impl<'a> Lower<'a> {
                 }
                 if let Some((s, home)) = self.loop_x87_get_home(v) {
                     if let Some(d) = self.loop_x87_pinned[s as usize] {
-                        self.x87_dreg[v.0 as usize] = Some(d);
+                        self.set_x87_dreg(v, d);
                         return Ok(());
                     }
                     let d = self.new_q();
@@ -5721,14 +5799,14 @@ impl<'a> Lower<'a> {
                         self.pinned.push((k, home));
                     }
                     self.loop_x87_pinned[s as usize] = Some(d);
-                    self.x87_dreg[v.0 as usize] = Some(d);
+                    self.set_x87_dreg(v, d);
                     return Ok(());
                 }
                 let (rn, off) = self.x87_st_addr(idx)?;
                 if self.x87_fp_use[v.0 as usize] {
                     let qd = self.new_q();
                     self.emit(Inst::LdD { rt: qd, rn, off });
-                    self.x87_dreg[v.0 as usize] = Some(qd);
+                    self.set_x87_dreg(v, qd);
                 } else {
                     let d = self.new_v();
                     self.emit(Inst::Ld {
@@ -5791,7 +5869,7 @@ impl<'a> Lower<'a> {
                     rn: qa,
                     rm: qb,
                 });
-                self.x87_dreg[v.0 as usize] = Some(qd);
+                self.set_x87_dreg(v, qd);
             }
             Op::X87Un { op, a } => match op {
                 X87UnOp::Abs | X87UnOp::Neg if self.feat.afp => {
@@ -5820,7 +5898,7 @@ impl<'a> Lower<'a> {
                         rd: qd,
                         rn: qa,
                     });
-                    self.x87_dreg[v.0 as usize] = Some(qd);
+                    self.set_x87_dreg(v, qd);
                 }
                 X87UnOp::Sqrt | X87UnOp::RndInt => {
                     self.enter_x87_fp();
@@ -5837,7 +5915,7 @@ impl<'a> Lower<'a> {
                         rd: qd,
                         rn: qa,
                     });
-                    self.x87_dreg[v.0 as usize] = Some(qd);
+                    self.set_x87_dreg(v, qd);
                 }
                 X87UnOp::F32ToF64 => {
                     self.enter_x87_fp();
@@ -5864,7 +5942,7 @@ impl<'a> Lower<'a> {
                         rd: qd,
                         rn: qa,
                     });
-                    self.x87_dreg[v.0 as usize] = Some(qd);
+                    self.set_x87_dreg(v, qd);
                 }
                 X87UnOp::F64ToF32 => {
                     self.enter_x87_fp();
@@ -5879,7 +5957,7 @@ impl<'a> Lower<'a> {
                     });
                     // `fcvt s` zeroes bits 32..: `val` gives the zero-extended
                     // f32 bits on demand; an `fst m32` stores `s` directly.
-                    self.x87_dreg[v.0 as usize] = Some(qd);
+                    self.set_x87_dreg(v, qd);
                 }
                 X87UnOp::I64ToF64 => {
                     self.enter_x87_fp();
@@ -5892,7 +5970,7 @@ impl<'a> Lower<'a> {
                         rd: qd,
                         rn: ra,
                     });
-                    self.x87_dreg[v.0 as usize] = Some(qd);
+                    self.set_x87_dreg(v, qd);
                 }
                 X87UnOp::F64ToI32 { trunc } | X87UnOp::F64ToI64 { trunc } => {
                     self.enter_x87_fp();
@@ -6006,7 +6084,7 @@ impl<'a> Lower<'a> {
                 if ord == Ordering::TsoSplit {
                     self.emit(Inst::Dmb(Barrier::IshLd));
                 }
-                self.x87_dreg[v.0 as usize] = Some(q);
+                self.set_x87_dreg(v, q);
             }
             Op::Store {
                 addr,
@@ -6435,6 +6513,9 @@ impl<'a> Lower<'a> {
             }
             let mut v = a;
             for _ in 0..8 {
+                if self.undo_active && !self.aligned16[v.0 as usize] {
+                    self.undo_a16.push(v.0);
+                }
                 self.aligned16[v.0 as usize] = true;
                 match self.f.op(v) {
                     Op::Bin(BinOp::Add | BinOp::Sub, x, c)
@@ -6451,6 +6532,9 @@ impl<'a> Lower<'a> {
             if mask == 31 {
                 let mut v = a;
                 for _ in 0..8 {
+                    if self.undo_active && !self.aligned32[v.0 as usize] {
+                        self.undo_a32.push(v.0);
+                    }
                     self.aligned32[v.0 as usize] = true;
                     match self.f.op(v) {
                         Op::Bin(BinOp::Add | BinOp::Sub, x, c)
@@ -15127,17 +15211,17 @@ impl<'a> Lower<'a> {
             shift: Shift::Lsl,
             amt: 0,
         }));
-        let mut way1_buf = Vec::new();
+        self.way1_buf.clear();
         l1_probe(
             &mut self.stubs,
-            &mut way1_buf,
+            &mut self.way1_buf,
             SCRATCH1,
             self.fuel_poll,
             slow,
             hit,
             way1,
         );
-        self.stubs.extend(way1_buf);
+        self.stubs.extend_from_slice(&self.way1_buf);
     }
 
     fn fuel_check(&mut self, timeout: Label) {
