@@ -3599,49 +3599,116 @@ impl<H: Host> Cache<H> {
     }
 
     /// For non-Checked, all-masked regions without `inline_ras` (e.g. 32-bit
-    /// `Mode::X86`), replace indirect `ldr x16, [x28, GLUE_RAS_PUSH]; blr x16`
-    /// with `nop; bl glue.ras_push/island` and `ldr x30, [x28, GLUE_RET]; br x30`
-    /// with `b glue.ret/island` (0 hot bytes added, eliminates 2 loads + 2 BTB
-    /// indirect branches per CALL/RET pair).
+    /// `Mode::X86`), patch CALL/RET RAS stubs directly to `glue.ras_push`/`glue.ret`
+    /// (or the covering arena island trampoline):
+    /// - Compact (`indirect_ic` on): `bl .Lras_push_stub` (1 hot insn, `o - 4`)
+    ///   → `bl glue.ras_push/island`, and `b .Lret_stub` (1 hot insn in `c.relocs`)
+    ///   → `b glue.ret/island` (zero dead bytes in hot L1i).
+    /// - Legacy (`indirect_ic` off): `ldr x16, [x28, GLUE_RAS_PUSH]; blr x16`
+    ///   → `nop; bl glue.ras_push/island`, and `ldr x30, [x28, GLUE_RET]; br x30`
+    ///   → `b glue.ret/island`.
     fn patch_direct_ras(
         &self,
         k: usize,
         block: u64,
         entry: u64,
+        cold: u64,
         c: &mut armor_core::backend::Compiled,
     ) {
         const NOP: u32 = 0xd503_201f;
         const BLR_X16: u32 = 0xd63f_0200;
+        const BR_X16: u32 = 0xd61f_0200;
         const BR_X30: u32 = 0xd61f_03c0;
         let ldr_ras_push: u32 =
             0xf940_0000 | ((crate::rt::off(W_GLUE_RAS_PUSH) / 8) << 10) | (28 << 5) | 16;
         let ldr_ret: u32 = 0xf940_0000 | ((crate::rt::off(W_GLUE_RET) / 8) << 10) | (28 << 5) | 30;
         let hot = c.hot();
+        let cold_len = c.code.len().saturating_sub(hot);
         let word =
             |code: &[u8], o: usize| u32::from_le_bytes(code[o..o + 4].try_into().unwrap_or([0; 4]));
+        let host_addr = |o: usize| -> u64 {
+            if o < hot {
+                entry + o as u64
+            } else {
+                cold + (o - hot) as u64
+            }
+        };
+        let resolve_branch = |o: usize, w: u32| -> Option<usize> {
+            let imm26 = ((w as i32) << 6) >> 6;
+            let dst = host_addr(o).wrapping_add((imm26 as i64 * 4) as u64);
+            if dst >= cold && dst < cold + cold_len as u64 {
+                Some(hot + (dst - cold) as usize)
+            } else if dst >= entry && dst < entry + hot as u64 {
+                Some((dst - entry) as usize)
+            } else {
+                None
+            }
+        };
         for x in &c.exits {
             let o = x.offset as usize;
-            if o >= 8 && o < hot {
+            if o >= 4 && o + 4 <= c.code.len() {
                 let w = word(&c.code, o);
-                if (w & 0xfc00_0000) == 0x9400_0000
-                    && word(&c.code, o - 8) == ldr_ras_push
-                    && word(&c.code, o - 4) == BLR_X16
-                {
-                    let site = entry + (o - 4) as u64;
-                    let target = self.glue_or_island(
-                        k,
-                        block,
-                        site,
-                        self.glue.ras_push,
-                        ISLAND_RAS_PUSH_OFF,
-                    );
-                    if let Some(bl) = glue::branch_like(0x9400_0000, site, target) {
-                        c.code[o - 8..o - 4].copy_from_slice(&NOP.to_le_bytes());
-                        c.code[o - 4..o].copy_from_slice(&bl.to_le_bytes());
+                if (w & 0xfc00_0000) == 0x9400_0000 {
+                    let prev = word(&c.code, o - 4);
+                    if (prev & 0xfc00_0000) == 0x9400_0000
+                        && let Some(t) = resolve_branch(o - 4, prev)
+                        && t + 8 <= c.code.len()
+                        && word(&c.code, t) == ldr_ras_push
+                        && word(&c.code, t + 4) == BR_X16
+                    {
+                        let site = host_addr(o - 4);
+                        let target = self.glue_or_island(
+                            k,
+                            block,
+                            site,
+                            self.glue.ras_push,
+                            ISLAND_RAS_PUSH_OFF,
+                        );
+                        if let Some(bl) = glue::branch_like(0x9400_0000, site, target) {
+                            c.code[o - 4..o].copy_from_slice(&bl.to_le_bytes());
+                        }
+                    } else if o >= 8
+                        && o < hot
+                        && word(&c.code, o - 8) == ldr_ras_push
+                        && prev == BLR_X16
+                    {
+                        let site = entry + (o - 4) as u64;
+                        let target = self.glue_or_island(
+                            k,
+                            block,
+                            site,
+                            self.glue.ras_push,
+                            ISLAND_RAS_PUSH_OFF,
+                        );
+                        if let Some(bl) = glue::branch_like(0x9400_0000, site, target) {
+                            c.code[o - 8..o - 4].copy_from_slice(&NOP.to_le_bytes());
+                            c.code[o - 4..o].copy_from_slice(&bl.to_le_bytes());
+                        }
                     }
                 }
             }
         }
+        // Compact C1 `Ret`: hot `b .Lret_stub` entries sit in `c.relocs`.
+        for &at in &c.relocs {
+            let o = at as usize;
+            if o + 4 > hot {
+                continue;
+            }
+            let w = word(&c.code, o);
+            if (w & 0xfc00_0000) == 0x1400_0000
+                && let Some(t) = resolve_branch(o, w)
+                && t + 8 <= c.code.len()
+                && word(&c.code, t) == ldr_ret
+                && word(&c.code, t + 4) == BR_X30
+            {
+                let site = entry + o as u64;
+                let target = self.glue_or_island(k, block, site, self.glue.ret, ISLAND_RET_OFF);
+                if let Some(b) = glue::branch(site, target) {
+                    c.code[o..o + 4].copy_from_slice(&b.to_le_bytes());
+                }
+            }
+        }
+        // Legacy `!indirect_ic` `Ret`: inline `ldr lr, [x28, GLUE_RET]; br lr`.
         let mut o = 0usize;
         while o + 8 <= hot {
             if word(&c.code, o) == ldr_ret && word(&c.code, o + 4) == BR_X30 {
@@ -4609,7 +4676,7 @@ impl<H: Host> Cache<H> {
                 reused.reset_for_reuse();
                 reused
             }
-            None => Thread::new_with_host(&self.host)
+            None => Thread::new_with_host(&self.host, self.glue.ret_empty_stub)
                 .map_err(|HostError(e)| Error::Internal(alloc::format!("ras alloc: {e}")))?,
         };
         let st: *mut CpuState = &mut *t.state;
@@ -4645,7 +4712,7 @@ impl<H: Host> Cache<H> {
     /// Clear `t`'s return stack (`BeginSimulation`, `NtContinue`, fiber switch, §3.4).
     pub fn reset_ras(&self, t: &mut Thread) {
         // SAFETY: `t` is the calling thread's state.
-        unsafe { reset_ras(&mut *t.state) };
+        unsafe { reset_ras(&mut *t.state, self.glue.ret_empty_stub) };
     }
 
     /// Pop the top RAS frame if it matches `rip` (`RetToEntryThunk`, §3.4).
@@ -4749,7 +4816,7 @@ impl<H: Host> Cache<H> {
             e.guest.store(EMPTY, Ordering::Relaxed);
         }
         // SAFETY: as above; clear continuations into retired arenas (§3.4).
-        unsafe { reset_ras(st) };
+        unsafe { reset_ras(st, self.glue.ret_empty_stub) };
         isb();
         // SAFETY: as above.
         unsafe {
@@ -4799,7 +4866,7 @@ impl<H: Host> Cache<H> {
         if p & RAS_RESET != 0 {
             poll.fetch_and(!RAS_RESET, Ordering::AcqRel);
             // SAFETY: the calling thread's registered state (§3.4 epoch wrap).
-            unsafe { reset_ras(st) };
+            unsafe { reset_ras(st, self.glue.ret_empty_stub) };
         }
         // Don't suspend at a native (EC) target: Wine resumes an EC PC
         // natively instead of through BeginSimulation, skipping the EC exit
@@ -6417,7 +6484,7 @@ impl<H: Host> Cache<H> {
             c.code[info_off..info_off + COLD_INFO_BYTES]
                 .copy_from_slice(&(info_ptr as u64).to_le_bytes());
             if !self.cfg.opts.inline_ras && !sets_mxcsr {
-                self.patch_direct_ras(k, block, entry, c);
+                self.patch_direct_ras(k, block, entry, place.cold, c);
             }
             // SAFETY: freshly allocated arena space not yet visible in L2 or CodeIndex.
             unsafe { self.write_region(block, pro.bytes(), &c.code, hot, place.cold) };
@@ -7634,7 +7701,7 @@ impl<H: Host> Cache<H> {
         c.code[info_off..info_off + COLD_INFO_BYTES]
             .copy_from_slice(&(info_ptr as u64).to_le_bytes());
         if !self.cfg.opts.inline_ras && !checked && !sets_mxcsr && mxcsr_masks == MXCSR_ALL_MASKED {
-            self.patch_direct_ras(k, block, entry, c);
+            self.patch_direct_ras(k, block, entry, place.cold, c);
         }
         // SAFETY: `block..block+len` and the cold part were just allocated in
         // the active arena; nothing executes them before they are published below.

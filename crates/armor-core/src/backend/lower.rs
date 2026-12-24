@@ -451,6 +451,10 @@ pub(super) struct Lower<'a> {
     pub(super) unaligned_fallback: Option<Label>,
     /// Shared `ldr x30, [x28, #GLUE_EXIT]; br x30` tail for cold exit stubs in `stubs`.
     exit_glue_label: Option<Label>,
+    /// Shared `ldr x16, [x28, #GLUE_RAS_PUSH]; br x16` cold stub for compact `!inline_ras && indirect_ic` CALLs.
+    ras_push_glue_label: Option<Label>,
+    /// Shared `ldr x30, [x28, #GLUE_RET]; br x30` cold stub for compact `!inline_ras && indirect_ic` RETs.
+    ret_glue_label: Option<Label>,
     /// Shared `ldr x30, [x28, #GLUE_TRAP]; br x30` tail for non-fault traps.
     trap_glue_label: Option<Label>,
     /// Per-reason `mov x17, #reason; b trap_glue` tails so multiple traps with
@@ -643,6 +647,8 @@ impl<'a> Lower<'a> {
             written_xmm: 0,
             unaligned_fallback: None,
             exit_glue_label: None,
+            ras_push_glue_label: None,
+            ret_glue_label: None,
             trap_glue_label: None,
             trap_reason_labels: [(Reason::Exit, Label(0)); 8],
             trap_reason_len: 0,
@@ -13307,6 +13313,28 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn ras_push_glue(&mut self) -> Label {
+        match self.ras_push_glue_label {
+            Some(l) => l,
+            None => {
+                let l = self.label();
+                self.ras_push_glue_label = Some(l);
+                l
+            }
+        }
+    }
+
+    fn ret_glue(&mut self) -> Label {
+        match self.ret_glue_label {
+            Some(l) => l,
+            None => {
+                let l = self.label();
+                self.ret_glue_label = Some(l);
+                l
+            }
+        }
+    }
+
     fn emit_shared_trap(
         out: &mut Vec<MInst>,
         glue: &mut Option<Label>,
@@ -13401,6 +13429,21 @@ impl<'a> Lower<'a> {
             }
             self.stubs.push(MInst::Label(lbl));
             push_glue(&mut self.stubs, state::GLUE_EXIT);
+        }
+        if let Some(lbl) = self.ras_push_glue_label {
+            self.stubs.push(MInst::Label(lbl));
+            self.stubs.push(MInst::I(Inst::Ld {
+                sz: MSz::X,
+                rt: Reg::P(SCRATCH0),
+                rn: Reg::P(STATE),
+                off: state::GLUE_RAS_PUSH as i32,
+                acq: false,
+            }));
+            self.stubs.push(MInst::I(Inst::Br(Reg::P(SCRATCH0))));
+        }
+        if let Some(lbl) = self.ret_glue_label {
+            self.stubs.push(MInst::Label(lbl));
+            push_glue(&mut self.stubs, state::GLUE_RET);
         }
     }
 
@@ -13558,6 +13601,13 @@ impl<'a> Lower<'a> {
                 // no-op for Checked regions (§4.1, §3.4).
                 if self.inline_ras {
                     self.inline_ras_push(cont);
+                } else if self.indirect_ic {
+                    // Compact 1-insn hot `bl .Lras_push_stub` (`16 -> 12 B` hot):
+                    // cold tail-call preserves `lr = &site` for Checked/unpatched
+                    // fallback, and `cache.rs::patch_direct_ras` retargets `bl`
+                    // directly to `glue.ras_push`/island.
+                    let lbl = self.ras_push_glue();
+                    self.emit(Inst::Bl(lbl));
                 } else {
                     self.emit(Inst::Ld {
                         sz: MSz::X,
@@ -13753,6 +13803,12 @@ impl<'a> Lower<'a> {
             ExitKind::Ret(_) => {
                 if self.inline_ras {
                     self.inline_ras_ret();
+                } else if self.indirect_ic {
+                    // Compact 1-insn hot `b .Lret_stub` (`8 -> 4 B` hot):
+                    // `cache.rs::patch_direct_ras` scans `c.relocs` and patches
+                    // directly to `b glue.ret`/island.
+                    let lbl = self.ret_glue();
+                    self.emit(Inst::B(lbl));
                 } else {
                     push_glue(&mut self.out, state::GLUE_RET);
                 }
@@ -15885,11 +15941,12 @@ impl<'a> Lower<'a> {
 
     /// Inline `glue::ret` fast path (`Options.inline_ras`), `x16` = guest
     /// return target, `x23` = pinned `RAS_SP`. Reads `[x23, #-16]` without
-    /// writeback (slot 0 holds sentinel `{RAS_EMPTY, 0}` so an empty RAS
-    /// misses cleanly without faulting), checks `POLL == 0 && tag == expected`
-    /// in one branch (plus `lr != 0` on X64), optionally decrements `FUEL`,
-    /// commits `sub x23, x23, #16`, and executes `ret x30`.
-    /// 9 insns on `Mode::X86`, 10 insns on `Mode::X64` (+4 if `fuel_poll`).
+    /// writeback (slot 0 holds sentinel `{RAS_EMPTY, glue.ret_empty_stub}` so
+    /// an empty RAS misses cleanly without faulting and even a non-canonical
+    /// `u64::MAX` return at `epoch == 0` routes to `ret_empty_stub`), checks
+    /// `POLL == 0 && tag == expected` in one branch, optionally decrements
+    /// `FUEL`, commits `sub x23, x23, #16`, and executes `ret x30`.
+    /// 9 insns (36 B) on both `Mode::X86` and `Mode::X64` (+4 if `fuel_poll`).
     fn inline_ras_ret(&mut self) {
         let (x9, x10, x11) = (Reg::P(PReg::x(9)), Reg::P(PReg::x(10)), Reg::P(PReg::x(11)));
         let ras = Reg::P(RAS_SP_REG);
@@ -15928,17 +15985,6 @@ impl<'a> Lower<'a> {
             rt: x9,
             target: slow,
         });
-        // On X64 a non-canonical 64-bit guest return target of u64::MAX with
-        // epoch 0 matches `RAS_EMPTY`, so guard against host 0. On X86 guest
-        // targets have bits [47:32] == 0 != RAS_EMPTY[47:32] == 0xffff.
-        if !self.f.x86 {
-            self.emit(Inst::Cbz {
-                nz: false,
-                sz: Sz::X,
-                rt: lr,
-                target: slow,
-            });
-        }
         if self.fuel_poll {
             self.emit(ld(x10, state::FUEL));
             self.emit(Inst::Cbz {
