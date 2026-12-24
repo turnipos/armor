@@ -1199,16 +1199,45 @@ fn region_guest_pages(
     (pages, len)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ByGuestNode {
+    slot: u32,
+    next: u32,
+}
+
+const NO_BY_GUEST: u32 = u32::MAX;
+
+struct ByGuestIter<'a> {
+    pool: &'a [ByGuestNode],
+    cur: u32,
+}
+
+impl Iterator for ByGuestIter<'_> {
+    type Item = u32;
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        if self.cur == NO_BY_GUEST {
+            return None;
+        }
+        let n = self.pool[self.cur as usize];
+        self.cur = n.next;
+        Some(n.slot)
+    }
+}
+
 #[derive(Debug)]
 struct Inner {
     arenas: Vec<Arena>,
     active: usize,
     free: Vec<usize>,
     retired: Vec<usize>,
-    /// Live regions bucketed by 4 KiB guest page (`guest_pc & !4095`): each
-    /// region is inserted into every 4 KiB page touched by its Span 0 or
+    /// Live regions bucketed by 4 KiB guest page (`guest_pc & !4095`): maps
+    /// each page to the head index in `by_guest_pool` (`NO_BY_GUEST` = empty).
+    /// Each region is inserted into every 4 KiB page touched by its Span 0 or
     /// superblock extra spans (no duplicate `slot` per page).
-    by_guest: BTreeMap<u64, Vec<u32>>,
+    by_guest: BTreeMap<u64, u32>,
+    by_guest_pool: Vec<ByGuestNode>,
+    by_guest_free: u32,
     /// Reverse index for cross-region `entry_flags_live` dependencies: maps an
     /// exact target `guest` RIP to active-arena source slots whose exit
     /// narrowed flags using that target. Drained atomically on unlink / exact
@@ -1252,6 +1281,41 @@ struct Inner {
 unsafe impl Send for Inner {}
 
 impl Inner {
+    #[inline]
+    fn alloc_by_guest_node(&mut self, slot: u32, next: u32) -> u32 {
+        if self.by_guest_free != NO_BY_GUEST {
+            let i = self.by_guest_free;
+            self.by_guest_free = self.by_guest_pool[i as usize].next;
+            self.by_guest_pool[i as usize] = ByGuestNode { slot, next };
+            i
+        } else {
+            let i = self.by_guest_pool.len() as u32;
+            self.by_guest_pool.push(ByGuestNode { slot, next });
+            i
+        }
+    }
+
+    #[inline]
+    fn by_guest_iter(&self, head: u32) -> ByGuestIter<'_> {
+        ByGuestIter {
+            pool: &self.by_guest_pool,
+            cur: head,
+        }
+    }
+
+    #[cfg(test)]
+    fn by_guest_count(&self, page: u64) -> Option<usize> {
+        self.by_guest
+            .get(&page)
+            .map(|&head| self.by_guest_iter(head).count())
+    }
+
+    fn clear_by_guest(&mut self) {
+        self.by_guest.clear();
+        self.by_guest_pool.clear();
+        self.by_guest_free = NO_BY_GUEST;
+    }
+
     /// Insert `slot` into every 4 KiB guest page bucket touched by Span 0 and
     /// `extra_spans` (deduplicated per page).
     fn insert_by_guest(
@@ -1269,23 +1333,39 @@ impl Inner {
                 .map(|&(epc, elen)| (epc, u64::from(elen))),
         );
         for &p in &pages[..len] {
-            self.by_guest.entry(p).or_default().push(slot);
+            let prev = self.by_guest.get(&p).copied().unwrap_or(NO_BY_GUEST);
+            let node = self.alloc_by_guest_node(slot, prev);
+            self.by_guest.insert(p, node);
         }
     }
 
-    /// Remove `slot` from each page bucket in `pages`, pruning empty buckets.
+    /// Remove `slot` from each page bucket in `pages`, pruning empty buckets
+    /// and recycling freed nodes into `by_guest_free`.
     fn remove_by_guest_pages(&mut self, slot: u32, pages: &[u64]) {
         for &p in pages {
-            let empty = if let Some(bucket) = self.by_guest.get_mut(&p) {
-                if let Some(pos) = bucket.iter().position(|&s| s == slot) {
-                    bucket.swap_remove(pos);
-                }
-                bucket.is_empty()
-            } else {
-                false
+            let Some(&head) = self.by_guest.get(&p) else {
+                continue;
             };
-            if empty {
-                self.by_guest.remove(&p);
+            let mut prev = NO_BY_GUEST;
+            let mut cur = head;
+            while cur != NO_BY_GUEST {
+                let node = self.by_guest_pool[cur as usize];
+                if node.slot == slot {
+                    if prev == NO_BY_GUEST {
+                        if node.next == NO_BY_GUEST {
+                            self.by_guest.remove(&p);
+                        } else {
+                            self.by_guest.insert(p, node.next);
+                        }
+                    } else {
+                        self.by_guest_pool[prev as usize].next = node.next;
+                    }
+                    self.by_guest_pool[cur as usize].next = self.by_guest_free;
+                    self.by_guest_free = cur;
+                    break;
+                }
+                prev = cur;
+                cur = node.next;
             }
         }
     }
@@ -1918,10 +1998,87 @@ pub struct Cache<H: Host> {
 }
 
 const MAX_SCRATCH_POOL: usize = 4;
+/// Cap recycled per-record decode scratches kept on each `DecodeBatch` so
+/// 33-record `LazyExec` clusters run with zero heap churn while 256-record
+/// eager chunks do not hoard excessive idle buffers.
+const MAX_BATCH_SCRATCHES: usize = 64;
+
+#[allow(clippy::large_enum_variant)]
+enum BatchItem {
+    RoStale(u32),
+    Corrupt,
+    Ready {
+        rip_rva: u32,
+        r_rip: u64,
+        rf: crate::diskcache::RecordFlags,
+        uses_fp: bool,
+        compiled: armor_core::backend::Compiled,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct BatchTarget {
+    slot: u32,
+    entry: u64,
+    uses_fp: bool,
+    pure_x87: bool,
+    fp_entry: u64,
+    poll_entry: u64,
+}
+
+#[derive(Clone, Copy)]
+struct PendingLinkExit {
+    src_slot: u32,
+    src_guest: u64,
+    src_uses_fp: bool,
+    src_pure_x87: bool,
+    off: u32,
+    site: u64,
+    orig: u32,
+    target_rip: u64,
+    is_call_cont: bool,
+}
+
+/// Reusable heap-boxed staging & pre-decode batch attached to [`CompileSlot`]:
+/// decodes `.armorcache` records (and faults in `mmap` pages) completely
+/// outside `CodeLock`, and eliminates per-cluster `BTreeMap`/`Vec` allocations
+/// inside `publish_cached_batch`.
+#[derive(Default)]
+struct DecodeBatch {
+    items: Vec<BatchItem>,
+    scratches: Vec<crate::diskcache::DecodeScratch>,
+    /// Per-window `(win, hot_lo, hot_hi, cold_lo, cold_hi)`.
+    win_ranges: Vec<(usize, u64, u64, u64, u64)>,
+    /// `(guest_rip, tagged_l2_entry)`.
+    entries: Vec<(u64, u64)>,
+    /// Sorted `(guest_rip, BatchTarget)` for O(log N) intra-batch lookup.
+    targets: Vec<(u64, BatchTarget)>,
+    /// Flattened linkable direct exits across the whole batch.
+    pending_exits: Vec<PendingLinkExit>,
+}
+
+impl DecodeBatch {
+    fn reclaim(&mut self) {
+        for item in self.items.drain(..) {
+            if let BatchItem::Ready { compiled, .. } = item
+                && self.scratches.len() < MAX_BATCH_SCRATCHES
+            {
+                let mut sc = crate::diskcache::DecodeScratch::default();
+                sc.reclaim(compiled);
+                self.scratches.push(sc);
+            }
+        }
+        self.win_ranges.clear();
+        self.entries.clear();
+        self.targets.clear();
+        self.pending_exits.clear();
+    }
+}
 
 struct CompileSlot {
     scratch: armor_core::Scratch,
     decode: crate::diskcache::DecodeScratch,
+    batch: Box<DecodeBatch>,
     buf: [u8; MAX_GUEST as usize],
     again: [u8; MAX_GUEST as usize],
     extra_buf: [[u8; armor_core::ir::MAX_EXTRA_SPAN_BYTES]; armor_core::ir::MAX_EXTRA_SPANS],
@@ -1968,6 +2125,7 @@ fn alloc_compile_slot() -> Box<CompileSlot> {
     Box::new(CompileSlot {
         scratch: armor_core::Scratch::new(),
         decode: crate::diskcache::DecodeScratch::default(),
+        batch: Box::new(DecodeBatch::default()),
         buf: [0u8; MAX_GUEST as usize],
         again: [0u8; MAX_GUEST as usize],
         extra_buf: [[0u8; armor_core::ir::MAX_EXTRA_SPAN_BYTES]; armor_core::ir::MAX_EXTRA_SPANS],
@@ -2566,6 +2724,8 @@ impl<H: Host> Cache<H> {
             free: (1..cfg.arenas).rev().collect(),
             retired: Vec::new(),
             by_guest: BTreeMap::new(),
+            by_guest_pool: Vec::new(),
+            by_guest_free: NO_BY_GUEST,
             flag_deps_by_target: BTreeMap::new(),
             ro_deps_by_page: BTreeMap::new(),
             ro_blocks_legacy: Vec::new(),
@@ -5164,14 +5324,14 @@ impl<H: Host> Cache<H> {
 
     /// Filter candidate `.armorcache` [`RecordSpan`]s against `unaligned`,
     /// `single`, `is_native`, current `exec_ranges` (including `used_ext_flags`
-    /// exit targets), and live OS VMA `Prot::ReadExec` (coalesced by VMA
-    /// extent). Appends rejected RVAs and spans for tombstoning.
+    /// exit targets), and live OS VMA `Prot::ReadExec` (single-VMA fast path
+    /// before falling back to a stack `[u64; 128]` multi-VMA walk). Appends
+    /// rejected RVAs and spans for tombstoning.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn filter_exec_spans(
         &self,
         base: u64,
-        end: u64,
         buf: &[u8],
         exec_ranges: &[armor_core::policy::AddrRange],
         spans: &mut Vec<crate::diskcache::RecordSpan>,
@@ -5182,21 +5342,35 @@ impl<H: Host> Cache<H> {
         if spans.is_empty() {
             return;
         }
-        let skip_unaligned: Vec<u64> = if self.has_unaligned.load(Ordering::Acquire) {
+        // Bound `unaligned`/`single` BTree queries tightly to `[q_lo, q_hi)`
+        // of this cluster/batch instead of scanning the entire module.
+        let (mut q_lo, mut q_hi) = (u64::MAX, 0u64);
+        for sp in spans.iter() {
+            let lo0 = base + u64::from(sp.rip_rva);
+            q_lo = q_lo.min(lo0);
+            q_hi = q_hi.max(lo0.saturating_add(u64::from(sp.guest_len)));
+            for &(erva, elen) in sp.extra_spans_slice() {
+                let elo = base + u64::from(erva);
+                q_lo = q_lo.min(elo);
+                q_hi = q_hi.max(elo.saturating_add(u64::from(elen)));
+            }
+        }
+        let skip_unaligned: Vec<u64> = if self.has_unaligned.load(Ordering::Acquire) && q_lo < q_hi
+        {
             self.cold
                 .unaligned
                 .lock_with(|| {})
-                .range(base..end)
+                .range(q_lo..q_hi)
                 .copied()
                 .collect()
         } else {
             Vec::new()
         };
-        let skip_single: Vec<u64> = if self.has_single.load(Ordering::Acquire) {
+        let skip_single: Vec<u64> = if self.has_single.load(Ordering::Acquire) && q_lo < q_hi {
             self.cold
                 .single
                 .lock_with(|| {})
-                .range(base..end)
+                .range(q_lo..q_hi)
                 .copied()
                 .collect()
         } else {
@@ -5268,76 +5442,179 @@ impl<H: Host> Cache<H> {
         if self.cfg.smc && !spans.is_empty() {
             let ps = self.host.page_size() as u64;
             let mask = !(ps - 1);
-            let mut pages = Vec::with_capacity(spans.len().min(2048));
-            let push_span_pages = |pages: &mut Vec<u64>, lo: u64, hi: u64| {
-                let p0 = lo & mask;
-                let p1 = (hi - 1) & mask;
-                pages.push(p0);
-                if p1 != p0 {
-                    pages.push(p1);
+            let p0 = (base + u64::from(spans[0].rip_rva)) & mask;
+            let (ok_base, ok_end) = match self.host.query(p0) {
+                Some(m) if m.committed && m.prot == Prot::ReadExec => {
+                    (m.base, m.base.saturating_add(m.len))
                 }
+                _ => (0u64, 0u64),
             };
-            for sp in spans.iter() {
-                let lo0 = base + u64::from(sp.rip_rva);
-                push_span_pages(&mut pages, lo0, lo0 + u64::from(sp.guest_len));
-                for &(erva, elen) in sp.extra_spans_slice() {
-                    let elo = base + u64::from(erva);
-                    push_span_pages(&mut pages, elo, elo + u64::from(elen));
-                }
-                if sp.used_ext_flags() {
-                    let _ = record_all_exits_ok(&buf[sp.start as usize..sp.end as usize], |t| {
-                        pages.push(t & mask);
-                        true
-                    });
-                }
-            }
-            pages.sort_unstable();
-            pages.dedup();
-            let mut bad_pages = Vec::new();
-            // Advance past whole `ReadExec` VMAs (`m.base + m.len`) so a 30 MiB
-            // `.text` issues ~1-5 `query()` syscalls instead of ~7,500.
-            let mut ok_end = 0u64;
-            for p in pages {
-                if p < ok_end {
-                    continue;
-                }
-                match self.host.query(p) {
-                    Some(m) if m.committed && m.prot == Prot::ReadExec => {
-                        ok_end = m.base.saturating_add(m.len);
-                    }
-                    _ => bad_pages.push(p),
-                }
-            }
-            if !bad_pages.is_empty() {
-                let span_ok = |lo: u64, hi: u64| {
-                    let p0 = lo & mask;
-                    let p1 = (hi - 1) & mask;
-                    bad_pages.binary_search(&p0).is_err()
-                        && (p1 == p0 || bad_pages.binary_search(&p1).is_err())
-                };
-                spans.retain(|sp| {
+            // Single-VMA fast path: 1 `host.query`, 0 heap allocations, 0 sorting
+            // when every span and `used_ext_flags` exit target lies in `[ok_base, ok_end)`.
+            let all_in_vma = ok_base < ok_end
+                && spans.iter().all(|sp| {
                     let lo0 = base + u64::from(sp.rip_rva);
-                    let mut keep = span_ok(lo0, lo0 + u64::from(sp.guest_len));
-                    if keep {
-                        for &(erva, elen) in sp.extra_spans_slice() {
-                            let elo = base + u64::from(erva);
-                            if !span_ok(elo, elo + u64::from(elen)) {
-                                keep = false;
-                                break;
-                            }
+                    let hi0 = lo0 + u64::from(sp.guest_len);
+                    if lo0 < ok_base || hi0 > ok_end {
+                        return false;
+                    }
+                    for &(erva, elen) in sp.extra_spans_slice() {
+                        let elo = base + u64::from(erva);
+                        let ehi = elo + u64::from(elen);
+                        if elo < ok_base || ehi > ok_end {
+                            return false;
                         }
                     }
-                    if keep && sp.used_ext_flags() {
-                        keep = record_all_exits_ok(&buf[sp.start as usize..sp.end as usize], |t| {
-                            bad_pages.binary_search(&(t & mask)).is_err()
-                        });
+                    if sp.used_ext_flags()
+                        && !record_all_exits_ok(&buf[sp.start as usize..sp.end as usize], |t| {
+                            t >= ok_base && t < ok_end
+                        })
+                    {
+                        return false;
                     }
-                    if !keep {
-                        reject(sp);
-                    }
-                    keep
+                    true
+                });
+            if !all_in_vma {
+                self.filter_exec_spans_multi_vma(
+                    base,
+                    buf,
+                    ok_base,
+                    ok_end,
+                    mask,
+                    spans,
+                    rejected_rvas,
+                    rejected_spans,
+                );
+            }
+        }
+    }
+
+    /// Slow multi-VMA / tainted-page fallback for [`Self::filter_exec_spans`]:
+    /// uses a 1 KiB stack `[u64; 128]` buffer before spilling to `Vec`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn filter_exec_spans_multi_vma(
+        &self,
+        base: u64,
+        buf: &[u8],
+        ok_base: u64,
+        ok_end: u64,
+        mask: u64,
+        spans: &mut Vec<crate::diskcache::RecordSpan>,
+        rejected_rvas: &mut Vec<u32>,
+        rejected_spans: &mut Vec<(u32, u32)>,
+    ) {
+        use crate::diskcache::{RecordSpan, record_all_exits_ok};
+        let mut stack_pages = [0u64; 128];
+        let mut stack_len = 0usize;
+        let mut heap_pages: Vec<u64> = Vec::new();
+        let mut spilled = false;
+        let mut push_page = |p: u64| {
+            if ok_base < ok_end && p >= ok_base && p < ok_end {
+                return;
+            }
+            if !spilled {
+                if stack_len < stack_pages.len() {
+                    stack_pages[stack_len] = p;
+                    stack_len += 1;
+                    return;
+                }
+                heap_pages.reserve(256);
+                heap_pages.extend_from_slice(&stack_pages);
+                spilled = true;
+            }
+            heap_pages.push(p);
+        };
+        for sp in spans.iter() {
+            let lo0 = base + u64::from(sp.rip_rva);
+            let hi0 = lo0 + u64::from(sp.guest_len);
+            let p0 = lo0 & mask;
+            let p1 = (hi0 - 1) & mask;
+            push_page(p0);
+            if p1 != p0 {
+                push_page(p1);
+            }
+            for &(erva, elen) in sp.extra_spans_slice() {
+                let elo = base + u64::from(erva);
+                let ehi = elo + u64::from(elen);
+                let ep0 = elo & mask;
+                let ep1 = (ehi - 1) & mask;
+                push_page(ep0);
+                if ep1 != ep0 {
+                    push_page(ep1);
+                }
+            }
+            if sp.used_ext_flags() {
+                let _ = record_all_exits_ok(&buf[sp.start as usize..sp.end as usize], |t| {
+                    push_page(t & mask);
+                    true
                 });
             }
+        }
+        let sorted_pages: &[u64] = if spilled {
+            heap_pages.sort_unstable();
+            heap_pages.dedup();
+            &heap_pages
+        } else {
+            stack_pages[..stack_len].sort_unstable();
+            let mut w = 0usize;
+            for i in 0..stack_len {
+                if w == 0 || stack_pages[i] != stack_pages[w - 1] {
+                    stack_pages[w] = stack_pages[i];
+                    w += 1;
+                }
+            }
+            &stack_pages[..w]
+        };
+        let mut bad_pages = Vec::new();
+        let mut cur_ok_end = 0u64;
+        for &p in sorted_pages {
+            if p < cur_ok_end {
+                continue;
+            }
+            match self.host.query(p) {
+                Some(m) if m.committed && m.prot == Prot::ReadExec => {
+                    cur_ok_end = m.base.saturating_add(m.len);
+                }
+                _ => bad_pages.push(p),
+            }
+        }
+        if !bad_pages.is_empty() {
+            let mut reject = |sp: &RecordSpan| {
+                rejected_rvas.push(sp.rip_rva);
+                rejected_spans.push((sp.rip_rva, sp.rip_rva + u32::from(sp.guest_len)));
+                for &(erva, elen) in sp.extra_spans_slice() {
+                    rejected_spans.push((erva, erva + u32::from(elen)));
+                }
+            };
+            let span_ok = |lo: u64, hi: u64| {
+                let p0 = lo & mask;
+                let p1 = (hi - 1) & mask;
+                bad_pages.binary_search(&p0).is_err()
+                    && (p1 == p0 || bad_pages.binary_search(&p1).is_err())
+            };
+            spans.retain(|sp| {
+                let lo0 = base + u64::from(sp.rip_rva);
+                let mut keep = span_ok(lo0, lo0 + u64::from(sp.guest_len));
+                if keep {
+                    for &(erva, elen) in sp.extra_spans_slice() {
+                        let elo = base + u64::from(erva);
+                        if !span_ok(elo, elo + u64::from(elen)) {
+                            keep = false;
+                            break;
+                        }
+                    }
+                }
+                if keep && sp.used_ext_flags() {
+                    keep = record_all_exits_ok(&buf[sp.start as usize..sp.end as usize], |t| {
+                        bad_pages.binary_search(&(t & mask)).is_err()
+                    });
+                }
+                if !keep {
+                    reject(sp);
+                }
+                keep
+            });
         }
     }
 
@@ -5421,6 +5698,7 @@ impl<H: Host> Cache<H> {
         // 8 B/record `(rip_rva, rec_off)` index in `LazyExec` and demand-publish
         // tight clusters on miss instead of stalling for ~1.5s under `CodeLock`.
         if exec_spans.len() > LAZY_EXEC_THRESHOLD {
+            let lazy_exec_count = exec_spans.len();
             let ro_hints_gen = if exec_spans.iter().any(RecordSpan::used_ro_hint) {
                 let mut h = self.cold.hints.lock_with(|| {});
                 h.mark_all_ro_cached();
@@ -5477,6 +5755,19 @@ impl<H: Host> Cache<H> {
                 self.has_verified.store(true, Ordering::Release);
             }
             if has_le {
+                // Pre-size L2 ONCE for the installed `LazyExec` working set so
+                // warming hundreds of thousands of blocks does not trigger
+                // repeated sequential L2 doublings into `limbo_l2`.
+                let pre_size = lazy_exec_count.min(1 << 19);
+                {
+                    let mut g = self.lock_code(Some(st));
+                    if let Some(bigger) = self.l2().grown_for(pre_size) {
+                        let bigger = Box::into_raw(Box::new(bigger));
+                        let old = self.shared.l2.swap(bigger, Ordering::AcqRel);
+                        g.limbo_l2.push(old);
+                        self.stats.l2_grows.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 self.has_lazy_exec.store(true, Ordering::Release);
                 self.stats.disk_files_loaded.fetch_add(1, Ordering::Relaxed);
                 return self.try_demand_publish_exec(st, rip);
@@ -5490,7 +5781,6 @@ impl<H: Host> Cache<H> {
         let mut rejected: Vec<(u32, u32)> = outside;
         self.filter_exec_spans(
             base,
-            end,
             &buf,
             exec_ranges,
             &mut exec_spans,
@@ -5519,7 +5809,7 @@ impl<H: Host> Cache<H> {
                     &buf,
                     chunk,
                     ro_hints_gen,
-                    &mut slot.decode,
+                    &mut slot.batch,
                     Some((load_disk_seq, base, end)),
                     true,
                     None,
@@ -5619,7 +5909,6 @@ impl<H: Host> Cache<H> {
             .lookup_lazy_exec_cluster(rip, pre_seq)?;
         let base = cluster.base;
         let identity = cluster.identity;
-        let end = base.saturating_add(u64::from(cluster.img_size));
         let backing = cluster.backing;
         let win_lo = cluster.win_lo;
         let win_hi = cluster.win_hi;
@@ -5693,7 +5982,6 @@ impl<H: Host> Cache<H> {
         let mut rejected_spans = Vec::new();
         self.filter_exec_spans(
             base,
-            end,
             &backing,
             &cluster.exec_ranges,
             &mut spans,
@@ -5773,7 +6061,7 @@ impl<H: Host> Cache<H> {
                 &backing,
                 &spans,
                 cluster.ro_hints_gen,
-                &mut slot.decode,
+                &mut slot.batch,
                 Some((pre_seq, span_lo, span_hi)),
                 false,
                 Some(&mut tombstoned_rvas),
@@ -5822,11 +6110,12 @@ impl<H: Host> Cache<H> {
         })
     }
 
-    /// Publish a validated batch of `.armorcache` spans into the active arena
-    /// directly from `buf` (reusing `scratch`'s 6 `Vec`s with zero per-record
-    /// allocations) with one shared `pub_seq`, intra-batch direct pre-linking,
-    /// and window-exact `flush_icache`. Returns `(processed_spans, loaded_count)`.
-    /// Never increments `stats.compiles`.
+    /// Publish a validated batch of `.armorcache` spans into the active arena:
+    /// decodes all spans (pre-faulting `mmap` pages and computing `uses_fp`)
+    /// OUTSIDE `CodeLock` into the reusable heap-boxed `batch`, then acquires
+    /// `CodeLock` to emit code with page-cursor `by_guest` indexing, intra-
+    /// and cross-cluster direct pre-linking, and window-exact `flush_icache`.
+    /// Returns `(processed_spans, loaded_count)`. Never increments `stats.compiles`.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn publish_cached_batch(
@@ -5837,23 +6126,60 @@ impl<H: Host> Cache<H> {
         buf: &[u8],
         spans: &[crate::diskcache::RecordSpan],
         ro_hints_gen: Option<u64>,
-        scratch: &mut crate::diskcache::DecodeScratch,
+        batch: &mut DecodeBatch,
         check_inval: Option<(u64, u64, u64)>,
         enforce_half_cap: bool,
         mut tombstoned_out: Option<&mut Vec<u32>>,
     ) -> (usize, u64) {
-        struct ScopedCompiled<'a> {
-            scratch: &'a mut crate::diskcache::DecodeScratch,
-            compiled: Option<armor_core::backend::Compiled>,
-        }
-        impl Drop for ScopedCompiled<'_> {
+        struct ReclaimBatch<'a>(&'a mut DecodeBatch);
+        impl Drop for ReclaimBatch<'_> {
             fn drop(&mut self) {
-                if let Some(c) = self.compiled.take() {
-                    self.scratch.reclaim(c);
-                }
+                self.0.reclaim();
             }
         }
+        batch.reclaim();
+        let guard = ReclaimBatch(batch);
+        let batch = &mut *guard.0;
 
+        // Step 1 (OUTSIDE `CodeLock`): decode every span into `batch.items` so
+        // any cold `mmap` page fault or legacy `uses_fp_code` scan never stalls
+        // threads waiting on `CodeLock`.
+        let ro_stale_pre =
+            ro_hints_gen.is_some_and(|hgen| self.hints_gen.load(Ordering::Acquire) != hgen);
+        batch.items.reserve(spans.len());
+        for sp in spans {
+            if sp.used_ro_hint() && ro_stale_pre {
+                batch.items.push(BatchItem::RoStale(sp.rip_rva));
+                continue;
+            }
+            let mut sc = batch.scratches.pop().unwrap_or_default();
+            let Some((compiled, rf)) = crate::diskcache::decode_record_into(
+                &buf[sp.start as usize..sp.end as usize],
+                base,
+                img_size,
+                &mut sc,
+            ) else {
+                if batch.scratches.len() < MAX_BATCH_SCRATCHES {
+                    batch.scratches.push(sc);
+                }
+                batch.items.push(BatchItem::Corrupt);
+                continue;
+            };
+            let uses_fp = rf
+                .uses_fp
+                .unwrap_or_else(|| compiled.pure_x87 || compiled.x87_sync || uses_fp_code(&compiled.code));
+            batch.items.push(BatchItem::Ready {
+                rip_rva: sp.rip_rva,
+                r_rip: base + u64::from(sp.rip_rva),
+                rf,
+                uses_fp,
+                compiled,
+            });
+        }
+
+        // Step 2 (INSIDE `CodeLock`): verify ABA invariants, lay out, publish,
+        // and pre-link intra-batch + cross-cluster direct exits before one
+        // batched `flush_icache`.
         let mut g = self.lock_code(Some(st));
         if let Some((seq0, check_lo, check_hi)) = check_inval
             && self.disk_inval_seq.load(Ordering::Acquire) != seq0
@@ -5874,33 +6200,48 @@ impl<H: Host> Cache<H> {
         let ix = &self.index.arenas[k];
         let mut ix_n = ix.len.load(Ordering::Relaxed);
         debug_assert_eq!(g.arenas[k].metas.len(), ix_n);
-        // Per 1 MiB window: `(hot_lo, hot_hi, cold_lo, cold_hi)` so `flush_icache`
-        // skips the untouched middle of partially-filled windows (0 dead-air
-        // `dc cvau`/`ic ivau` and 0 phantom RSS page faults).
-        let mut win_ranges: BTreeMap<usize, (u64, u64, u64, u64)> = BTreeMap::new();
+        let has_xpwl = self.host.has_xpwl();
         let mut loaded_count = 0u64;
         let mut loop_count = 0u64;
         let mut prelinked_count = 0u64;
         let mut processed = 0usize;
-        type PendingLink = (u32, u64, bool, bool, Vec<(u32, u64, u32, u64, bool)>);
-        let mut batch_entries: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
-        // guest_rip -> (slot, entry, uses_fp, pure_x87, fp_entry, poll_entry)
-        let mut batch_targets: BTreeMap<u64, (u32, u64, bool, bool, u64, u64)> = BTreeMap::new();
-        // (src_slot, src_guest, src_uses_fp, src_pure_x87, [(off, site, orig, target_rip, is_call_cont)])
-        let mut pending_links: Vec<PendingLink> = Vec::new();
+        // Cached 4 KiB page bucket `(page, head_node)` to skip redundant
+        // `by_guest` BTree lookups for co-located regions in the same cluster.
+        let mut bg_cursor: Option<(u64, u32)> = None;
 
-        for sp in spans {
-            if sp.used_ro_hint() && ro_stale {
+        for item in &mut batch.items {
+            let (rip_rva, r_rip, rf, uses_fp, c) = match item {
+                BatchItem::RoStale(rva) => {
+                    if let Some(out) = tombstoned_out.as_deref_mut() {
+                        out.push(*rva);
+                    }
+                    processed += 1;
+                    continue;
+                }
+                BatchItem::Corrupt => {
+                    processed += 1;
+                    continue;
+                }
+                BatchItem::Ready {
+                    rip_rva,
+                    r_rip,
+                    rf,
+                    uses_fp,
+                    compiled,
+                } => (*rip_rva, *r_rip, *rf, *uses_fp, compiled),
+            };
+            if rf.used_ro_hint && ro_stale {
                 if let Some(out) = tombstoned_out.as_deref_mut() {
-                    out.push(sp.rip_rva);
+                    out.push(rip_rva);
                 }
                 processed += 1;
                 continue;
             }
-            let r_rip = base + u64::from(sp.rip_rva);
-            if self.lookup(r_rip).is_some() || batch_targets.contains_key(&r_rip) {
+            if self.lookup(r_rip).is_some()
+                || batch.targets.binary_search_by_key(&r_rip, |&(g, _)| g).is_ok()
+            {
                 if let Some(out) = tombstoned_out.as_deref_mut() {
-                    out.push(sp.rip_rva);
+                    out.push(rip_rva);
                 }
                 processed += 1;
                 continue;
@@ -5910,26 +6251,8 @@ impl<H: Host> Cache<H> {
             {
                 break;
             }
-            let Some((decoded, rf)) = crate::diskcache::decode_record_into(
-                &buf[sp.start as usize..sp.end as usize],
-                base,
-                img_size,
-                scratch,
-            ) else {
-                processed += 1;
-                continue;
-            };
-            let mut scoped = ScopedCompiled {
-                scratch,
-                compiled: Some(decoded),
-            };
-            let c = scoped.compiled.as_mut().expect("decoded");
             let sets_mxcsr = c.sets_mxcsr;
             let pure_x87 = c.pure_x87;
-            let uses_fp = rf
-                .uses_fp
-                .unwrap_or_else(|| pure_x87 || c.x87_sync || uses_fp_code(&c.code));
-            let has_xpwl = self.host.has_xpwl();
             let fp_mode = if pure_x87 {
                 FpPrologue::X87
             } else if uses_fp {
@@ -5985,7 +6308,8 @@ impl<H: Host> Cache<H> {
             let len = pro.bytes().len() + hot;
             let sites_start = g.arenas[k].sites_pool.len() as u32;
             let mut sites_len = 0usize;
-            let mut link_exits = Vec::new();
+            let slot = g.arenas[k].metas.len() as u32;
+            debug_assert_eq!(slot as usize, ix_n);
             for x in &c.exits {
                 let off_us = x.offset as usize;
                 let orig =
@@ -6007,7 +6331,17 @@ impl<H: Host> Cache<H> {
                     } else {
                         place.cold + (off_us - hot) as u64
                     };
-                    link_exits.push((x.offset, site, orig, x.target, is_call_cont));
+                    batch.pending_exits.push(PendingLinkExit {
+                        src_slot: slot,
+                        src_guest: r_rip,
+                        src_uses_fp: uses_fp,
+                        src_pure_x87: pure_x87,
+                        off: x.offset,
+                        site,
+                        orig,
+                        target_rip: x.target,
+                        is_call_cont,
+                    });
                 }
             }
             let cold_len = c.code.len() - hot;
@@ -6048,8 +6382,6 @@ impl<H: Host> Cache<H> {
             // SAFETY: freshly allocated arena space not yet visible in L2 or CodeIndex.
             unsafe { self.write_region(block, pro.bytes(), &c.code, hot, place.cold) };
             self.note_bytes(len, cold_len);
-            let slot = g.arenas[k].metas.len() as u32;
-            debug_assert_eq!(slot as usize, ix_n);
             g.arenas[k].metas.push(Meta::new(
                 info_ptr,
                 sites_start,
@@ -6057,7 +6389,29 @@ impl<H: Host> Cache<H> {
                 ic_start,
                 ic_len,
             ));
-            g.insert_by_guest(slot, r_rip, c.guest_len, c.extra_spans.as_slice());
+            let (gpages, gp_len) = region_guest_pages(
+                r_rip,
+                c.guest_len,
+                c.extra_spans
+                    .as_slice()
+                    .iter()
+                    .map(|&(epc, elen)| (epc, u64::from(elen))),
+            );
+            for &p in &gpages[..gp_len] {
+                if let Some((cp, ref mut cur_head)) = bg_cursor
+                    && cp == p
+                {
+                    let node = g.alloc_by_guest_node(slot, *cur_head);
+                    *cur_head = node;
+                } else {
+                    if let Some((cp, head)) = bg_cursor.take() {
+                        g.by_guest.insert(cp, head);
+                    }
+                    let prev = g.by_guest.get(&p).copied().unwrap_or(NO_BY_GUEST);
+                    let node = g.alloc_by_guest_node(slot, prev);
+                    bg_cursor = Some((p, node));
+                }
+            }
             if rf.used_ro_hint {
                 g.ro_blocks_legacy.push(slot);
             }
@@ -6072,80 +6426,142 @@ impl<H: Host> Cache<H> {
             ix.store(ix_n, block, info_ptr);
             ix_n += 1;
             let win = ((block - arena_base) as usize) / WINDOW;
-            let wr = win_ranges.entry(win).or_insert((u64::MAX, 0, u64::MAX, 0));
-            wr.0 = wr.0.min(block);
-            wr.1 = wr.1.max(block + len as u64);
+            if let Some(wr) = batch.win_ranges.iter_mut().find(|w| w.0 == win) {
+                wr.1 = wr.1.min(block);
+                wr.2 = wr.2.max(block + len as u64);
+            } else {
+                batch
+                    .win_ranges
+                    .push((win, block, block + len as u64, u64::MAX, 0));
+            }
             if cold_len > 0 {
                 let cwin = ((place.cold - arena_base) as usize) / WINDOW;
-                let cwr = win_ranges.entry(cwin).or_insert((u64::MAX, 0, u64::MAX, 0));
-                cwr.2 = cwr.2.min(place.cold);
-                cwr.3 = cwr.3.max(place.cold + cold_len as u64);
+                if let Some(cwr) = batch.win_ranges.iter_mut().find(|w| w.0 == cwin) {
+                    cwr.3 = cwr.3.min(place.cold);
+                    cwr.4 = cwr.4.max(place.cold + cold_len as u64);
+                } else {
+                    batch.win_ranges.push((
+                        cwin,
+                        u64::MAX,
+                        0,
+                        place.cold,
+                        place.cold + cold_len as u64,
+                    ));
+                }
             }
             // SAFETY: `info_ptr` was just allocated in the active arena's slab.
             let tagged = l2_tagged(entry, unsafe { &*info_ptr });
-            batch_entries.push((r_rip, tagged));
-            batch_targets.insert(
-                r_rip,
-                (slot, entry, uses_fp, pure_x87, fp_entry, poll_entry),
-            );
-            if !link_exits.is_empty() {
-                pending_links.push((slot, r_rip, uses_fp, pure_x87, link_exits));
+            batch.entries.push((r_rip, tagged));
+            let bt = BatchTarget {
+                slot,
+                entry,
+                uses_fp,
+                pure_x87,
+                fp_entry,
+                poll_entry,
+            };
+            if batch.targets.last().is_none_or(|&(g, _)| g < r_rip) {
+                batch.targets.push((r_rip, bt));
+            } else if let Err(pos) = batch.targets.binary_search_by_key(&r_rip, |&(g, _)| g) {
+                batch.targets.insert(pos, (r_rip, bt));
             }
             if let Some(out) = tombstoned_out.as_deref_mut() {
-                out.push(sp.rip_rva);
+                out.push(rip_rva);
             }
             loaded_count += 1;
             if rf.compiled_loop {
                 loop_count += 1;
             }
         }
+        if let Some((cp, head)) = bg_cursor.take() {
+            g.by_guest.insert(cp, head);
+        }
 
-        // Intra-batch direct pre-linking before the single batched `flush_icache`
-        // and before any region in this batch is published to L2.
-        for (src_slot, src_guest, src_uses_fp, src_pure_x87, exits) in pending_links {
-            for (off, site, orig, target_rip, is_call_cont) in exits {
-                let Some(&(
-                    dst_slot,
-                    dst_entry,
-                    dst_uses_fp,
-                    dst_pure_x87,
-                    dst_fp_entry,
-                    dst_poll_entry,
-                )) = batch_targets.get(&target_rip)
-                else {
+        // Intra-batch + cross-cluster direct pre-linking before the single
+        // batched `flush_icache` and before this batch is published to L2.
+        let mut cached_min_isb: Option<u64> = None;
+        for exit in &batch.pending_exits {
+            let dst = if let Ok(pos) = batch
+                .targets
+                .binary_search_by_key(&exit.target_rip, |&(g, _)| g)
+            {
+                batch.targets[pos].1
+            } else {
+                let Some(dst_entry) = self.lookup(exit.target_rip) else {
                     continue;
                 };
-                let target_host = if target_rip > src_guest {
-                    if dst_uses_fp && (is_call_cont || !src_uses_fp || src_pure_x87 != dst_pure_x87)
-                    {
-                        dst_fp_entry
-                    } else {
-                        dst_entry
-                    }
-                } else {
-                    dst_poll_entry
+                let Some(dst_slot) = self.active_slot_entry(&g, dst_entry) else {
+                    continue;
                 };
-                let word = if let Some(w) = glue::branch_like(orig, site, target_host) {
-                    w
-                } else if let Some((veneer, _, _)) =
-                    self.alloc_branch_veneer(&mut g, site, target_host)
-                    && let Some(w) = glue::branch_like(orig, site, veneer)
+                let dst_meta = &g.arenas[k].metas[dst_slot];
+                let dst_info = dst_meta.info();
+                if dst_meta.is_dead()
+                    || dst_info.checked()
+                    || dst_info.mxcsr_masks != MXCSR_ALL_MASKED
                 {
-                    w
+                    continue;
+                }
+                let (dst_seq, dst_reused) = dst_info.pub_seq_reused();
+                if dst_reused {
+                    let min_isb = *cached_min_isb.get_or_insert_with(|| self.min_isb_seq());
+                    if min_isb < dst_seq {
+                        continue;
+                    }
+                }
+                BatchTarget {
+                    slot: dst_slot as u32,
+                    entry: dst_entry,
+                    uses_fp: dst_info.uses_fp(),
+                    pure_x87: dst_info.pure_x87(),
+                    fp_entry: dst_info.fp_entry(),
+                    poll_entry: dst_info.poll_entry(),
+                }
+            };
+            let target_host = if exit.target_rip > exit.src_guest {
+                if dst.uses_fp
+                    && (exit.is_call_cont
+                        || !exit.src_uses_fp
+                        || exit.src_pure_x87 != dst.pure_x87)
+                {
+                    dst.fp_entry
                 } else {
+                    dst.entry
+                }
+            } else {
+                dst.poll_entry
+            };
+            let word = if let Some(w) = glue::branch_like(exit.orig, exit.site, target_host) {
+                w
+            } else if let Some((veneer, v_seq, v_reused)) =
+                self.alloc_branch_veneer(&mut g, exit.site, target_host)
+            {
+                if v_reused {
+                    let min_isb = *cached_min_isb.get_or_insert_with(|| self.min_isb_seq());
+                    if min_isb < v_seq {
+                        continue;
+                    }
+                }
+                let Some(w) = glue::branch_like(exit.orig, exit.site, veneer) else {
                     continue;
                 };
-                // SAFETY: `site` is inside freshly written arena code not yet visible in L2.
-                unsafe {
-                    self.host.write_code(site as *const u8, &word.to_le_bytes());
-                }
-                g.arenas[k].push_incoming(dst_slot as usize, Incoming::direct(src_slot, off, orig));
-                prelinked_count += 1;
+                w
+            } else {
+                continue;
+            };
+            // SAFETY: `exit.site` is inside freshly written arena code not yet visible in L2.
+            unsafe {
+                self.host
+                    .write_code(exit.site as *const u8, &word.to_le_bytes());
             }
+            g.arenas[k].push_incoming(
+                dst.slot as usize,
+                Incoming::direct(exit.src_slot, exit.off, exit.orig),
+            );
+            prelinked_count += 1;
         }
 
         if loaded_count > 0 {
-            for (_, (h_lo, h_hi, c_lo, c_hi)) in win_ranges {
+            for &(_, h_lo, h_hi, c_lo, c_hi) in &batch.win_ranges {
                 if h_lo < h_hi {
                     // SAFETY: `[h_lo, h_hi)` lies inside freshly written hot code.
                     unsafe {
@@ -6162,13 +6578,13 @@ impl<H: Host> Cache<H> {
                 }
             }
             ix.publish(ix_n);
-            if let Some(bigger) = self.l2().grown_for(batch_entries.len()) {
+            if let Some(bigger) = self.l2().grown_for(batch.entries.len()) {
                 let bigger = Box::into_raw(Box::new(bigger));
                 let old = self.shared.l2.swap(bigger, Ordering::AcqRel);
                 g.limbo_l2.push(old);
                 self.stats.l2_grows.fetch_add(1, Ordering::Relaxed);
             }
-            for (r_rip, tagged_entry) in batch_entries {
+            for &(r_rip, tagged_entry) in &batch.entries {
                 if !self.l2().insert(r_rip, tagged_entry) {
                     let bigger = Box::into_raw(Box::new(self.l2().grown()));
                     // SAFETY: fresh table we own.
@@ -6192,6 +6608,9 @@ impl<H: Host> Cache<H> {
                     .fetch_add(prelinked_count, Ordering::Relaxed);
             }
         }
+        // Release `CodeLock` before reclaiming/dropping decoded buffers.
+        drop(g);
+        drop(guard);
         (processed, loaded_count)
     }
 
@@ -6353,16 +6772,8 @@ impl<H: Host> Cache<H> {
                     }
                     armor_core::policy::PolicyHints {
                         readonly_ranges: &s.readonly_ranges,
-                        metadata_ranges: crate::hints::slice_overlapping(
-                            &s.metadata_ranges,
-                            rip,
-                            hi,
-                        ),
-                        volatile_ranges: crate::hints::slice_overlapping(
-                            &s.volatile_ranges,
-                            rip,
-                            hi,
-                        ),
+                        metadata_ranges: s.metadata_overlapping(rip, hi),
+                        volatile_ranges: s.volatile_overlapping(rip, hi),
                         user_ranges: &[],
                         frame_ranges: fr,
                         frame_derived_ranges: fd,
@@ -6599,11 +7010,7 @@ impl<H: Host> Cache<H> {
                         let span_end = target.saturating_add(cap as u64);
                         let mut safe_end = span_end;
                         if let Some(ref hs) = hint_snap {
-                            let vr = crate::hints::slice_overlapping(
-                                &hs.volatile_ranges,
-                                target,
-                                safe_end,
-                            );
+                            let vr = hs.volatile_overlapping(target, safe_end);
                             for r in vr {
                                 if r.start <= target {
                                     return 0;
@@ -8228,8 +8635,8 @@ impl<H: Host> Cache<H> {
             let k = g.active;
             let first_gp = ea & GUEST_PAGE_MASK;
             let last_gp = end.saturating_sub(1) & GUEST_PAGE_MASK;
-            let check_bucket = |bucket: &[u32]| {
-                bucket.iter().any(|&slot| {
+            let check_bucket = |head: u32| {
+                g.by_guest_iter(head).any(|slot| {
                     g.arenas[k]
                         .metas
                         .get(slot as usize)
@@ -8237,11 +8644,11 @@ impl<H: Host> Cache<H> {
                 })
             };
             if first_gp == last_gp {
-                g.by_guest.get(&first_gp).is_some_and(|b| check_bucket(b))
+                g.by_guest.get(&first_gp).is_some_and(|&h| check_bucket(h))
             } else {
                 g.by_guest
                     .range(first_gp..=last_gp)
-                    .any(|(_, b)| check_bucket(b))
+                    .any(|(_, &h)| check_bucket(h))
             }
         };
         let generation = {
@@ -8759,8 +9166,8 @@ impl<H: Host> Cache<H> {
             };
             let first_gp = first & GUEST_PAGE_MASK;
             let last_gp = hi_aligned.saturating_sub(1) & GUEST_PAGE_MASK;
-            for (_, bucket) in g.by_guest.range(first_gp..=last_gp) {
-                for &slot in bucket {
+            for (_, &head) in g.by_guest.range(first_gp..=last_gp) {
+                for slot in g.by_guest_iter(head) {
                     let Some(m) = g.arenas[k].metas.get(slot as usize) else {
                         continue;
                     };
@@ -9371,8 +9778,8 @@ impl<H: Host> Cache<H> {
         if lo < hi {
             let first_gp = lo & GUEST_PAGE_MASK;
             let last_gp = hi.saturating_sub(1) & GUEST_PAGE_MASK;
-            let mut scan = |bucket: &[u32]| {
-                for &slot in bucket {
+            let mut scan = |head: u32| {
+                for slot in g.by_guest_iter(head) {
                     if g.arenas[k].metas.get(slot as usize).is_some_and(|m| {
                         let info = m.info();
                         if let Some(a) = hit
@@ -9388,12 +9795,12 @@ impl<H: Host> Cache<H> {
                 }
             };
             if first_gp == last_gp {
-                if let Some(bucket) = g.by_guest.get(&first_gp) {
-                    scan(bucket);
+                if let Some(&head) = g.by_guest.get(&first_gp) {
+                    scan(head);
                 }
             } else {
-                for (_, bucket) in g.by_guest.range(first_gp..=last_gp) {
-                    scan(bucket);
+                for (_, &head) in g.by_guest.range(first_gp..=last_gp) {
+                    scan(head);
                 }
             }
         }
@@ -9695,7 +10102,7 @@ impl<H: Host> Cache<H> {
                 self.shared.has_reused.store(true, Ordering::Release);
             }
             a.ever_used = true;
-            g.by_guest.clear();
+            g.clear_by_guest();
             g.flag_deps_by_target.clear();
             g.ro_deps_by_page.clear();
             g.ro_blocks_legacy.clear();
@@ -11818,12 +12225,12 @@ mod tests {
                 &[],
                 false,
             );
-            assert_eq!(g.by_guest.get(&0x1000).map(Vec::len), Some(1));
-            assert_eq!(g.by_guest.get(&0x2000).map(Vec::len), Some(1));
+            assert_eq!(g.by_guest_count(0x1000), Some(1));
+            assert_eq!(g.by_guest_count(0x2000), Some(1));
             // Same-page Span 0 + extra span 1 must NOT insert duplicate slots.
-            assert_eq!(g.by_guest.get(&0x3000).map(Vec::len), Some(1));
-            assert_eq!(g.by_guest.get(&0x5000).map(Vec::len), Some(1));
-            assert_eq!(g.by_guest.get(&0x6000).map(Vec::len), Some(1));
+            assert_eq!(g.by_guest_count(0x3000), Some(1));
+            assert_eq!(g.by_guest_count(0x5000), Some(1));
+            assert_eq!(g.by_guest_count(0x6000), Some(1));
         }
 
         // Invalidating a single byte on the trailing page (`0x2002`) unlinks `0x1ff8`
