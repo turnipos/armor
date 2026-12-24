@@ -397,15 +397,25 @@ impl RegionInfo {
         self.flags & RI_CHECKED != 0
     }
 
-    /// A Checked region's inline byte check ([`glue::checked_stub`], the
-    /// end of its cold part): links, L1 and loop yields enter it there.
-    /// `None` for other regions and for Checked ones without one (a CALL,
-    /// too many bytes, `ARMOR_CHECKED_INLINE=0`): those verify only in the
-    /// dispatcher.
+    /// A Checked region's polling inline byte check (`check_poll_entry` of
+    /// [`glue::checked_stub`], the end of its cold part): backward links, L1,
+    /// IC, and loop yields enter it here (checking `W_POLL`/`W_XPWL`,
+    /// `CHK_COUNT`, and all guest bytes). `None` for other regions and for
+    /// Checked ones without one (a CALL, too many bytes, `ARMOR_CHECKED_INLINE=0`).
     pub fn check_entry(&self) -> Option<u64> {
         (self.checked() && self.flags & RI_CHECK_OR_SKIP != 0).then(|| {
-            self.cold_end() - glue::checked_stub_code_len(self.guest_bytes_len as usize) as u64
+            self.cold_end()
+                - glue::checked_stub_code_len(self.guest_bytes_len as usize, self.has_xpwl()) as u64
         })
+    }
+
+    /// Forward-link entry (`check_fwd_entry`) of a Checked region's
+    /// [`glue::checked_stub`]: skips `W_POLL`/`W_XPWL` and `CHK_COUNT` while
+    /// still verifying all guest bytes before branching to `fp_entry`. Used
+    /// exclusively for forward direct links (`dst_guest > src_guest`).
+    pub fn check_fwd_entry(&self) -> Option<u64> {
+        self.check_entry()
+            .map(|poll| poll + glue::checked_stub_fwd_offset(self.has_xpwl()) as u64)
     }
 
     /// Acyclic leaf/backward-direct region safe to skip `poll_entry` on L1 / IC entry.
@@ -2912,7 +2922,12 @@ impl<H: Host> Cache<H> {
     /// executable ranges for a mapped module so `Policy::Proven` and `.armorcache`
     /// can optimize and persist translations for it.
     pub fn add_pe_hints(&self, mut module: crate::hints::ModuleHints) {
-        Self::bloom_mark(&self.module_bloom, module.identity.image_base, module.end);
+        let bloom_lo = if module.identity.image_base != 0 {
+            module.base.min(module.identity.image_base)
+        } else {
+            module.base
+        };
+        Self::bloom_mark(&self.module_bloom, bloom_lo, module.end);
         if !self.cfg.volatile_metadata {
             // Nothing relaxes on metadata, so nothing needs its fences.
             module.metadata_ranges.clear();
@@ -2977,6 +2992,9 @@ impl<H: Host> Cache<H> {
     /// translations that relied on `PROOF_READONLY_PAGE` (no full cache flush).
     /// Returns the number of live regions unlinked.
     pub fn invalidate_readonly_hints(&self, lo: u64, hi: u64) -> usize {
+        if !Self::bloom_may_hit(&self.module_bloom, lo, hi) {
+            return 0;
+        }
         if self.cfg.disk_cache {
             self.disk_invalidate(lo, hi, |d| d.taint_writable_range(lo, hi));
         }
@@ -7218,7 +7236,7 @@ impl<H: Host> Cache<H> {
             let has_arm_fp = uses_fp && !checked && masks == MXCSR_ALL_MASKED;
             let mut need = region_bytes(&c, ic_eligible, uses_fp, has_xpwl, has_arm_fp);
             if inline_check {
-                need.2 += glue::checked_stub_max_len(len);
+                need.2 += glue::checked_stub_max_len(len, has_xpwl);
             }
             if need.0 + need.1 + need.2 + 12 > self.cfg.arena_size {
                 return Err(Stop::Translate {
@@ -7527,11 +7545,16 @@ impl<H: Host> Cache<H> {
             &mut g.arenas[k].ic_pool,
         )?;
         if inline_check {
-            // The inline byte check goes last (`RegionInfo::check_entry`),
-            // in the room `checked_stub_max_len` reserved.
+            // The two-entry inline byte check goes last (`RegionInfo::check_entry`
+            // / `check_fwd_entry`), in the room `checked_stub_max_len` reserved.
             let at = place.cold + (c.code.len() - c.hot()) as u64;
-            let poll = entry - poll_back(uses_fp, has_xpwl) as u64;
-            let Some(stub) = glue::checked_stub(at, rip, guest_src, slow, poll) else {
+            let fp_entry = if uses_fp {
+                entry - FP_CHECK_BYTES as u64
+            } else {
+                entry
+            };
+            let Some(stub) = glue::checked_stub(at, rip, guest_src, slow, fp_entry, has_xpwl)
+            else {
                 g.arenas[k].ic_pool.truncate(ic_pool_len);
                 return None;
             };
@@ -7769,9 +7792,17 @@ impl<H: Host> Cache<H> {
         if dst_reused && self.request_isb_if_behind(st, dst_seq) {
             return;
         }
-        // A Checked region is entered only through its inline check.
+        // A Checked region is entered only through its inline check: forward
+        // direct links (`dst_guest > src_guest`) take `check_fwd_entry` (no
+        // `CHK_COUNT`/`W_POLL`/`W_XPWL`, full byte check -> `fp_entry`), while
+        // backward links (`dst_guest <= src_guest`) take `check_poll_entry` so
+        // every cycle still polls and bounds `CHK_COUNT` (DE-CF-2 / DE-RT-3).
         let target = if dst_info.checked() {
-            dst_l1
+            if dst_info.guest > src_guest {
+                dst_info.check_fwd_entry().unwrap_or(dst_l1)
+            } else {
+                dst_l1
+            }
         } else if dst_info.guest > src_guest {
             if dst_info.uses_fp()
                 && (src_has_call
@@ -9436,6 +9467,12 @@ impl<H: Host> Cache<H> {
             pp.push((first, hi_aligned));
             self.has_pending_protects.store(true, Ordering::Release);
         }
+        if !from_xproc && self.cfg.smc && !Self::bloom_may_hit(&self.page_bloom, first, hi) {
+            if self.cfg.disk_cache && Self::bloom_may_hit(&self.module_bloom, lo, hi) {
+                self.invalidate_st(None, lo, hi);
+            }
+            return;
+        }
         let mut had_tracked = false;
         {
             let mut g = self.lock_pages_quiet(first, hi);
@@ -9495,6 +9532,21 @@ impl<H: Host> Cache<H> {
         self.page_mut_seq.fetch_add(1, Ordering::Release);
         let (first, ps) = self.page_of(lo);
         let hi_aligned = hi.saturating_add(ps - 1) & !(ps - 1);
+        if !from_xproc && self.cfg.smc && !Self::bloom_may_hit(&self.page_bloom, first, hi) {
+            if first < hi_aligned {
+                let mut pp = self.cold.pending_protects.lock_with(|| {});
+                if let Some(pos) = pp.iter().rposition(|&r| r == (first, hi_aligned)) {
+                    pp.swap_remove(pos);
+                }
+                if pp.is_empty() {
+                    self.has_pending_protects.store(false, Ordering::Release);
+                }
+            }
+            if ok && self.cfg.disk_cache && Self::bloom_may_hit(&self.module_bloom, lo, hi) {
+                self.invalidate_st(None, lo, hi);
+            }
+            return;
+        }
         let hold = if ok && from_xproc && writable_new {
             self.host.now_ns().saturating_add(50_000_000)
         } else {
@@ -9571,6 +9623,9 @@ impl<H: Host> Cache<H> {
     pub fn begin_commit(&self, lo: u64, hi: u64) {
         self.page_mut_seq.fetch_add(1, Ordering::Release);
         let (first, ps) = self.page_of(lo);
+        if self.cfg.smc && !Self::bloom_may_hit(&self.page_bloom, first, hi) {
+            return;
+        }
         let mut tracked = false;
         {
             let mut g = self.lock_pages_quiet(first, hi);
@@ -9596,6 +9651,9 @@ impl<H: Host> Cache<H> {
     pub fn end_commit(&self, lo: u64, hi: u64, ok: bool, writable_new: bool, from_xproc: bool) {
         self.page_mut_seq.fetch_add(1, Ordering::Release);
         let (first, _) = self.page_of(lo);
+        if self.cfg.smc && !Self::bloom_may_hit(&self.page_bloom, first, hi) {
+            return;
+        }
         let hold = if ok && from_xproc && writable_new {
             self.host.now_ns().saturating_add(50_000_000)
         } else {
@@ -11548,25 +11606,31 @@ mod tests {
                 continue;
             }
             let s = info.check_entry().expect("inline check");
+            let fwd = info.check_fwd_entry().expect("inline fwd check");
+            assert_eq!(
+                fwd,
+                s + glue::checked_stub_fwd_offset(info.has_xpwl()) as u64
+            );
             assert_eq!((tgt.l1_host, info.l1_host()), (Some(s), Some(s)));
-            assert!(info.cold() <= s && s < info.cold_end());
+            assert!(info.cold() <= s && s < fwd && fwd < info.cold_end());
             // SAFETY: inside the region's published cold part.
             let word = |a: u64| unsafe { *(a as *const u32) };
-            // ldr w16, [x28, #CHK_COUNT] ... b poll_entry
-            let chk = armor_core::state::CHK_COUNT;
-            assert_eq!(word(s), 0xb940_0000 | (chk / 4) << 10 | 28 << 5 | 16);
+            // `check_poll_entry`: `ldr x16, [x28, #W_POLL]` ... `b fp_entry`.
+            let poll_off = crate::rt::off(crate::rt::W_POLL);
+            assert_eq!(word(s), 0xf940_0000 | (poll_off / 8) << 10 | 28 << 5 | 16);
             let b = word(info.cold_end() - 4);
             assert_eq!(b & 0xfc00_0000, 0x1400_0000);
             let d = (((b & 0x3ff_ffff) << 6) as i32 >> 6) as i64 * 4;
             assert_eq!(
                 (info.cold_end() - 4).wrapping_add(d as u64),
-                info.poll_entry()
+                info.fp_entry()
             );
-            // 8 bytes: one load, after 4 countdown words and `ldr x30, =guest`.
-            let load = s + 20;
+            // 8 bytes: one load, right after `check_fwd_entry`'s `ldr x30, =guest`.
+            let load = fwd + 4;
             let trap = c.index().fault_stub(load).expect("load recovers");
             assert!(info.cold() <= trap && trap < s);
             assert_eq!(c.index().fault_stub(s), None);
+            assert_eq!(c.index().fault_stub(fwd), None);
             // L1, then unlink.
             c.l1_fill(st, rip, s, c.shared.inval_seq.load(Ordering::Acquire));
             // SAFETY: this thread's L1.
@@ -12249,6 +12313,166 @@ mod tests {
         assert_eq!(c.invalidate(None, 0x6002, 0x6003), 1);
         assert!(c.lookup(0x3000).is_none());
         assert!(c.lock_code(None).by_guest.is_empty());
+    }
+
+    #[test]
+    fn bloom_guards_never_miss_tracked_code_or_ro_pages() {
+        let mut cfg = Config {
+            arena_size: 256 << 10,
+            arenas: 2,
+            l2_log2: 8,
+            max_threads: 4,
+            smc: true,
+            ..Config::default()
+        };
+        cfg.opts.policy = armor_core::policy::Policy::Proven;
+        let c = Cache::new(ClockHost::new(), cfg).unwrap();
+
+        // 1. Untracked data pages take the fast bloom-guard exit while still
+        //    bumping `page_mut_seq` and maintaining `pending_protects`.
+        let data_lo = 0x0040_0000u64;
+        let data_hi = data_lo + 0x1000;
+        let seq0 = c.page_mut_seq.load(Ordering::Acquire);
+        c.begin_commit(data_lo, data_hi);
+        c.end_commit(data_lo, data_hi, true, true, false);
+        assert_eq!(c.page_mut_seq.load(Ordering::Acquire), seq0 + 2);
+        c.begin_protect(data_lo, data_hi, false);
+        assert!(c.is_protect_pending(data_lo));
+        c.end_protect(data_lo, data_hi, true, true, false);
+        assert!(!c.is_protect_pending(data_lo));
+        assert_eq!(c.invalidate_readonly_hints(data_lo, data_hi), 0);
+
+        // 2. Register a PE module with an RO range (including synthetic
+        //    `identity.image_base == 0` where only `module.base` is set):
+        //    `module_bloom` must NEVER miss it, and `invalidate_readonly_hints`
+        //    must still unlink live RO-dependent translations.
+        let mod_base = 0x1_2000_0000u64;
+        let ro_page = mod_base + 0x2000;
+        c.add_pe_hints(crate::hints::ModuleHints {
+            base: mod_base,
+            end: mod_base + 0x4000,
+            readonly_ranges: alloc::vec![armor_core::policy::AddrRange::new(
+                ro_page,
+                ro_page + 0x1000,
+            )],
+            ..crate::hints::ModuleHints::default()
+        });
+        assert!(Cache::<ClockHost>::bloom_may_hit(
+            &c.module_bloom,
+            ro_page,
+            ro_page + 0x1000
+        ));
+        let mut tr =
+            armor_core::translate(&[0xb8, 1, 0, 0, 0, 0xc3], mod_base + 0x1000, &Options::default())
+                .unwrap();
+        tr.ro_ranges
+            .push(armor_core::policy::AddrRange::new(ro_page, ro_page + 8));
+        {
+            let mut g = c.lock_code(None);
+            let p = c
+                .alloc(&mut g, region_bytes(&tr, false, false, true, false))
+                .unwrap();
+            c.publish(
+                &mut g,
+                p,
+                mod_base + 0x1000,
+                &mut tr,
+                false,
+                true,
+                false,
+                false,
+                false,
+                MXCSR_ALL_MASKED,
+                true,
+                &[],
+                false,
+            );
+        }
+        c.cold.hints.lock_with(|| {}).mark_all_ro_cached();
+        assert_eq!(c.invalidate_readonly_hints(ro_page, ro_page + 0x1000), 1);
+        assert!(c.lookup(mod_base + 0x1000).is_none());
+
+        // 3. Tracked code page: `page_bloom` is marked on insertion, so
+        //    `begin_commit`/`end_commit` and `begin_protect`/`end_protect`
+        //    NEVER miss it (clearing `known_rx`, bumping `generation`, and
+        //    unlinking live translations).
+        let code_page = 0x2_3000_0000u64;
+        {
+            let mut pg = c.pages.lock_with(|| {});
+            Cache::<ClockHost>::bloom_mark(&c.page_bloom, code_page, code_page + 0x1000);
+            pg.insert(
+                code_page,
+                PageRec {
+                    known_rx: true,
+                    generation: 10,
+                    ..PageRec::default()
+                },
+            );
+        }
+        let mut tr2 =
+            armor_core::translate(&[0xb8, 2, 0, 0, 0, 0xc3], code_page, &Options::default())
+                .unwrap();
+        {
+            let mut g = c.lock_code(None);
+            let p = c
+                .alloc(&mut g, region_bytes(&tr2, false, false, true, false))
+                .unwrap();
+            c.publish(
+                &mut g,
+                p,
+                code_page,
+                &mut tr2,
+                false,
+                true,
+                false,
+                false,
+                false,
+                MXCSR_ALL_MASKED,
+                false,
+                &[],
+                false,
+            );
+        }
+        c.begin_commit(code_page, code_page + 0x1000);
+        c.end_commit(code_page, code_page + 0x1000, true, true, false);
+        assert!(c.lookup(code_page).is_none());
+        {
+            let pg = c.pages.lock_with(|| {});
+            let rec = pg.get(&code_page).expect("tracked page");
+            assert!(!rec.known_rx);
+            assert!(rec.generation >= 12);
+        }
+
+        // Same verification for `begin_protect`/`end_protect`.
+        let mut tr3 =
+            armor_core::translate(&[0xb8, 3, 0, 0, 0, 0xc3], code_page, &Options::default())
+                .unwrap();
+        {
+            let mut g = c.lock_code(None);
+            let p = c
+                .alloc(&mut g, region_bytes(&tr3, false, false, true, false))
+                .unwrap();
+            c.publish(
+                &mut g,
+                p,
+                code_page,
+                &mut tr3,
+                false,
+                true,
+                false,
+                false,
+                false,
+                MXCSR_ALL_MASKED,
+                false,
+                &[],
+                false,
+            );
+        }
+        c.begin_protect(code_page, code_page + 0x1000, false);
+        assert!(c.is_protect_pending(code_page));
+        c.end_protect(code_page, code_page + 0x1000, true, true, false);
+        assert!(!c.is_protect_pending(code_page));
+        assert!(c.lookup(code_page).is_none());
     }
 
     #[test]
