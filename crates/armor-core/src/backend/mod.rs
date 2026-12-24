@@ -257,6 +257,8 @@ pub struct Compiled {
     pub flag_dep_targets: Vec<(u64, u8)>,
     /// Non-contiguous extra guest spans chained into this superblock.
     pub extra_spans: crate::ir::ExtraSpans,
+    /// True iff the region lowered at least one static RO jump table (`B1a`).
+    pub has_jump_table: bool,
 }
 
 impl Compiled {
@@ -692,9 +694,10 @@ fn assemble(
         })
         .copied()
         .collect();
-    let has_ro = relaxed
-        .iter()
-        .any(|r| r.why == crate::policy::Provenance::Proof(crate::policy::PROOF_READONLY_PAGE));
+    let has_ro = !f.jump_tables.is_empty()
+        || relaxed
+            .iter()
+            .any(|r| r.why == crate::policy::Provenance::Proof(crate::policy::PROOF_READONLY_PAGE));
     let ro_ranges = if has_ro {
         f.ro_ranges.clone()
     } else {
@@ -725,6 +728,7 @@ fn assemble(
         entry_flags_live: f.entry_flags_live,
         flag_dep_targets: f.flag_dep_targets.clone(),
         extra_spans: f.extra_spans,
+        has_jump_table: !f.jump_tables.is_empty(),
     })
 }
 

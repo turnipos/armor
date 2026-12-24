@@ -4199,3 +4199,252 @@ fn compact_x86_ras_call_direct_and_ret_shrink_hot_code() {
         .expect("cold ret stub");
     assert_eq!(cold_r[rstub + 1], 0xd61f_03c0, "br x30");
 }
+
+#[test]
+fn static_ro_jump_table_lowers_x86_abs32_x64_abs64_and_rel32() {
+    use super::Compiled;
+    use crate::policy::{AddrRange, Policy, PolicyHints};
+    use crate::{CompileCtx, Mode, Scratch, translate_probed_with};
+
+    let words = |b: &[u8]| -> Vec<u32> {
+        b.chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+    let assert_jt_tail = |c: &Compiled, expect_targets: &[u64]| {
+        assert!(c.has_jump_table, "expected static RO jump table");
+        assert!(c.ic_sites.is_empty(), "jump table must replace IC");
+        let hot = words(&c.code[..c.hot()]);
+        let n = hot.len();
+        assert!(n >= 3);
+        // Last 3 hot insns (12 B): `adr x30, .Ljtab; add x30, x30, x16, lsl #2; br x30`.
+        let w_adr = hot[n - 3];
+        let w_add = hot[n - 2];
+        let w_br = hot[n - 1];
+        assert_eq!(w_adr & 0x9f00_001f, 0x1000_001e, "adr x30, .Ljtab_cold");
+        assert_eq!(
+            w_add, 0x8b10_0bde,
+            "add x30, x30, x16, lsl #2 (got {w_add:#010x})"
+        );
+        assert_eq!(w_br, 0xd61f_03c0, "br x30");
+        let adr_off = ((n - 3) * 4) as u32;
+        assert!(
+            c.relocs.contains(&adr_off),
+            "adr x30, .Ljtab_cold must be in relocs"
+        );
+        // Decode `adr` target and verify contiguous 4 B cold `b .Lstub_i` entries.
+        let imm = (((w_adr >> 5) & 0x7_ffff) << 2) | ((w_adr >> 29) & 3);
+        let disp = (((imm << 11) as i32) >> 11) as i64;
+        let jtab_off = (adr_off as i64 + disp) as u32;
+        assert!(jtab_off as usize >= c.hot(), ".Ljtab_cold must be in cold");
+        for (i, &tgt) in expect_targets.iter().enumerate() {
+            let off = jtab_off + (i as u32) * 4;
+            assert!(
+                c.exits.iter().any(|x| x.offset == off && x.target == tgt),
+                "missing jump-table ExitSite[{i}] at {off:#x} -> {tgt:#x} in {:?}",
+                c.exits
+            );
+        }
+    };
+
+    // 1. Mode::X86 abs32 (`cmp dl, 3; ja +0x20; movzx edx, dl; jmp dword ptr [tab + edx*4]`)
+    //    with non-zero `guest_base`.
+    let tab32: u64 = 0x0044_e620;
+    let targets32: [u64; 4] = [0x0041_52a6, 0x0041_52b3, 0x0041_52d0, 0x0041_5300];
+    let mut tab32_bytes = [0u8; 16];
+    for (i, &t) in targets32.iter().enumerate() {
+        tab32_bytes[i * 4..i * 4 + 4].copy_from_slice(&(t as u32).to_le_bytes());
+    }
+    let mut code32 = Vec::new();
+    code32.extend_from_slice(&[0x80, 0xfa, 0x03]); // cmp dl, 3
+    code32.extend_from_slice(&[0x77, 0x20]); // ja +0x20
+    code32.extend_from_slice(&[0x0f, 0xb6, 0xd2]); // movzx edx, dl
+    code32.extend_from_slice(&[0xff, 0x24, 0x95]); // jmp dword ptr [disp32 + edx*4]
+    code32.extend_from_slice(&(tab32 as u32).to_le_bytes());
+
+    let read32 = |addr: u64, dst: &mut [u8]| -> bool {
+        if addr == tab32 && dst.len() == tab32_bytes.len() {
+            dst.copy_from_slice(&tab32_bytes);
+            true
+        } else {
+            false
+        }
+    };
+    let ro32 = [AddrRange::new(tab32, tab32 + 0x100)];
+    let hints32 = PolicyHints {
+        readonly_ranges: &ro32,
+        ..PolicyHints::EMPTY
+    };
+    let opts32 = Options {
+        mode: Mode::X86,
+        guest_base: 0x10_0000_0000,
+        policy: Policy::Proven,
+        indirect_ic: true,
+        inline_l1_indirect: true,
+        fuel_poll: false,
+        ..Options::default()
+    };
+    let mut scratch = Scratch::new();
+    let ctx32 = CompileCtx {
+        target_flags: &|_| crate::ir::FlagSet::ALL,
+        fetch_span: None,
+        read_ro: Some(&read32),
+    };
+    let c32 = translate_probed_with(
+        &mut scratch,
+        &code32,
+        0x0041_528b,
+        &opts32,
+        &|_| false,
+        &hints32,
+        &ctx32,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_jt_tail(&c32, &targets32);
+    assert!(c32.ro_ranges.contains(&AddrRange::new(tab32, tab32 + 16)));
+    // Dead table load is eliminated completely: zero `ldr w` / `ldapur` in hot code.
+    let hot32 = words(&c32.code[..c32.hot()]);
+    assert!(
+        !hot32.iter().any(|&w| (w & 0xffc0_0000) == 0xb940_0000),
+        "dead x86-32 jump-table load must be eliminated from hot code"
+    );
+
+    // 2. Mode::X64 abs64 with architectural `RAX` preservation (`mov rax, [rbx + rcx*8]; jmp rax`).
+    let pc64: u64 = 0x1_4001_0000;
+    let tab64: u64 = 0x1_4005_0000;
+    let targets64: [u64; 4] = [
+        0x1_4001_1000,
+        0x1_4001_1040,
+        0x1_4001_1080,
+        0x1_4001_10c0,
+    ];
+    let mut tab64_bytes = [0u8; 32];
+    for (i, &t) in targets64.iter().enumerate() {
+        tab64_bytes[i * 8..i * 8 + 8].copy_from_slice(&t.to_le_bytes());
+    }
+    let mut code64 = Vec::new();
+    // lea rbx, [rip + disp] (7 B -> next rip = pc64 + 7)
+    let disp_lea = (tab64 as i64 - (pc64 as i64 + 7)) as i32;
+    code64.extend_from_slice(&[0x48, 0x8d, 0x1d]);
+    code64.extend_from_slice(&disp_lea.to_le_bytes());
+    code64.extend_from_slice(&[0x83, 0xe1, 0x03]); // and ecx, 3
+    code64.extend_from_slice(&[0x48, 0x8b, 0x04, 0xcb]); // mov rax, [rbx + rcx*8]
+    code64.extend_from_slice(&[0xff, 0xe0]); // jmp rax
+
+    let read64 = |addr: u64, dst: &mut [u8]| -> bool {
+        if addr == tab64 && dst.len() == tab64_bytes.len() {
+            dst.copy_from_slice(&tab64_bytes);
+            true
+        } else {
+            false
+        }
+    };
+    let ro64 = [AddrRange::new(tab64, tab64 + 0x100)];
+    let hints64 = PolicyHints {
+        readonly_ranges: &ro64,
+        ..PolicyHints::EMPTY
+    };
+    let opts64 = Options {
+        policy: Policy::Proven,
+        indirect_ic: true,
+        inline_l1_indirect: true,
+        fuel_poll: false,
+        ..Options::default()
+    };
+    let ctx64 = CompileCtx {
+        target_flags: &|_| crate::ir::FlagSet::ALL,
+        fetch_span: None,
+        read_ro: Some(&read64),
+    };
+    let c64 = translate_probed_with(
+        &mut scratch,
+        &code64,
+        pc64,
+        &opts64,
+        &|_| false,
+        &hints64,
+        &ctx64,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_jt_tail(&c64, &targets64);
+    // Because `mov rax, [rbx + rcx*8]` writes architectural `RAX`, the load stays live!
+    let hot64 = words(&c64.code[..c64.hot()]);
+    assert!(
+        hot64
+            .iter()
+            .any(|&w| (w & 0xffc0_0000) == 0xf940_0000 || (w & 0xffe0_0c00) == 0xf860_0800),
+        "architectural RAX load must remain live when jmp rax follows mov rax, [tab+idx*8]"
+    );
+
+    // 3. Mode::X64 PIC rel32 (`lea rbx, [rip+tab]; and ecx, 3; movsxd rax, [rbx+rcx*4]; add rax, rbx; jmp rax`)
+    let mut rel32_bytes = [0u8; 16];
+    for (i, &t) in targets64.iter().enumerate() {
+        let rel = (t as i64 - tab64 as i64) as i32;
+        rel32_bytes[i * 4..i * 4 + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+    let mut code_rel = Vec::new();
+    code_rel.extend_from_slice(&[0x48, 0x8d, 0x1d]);
+    code_rel.extend_from_slice(&disp_lea.to_le_bytes());
+    code_rel.extend_from_slice(&[0x83, 0xe1, 0x03]); // and ecx, 3
+    code_rel.extend_from_slice(&[0x48, 0x63, 0x04, 0x8b]); // movsxd rax, dword ptr [rbx + rcx*4]
+    code_rel.extend_from_slice(&[0x48, 0x01, 0xd8]); // add rax, rbx
+    code_rel.extend_from_slice(&[0xff, 0xe0]); // jmp rax
+
+    let read_rel = |addr: u64, dst: &mut [u8]| -> bool {
+        if addr == tab64 && dst.len() == rel32_bytes.len() {
+            dst.copy_from_slice(&rel32_bytes);
+            true
+        } else {
+            false
+        }
+    };
+    let ctx_rel = CompileCtx {
+        target_flags: &|_| crate::ir::FlagSet::ALL,
+        fetch_span: None,
+        read_ro: Some(&read_rel),
+    };
+    let c_rel = translate_probed_with(
+        &mut scratch,
+        &code_rel,
+        pc64,
+        &opts64,
+        &|_| false,
+        &hints64,
+        &ctx_rel,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_jt_tail(&c_rel, &targets64);
+
+    // 4. Non-canonical x64 entry must reject jump-table lowering and fall back cleanly to IC.
+    let mut bad_bytes = tab64_bytes;
+    bad_bytes[8..16].copy_from_slice(&0x0001_0000_0000_0000u64.to_le_bytes());
+    let read_bad = |addr: u64, dst: &mut [u8]| -> bool {
+        if addr == tab64 && dst.len() == bad_bytes.len() {
+            dst.copy_from_slice(&bad_bytes);
+            true
+        } else {
+            false
+        }
+    };
+    let ctx_bad = CompileCtx {
+        target_flags: &|_| crate::ir::FlagSet::ALL,
+        fetch_span: None,
+        read_ro: Some(&read_bad),
+    };
+    let c_bad = translate_probed_with(
+        &mut scratch,
+        &code64,
+        pc64,
+        &opts64,
+        &|_| false,
+        &hints64,
+        &ctx_bad,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(!c_bad.has_jump_table);
+    assert!(!c_bad.ic_sites.is_empty());
+}

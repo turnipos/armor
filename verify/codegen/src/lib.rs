@@ -310,6 +310,7 @@ pub fn blocks_snapshot_with_target_flags(
     let ctx = armor_core::CompileCtx {
         target_flags,
         fetch_span: None,
+        read_ro: None,
     };
     let mut total = 0;
     for (name, code) in blocks {

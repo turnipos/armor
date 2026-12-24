@@ -1517,6 +1517,22 @@ impl ExtraSpans {
     }
 }
 
+/// Static read-only jump table lowered directly from an `ExitKind::Indirect`
+/// whose target is loaded from an affine table in `PolicyHints::readonly_ranges`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JumpTable {
+    /// Block whose terminator is `Term::Exit { kind: ExitKind::Indirect(_), .. }`.
+    pub block: Block,
+    /// The `PROOF_READONLY_PAGE` `Op::Load` reading the jump-table entry.
+    pub load: Value,
+    /// Switch index value proven to lie in `0..targets.len()`.
+    pub idx: Value,
+    /// Resolved canonical guest target RIP for each index `0..targets.len()`.
+    pub targets: Vec<u64>,
+    /// Exact guest address range `[table_base, table_base + N * stride)` read at compile time.
+    pub table_range: crate::policy::AddrRange,
+}
+
 /// One translation region: a straight trace with side exits in Tier 0.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Func {
@@ -1545,6 +1561,8 @@ pub struct Func {
     /// during `policy::apply_proven` (used by the runtime to index RO
     /// dependencies per page rather than flushing every RO block process-wide).
     pub ro_ranges: Vec<crate::policy::AddrRange>,
+    /// Static read-only jump tables proved by `policy::detect_jump_tables`.
+    pub jump_tables: Vec<JumpTable>,
     /// Guest state before each instruction that accesses memory, by guest
     /// pc in trace order: what a fault there writes back.
     pub snapshots: Vec<(u64, ExitState)>,
@@ -1640,6 +1658,7 @@ impl Func {
         self.flag_dep_targets.clear();
         self.provenance.clear();
         self.ro_ranges.clear();
+        self.jump_tables.clear();
         self.snapshots.clear();
         self.x87_snapshots.clear();
         self.x87_exits.clear();

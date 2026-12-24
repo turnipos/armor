@@ -8,8 +8,8 @@
 //! relaxed access in `f.provenance` (docs/ARCHITECTURE.md, "Memory ordering").
 
 use crate::ir::{
-    BinOp, Cast, Cc, ExitKind, Fence, Flag, FlagOp, Func, Gpr, HostReg, IntCc, Op, Ordering, Term,
-    Ty, Value,
+    BinOp, Block, Cast, Cc, ExitKind, Fence, Flag, FlagOp, Func, Gpr, HostReg, IntCc, JumpTable,
+    Op, Ordering, Term, Ty, Value,
 };
 use alloc::vec::Vec;
 
@@ -253,7 +253,7 @@ pub fn apply_with_relax(f: &mut Func, p: Policy, hints: &PolicyHints<'_>, relax:
     apply_with_opts_in(f, p, hints, relax, &mut Scratch::default());
 }
 
-type BlockBounds = [Option<(Value, u64, u64)>; 2];
+type BlockBounds = [Option<(Value, u64, u64)>; 4];
 
 /// Buffers the policy pass reuses across compiles (part of [`crate::Scratch`]).
 #[derive(Default)]
@@ -385,6 +385,253 @@ fn sext_const(c: u64, from: Ty, to: Ty) -> u64 {
     (s as u64) & to.mask()
 }
 
+fn intersect_range(base: Option<(u64, u64)>, lo: u64, hi: u64) -> Option<(u64, u64)> {
+    match base {
+        Some((bl, bh)) => {
+            let nl = bl.max(lo);
+            let nh = bh.min(hi);
+            (nl <= nh).then_some((nl, nh))
+        }
+        None => Some((lo, hi)),
+    }
+}
+
+fn push_block_bound(bb: &mut BlockBounds, v: Value, lo: u64, hi: u64) {
+    for slot in bb.iter_mut() {
+        if let Some((sv, slo, shi)) = slot
+            && *sv == v
+        {
+            *slo = (*slo).max(lo);
+            *shi = (*shi).min(hi);
+            return;
+        }
+    }
+    for slot in bb.iter_mut() {
+        if slot.is_none() {
+            *slot = Some((v, lo, hi));
+            return;
+        }
+    }
+    bb[0] = Some((v, lo, hi));
+}
+
+fn range_in_block(
+    f: &Func,
+    v: Value,
+    bi: usize,
+    const_val: &[Option<u64>],
+    ar: &[Option<(u64, u64)>],
+    bb: &[BlockBounds],
+    depth: u8,
+) -> Option<(u64, u64)> {
+    let mut r = ar[v.0 as usize];
+    let v_op = f.insts[v.0 as usize].op;
+    let v_ty = f.insts[v.0 as usize].ty;
+    for slot in bb[bi].into_iter().flatten() {
+        let s_op = f.insts[slot.0.0 as usize].op;
+        let s_ty = f.insts[slot.0.0 as usize].ty;
+        let eq_val = slot.0 == v
+            || (s_ty == v_ty && s_op == v_op && matches!(v_op, Op::Cast(..)))
+            || match (v_op, s_op) {
+                // `And(x, mask)` equals `Zext(Trunc(x, ty))` when `mask == ty.mask()`.
+                (Op::Bin(BinOp::And, a, b), Op::Cast(Cast::Trunc, inner)) => {
+                    let m = s_ty.mask();
+                    (a == inner && const_val[b.0 as usize] == Some(m))
+                        || (b == inner && const_val[a.0 as usize] == Some(m))
+                }
+                _ => false,
+            };
+        if eq_val {
+            r = intersect_range(r, slot.1, slot.2);
+        }
+    }
+    if depth > 0 {
+        match v_op {
+            Op::Cast(Cast::Zext, inner) if f.insts[inner.0 as usize].ty.bits() <= 32 => {
+                if let Some((lo, hi)) =
+                    range_in_block(f, inner, bi, const_val, ar, bb, depth - 1)
+                    && hi <= f.insts[inner.0 as usize].ty.mask()
+                {
+                    r = intersect_range(r, lo, hi);
+                }
+            }
+            Op::Cast(Cast::Sext, inner)
+                if f.insts[inner.0 as usize].ty.is_int()
+                    && f.insts[inner.0 as usize].ty.bits() <= 64 =>
+            {
+                let bits = f.insts[inner.0 as usize].ty.bits();
+                if let Some((lo, hi)) =
+                    range_in_block(f, inner, bi, const_val, ar, bb, depth - 1)
+                    && hi < (1u64 << (bits - 1))
+                {
+                    r = intersect_range(r, lo, hi);
+                }
+            }
+            Op::Cast(Cast::Trunc, inner) => {
+                let mask = v_ty.mask();
+                if let Some((lo, hi)) =
+                    range_in_block(f, inner, bi, const_val, ar, bb, depth - 1)
+                    && hi <= mask
+                {
+                    r = intersect_range(r, lo, hi);
+                }
+            }
+            _ => {}
+        }
+    }
+    r
+}
+
+fn unwrap_flag_src(f: &Func, mut fl: Value, flag: Flag) -> Value {
+    for _ in 0..8 {
+        match f.insts[fl.0 as usize].op {
+            Op::FlagsMerge { mask, new, old } => {
+                fl = if mask.has(flag) { new } else { old };
+            }
+            _ => break,
+        }
+    }
+    fl
+}
+
+fn propagate_edge_bounds(
+    f: &Func,
+    bi: usize,
+    const_val: &[Option<u64>],
+    addr_range: &[Option<(u64, u64)>],
+    preds: &[u32],
+    block_bound: &mut [BlockBounds],
+) {
+    let nb = f.blocks.len();
+    let cur_bb = block_bound[bi];
+    let apply_refined = |target_bb: &mut BlockBounds,
+                         cur_bb: &BlockBounds,
+                         rv: Value,
+                         lo: u64,
+                         hi: u64| {
+        push_block_bound(target_bb, rv, lo, hi);
+        match f.insts[rv.0 as usize].op {
+            Op::Cast(Cast::Zext, inner) => {
+                push_block_bound(target_bb, inner, lo, hi);
+            }
+            Op::Cast(Cast::Trunc, inner) => {
+                let mut r = addr_range[inner.0 as usize];
+                for slot in cur_bb.iter().flatten() {
+                    if slot.0 == inner {
+                        r = intersect_range(r, slot.1, slot.2);
+                    }
+                }
+                if r.is_some_and(|(_, h)| h <= f.insts[rv.0 as usize].ty.mask()) {
+                    push_block_bound(target_bb, inner, lo, hi);
+                }
+            }
+            _ => {}
+        }
+    };
+    match &f.blocks[bi].term {
+        Some(Term::Br(t, args)) => {
+            let ti = t.0 as usize;
+            if ti > bi && ti < nb && preds[ti] == 1 && args.is_empty() {
+                block_bound[ti] = cur_bb;
+            }
+        }
+        Some(Term::BrIf { cond, then, els }) => {
+            let (ti, ei) = (then.0 as usize, els.0 as usize);
+            if ti > bi && ti < nb && preds[ti] == 1 {
+                block_bound[ti] = cur_bb;
+            }
+            if ei > bi && ei < nb && preds[ei] == 1 {
+                block_bound[ei] = cur_bb;
+            }
+            let cmp_info: Option<(Value, Value, IntCc)> = match f.insts[cond.0 as usize].op {
+                Op::Icmp(
+                    icc @ (IntCc::Eq
+                    | IntCc::Ne
+                    | IntCc::Ult
+                    | IntCc::Ule
+                    | IntCc::Ugt
+                    | IntCc::Uge),
+                    a,
+                    b,
+                ) => Some((a, b, icc)),
+                Op::Cond(fl, cc) => {
+                    let icc = match cc {
+                        Cc::E => Some(IntCc::Eq),
+                        Cc::Ne => Some(IntCc::Ne),
+                        Cc::B => Some(IntCc::Ult),
+                        Cc::Be => Some(IntCc::Ule),
+                        Cc::A => Some(IntCc::Ugt),
+                        Cc::Ae => Some(IntCc::Uge),
+                        _ => None,
+                    };
+                    icc.and_then(|icc| {
+                        let s = match cc {
+                            Cc::E | Cc::Ne => unwrap_flag_src(f, fl, Flag::Zf),
+                            Cc::B | Cc::Ae => unwrap_flag_src(f, fl, Flag::Cf),
+                            _ => {
+                                let sc = unwrap_flag_src(f, fl, Flag::Cf);
+                                let sz = unwrap_flag_src(f, fl, Flag::Zf);
+                                if sc != sz {
+                                    return None;
+                                }
+                                sc
+                            }
+                        };
+                        match f.insts[s.0 as usize].op {
+                            Op::Flags {
+                                op: FlagOp::Sub,
+                                a,
+                                b,
+                                ..
+                            } => Some((a, b, icc)),
+                            _ => None,
+                        }
+                    })
+                }
+                _ => None,
+            };
+            if let Some((a, b, icc)) = cmp_info {
+                let mask = f.insts[a.0 as usize].ty.mask();
+                let ca = const_val[a.0 as usize].map(|c| c & mask);
+                let cb = const_val[b.0 as usize].map(|c| c & mask);
+                for (target_bi, want_true) in [(ti, true), (ei, false)] {
+                    if target_bi <= bi || target_bi >= nb || preds[target_bi] != 1 {
+                        continue;
+                    }
+                    let eff = if want_true {
+                        icc
+                    } else {
+                        match icc {
+                            IntCc::Eq => IntCc::Ne,
+                            IntCc::Ne => IntCc::Eq,
+                            IntCc::Ult => IntCc::Uge,
+                            IntCc::Ule => IntCc::Ugt,
+                            IntCc::Ugt => IntCc::Ule,
+                            IntCc::Uge => IntCc::Ult,
+                            _ => continue,
+                        }
+                    };
+                    let refined = match (eff, ca, cb) {
+                        (IntCc::Eq, None, Some(k)) => Some((a, k, k)),
+                        (IntCc::Eq, Some(k), None) => Some((b, k, k)),
+                        (IntCc::Ule, None, Some(k)) => Some((a, 0, k)),
+                        (IntCc::Ult, None, Some(k)) if k > 0 => Some((a, 0, k - 1)),
+                        (IntCc::Uge, Some(k), None) => Some((b, 0, k)),
+                        (IntCc::Ugt, Some(k), None) if k > 0 => Some((b, 0, k - 1)),
+                        _ => None,
+                    };
+                    if let Some((rv, lo, hi)) = refined {
+                        let mut next_bb = block_bound[target_bi];
+                        apply_refined(&mut next_bb, &cur_bb, rv, lo, hi);
+                        block_bound[target_bi] = next_bb;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scratch) {
     let n = f.insts.len();
     let nb = f.blocks.len();
@@ -403,7 +650,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
         core::mem::take(&mut s.addr_range)
     };
     let mut block_bound: Vec<BlockBounds> = if track_ro {
-        filled(&mut s.block_bound, nb, [None, None])
+        filled(&mut s.block_bound, nb, [None; 4])
     } else {
         core::mem::take(&mut s.block_bound)
     };
@@ -439,37 +686,6 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
         _ => None,
     };
 
-    let intersect_range = |base: Option<(u64, u64)>, lo: u64, hi: u64| -> Option<(u64, u64)> {
-        match base {
-            Some((bl, bh)) => {
-                let nl = bl.max(lo);
-                let nh = bh.min(hi);
-                (nl <= nh).then_some((nl, nh))
-            }
-            None => Some((lo, hi)),
-        }
-    };
-    let range_in_block = |v: Value, bi: usize, ar: &[Option<(u64, u64)>], bb: &[BlockBounds]| {
-        let mut r = ar[v.0 as usize];
-        for slot in bb[bi].into_iter().flatten() {
-            if slot.0 == v {
-                r = intersect_range(r, slot.1, slot.2);
-            }
-        }
-        r
-    };
-    let unwrap_flag_src = |mut fl: Value, flag: Flag| -> Value {
-        for _ in 0..8 {
-            match f.insts[fl.0 as usize].op {
-                Op::FlagsMerge { mask, new, old } => {
-                    fl = if mask.has(flag) { new } else { old };
-                }
-                _ => break,
-            }
-        }
-        fl
-    };
-
     // Pass 1 (pure SSA): compute known constants, exact entry stack offsets,
     // and conservative SP taint across all instructions before escape/order pass.
     for bi in 0..nb {
@@ -496,7 +712,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                         }
                         if ro_ok {
                             if let Some((la, ha)) =
-                                range_in_block(a, pred, &addr_range, &block_bound)
+                                range_in_block(f, a, pred, &const_val, &addr_range, &block_bound, 4)
                             {
                                 acc = Some(match acc {
                                     None => (la, ha),
@@ -546,8 +762,8 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                     }
                     if track_ro
                         && let (Some((la, ha)), Some((lb, hb))) = (
-                            range_in_block(a, bi, &addr_range, &block_bound),
-                            range_in_block(b, bi, &addr_range, &block_bound),
+                            range_in_block(f, a, bi, &const_val, &addr_range, &block_bound, 4),
+                            range_in_block(f, b, bi, &const_val, &addr_range, &block_bound, 4),
                         )
                         && let Some(hi) = ha.checked_add(hb)
                         && hi <= ty.mask()
@@ -633,8 +849,8 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                         if let Some(c) = const_val[vi] {
                             addr_range[vi] = Some((c, c));
                         } else if let (Some((la, ha)), Some((lb, hb))) = (
-                            range_in_block(a, bi, &addr_range, &block_bound),
-                            range_in_block(b, bi, &addr_range, &block_bound),
+                            range_in_block(f, a, bi, &const_val, &addr_range, &block_bound, 4),
+                            range_in_block(f, b, bi, &const_val, &addr_range, &block_bound, 4),
                         ) && la >= hb
                         {
                             addr_range[vi] = Some((la - hb, ha - lb));
@@ -669,8 +885,8 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                         const_val[vi] = Some((ca & cb) & ty.mask());
                     }
                     if track_ro {
-                        let ra = range_in_block(a, bi, &addr_range, &block_bound);
-                        let rb = range_in_block(b, bi, &addr_range, &block_bound);
+                        let ra = range_in_block(f, a, bi, &const_val, &addr_range, &block_bound, 4);
+                        let rb = range_in_block(f, b, bi, &const_val, &addr_range, &block_bound, 4);
                         let bound = match (const_val[ai], const_val[bi_], ra, rb) {
                             (Some(ca), Some(cb), _, _) => {
                                 Some(((ca & cb) & ty.mask(), (ca & cb) & ty.mask()))
@@ -688,7 +904,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                     let (ai, bi_) = (a.0 as usize, b.0 as usize);
                     if track_ro
                         && let (Some((la, ha)), Some(sh)) = (
-                            range_in_block(a, bi, &addr_range, &block_bound),
+                            range_in_block(f, a, bi, &const_val, &addr_range, &block_bound, 4),
                             const_val[bi_],
                         )
                         && sh < u64::from(ty.bits())
@@ -702,7 +918,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                     let (ai, bi_) = (a.0 as usize, b.0 as usize);
                     if track_ro
                         && let (Some((la, ha)), Some(sh)) = (
-                            range_in_block(a, bi, &addr_range, &block_bound),
+                            range_in_block(f, a, bi, &const_val, &addr_range, &block_bound, 4),
                             const_val[bi_],
                         )
                         && sh < u64::from(ty.bits())
@@ -718,8 +934,8 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                     }
                     if track_ro
                         && let (Some((la, ha)), Some((lb, hb))) = (
-                            range_in_block(a, bi, &addr_range, &block_bound),
-                            range_in_block(b, bi, &addr_range, &block_bound),
+                            range_in_block(f, a, bi, &const_val, &addr_range, &block_bound, 4),
+                            range_in_block(f, b, bi, &const_val, &addr_range, &block_bound, 4),
                         )
                         && let Some(hi) = ha.checked_mul(hb)
                         && hi <= ty.mask()
@@ -735,8 +951,8 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                     }
                     if track_ro
                         && let (Some((la, ha)), Some((lb, hb))) = (
-                            range_in_block(a, bi, &addr_range, &block_bound),
-                            range_in_block(b, bi, &addr_range, &block_bound),
+                            range_in_block(f, a, bi, &const_val, &addr_range, &block_bound, 4),
+                            range_in_block(f, b, bi, &const_val, &addr_range, &block_bound, 4),
                         )
                     {
                         // For all non-negative integers x, y: max(x, y) <= (x | y) <= x + y.
@@ -749,8 +965,8 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                     let (ai, bi_) = (a.0 as usize, b.0 as usize);
                     if track_ro
                         && let (Some((la, ha)), Some((lb, hb))) = (
-                            range_in_block(a, bi, &addr_range, &block_bound),
-                            range_in_block(b, bi, &addr_range, &block_bound),
+                            range_in_block(f, a, bi, &const_val, &addr_range, &block_bound, 4),
+                            range_in_block(f, b, bi, &const_val, &addr_range, &block_bound, 4),
                         )
                     {
                         addr_range[vi] = Some((la.min(lb), ha.max(hb)));
@@ -768,7 +984,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                         });
                     }
                     if track_ro {
-                        let ra = range_in_block(a, bi, &addr_range, &block_bound);
+                        let ra = range_in_block(f, a, bi, &const_val, &addr_range, &block_bound, 4);
                         addr_range[vi] = match c {
                             Cast::Zext if from.bits() <= 32 => match ra {
                                 Some((la, ha)) if ha <= from.mask() => Some((la, ha)),
@@ -864,128 +1080,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
         }
         // Refine unsigned bounds on single-predecessor `BrIf` edges (e.g. switch jump tables).
         if track_ro {
-            let cur_bb = block_bound[bi];
-            let expand_pair = |v: Value, lo: u64, hi: u64| -> BlockBounds {
-                let extra = match f.insts[v.0 as usize].op {
-                    Op::Cast(Cast::Zext, inner) => Some((inner, lo, hi)),
-                    Op::Cast(Cast::Trunc, inner) => {
-                        let mut r = addr_range[inner.0 as usize];
-                        for slot in cur_bb.into_iter().flatten() {
-                            if slot.0 == inner {
-                                r = intersect_range(r, slot.1, slot.2);
-                            }
-                        }
-                        r.is_some_and(|(_, h)| h <= f.insts[v.0 as usize].ty.mask())
-                            .then_some((inner, lo, hi))
-                    }
-                    _ => None,
-                };
-                [Some((v, lo, hi)), extra]
-            };
-            match &f.blocks[bi].term {
-                Some(Term::Br(t, args)) => {
-                    let ti = t.0 as usize;
-                    if ti > bi && ti < nb && preds[ti] == 1 && args.is_empty() {
-                        block_bound[ti] = cur_bb;
-                    }
-                }
-                Some(Term::BrIf { cond, then, els }) => {
-                    let (ti, ei) = (then.0 as usize, els.0 as usize);
-                    if ti > bi && ti < nb && preds[ti] == 1 {
-                        block_bound[ti] = cur_bb;
-                    }
-                    if ei > bi && ei < nb && preds[ei] == 1 {
-                        block_bound[ei] = cur_bb;
-                    }
-                    // Extract `(a, b, cmp_cc)` for unsigned/equality comparisons (`IntCc`).
-                    let cmp_info: Option<(Value, Value, IntCc)> = match f.insts[cond.0 as usize].op
-                    {
-                        Op::Icmp(
-                            icc @ (IntCc::Eq
-                            | IntCc::Ne
-                            | IntCc::Ult
-                            | IntCc::Ule
-                            | IntCc::Ugt
-                            | IntCc::Uge),
-                            a,
-                            b,
-                        ) => Some((a, b, icc)),
-                        Op::Cond(fl, cc) => {
-                            let icc = match cc {
-                                Cc::E => Some(IntCc::Eq),
-                                Cc::Ne => Some(IntCc::Ne),
-                                Cc::B => Some(IntCc::Ult),
-                                Cc::Be => Some(IntCc::Ule),
-                                Cc::A => Some(IntCc::Ugt),
-                                Cc::Ae => Some(IntCc::Uge),
-                                _ => None,
-                            };
-                            icc.and_then(|icc| {
-                                let s = match cc {
-                                    Cc::E | Cc::Ne => unwrap_flag_src(fl, Flag::Zf),
-                                    Cc::B | Cc::Ae => unwrap_flag_src(fl, Flag::Cf),
-                                    _ => {
-                                        let sc = unwrap_flag_src(fl, Flag::Cf);
-                                        let sz = unwrap_flag_src(fl, Flag::Zf);
-                                        if sc != sz {
-                                            return None;
-                                        }
-                                        sc
-                                    }
-                                };
-                                match f.insts[s.0 as usize].op {
-                                    Op::Flags {
-                                        op: FlagOp::Sub,
-                                        a,
-                                        b,
-                                        ..
-                                    } => Some((a, b, icc)),
-                                    _ => None,
-                                }
-                            })
-                        }
-                        _ => None,
-                    };
-                    if let Some((a, b, icc)) = cmp_info {
-                        let mask = f.insts[a.0 as usize].ty.mask();
-                        let ca = const_val[a.0 as usize].map(|c| c & mask);
-                        let cb = const_val[b.0 as usize].map(|c| c & mask);
-                        let mut apply_edge = |target_bi: usize, want_true: bool| {
-                            if target_bi <= bi || target_bi >= nb || preds[target_bi] != 1 {
-                                return;
-                            }
-                            let eff = if want_true {
-                                icc
-                            } else {
-                                match icc {
-                                    IntCc::Eq => IntCc::Ne,
-                                    IntCc::Ne => IntCc::Eq,
-                                    IntCc::Ult => IntCc::Uge,
-                                    IntCc::Ule => IntCc::Ugt,
-                                    IntCc::Ugt => IntCc::Ule,
-                                    IntCc::Uge => IntCc::Ult,
-                                    _ => return,
-                                }
-                            };
-                            let refined = match (eff, ca, cb) {
-                                (IntCc::Eq, None, Some(k)) => Some((a, k, k)),
-                                (IntCc::Eq, Some(k), None) => Some((b, k, k)),
-                                (IntCc::Ule, None, Some(k)) => Some((a, 0, k)),
-                                (IntCc::Ult, None, Some(k)) if k > 0 => Some((a, 0, k - 1)),
-                                (IntCc::Uge, Some(k), None) => Some((b, 0, k)),
-                                (IntCc::Ugt, Some(k), None) if k > 0 => Some((b, 0, k - 1)),
-                                _ => None,
-                            };
-                            if let Some((rv, lo, hi)) = refined {
-                                block_bound[target_bi] = expand_pair(rv, lo, hi);
-                            }
-                        };
-                        apply_edge(ti, true);
-                        apply_edge(ei, false);
-                    }
-                }
-                _ => {}
-            }
+            propagate_edge_bounds(f, bi, &const_val, &addr_range, &preds, &mut block_bound);
         }
     }
 
@@ -1108,7 +1203,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                             })
                     });
                 let readonly_span = if track_ro && is_load && size > 0 {
-                    range_in_block(addr, bi, &addr_range, &block_bound).and_then(|(lo, hi)| {
+                    range_in_block(f, addr, bi, &const_val, &addr_range, &block_bound, 4).and_then(|(lo, hi)| {
                         let glo = lo.checked_sub(guest_base)?;
                         let ghi = hi.checked_sub(guest_base)?;
                         let span = (ghi - glo).checked_add(size as u64)?;
@@ -1293,6 +1388,498 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
         preds,
         entry,
     };
+}
+
+/// Static read-only jump-table detection (`B1a`): after IR optimization, scan
+/// `ExitKind::Indirect(target)` exits fed by a `PROOF_READONLY_PAGE` plain load
+/// of affine address `table_base + idx * stride` (`stride ∈ {4, 8}`,
+/// `0 <= idx <= K_max`, `1 <= N <= 64`, `total_exits + N <= 384`), read the `N`
+/// entries via `read_ro`, validate canonical targets, record `[table_base, table_end)`
+/// in `f.ro_ranges`, and populate `f.jump_tables`.
+pub fn detect_jump_tables(
+    f: &mut Func,
+    hints: &PolicyHints<'_>,
+    read_ro: Option<crate::ReadRoFn<'_>>,
+    s: &mut Scratch,
+) {
+    const MAX_JT_CASES: u64 = 64;
+    const MAX_TOTAL_EXITS: usize = 384;
+    f.jump_tables.clear();
+    let Some(read_ro) = read_ro else {
+        return;
+    };
+    if hints.readonly_ranges.is_empty()
+        || !f
+            .provenance
+            .iter()
+            .any(|r| r.why == Provenance::Proof(PROOF_READONLY_PAGE))
+        || !f
+            .blocks
+            .iter()
+            .any(|b| matches!(b.term, Some(Term::Exit { kind: ExitKind::Indirect(_), .. })))
+    {
+        return;
+    }
+
+    let n = f.insts.len();
+    let nb = f.blocks.len();
+    let x86 = f.x86;
+    let guest_base = if x86 { f.guest_base } else { 0 };
+
+    let mut const_val: Vec<Option<u64>> = filled(&mut s.const_val, n, None);
+    let mut addr_range: Vec<Option<(u64, u64)>> = filled(&mut s.addr_range, n, None);
+    let mut block_bound: Vec<BlockBounds> = filled(&mut s.block_bound, nb, [None; 4]);
+    let mut preds = filled(&mut s.preds, nb, 0u32);
+    for b in &f.blocks {
+        if let Some(t) = &b.term {
+            for succ in t.succs() {
+                if (succ.0 as usize) < nb {
+                    preds[succ.0 as usize] += 1;
+                }
+            }
+        }
+    }
+
+    for bi in 0..nb {
+        if !f.blocks[bi].params.is_empty() {
+            for (pi, &p) in f.blocks[bi].params.iter().enumerate() {
+                let mut seen_br = 0u32;
+                let mut acc: Option<(u64, u64)> = None;
+                let mut ro_ok = true;
+                for pred in 0..bi {
+                    if let Some(Term::Br(t, args)) = &f.blocks[pred].term
+                        && t.0 as usize == bi
+                    {
+                        seen_br += 1;
+                        let Some(&a) = args.get(pi) else {
+                            ro_ok = false;
+                            break;
+                        };
+                        if let Some((la, ha)) =
+                            range_in_block(f, a, pred, &const_val, &addr_range, &block_bound, 4)
+                        {
+                            acc = Some(match acc {
+                                None => (la, ha),
+                                Some((cl, ch)) => (cl.min(la), ch.max(ha)),
+                            });
+                        } else {
+                            ro_ok = false;
+                        }
+                    }
+                }
+                if ro_ok && seen_br > 0 && seen_br == preds[bi] {
+                    addr_range[p.0 as usize] = acc;
+                }
+            }
+        }
+        for &v in &f.blocks[bi].insts {
+            let vi = v.0 as usize;
+            let ty = f.insts[vi].ty;
+            match f.insts[vi].op {
+                Op::Const(c) => {
+                    const_val[vi] = Some(c);
+                    addr_range[vi] = Some((c, c));
+                }
+                Op::Bin(BinOp::Add, a, b) => {
+                    let (ai, bi_) = (a.0 as usize, b.0 as usize);
+                    if let (Some(ca), Some(cb)) = (const_val[ai], const_val[bi_]) {
+                        const_val[vi] = Some(ca.wrapping_add(cb) & ty.mask());
+                    }
+                    if let (Some((la, ha)), Some((lb, hb))) = (
+                        range_in_block(f, a, bi, &const_val, &addr_range, &block_bound, 4),
+                        range_in_block(f, b, bi, &const_val, &addr_range, &block_bound, 4),
+                    ) && let Some(hi) = ha.checked_add(hb)
+                        && hi <= ty.mask()
+                    {
+                        addr_range[vi] = Some((la + lb, hi));
+                    }
+                }
+                Op::Bin(BinOp::Sub, a, b) => {
+                    let (ai, bi_) = (a.0 as usize, b.0 as usize);
+                    if let (Some(ca), Some(cb)) = (const_val[ai], const_val[bi_]) {
+                        const_val[vi] = Some(ca.wrapping_sub(cb) & ty.mask());
+                    }
+                    if let Some(c) = const_val[vi] {
+                        addr_range[vi] = Some((c, c));
+                    } else if let (Some((la, ha)), Some((lb, hb))) = (
+                        range_in_block(f, a, bi, &const_val, &addr_range, &block_bound, 4),
+                        range_in_block(f, b, bi, &const_val, &addr_range, &block_bound, 4),
+                    ) && la >= hb
+                    {
+                        addr_range[vi] = Some((la - hb, ha - lb));
+                    }
+                }
+                Op::Bin(BinOp::And, a, b) => {
+                    let (ai, bi_) = (a.0 as usize, b.0 as usize);
+                    if let (Some(ca), Some(cb)) = (const_val[ai], const_val[bi_]) {
+                        const_val[vi] = Some((ca & cb) & ty.mask());
+                    }
+                    let ra = range_in_block(f, a, bi, &const_val, &addr_range, &block_bound, 4);
+                    let rb = range_in_block(f, b, bi, &const_val, &addr_range, &block_bound, 4);
+                    addr_range[vi] = match (const_val[ai], const_val[bi_], ra, rb) {
+                        (Some(ca), Some(cb), _, _) => {
+                            Some(((ca & cb) & ty.mask(), (ca & cb) & ty.mask()))
+                        }
+                        (_, Some(m), Some((_, ha)), _) => Some((0, (m & ty.mask()).min(ha))),
+                        (Some(m), _, _, Some((_, hb))) => Some((0, (m & ty.mask()).min(hb))),
+                        (_, Some(m), _, _) | (Some(m), _, _, _) => Some((0, m & ty.mask())),
+                        _ => None,
+                    };
+                }
+                Op::Bin(BinOp::Shl, a, b) => {
+                    let (ai, bi_) = (a.0 as usize, b.0 as usize);
+                    if let (Some(ca), Some(sh)) = (const_val[ai], const_val[bi_])
+                        && sh < u64::from(ty.bits())
+                    {
+                        const_val[vi] = Some(ca.wrapping_shl(sh as u32) & ty.mask());
+                    }
+                    if let (Some((la, ha)), Some(sh)) = (
+                        range_in_block(f, a, bi, &const_val, &addr_range, &block_bound, 4),
+                        const_val[bi_],
+                    ) && sh < u64::from(ty.bits())
+                        && ha <= (ty.mask() >> sh)
+                    {
+                        addr_range[vi] = Some((la << sh, ha << sh));
+                    }
+                }
+                Op::Bin(BinOp::Lshr, a, b) => {
+                    let (ai, bi_) = (a.0 as usize, b.0 as usize);
+                    if let (Some(ca), Some(sh)) = (const_val[ai], const_val[bi_])
+                        && sh < u64::from(ty.bits())
+                    {
+                        const_val[vi] = Some((ca & ty.mask()) >> sh);
+                    }
+                    if let (Some((la, ha)), Some(sh)) = (
+                        range_in_block(f, a, bi, &const_val, &addr_range, &block_bound, 4),
+                        const_val[bi_],
+                    ) && sh < u64::from(ty.bits())
+                    {
+                        addr_range[vi] = Some((la >> sh, ha >> sh));
+                    }
+                }
+                Op::Bin(BinOp::Mul, a, b) => {
+                    let (ai, bi_) = (a.0 as usize, b.0 as usize);
+                    if let (Some(ca), Some(cb)) = (const_val[ai], const_val[bi_]) {
+                        const_val[vi] = Some(ca.wrapping_mul(cb) & ty.mask());
+                    }
+                    if let (Some((la, ha)), Some((lb, hb))) = (
+                        range_in_block(f, a, bi, &const_val, &addr_range, &block_bound, 4),
+                        range_in_block(f, b, bi, &const_val, &addr_range, &block_bound, 4),
+                    ) && let Some(hi) = ha.checked_mul(hb)
+                        && hi <= ty.mask()
+                    {
+                        addr_range[vi] = Some((la.saturating_mul(lb), hi));
+                    }
+                }
+                Op::Bin(BinOp::Or, a, b) => {
+                    let (ai, bi_) = (a.0 as usize, b.0 as usize);
+                    if let (Some(ca), Some(cb)) = (const_val[ai], const_val[bi_]) {
+                        const_val[vi] = Some((ca | cb) & ty.mask());
+                    }
+                    if let (Some((la, ha)), Some((lb, hb))) = (
+                        range_in_block(f, a, bi, &const_val, &addr_range, &block_bound, 4),
+                        range_in_block(f, b, bi, &const_val, &addr_range, &block_bound, 4),
+                    ) {
+                        let hi = ha.saturating_add(hb).min(ty.mask());
+                        addr_range[vi] = Some((la.max(lb), hi));
+                    }
+                }
+                Op::Select(_, a, b) => {
+                    if let (Some((la, ha)), Some((lb, hb))) = (
+                        range_in_block(f, a, bi, &const_val, &addr_range, &block_bound, 4),
+                        range_in_block(f, b, bi, &const_val, &addr_range, &block_bound, 4),
+                    ) {
+                        addr_range[vi] = Some((la.min(lb), ha.max(hb)));
+                    }
+                }
+                Op::Cast(c, a) => {
+                    let ai = a.0 as usize;
+                    let from = f.insts[ai].ty;
+                    if let Some(ca) = const_val[ai] {
+                        const_val[vi] = Some(match c {
+                            Cast::Zext => ca & from.mask(),
+                            Cast::Sext => sext_const(ca, from, ty),
+                            Cast::Trunc => ca & ty.mask(),
+                        });
+                    }
+                    let ra = range_in_block(f, a, bi, &const_val, &addr_range, &block_bound, 4);
+                    addr_range[vi] = match c {
+                        Cast::Zext if from.bits() <= 32 => match ra {
+                            Some((la, ha)) if ha <= from.mask() => Some((la, ha)),
+                            _ => Some((0, from.mask())),
+                        },
+                        Cast::Trunc => match ra {
+                            Some((la, ha)) if ha <= ty.mask() => Some((la, ha)),
+                            _ if ty.bits() <= 32 => Some((0, ty.mask())),
+                            _ => None,
+                        },
+                        Cast::Sext => match (const_val[vi], ra) {
+                            (Some(v), _) => Some((v, v)),
+                            (None, Some((la, ha)))
+                                if from.is_int()
+                                    && from.bits() <= 64
+                                    && ha < (1u64 << (from.bits() - 1)) =>
+                            {
+                                Some((la, ha))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                }
+                _ => {}
+            }
+        }
+        propagate_edge_bounds(f, bi, &const_val, &addr_range, &preds, &mut block_bound);
+    }
+
+    let mut cur_exits = 0usize;
+    for b in &f.blocks {
+        if let Some(Term::Exit { kind, .. }) = &b.term {
+            cur_exits += match *kind {
+                ExitKind::Direct { .. } | ExitKind::CallIndirect { .. } => 1,
+                ExitKind::CallDirect { .. } | ExitKind::RepString { .. } => 2,
+                ExitKind::Indirect(_) | ExitKind::Ret(_) | ExitKind::Trap { .. } => 0,
+            };
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum JtTarget {
+        Abs32(Value),
+        Load64(Value),
+        Rel32Sext(Value, u64),
+        Rel32Zext(Value, u64),
+    }
+
+    type AffineAddr = (u64, Option<(Value, u64)>, bool);
+
+    fn extract_affine(
+        f: &Func,
+        const_val: &[Option<u64>],
+        v: Value,
+        depth: u8,
+    ) -> Option<AffineAddr> {
+        if depth == 0 {
+            return None;
+        }
+        if let Some(c) = const_val[v.0 as usize] {
+            return Some((c, None, false));
+        }
+        match f.insts[v.0 as usize].op {
+            Op::Bin(BinOp::Shl, a, k) => {
+                let sh = const_val[k.0 as usize]?;
+                if matches!(sh, 2 | 3) {
+                    Some((0, Some((a, 1u64 << sh)), false))
+                } else {
+                    None
+                }
+            }
+            Op::Bin(BinOp::Mul, a, b) => {
+                if let Some(s) = const_val[b.0 as usize]
+                    && matches!(s, 4 | 8)
+                {
+                    Some((0, Some((a, s)), false))
+                } else if let Some(s) = const_val[a.0 as usize]
+                    && matches!(s, 4 | 8)
+                {
+                    Some((0, Some((b, s)), false))
+                } else {
+                    None
+                }
+            }
+            Op::Bin(BinOp::Add, a, b) => {
+                let (c, other) = if let Some(ca) = const_val[a.0 as usize] {
+                    (ca, b)
+                } else {
+                    let cb = const_val[b.0 as usize]?;
+                    (cb, a)
+                };
+                let (b0, term, t32) = extract_affine(f, const_val, other, depth - 1)?;
+                let sum = if f.insts[v.0 as usize].ty == Ty::I32 {
+                    b0.wrapping_add(c) & 0xffff_ffff
+                } else {
+                    b0.wrapping_add(c)
+                };
+                Some((sum, term, t32 || f.insts[v.0 as usize].ty == Ty::I32))
+            }
+            Op::Cast(Cast::Zext, inner)
+                if f.insts[v.0 as usize].ty == Ty::I64
+                    && f.insts[inner.0 as usize].ty == Ty::I32 =>
+            {
+                let src = match f.insts[inner.0 as usize].op {
+                    Op::Cast(Cast::Trunc, x) if f.insts[x.0 as usize].ty == Ty::I64 => x,
+                    _ => inner,
+                };
+                let (b0, term, _) = extract_affine(f, const_val, src, depth - 1)?;
+                Some((b0 & 0xffff_ffff, term, true))
+            }
+            _ => None,
+        }
+    }
+
+    let mut buf = [0u8; 64 * 8];
+    for bi in 0..nb {
+        let Some(Term::Exit {
+            kind: ExitKind::Indirect(mut target),
+            ..
+        }) = f.blocks[bi].term
+        else {
+            continue;
+        };
+        // Unwrap redundant `Zext(Trunc(x, I32), I64)` around an x86-32 abs32 target.
+        if x86
+            && let Op::Cast(Cast::Zext, t32) = f.insts[target.0 as usize].op
+            && f.insts[t32.0 as usize].ty == Ty::I32
+            && let Op::Cast(Cast::Trunc, inner) = f.insts[t32.0 as usize].op
+            && let Op::Cast(Cast::Zext, l) = f.insts[inner.0 as usize].op
+            && f.insts[l.0 as usize].ty == Ty::I32
+        {
+            target = inner;
+        }
+        let jt_target = match f.insts[target.0 as usize].op {
+            Op::Load { .. } if f.insts[target.0 as usize].ty == Ty::I64 => {
+                Some(JtTarget::Load64(target))
+            }
+            Op::Cast(Cast::Zext, l)
+                if f.insts[l.0 as usize].ty == Ty::I32
+                    && matches!(f.insts[l.0 as usize].op, Op::Load { .. }) =>
+            {
+                Some(JtTarget::Abs32(l))
+            }
+            Op::Bin(BinOp::Add, a, b) if f.insts[target.0 as usize].ty == Ty::I64 => {
+                let pair = if let Some(c) = const_val[a.0 as usize] {
+                    Some((c, b))
+                } else {
+                    const_val[b.0 as usize].map(|c| (c, a))
+                };
+                pair.and_then(|(base2, other)| match f.insts[other.0 as usize].op {
+                    Op::Cast(Cast::Sext, l)
+                        if f.insts[l.0 as usize].ty == Ty::I32
+                            && matches!(f.insts[l.0 as usize].op, Op::Load { .. }) =>
+                    {
+                        Some(JtTarget::Rel32Sext(l, base2))
+                    }
+                    Op::Cast(Cast::Zext, l)
+                        if f.insts[l.0 as usize].ty == Ty::I32
+                            && matches!(f.insts[l.0 as usize].op, Op::Load { .. }) =>
+                    {
+                        Some(JtTarget::Rel32Zext(l, base2))
+                    }
+                    _ => None,
+                })
+            }
+            _ => None,
+        };
+        let Some(jt_target) = jt_target else {
+            continue;
+        };
+        let (load_v, want_stride) = match jt_target {
+            JtTarget::Abs32(l) | JtTarget::Rel32Sext(l, _) | JtTarget::Rel32Zext(l, _) => (l, 4u64),
+            JtTarget::Load64(l) => (l, 8u64),
+        };
+        let Op::Load {
+            addr,
+            ord: Ordering::Plain,
+            ..
+        } = f.insts[load_v.0 as usize].op
+        else {
+            continue;
+        };
+        if !f
+            .provenance
+            .iter()
+            .any(|r| r.value == load_v && r.why == Provenance::Proof(PROOF_READONLY_PAGE))
+        {
+            continue;
+        }
+        let Some((host_base, Some((idx, stride)), trunc32)) =
+            extract_affine(f, &const_val, addr, 8)
+        else {
+            continue;
+        };
+        if stride != want_stride {
+            continue;
+        }
+        let Some(table_base) = host_base.checked_sub(guest_base) else {
+            continue;
+        };
+        let Some((_, k_max)) = range_in_block(f, idx, bi, &const_val, &addr_range, &block_bound, 4) else {
+            continue;
+        };
+        if k_max >= MAX_JT_CASES {
+            continue;
+        }
+        let cases = (k_max + 1) as usize;
+        if cur_exits + cases > MAX_TOTAL_EXITS {
+            continue;
+        }
+        let byte_len = (cases as u64) * stride;
+        let Some(table_end) = table_base.checked_add(byte_len) else {
+            continue;
+        };
+        if (x86 || trunc32) && table_end > (1u64 << 32) {
+            continue;
+        }
+        if find_range(hints.readonly_ranges, table_base, byte_len).is_none() {
+            continue;
+        }
+        let slice = &mut buf[..byte_len as usize];
+        if !read_ro(table_base, slice) {
+            continue;
+        }
+        let mut targets = Vec::with_capacity(cases);
+        let mut ok = true;
+        for i in 0..cases {
+            let off = i * (stride as usize);
+            let g = match jt_target {
+                JtTarget::Abs32(_) => {
+                    u32::from_le_bytes(slice[off..off + 4].try_into().unwrap()) as u64
+                }
+                JtTarget::Load64(_) => {
+                    u64::from_le_bytes(slice[off..off + 8].try_into().unwrap())
+                }
+                JtTarget::Rel32Sext(_, base2) => {
+                    let rel = i32::from_le_bytes(slice[off..off + 4].try_into().unwrap()) as i64;
+                    base2.wrapping_add(rel as u64)
+                }
+                JtTarget::Rel32Zext(_, base2) => {
+                    let rel = u32::from_le_bytes(slice[off..off + 4].try_into().unwrap()) as u64;
+                    base2.wrapping_add(rel)
+                }
+            };
+            let canonical = if x86 {
+                g < (1u64 << 32)
+            } else {
+                ((g as i64) << 16 >> 16) as u64 == g
+            };
+            if !canonical {
+                ok = false;
+                break;
+            }
+            targets.push(g);
+        }
+        if !ok {
+            continue;
+        }
+        let table_range = AddrRange::new(table_base, table_end);
+        if !f.ro_ranges.contains(&table_range) {
+            f.ro_ranges.push(table_range);
+        }
+        f.jump_tables.push(JumpTable {
+            block: Block(bi as u32),
+            load: load_v,
+            idx,
+            targets,
+            table_range,
+        });
+        cur_exits += cases;
+    }
+
+    s.const_val = const_val;
+    s.addr_range = addr_range;
+    s.block_bound = block_bound;
+    s.preds = preds;
 }
 
 /// A listed `/volatileMetadata` access kept `Tso` (see [`fence_listed`]).
