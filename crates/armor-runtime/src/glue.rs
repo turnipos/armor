@@ -2699,7 +2699,7 @@ pub fn branch_like(orig: u32, site: u64, target: u64) -> Option<u32> {
 }
 
 /// Bytes of an indirect-IC miss stub appended to a region's cold part at publish time.
-pub const IC_MISS_STUB: usize = 32;
+pub const IC_MISS_STUB: usize = 16;
 
 /// Bytes of a [`mxcsr_guard_veneer`] (16-byte aligned).
 pub const MXCSR_GUARD_VENEER: usize = 64;
@@ -2768,64 +2768,43 @@ pub fn branch(site: u64, target: u64) -> Option<u32> {
     branch_like(0x1400_0000, site, target)
 }
 
-/// Build the 32-byte zero-`NZCV`-clobber miss stub placed at host address
-/// `stub` for an [`armor_core::backend::IcSite`] whose 8-byte literal lives at
-/// `lit` and whose patchable `b` lives at `branch` (both within ±1 MiB).
+/// Build the 16-byte zero-`NZCV`-clobber miss stub placed at host address
+/// `stub` for an [`armor_core::backend::IcSite`] whose patchable `b` lives at
+/// `branch` (within ±1 MiB).
 ///
 /// Entered from `slow_offset + 4` with `x16 = target guest RIP` and live guest
-/// `NZCV`:
-/// - If `[lit] == 0` (cold unpatched site): loads `x17 = branch | 1`
-///   and branches to `GLUE_EXIT`, which routes to the dispatcher to patch the IC.
-/// - If `[lit] != 0` (patched polymorphic miss or disabled site): sets `x17 = 0`
-///   and branches to `GLUE_EXIT`, hitting the fast inline L1 probe with zero
-///   dispatcher trip.
-pub fn ic_miss_stub(stub: u64, lit: u64, branch: u64) -> Option<[u8; IC_MISS_STUB]> {
-    let lit_delta = lit.wrapping_sub(stub) as i64;
-    if lit_delta % 4 != 0 || !(-(1 << 20)..(1 << 20)).contains(&lit_delta) {
-        return None;
-    }
-    let branch_delta = branch.wrapping_sub(stub + 8) as i64;
+/// `NZCV`: loads `x17 = branch | 1` and branches to `GLUE_EXIT`, routing to
+/// the dispatcher's adaptive IC state machine (initial patch, delay-load
+/// re-monomorphization, or polymorphic self-bypass). Once promoted to bypassed,
+/// `slow_offset + 4` is retargeted to `b glue.l2_probe`/island and this stub
+/// is never entered again.
+pub fn ic_miss_stub(stub: u64, branch: u64) -> Option<[u8; IC_MISS_STUB]> {
+    let branch_delta = branch.wrapping_sub(stub) as i64;
     if !(-(1 << 20)..(1 << 20)).contains(&branch_delta) {
         return None;
     }
-    // `ldr x17, lit` (PC-relative 64-bit literal load)
-    let w_ldr_lit = 0x5800_0000u32 | (((lit_delta >> 2) as u32 & 0x7_ffff) << 5) | 17;
     // `adr x17, branch` (PC-relative address of `branch_offset`)
     let d_adr = (branch_delta as u32) & 0x1f_ffff;
     let w_adr = 0x1000_0000u32 | ((d_adr & 3) << 29) | ((d_adr >> 2) << 5) | 17;
 
     let mut a = Asm::new();
-    let poly = a.label();
-    let go = a.label();
-    a.push(Inst::Nop); // +0: spliced `ldr x17, lit`
-    a.push(Inst::Cbz {
-        nz: true,
-        sz: Sz::X,
-        rt: SCRATCH1,
-        target: poly,
-    }); // +4: cbnz x17, poly
-    a.push(Inst::Nop); // +8: spliced `adr x17, branch`
+    a.push(Inst::Nop); // +0: spliced `adr x17, branch`
     a.push(Inst::LogImm {
         op: LogOp::Orr,
         sz: Sz::X,
         rd: SCRATCH1,
         rn: SCRATCH1,
         imm: 1,
-    }); // +12: orr x17, x17, #1
-    a.push(Inst::B(go)); // +16: b go
-    a.bind(poly);
-    a.push(movz0(SCRATCH1)); // +20: movz x17, #0
-    a.bind(go);
-    a.push(ldr(PReg::LR, STATE, state::GLUE_EXIT)); // +24: ldr x30, [x28, #GLUE_EXIT]
-    a.push(Inst::Br(PReg::LR)); // +28: br x30
+    }); // +4: orr x17, x17, #1
+    a.push(ldr(PReg::LR, STATE, state::GLUE_EXIT)); // +8: ldr x30, [x28, #GLUE_EXIT]
+    a.push(Inst::Br(PReg::LR)); // +12: br x30
     let code = a.finish().ok()?;
     if code.len() != IC_MISS_STUB {
         return None;
     }
     let mut out = [0u8; IC_MISS_STUB];
     out.copy_from_slice(&code);
-    out[0..4].copy_from_slice(&w_ldr_lit.to_le_bytes());
-    out[8..12].copy_from_slice(&w_adr.to_le_bytes());
+    out[0..4].copy_from_slice(&w_adr.to_le_bytes());
     Some(out)
 }
 
@@ -3609,16 +3588,13 @@ mod tests {
         );
         assert_eq!(super::branch_like(0xd503_201f, 0x1000, 0x1008), None);
         assert_eq!(super::branch(0, 1 << 28), None);
-        let stub = super::ic_miss_stub(0x100, 0xf0, 0x40).expect("in-range IC stub");
+        let stub = super::ic_miss_stub(0x100, 0x40).expect("in-range IC stub");
         let sw = |i: usize| u32::from_le_bytes(stub[4 * i..4 * i + 4].try_into().unwrap());
-        // +0: ldr x17, #-16; +4: cbnz x17, +16; +8: adr x17, #-200; +20: movz x17, #0; +28: br x30
-        assert_eq!(sw(0) & 0xff00_001f, 0x5800_0011, "ldr x17, lit");
-        assert_eq!(sw(1), 0xb500_0091, "cbnz x17, +16");
-        assert_eq!(sw(2) & 0x9f00_001f, 0x1000_0011, "adr x17, branch");
-        assert_eq!(sw(4), 0x1400_0002, "b +8");
-        assert_eq!(sw(5), 0xd280_0011, "movz x17, #0");
-        assert_eq!(sw(7), 0xd61f_03c0, "br x30");
-        assert!(super::ic_miss_stub(0x20_0000, 0, 0).is_none());
+        // +0: adr x17, #-192; +4: orr x17, x17, #1; +8: ldr x30, [x28, #GLUE_EXIT]; +12: br x30
+        assert_eq!(sw(0) & 0x9f00_001f, 0x1000_0011, "adr x17, branch");
+        assert_eq!(sw(1) & 0xffc0_03ff, 0xb240_0231, "orr x17, x17, #1");
+        assert_eq!(sw(3), 0xd61f_03c0, "br x30");
+        assert!(super::ic_miss_stub(0x20_0000, 0).is_none());
         let (tgt, dst) = (0x1234_5678_9abc_def0u64, 0x0000_7ff7_0001_2345u64);
         let mv = super::mxcsr_guard_veneer(tgt, dst);
         let mw = |i: usize| u32::from_le_bytes(mv[4 * i..4 * i + 4].try_into().unwrap());

@@ -13478,7 +13478,11 @@ impl<'a> Lower<'a> {
                     let slow = self.label();
                     let miss = self.label();
                     let x10 = Reg::P(PReg::x(10));
-                    // Hot IC check only (16 B): cold `slow:` and `ic_l1_cold` live in `self.stubs`.
+                    // Hot IC check (20 B): CMODX gate `nop` at `branch - 16`
+                    // (patched `NOP -> B .Ll1_fast` when promoted to polymorphic),
+                    // followed by the 16 B monomorphic check. Cold `slow:` and
+                    // `ic_l1_cold` live in `self.stubs`.
+                    self.emit(Inst::Nop);
                     self.emit(Inst::LdrLit {
                         rd: x10,
                         target: lit,
@@ -13502,7 +13506,7 @@ impl<'a> Lower<'a> {
                     self.emit(Inst::B(slow));
                     self.ic_sites.push((lit, branch, slow, IcKind::Jump));
                     self.emit_ic_slow_cold(slow);
-                    self.ic_l1_cold(miss, slow, x10);
+                    self.ic_l1_cold(miss, slow, false);
                     return Ok(());
                 } else if self.indirect_ic {
                     let lit = self.label();
@@ -13681,7 +13685,7 @@ impl<'a> Lower<'a> {
                     self.emit(Inst::B(slow));
                     self.ic_sites.push((lit, branch, slow, IcKind::Call));
                     self.emit_ic_slow_cold(slow);
-                    self.ic_l1_cold(miss, slow, x10);
+                    self.ic_l1_cold(miss, slow, true);
                 } else if self.indirect_ic {
                     // `x17 = target`, `x15 = ret_pc`; `bl after_cont` sets `x30 = &cont`
                     // AND primes the CPU hardware RSB with `&cont` (0 `blr`, 0 `ret`).
@@ -16049,22 +16053,49 @@ impl<'a> Lower<'a> {
     }
 
     /// Cold inline 2-way L1 probe emitted in `self.stubs` for combined
-    /// `indirect_ic && inline_l1`: `lit_reg` (`x10`) holds the cached literal
-    /// (`0` if unpatched), and `x17` holds the target guest RIP. Outlined out
-    /// of the hot stream (-64 B hot per indirect site); way-0 falls straight
-    /// through to `br lr`.
-    fn ic_l1_cold(&mut self, miss: Label, slow: Label, lit_reg: Reg) {
+    /// `indirect_ic && inline_l1` (adaptive self-bypassing IC):
+    /// - `.Lmiss: b .Lslow` (CMODX-patched on polymorphic promotion to `nop`
+    ///   for `Jump`, or `b .Ll1_fast` (+16) for `Call` because the hot path
+    ///   already pushed RAS).
+    /// - `.Lcold_call_poly` (`Call` only, at `miss + 4`): pushes
+    ///   `{x15 ^ (ras_epoch << 48), lr = &.Lcont}` onto pinned `x23` when the
+    ///   hot gate `bl .Lafter_cont` has been patched to `bl .Lcold_call_poly`.
+    /// - `.Ll1_fast` (`miss + 4` for `Jump`, `miss + 16` for `Call`):
+    ///   `mov x16, x17; <2-way L1 probe>`.
+    fn ic_l1_cold(&mut self, miss: Label, slow: Label, is_call: bool) {
+        let x9 = Reg::P(PReg::x(9));
+        let x15 = Reg::P(PReg::x(15));
         let x16 = Reg::P(SCRATCH0);
         let x17 = Reg::P(SCRATCH1);
+        let lr = Reg::P(PReg::LR);
         let hit = self.label();
         let way1 = self.label();
         self.stubs.push(MInst::Label(miss));
-        self.stubs.push(MInst::I(Inst::Cbz {
-            nz: false,
-            sz: Sz::X,
-            rt: lit_reg,
-            target: slow,
-        }));
+        self.stubs.push(MInst::I(Inst::B(slow)));
+        if is_call {
+            self.stubs.push(MInst::I(Inst::Ld {
+                sz: MSz::X,
+                rt: x9,
+                rn: Reg::P(STATE),
+                off: state::RAS_EPOCH as i32,
+                acq: false,
+            }));
+            self.stubs.push(MInst::I(Inst::Alu {
+                op: AluOp::Eor,
+                sz: Sz::X,
+                rd: x9,
+                rn: x15,
+                rm: x9,
+                shift: Shift::Lsl,
+                amt: 48,
+            }));
+            self.stubs.push(MInst::I(Inst::StpXPost {
+                rt: x9,
+                rt2: lr,
+                rn: Reg::P(RAS_SP_REG),
+                off: 16,
+            }));
+        }
         self.stubs.push(MInst::I(Inst::Alu {
             op: AluOp::Orr,
             sz: Sz::X,

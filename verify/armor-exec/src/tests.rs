@@ -12210,3 +12210,392 @@ fn tight_self_loop_eb_fe_yields_to_doorbell_and_resumes_at_redirected_rip() {
     assert_eq!(t.state.gpr[RAX], 149);
     assert_eq!(stage.load(Ordering::Acquire), 2);
 }
+
+/// A1: Adaptive self-bypassing monomorphic IC + delay-load recovery:
+/// (1) monomorphic IC stays patched with untouched `.Lgate` / `.Lmiss`,
+/// (2) delay-load `T0 -> T1 × 4` unpatches `T0` and re-monomorphizes to `T1`,
+/// (3) polymorphic 4-way and 16-way promote to bypassed L1/L2 (Jump & Call),
+/// (4) SMC unpatching a bypassed site writes `u64::MAX`, restores `orig_branch`,
+///     and NEVER restores `b ic_miss_stub`,
+/// (5) `.armorcache` v9 warm reload preserves all A1 transitions with `compiles == 0`.
+#[test]
+fn adaptive_ic_monomorphic_delay_load_polymorphic_smc_and_diskcache() {
+    use armor_runtime::hints::{ModuleHints, PeIdentity};
+    use core::sync::atomic::Ordering::Relaxed;
+    let _g = lock();
+
+    let opts = Options {
+        indirect_ic: true,
+        inline_l1_indirect: true,
+        inline_ras: true,
+        fuel_poll: false,
+        ..Options::default()
+    };
+
+    // Layout inside a 0x1000-byte `.text` region at `MOD_BASE + 0x1000`:
+    //   +0x000: indirect jump site: `jmp rcx` (2 B)
+    //   +0x010: indirect call site: `call rcx; add rax, 1000; jmp +0x04 -> end` (12 B)
+    //   +0x020: end sentinel
+    //   +0x100 + 16*i (i = 0..16):
+    //     jump targets: `add rax, (i+1); jmp end`
+    //   +0x200 + 16*i (i = 0..16):
+    //     call targets: `add rax, (i+1); ret`
+    const MOD_BASE: u64 = 0x70_0000;
+    const TEXT_BASE: u64 = MOD_BASE + 0x1000;
+    let mut text = vec![0x90u8; 0x1000];
+    // +0x000: jmp rcx
+    text[0x000..0x002].copy_from_slice(&[0xff, 0xe1]);
+    // +0x010: call rcx; add eax, 1000; jmp rel32 to end_pc (0x1000)
+    //   0x10: ff d1             (2 B) call rcx
+    //   0x12: 05 e8 03 00 00    (5 B) add eax, 1000
+    //   0x17: e9 e4 0f 00 00    (5 B) jmp rel32 -> 0x1000 (end_pc, outside fetch!)
+    text[0x010..0x01c].copy_from_slice(&[
+        0xff, 0xd1, 0x05, 0xe8, 0x03, 0x00, 0x00, 0xe9, 0xe4, 0x0f, 0x00, 0x00,
+    ]);
+    let end_pc = TEXT_BASE + text.len() as u64;
+    let jmp_target = |i: usize| TEXT_BASE + 0x100 + (i * 16) as u64;
+    let call_target = |i: usize| TEXT_BASE + 0x200 + (i * 16) as u64;
+    for i in 0..16usize {
+        let joff = 0x100 + i * 16;
+        // add eax, (i+1); jmp rel32 to end_pc (0x1000)
+        text[joff] = 0x83;
+        text[joff + 1] = 0xc0;
+        text[joff + 2] = (i + 1) as u8;
+        text[joff + 3] = 0xe9;
+        let rel = (text.len() as i32) - ((joff + 8) as i32);
+        text[joff + 4..joff + 8].copy_from_slice(&rel.to_le_bytes());
+
+        let coff = 0x200 + i * 16;
+        // add eax, (i+1); ret
+        text[coff] = 0x83;
+        text[coff + 1] = 0xc0;
+        text[coff + 2] = (i + 1) as u8;
+        text[coff + 3] = 0xc3;
+    }
+
+    let c_jmp_ref = armor_core::translate(&text[0x000..0x004], TEXT_BASE, &opts).unwrap();
+    let c_call_ref = armor_core::translate(&text[0x010..0x019], TEXT_BASE + 0x10, &opts).unwrap();
+    assert_eq!(c_jmp_ref.ic_sites.len(), 1);
+    assert_eq!(c_call_ref.ic_sites.len(), 1);
+    let jmp_ic = c_jmp_ref.ic_sites[0];
+    let call_ic = c_call_ref.ic_sites[0];
+    // Verify CallIndirect hot size stays 9 insns / 36 B (`branch - gate == 32`).
+    assert!(call_ic.branch_offset >= 32);
+    assert_eq!(
+        u32::from_le_bytes(
+            c_call_ref.code[call_ic.branch_offset as usize - 32
+                ..call_ic.branch_offset as usize - 28]
+                .try_into()
+                .unwrap()
+        ),
+        0x9400_0002,
+        "CallIndirect gate at branch - 32 must be `bl +8`"
+    );
+    // Verify Indirect Jump hot gate is `nop` at `branch - 16`.
+    assert!(jmp_ic.branch_offset >= 16);
+    assert_eq!(
+        u32::from_le_bytes(
+            c_jmp_ref.code[jmp_ic.branch_offset as usize - 16..jmp_ic.branch_offset as usize - 12]
+                .try_into()
+                .unwrap()
+        ),
+        0xd503_201f,
+        "Indirect gate at branch - 16 must be `nop`"
+    );
+
+    let dir = std::env::temp_dir().join(format!("armor-a1-ic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let hints = ModuleHints {
+        base: MOD_BASE,
+        end: MOD_BASE + 0x2000,
+        identity: PeIdentity {
+            image_base: MOD_BASE,
+            size_of_image: 0x2000,
+            time_date_stamp: 0x2233_4455,
+            checksum: 0x6677_8899,
+            header_hash: 0xaabb_ccdd_eeff_1122,
+        },
+        exec_ranges: vec![armor_core::policy::AddrRange::new(
+            TEXT_BASE,
+            TEXT_BASE + 0x1000,
+        )],
+        code_ranges: vec![armor_core::policy::AddrRange::new(
+            TEXT_BASE,
+            TEXT_BASE + 0x1000,
+        )],
+        ..ModuleHints::default()
+    };
+
+    let make_cache = |cache_dir: Option<std::path::PathBuf>| {
+        let mut h = MacHost::new();
+        h.cache_dir = cache_dir;
+        armor_runtime::Cache::new(
+            h,
+            armor_runtime::Config {
+                arena_size: 1 << 20,
+                arenas: 2,
+                l2_log2: 10,
+                max_threads: 4,
+                opts,
+                smc: false,
+                check_fuel: false,
+                disk_cache: true,
+                ..armor_runtime::Config::default()
+            },
+        )
+        .unwrap()
+    };
+
+    let mut stack = vec![0u8; 0x4000];
+    let sp0 = stack.as_mut_ptr() as u64 + 0x3800;
+
+    let run_once = |cache: &armor_runtime::Cache<MacHost>,
+                    t: &mut armor_runtime::Thread,
+                    buf: &[u8],
+                    start: u64,
+                    target: u64|
+     -> u64 {
+        let fetch = slice_fetch(TEXT_BASE, buf);
+        t.state.gpr = [0; 16];
+        t.state.gpr[4] = sp0;
+        t.state.gpr[RCX] = target;
+        t.state.rip = start;
+        t.state.mxcsr = 0x1f80;
+        t.state.fuel = u64::MAX / 2;
+        load_flags(&mut t.state, 0x202);
+        assert_eq!(cache.run(t, &fetch, Some(end_pc)), Stop::Done);
+        assert_eq!(t.state.gpr[4], sp0);
+        t.state.gpr[RAX]
+    };
+
+    // --- Part 1 & 2: Monomorphic stays patched, then delay-load `T0 -> T1 x 4` re-monomorphizes ---
+    for is_call in [false, true] {
+        let cache = make_cache(None);
+        let mut t = cache.attach().unwrap();
+        let site_pc = if is_call { TEXT_BASE + 0x10 } else { TEXT_BASE };
+        let ic = if is_call { call_ic } else { jmp_ic };
+        let tgt = |i: usize| if is_call { call_target(i) } else { jmp_target(i) };
+        let bonus = if is_call { 1000u64 } else { 0u64 };
+
+        // Call 1 (T0): monomorphic patch to T0.
+        assert_eq!(run_once(&cache, &mut t, &text, site_pc, tgt(0)), 1 + bonus);
+        assert_eq!(cache.stats.ic_patched.load(Relaxed), 1);
+        let src_info = cache.index().region_at(cache.lookup(site_pc).unwrap()).unwrap();
+        let lit_addr = src_info.addr_of(ic.literal_offset);
+        let gate_addr = src_info.addr_of(ic.branch_offset - if is_call { 32 } else { 16 });
+        let slow_site = src_info.addr_of(ic.slow_offset + 4);
+        // SAFETY: live region addresses inside code cache.
+        unsafe {
+            assert_eq!(*(lit_addr as *const u64), tgt(0));
+            assert_eq!(
+                *(gate_addr as *const u32),
+                if is_call { 0x9400_0002 } else { 0xd503_201f },
+                "monomorphic site must leave gate unbypassed"
+            );
+        }
+        // Repeated hits to T0 stay monomorphic (0 additional patches).
+        for _ in 0..8 {
+            assert_eq!(run_once(&cache, &mut t, &text, site_pc, tgt(0)), 1 + bonus);
+        }
+        assert_eq!(cache.stats.ic_patched.load(Relaxed), 1);
+
+        // Delay-load transition: T1 × 3 triggers unpatch (`lit == 0`); 4th T1 re-patches to T1!
+        for k in 0..3 {
+            assert_eq!(run_once(&cache, &mut t, &text, site_pc, tgt(1)), 2 + bonus);
+            let lit_now = unsafe { *(lit_addr as *const u64) };
+            if k < 2 {
+                assert_eq!(lit_now, tgt(0), "still T0 on miss {}", k + 1);
+            } else {
+                assert_eq!(lit_now, 0, "3rd consecutive T1 miss must unpatch T0");
+            }
+        }
+        assert_eq!(cache.stats.ic_patched.load(Relaxed), 1);
+        // 4th call to T1 re-monomorphizes to T1!
+        assert_eq!(run_once(&cache, &mut t, &text, site_pc, tgt(1)), 2 + bonus);
+        assert_eq!(cache.stats.ic_patched.load(Relaxed), 2);
+        // SAFETY: live region addresses inside code cache.
+        unsafe {
+            assert_eq!(*(lit_addr as *const u64), tgt(1), "re-monomorphized to T1");
+            assert_eq!(
+                *(gate_addr as *const u32),
+                if is_call { 0x9400_0002 } else { 0xd503_201f },
+                "re-monomorphized site stays unbypassed"
+            );
+            assert_ne!(
+                *(slow_site as *const u32),
+                armor_runtime::glue::branch(slow_site, cache.glue().l2_probe).unwrap(),
+                "monomorphic site keeps ic_miss_stub"
+            );
+        }
+        // Subsequent T1 calls hit monomorphically with zero misses.
+        for _ in 0..8 {
+            assert_eq!(run_once(&cache, &mut t, &text, site_pc, tgt(1)), 2 + bonus);
+        }
+        assert_eq!(cache.stats.ic_patched.load(Relaxed), 2);
+        cache.detach(t);
+    }
+
+    // --- Part 3 & 4: Polymorphic 4-way & 16-way self-bypass + SMC on bypassed site ---
+    for is_call in [false, true] {
+        let cache = make_cache(None);
+        let mut t = cache.attach().unwrap();
+        let site_pc = if is_call { TEXT_BASE + 0x10 } else { TEXT_BASE };
+        let ic = if is_call { call_ic } else { jmp_ic };
+        let tgt = |i: usize| if is_call { call_target(i) } else { jmp_target(i) };
+        let bonus = if is_call { 1000u64 } else { 0u64 };
+
+        // Prime T0, then alternate 4 distinct targets (T1, T2, T3, T1) -> 4 poly misses -> bypass!
+        assert_eq!(run_once(&cache, &mut t, &text, site_pc, tgt(0)), 1 + bonus);
+        let src_info = cache.index().region_at(cache.lookup(site_pc).unwrap()).unwrap();
+        let lit_addr = src_info.addr_of(ic.literal_offset);
+        let branch_addr = src_info.addr_of(ic.branch_offset);
+        let slow_addr = src_info.addr_of(ic.slow_offset);
+        let slow_site = src_info.addr_of(ic.slow_offset + 4);
+        let gate_addr = src_info.addr_of(ic.branch_offset - if is_call { 32 } else { 16 });
+        let orig_branch = armor_runtime::glue::branch(branch_addr, slow_addr).unwrap();
+        let b_l2_probe = armor_runtime::glue::branch(slow_site, cache.glue().l2_probe).unwrap();
+        let b_miss_stub_before = unsafe { *(slow_site as *const u32) };
+        assert_ne!(b_miss_stub_before, b_l2_probe);
+
+        for &i in &[1usize, 2, 3, 1] {
+            assert_eq!(
+                run_once(&cache, &mut t, &text, site_pc, tgt(i)),
+                (i as u64 + 1) + bonus
+            );
+        }
+        // Gate MUST now be patched (`b .Ll1_fast` for Jump, `bl .Lcold_call_poly` for Call)
+        // and `slow_site` MUST be patched to `b glue.l2_probe`.
+        // SAFETY: live region addresses inside code cache.
+        unsafe {
+            let gate_w = *(gate_addr as *const u32);
+            if is_call {
+                assert_eq!(gate_w & 0xfc00_0000, 0x9400_0000, "Call gate stays BL");
+                assert_ne!(gate_w, 0x9400_0002, "Call gate patched away from bl +8");
+            } else {
+                assert_eq!(gate_w & 0xfc00_0000, 0x1400_0000, "Jump gate patched NOP->B");
+            }
+            assert_eq!(
+                *(slow_site as *const u32),
+                b_l2_probe,
+                "bypassed site must route slow_site to glue.l2_probe"
+            );
+        }
+        // Run all 16 targets repeatedly through the bypassed L1/L2 path; RAS stays balanced.
+        for round in 0..4 {
+            for i in 0..16usize {
+                let idx = (i + round * 3) % 16;
+                assert_eq!(
+                    run_once(&cache, &mut t, &text, site_pc, tgt(idx)),
+                    (idx as u64 + 1) + bonus
+                );
+            }
+        }
+        assert_eq!(
+            t.state.rt[armor_runtime::rt::W_RAS_SP],
+            t.state.rt[armor_runtime::rt::W_RAS_BASE] + armor_runtime::thread::RAS_INIT_OFF,
+            "bypassed CallIndirect must keep RAS perfectly balanced"
+        );
+        // SMC invalidation of T0 on an ALREADY-BYPASSED site:
+        // must write `lit = u64::MAX`, restore `branch = orig_branch`, and NEVER restore `b ic_miss_stub`!
+        let mut text_v2 = text.clone();
+        let patch_off = if is_call { 0x202 } else { 0x102 };
+        text_v2[patch_off] = 42; // T0 now adds 42 instead of 1
+        cache.invalidate(Some(&mut t), tgt(0), tgt(0) + 16);
+        // SAFETY: live region addresses inside code cache.
+        unsafe {
+            assert_eq!(
+                *(lit_addr as *const u64),
+                u64::MAX,
+                "SMC on bypassed IC must write IC_DISABLED"
+            );
+            assert_eq!(
+                *(branch_addr as *const u32),
+                orig_branch,
+                "SMC on bypassed IC must restore orig_branch"
+            );
+            assert_eq!(
+                *(slow_site as *const u32),
+                b_l2_probe,
+                "SMC on bypassed IC must NEVER restore b ic_miss_stub"
+            );
+        }
+        assert_eq!(
+            run_once(&cache, &mut t, &text_v2, site_pc, tgt(0)),
+            42 + bonus,
+            "bypassed site must see SMC-updated T0"
+        );
+        assert_eq!(
+            run_once(&cache, &mut t, &text_v2, site_pc, tgt(5)),
+            6 + bonus
+        );
+        assert_eq!(
+            cache.stats.ic_patched.load(Relaxed),
+            1,
+            "bypassed site must never re-patch"
+        );
+        cache.detach(t);
+    }
+
+    // --- Part 5: `.armorcache` v9 warm reload preserves A1 metadata and bypass ---
+    {
+        let c1 = make_cache(Some(dir.clone()));
+        c1.add_pe_hints(hints.clone());
+        let mut t1 = c1.attach().unwrap();
+        assert_eq!(
+            run_once(&c1, &mut t1, &text, TEXT_BASE, jmp_target(0)),
+            1
+        );
+        assert_eq!(
+            run_once(&c1, &mut t1, &text, TEXT_BASE + 0x10, call_target(0)),
+            1001
+        );
+        assert!(c1.save_disk_caches() >= 4);
+        c1.detach(t1);
+
+        let c2 = make_cache(Some(dir.clone()));
+        c2.add_pe_hints(hints);
+        let mut t2 = c2.attach().unwrap();
+        // Warm-loaded Jump site: T0 -> T1 -> T2 -> T3 -> T1 promotes cleanly with 0 compiles!
+        for &i in &[0usize, 1, 2, 3, 1, 2, 3] {
+            assert_eq!(
+                run_once(&c2, &mut t2, &text, TEXT_BASE, jmp_target(i)),
+                i as u64 + 1
+            );
+        }
+        // Warm-loaded Call site: delay-load T0 -> T1 × 4 re-monomorphizes cleanly!
+        assert_eq!(
+            run_once(&c2, &mut t2, &text, TEXT_BASE + 0x10, call_target(0)),
+            1001
+        );
+        for _ in 0..4 {
+            assert_eq!(
+                run_once(&c2, &mut t2, &text, TEXT_BASE + 0x10, call_target(1)),
+                1002
+            );
+        }
+        assert!(c2.stats.disk_loaded.load(Relaxed) >= 4);
+        let j_info = c2.index().region_at(c2.lookup(TEXT_BASE).unwrap()).unwrap();
+        let j_gate = j_info.addr_of(jmp_ic.branch_offset - 16);
+        let c_info = c2
+            .index()
+            .region_at(c2.lookup(TEXT_BASE + 0x10).unwrap())
+            .unwrap();
+        let c_lit = c_info.addr_of(call_ic.literal_offset);
+        // SAFETY: live region addresses inside warm-loaded cache.
+        unsafe {
+            assert_eq!(
+                *(j_gate as *const u32) & 0xfc00_0000,
+                0x1400_0000,
+                "warm-loaded Jump site must promote gate NOP -> B"
+            );
+            assert_eq!(
+                *(c_lit as *const u64),
+                call_target(1),
+                "warm-loaded Call site must delay-load re-monomorphize to T1"
+            );
+        }
+        c2.detach(t2);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

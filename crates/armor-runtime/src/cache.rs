@@ -870,16 +870,33 @@ struct IcSlot {
     lit_off: u32,
     /// Code offset of the patchable `b` at `slow_offset + 4`.
     slow_site_off: u32,
+    /// Code offset of cold `.Lmiss: b .Lslow` (`u32::MAX` when `!inline_l1`).
+    miss_off: u32,
+    /// Code offset of hot CMODX gate (`nop` for Jump, `bl .Lafter_cont` for Call;
+    /// `u32::MAX` when `!inline_l1`).
+    gate_off: u32,
     /// Original `b slow_offset` instruction at `branch_off`.
     orig_branch: u32,
     /// `b ic_miss_stub` instruction placed at `slow_site_off` while unpatched.
     b_miss_stub: u32,
     /// 0 = unpatched, `IC_DISABLED` = L1-only, else cached target guest RIP.
     patched_rip: u64,
-    /// Minimum `W_ISB_SEQ` required before re-patching after an SMC unpatch (0 on first patch).
+    /// Active arena slot index of `patched_rip` (`u32::MAX` when unpatched or native).
+    patched_dst_slot: u32,
+    /// Minimum `W_ISB_SEQ` required before re-patching after an unpatch (0 on first patch).
     repatch_isb_seq: u64,
-    /// Times this slot was unpatched by SMC/invalidation (at >=2, lock into L1-only to stop thrash).
+    /// Most recent mismatched target RIP observed in State 1 (for delay-load recovery).
+    last_miss_rip: u64,
+    /// Times this slot was unpatched by SMC or delay-load recovery.
     unpatches: u8,
+    /// Total mismatched targets observed since last patch (promotes to bypass at >= 4).
+    poly_misses: u8,
+    /// Consecutive misses to `last_miss_rip` (delay-load unpatch at >= 3 when `unpatches == 0`).
+    same_miss_streak: u8,
+    /// True iff `IcKind::Call`.
+    is_call: bool,
+    /// True once `bypass_ic_slot` has promoted this site to direct L1/L2 dispatch.
+    bypassed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1166,6 +1183,29 @@ impl Arena {
             i
         };
         self.metas[slot].incoming_head = idx;
+    }
+
+    fn remove_incoming(&mut self, slot: usize, target: Incoming) {
+        let Some(meta) = self.metas.get_mut(slot) else {
+            return;
+        };
+        let mut prev = NO_INCOMING;
+        let mut cur = meta.incoming_head;
+        while cur != NO_INCOMING {
+            let node = self.incoming_pool[cur as usize];
+            if node.inc == target {
+                if prev == NO_INCOMING {
+                    self.metas[slot].incoming_head = node.next;
+                } else {
+                    self.incoming_pool[prev as usize].next = node.next;
+                }
+                self.incoming_pool[cur as usize].next = self.incoming_free;
+                self.incoming_free = cur;
+                return;
+            }
+            prev = cur;
+            cur = node.next;
+        }
     }
 }
 
@@ -2552,6 +2592,8 @@ fn lay_out(
 ) -> Option<(usize, u64, Option<u64>, usize)> {
     const ORR_X16_XZR_X17: u32 = 0xaa11_03f0;
     const MOVZ_X17_0: u32 = 0xd280_0011;
+    const NOP: u32 = 0xd503_201f;
+    const BL_PLUS8: u32 = 0x9400_0002;
     let entry = place.block + pro_len as u64;
     let hot = c.hot();
     c.relocate(place.cold.wrapping_sub(entry + hot as u64) as i64)
@@ -2570,6 +2612,7 @@ fn lay_out(
     let mut n = 0;
     if ic && !c.ic_sites.is_empty() {
         let stubs_off = (c.code.len() + 7) & !7;
+        let cold_len = c.code.len().saturating_sub(hot);
         let mut stubs = Vec::with_capacity(c.ic_sites.len() * glue::IC_MISS_STUB);
         for s in &c.ic_sites {
             let slow = s.slow_offset as usize;
@@ -2589,27 +2632,76 @@ fn lay_out(
             {
                 continue;
             }
+            let is_call = s.kind == armor_core::backend::IcKind::Call;
+            // Derive `(miss_off, gate_off)` from the relocated `cbnz x16, .Lmiss`
+            // immediately preceding `branch` and verify the CMODX gate (`nop` for
+            // Jump at `branch - 16`, `bl +8` for Call at `branch - 32`).
+            let (miss_off, gate_off) = if branch >= 4 {
+                let cbnz = word(&c.code, branch - 4);
+                if (cbnz & 0xff00_001f) == 0xb500_0010 {
+                    let imm19 = ((((cbnz >> 5) & 0x7_ffff) as i32) << 13) >> 13;
+                    let miss_addr = at(branch - 4).wrapping_add((imm19 as i64 * 4) as u64);
+                    if miss_addr != at(slow)
+                        && miss_addr >= place.cold
+                        && miss_addr < place.cold + cold_len as u64
+                    {
+                        let m_off = hot + (miss_addr - place.cold) as usize;
+                        let b_slow_ok = glue::branch(miss_addr, at(slow))
+                            .is_some_and(|exp| word(&c.code, m_off) == exp);
+                        let g_ok = if is_call {
+                            branch >= 32
+                                && m_off + 20 <= c.code.len()
+                                && word(&c.code, branch - 32) == BL_PLUS8
+                                && word(&c.code, m_off + 16) == ORR_X16_XZR_X17
+                        } else {
+                            branch >= 16
+                                && m_off + 8 <= c.code.len()
+                                && word(&c.code, branch - 16) == NOP
+                                && word(&c.code, m_off + 4) == ORR_X16_XZR_X17
+                        };
+                        if b_slow_ok && g_ok {
+                            let g_off = if is_call { branch - 32 } else { branch - 16 };
+                            (m_off as u32, g_off as u32)
+                        } else {
+                            (u32::MAX, u32::MAX)
+                        }
+                    } else {
+                        (u32::MAX, u32::MAX)
+                    }
+                } else {
+                    (u32::MAX, u32::MAX)
+                }
+            } else {
+                (u32::MAX, u32::MAX)
+            };
             let stub_off = stubs_off + stubs.len();
-            let Some(stub) = glue::ic_miss_stub(at(stub_off), at(lit), at(branch)) else {
+            let Some(stub) = glue::ic_miss_stub(at(stub_off), at(branch)) else {
                 continue;
             };
             let Some(b_stub) = glue::branch(at(slow + 4), at(stub_off)) else {
                 continue;
             };
-            // Single-threaded pre-publish patch: route cold/polymorphic IC misses through
-            // `ic_miss_stub` (which sends cold `[lit]==0` sites to the dispatcher and
-            // polymorphic `[lit]!=0` sites straight to L1).
+            // Single-threaded pre-publish patch: route misses through `ic_miss_stub`
+            // until the adaptive state machine promotes the site to bypassed L1/L2.
             c.code[slow + 4..slow + 8].copy_from_slice(&b_stub.to_le_bytes());
             stubs.extend_from_slice(&stub);
             ic_pool.push(IcSlot {
                 branch_off: s.branch_offset,
                 lit_off: s.literal_offset,
                 slow_site_off: s.slow_offset + 4,
+                miss_off,
+                gate_off,
                 orig_branch,
                 b_miss_stub: b_stub,
                 patched_rip: 0,
+                patched_dst_slot: u32::MAX,
                 repatch_isb_seq: 0,
+                last_miss_rip: 0,
                 unpatches: 0,
+                poly_misses: 0,
+                same_miss_streak: 0,
+                is_call,
+                bypassed: false,
             });
             n += 1;
         }
@@ -4164,7 +4256,7 @@ impl<H: Host> Cache<H> {
             return;
         };
         let ic_range = src.ic_range();
-        let Some((ic_idx, lit_off, lit_addr, slow_site, orig_branch, patched_rip, repatch_seq)) =
+        let Some((ic_idx, lit_off, lit_addr, orig_branch, patched_rip, repatch_seq)) =
             g.arenas[k].ic_pool[ic_range.clone()]
                 .iter()
                 .enumerate()
@@ -4174,7 +4266,6 @@ impl<H: Host> Cache<H> {
                         ic_range.start + i,
                         s.lit_off,
                         src_info.addr_of(s.lit_off),
-                        src_info.addr_of(s.slow_site_off),
                         s.orig_branch,
                         s.patched_rip,
                         s.repatch_isb_seq,
@@ -4184,6 +4275,7 @@ impl<H: Host> Cache<H> {
             return;
         };
         if patched_rip != 0 {
+            self.handle_ic_state1_miss(&mut g, k, src_slot, ic_idx, guest_rip);
             return;
         }
         let (direct_key, stub, stub_seq, reused) = match self.alloc_direct_ec_stub(
@@ -4215,9 +4307,15 @@ impl<H: Host> Cache<H> {
             unsafe {
                 self.host
                     .write_code(lit_addr as *const u8, &IC_DISABLED.to_le_bytes());
+                fence(Ordering::Release);
             }
-            self.route_ic_slow_to_l1(slow_site);
-            g.arenas[k].ic_pool[ic_idx].patched_rip = IC_DISABLED;
+            let src_info = g.arenas[k].metas[src_slot].info;
+            // SAFETY: `src_info` lives in the active arena's slab while `g` is held.
+            let src_info = unsafe { &*src_info };
+            let slot = &mut g.arenas[k].ic_pool[ic_idx];
+            slot.patched_rip = IC_DISABLED;
+            slot.patched_dst_slot = u32::MAX;
+            self.bypass_ic_slot(src_info, slot);
             return;
         };
         // SAFETY: `branch` and 8-byte aligned `lit_addr` lie inside live region `src_slot`.
@@ -4229,8 +4327,12 @@ impl<H: Host> Cache<H> {
             self.host
                 .write_code(lit_addr as *const u8, &guest_rip.to_le_bytes());
         }
-        self.route_ic_slow_to_l1(slow_site);
-        g.arenas[k].ic_pool[ic_idx].patched_rip = guest_rip;
+        let slot = &mut g.arenas[k].ic_pool[ic_idx];
+        slot.patched_rip = guest_rip;
+        slot.patched_dst_slot = u32::MAX;
+        slot.last_miss_rip = 0;
+        slot.poly_misses = 0;
+        slot.same_miss_streak = 0;
         if let Some(key) = direct_key
             && let Some(entry) = g.direct_ec_stubs.get_mut(&key)
         {
@@ -4359,11 +4461,134 @@ impl<H: Host> Cache<H> {
         self.stats.links.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Once an `IcSite` has a non-zero literal (patched or `IC_DISABLED`),
-    /// retarget `slow_offset + 4` from `b ic_miss_stub` straight to `b glue.l2_probe`
-    /// (when `inline_l1_indirect` already probed L1!) or `b glue.indirect_exit`
-    /// (`B → B`, CMODX-safe) so polymorphic misses skip `ic_miss_stub`, `mov x17, #0`,
-    /// `ldr GLUE_EXIT`, `br`, and probe L2 + fill L1 directly in assembly.
+    /// Promote an `IcSlot` to direct L1/L2 dispatch under `CodeLock` using
+    /// strictly CMODX-safe `{NOP, B, BL}` patches:
+    /// 1. `.Lmiss`: `b .Lslow -> nop` (Jump) or `b .Lslow -> b .Ll1_fast` (Call).
+    /// 2. `.Lslow + 4`: `b ic_miss_stub -> b glue.l2_probe`/island (or `indirect_exit`).
+    /// 3. `.Lgate`: `nop -> b .Ll1_fast` (Jump) or `bl .Lafter_cont -> bl .Lcold_call_poly` (Call).
+    /// 4. Mark `slot.bypassed = true`.
+    fn bypass_ic_slot(&self, src_info: &RegionInfo, slot: &mut IcSlot) {
+        const NOP: u32 = 0xd503_201f;
+        if slot.bypassed {
+            return;
+        }
+        if slot.miss_off != u32::MAX {
+            let miss_addr = src_info.addr_of(slot.miss_off);
+            let miss_word = if slot.is_call {
+                let l1_fast = src_info.addr_of(slot.miss_off + 16);
+                glue::branch(miss_addr, l1_fast).expect("in-range b .Ll1_fast")
+            } else {
+                NOP
+            };
+            // SAFETY: `.Lmiss` is a 4-byte `b` inside live `src_info`; B->NOP / B->B is CMODX-safe.
+            unsafe {
+                self.host
+                    .write_code(miss_addr as *const u8, &miss_word.to_le_bytes());
+                self.host.flush_icache(miss_addr as *const u8, 4);
+            }
+        }
+        let slow_site = src_info.addr_of(slot.slow_site_off);
+        self.route_ic_slow_to_l1(slow_site);
+        if slot.miss_off != u32::MAX && slot.gate_off != u32::MAX {
+            let gate_addr = src_info.addr_of(slot.gate_off);
+            let target = src_info.addr_of(slot.miss_off + 4);
+            let op = if slot.is_call {
+                0x9400_0000
+            } else {
+                0x1400_0000
+            };
+            if let Some(gate_word) = glue::branch_like(op, gate_addr, target) {
+                // SAFETY: `.Lgate` is `nop` (Jump) or `bl` (Call) inside live `src_info`;
+                // NOP->B and BL->BL are CMODX-safe.
+                unsafe {
+                    self.host
+                        .write_code(gate_addr as *const u8, &gate_word.to_le_bytes());
+                    self.host.flush_icache(gate_addr as *const u8, 4);
+                }
+            }
+        }
+        slot.bypassed = true;
+    }
+
+    /// Adaptive State-1 IC miss handler under `CodeLock` (`slot.patched_rip != 0`):
+    /// - Delay-load recovery: if the same mismatched target `rip` repeats
+    ///   `>= 3` times consecutively with `unpatches == 0`, unpatch `T0` cleanly
+    ///   so the next call re-monomorphizes to `T1`.
+    /// - Polymorphic promotion: else once `poly_misses >= 4`, self-bypass into
+    ///   direct L1/L2 dispatch via [`Self::bypass_ic_slot`].
+    fn handle_ic_state1_miss(
+        &self,
+        g: &mut Inner,
+        k: usize,
+        src_slot: usize,
+        ic_idx: usize,
+        rip: u64,
+    ) {
+        let src_info_ptr = g.arenas[k].metas[src_slot].info;
+        // SAFETY: `src_info_ptr` lives in the active arena's slab while `g` is held.
+        let src_info = unsafe { &*src_info_ptr };
+        let (do_delay_unpatch, do_bypass, dst_slot, branch_off, lit_off, orig_branch) = {
+            let slot = &mut g.arenas[k].ic_pool[ic_idx];
+            if slot.bypassed || slot.patched_rip == IC_DISABLED || slot.patched_rip == rip {
+                return;
+            }
+            if slot.last_miss_rip == rip {
+                slot.same_miss_streak = slot.same_miss_streak.saturating_add(1);
+            } else {
+                slot.last_miss_rip = rip;
+                slot.same_miss_streak = 1;
+            }
+            slot.poly_misses = slot.poly_misses.saturating_add(1);
+            let delay = slot.same_miss_streak >= 3 && slot.unpatches == 0;
+            let bypass = !delay && slot.poly_misses >= 4;
+            (
+                delay,
+                bypass,
+                slot.patched_dst_slot,
+                slot.branch_off,
+                slot.lit_off,
+                slot.orig_branch,
+            )
+        };
+        if do_delay_unpatch {
+            let lit_addr = src_info.addr_of(lit_off);
+            let branch_addr = src_info.addr_of(branch_off);
+            // SAFETY: 8-byte aligned `lit_addr` and 4-byte `branch_addr` lie in live `src_slot`.
+            unsafe {
+                self.host
+                    .write_code(lit_addr as *const u8, &0u64.to_le_bytes());
+                fence(Ordering::Release);
+                self.host
+                    .write_code(branch_addr as *const u8, &orig_branch.to_le_bytes());
+                self.host.flush_icache(branch_addr as *const u8, 4);
+            }
+            let inc = Incoming::ic(src_slot as u32, branch_off, orig_branch, lit_off);
+            if dst_slot != u32::MAX {
+                g.arenas[k].remove_incoming(dst_slot as usize, inc);
+            } else {
+                for entry in g.direct_ec_stubs.values_mut() {
+                    entry.incoming.retain(|&x| x != inc);
+                }
+            }
+            let next_seq = self.shared.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let slot = &mut g.arenas[k].ic_pool[ic_idx];
+            slot.patched_rip = 0;
+            slot.patched_dst_slot = u32::MAX;
+            slot.repatch_isb_seq = next_seq;
+            slot.unpatches = slot.unpatches.saturating_add(1);
+            slot.last_miss_rip = 0;
+            slot.same_miss_streak = 0;
+            slot.poly_misses = 0;
+        } else if do_bypass {
+            let slot = &mut g.arenas[k].ic_pool[ic_idx];
+            self.bypass_ic_slot(src_info, slot);
+        }
+    }
+
+    /// Once an `IcSite` is promoted to bypassed/disabled, retarget `slow_offset + 4`
+    /// from `b ic_miss_stub` straight to `b glue.l2_probe` (when `inline_l1_indirect`
+    /// already probed L1!) or `b glue.indirect_exit` (`B → B`, CMODX-safe) so
+    /// polymorphic misses skip `ic_miss_stub` and probe L2 + fill L1 in assembly.
     fn route_ic_slow_to_l1(&self, slow_site: u64) {
         let direct_target = if self.cfg.opts.inline_l1_indirect {
             self.glue.l2_probe
@@ -4429,7 +4654,7 @@ impl<H: Host> Cache<H> {
             return;
         };
         let ic_range = src.ic_range();
-        let Some((ic_idx, lit_addr, slow_site, orig_branch, patched_rip, repatch_seq)) =
+        let Some((ic_idx, lit_addr, orig_branch, patched_rip, repatch_seq)) =
             g.arenas[k].ic_pool[ic_range.clone()]
                 .iter()
                 .enumerate()
@@ -4438,7 +4663,6 @@ impl<H: Host> Cache<H> {
                     (
                         ic_range.start + i,
                         src_info.addr_of(s.lit_off),
-                        src_info.addr_of(s.slow_site_off),
                         s.orig_branch,
                         s.patched_rip,
                         s.repatch_isb_seq,
@@ -4448,6 +4672,7 @@ impl<H: Host> Cache<H> {
             return;
         };
         if patched_rip != 0 {
+            self.handle_ic_state1_miss(&mut g, k, src_slot, ic_idx, ec_rip);
             return;
         }
         let Some((stub, stub_seq, reused)) =
@@ -4460,20 +4685,26 @@ impl<H: Host> Cache<H> {
             return;
         }
         let Some(b_word) = glue::branch_like(orig_branch, branch, stub) else {
-            // Out of ±128 MiB range: permanently fall back to fast L1.
+            // Out of ±128 MiB range: permanently bypass to fast L1/L2.
             // SAFETY: 8-byte aligned literal in a live region of this epoch.
             unsafe {
                 self.host
                     .write_code(lit_addr as *const u8, &IC_DISABLED.to_le_bytes());
+                fence(Ordering::Release);
             }
-            self.route_ic_slow_to_l1(slow_site);
-            g.arenas[k].ic_pool[ic_idx].patched_rip = IC_DISABLED;
+            let src_info = g.arenas[k].metas[src_slot].info;
+            // SAFETY: `src_info` lives in the active arena's slab while `g` is held.
+            let src_info = unsafe { &*src_info };
+            let slot = &mut g.arenas[k].ic_pool[ic_idx];
+            slot.patched_rip = IC_DISABLED;
+            slot.patched_dst_slot = u32::MAX;
+            self.bypass_ic_slot(src_info, slot);
             return;
         };
         // Lock-free IC publish order:
         // 1. Patch `b stub` at `branch` + flush I-cache.
         // 2. Release fence, then publish `ec_rip` (8-byte Release store) into `lit_addr`.
-        // 3. Retarget `slow_site` straight to `b glue.indirect_exit` for fast polymorphic misses.
+        // Keep `.Lmiss = b .Lslow` and `.Lslow+4 = b ic_miss_stub` for State-1 adaptation.
         // SAFETY: `branch` and 8-byte aligned `lit_addr` lie inside live region `src_slot`.
         unsafe {
             self.host
@@ -4483,12 +4714,16 @@ impl<H: Host> Cache<H> {
             self.host
                 .write_code(lit_addr as *const u8, &ec_rip.to_le_bytes());
         }
-        self.route_ic_slow_to_l1(slow_site);
-        g.arenas[k].ic_pool[ic_idx].patched_rip = ec_rip;
+        let slot = &mut g.arenas[k].ic_pool[ic_idx];
+        slot.patched_rip = ec_rip;
+        slot.patched_dst_slot = u32::MAX;
+        slot.last_miss_rip = 0;
+        slot.poly_misses = 0;
+        slot.same_miss_streak = 0;
         self.stats.ic_patched.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Permanently mark an `IcSite` as L1-only (`literal = IC_DISABLED`) so
+    /// Permanently bypass an `IcSite` into direct L1/L2 dispatch so
     /// unpatchable targets (e.g. redirected syscalls) do not re-enter the dispatcher.
     ///
     /// # Safety
@@ -4516,17 +4751,19 @@ impl<H: Host> Cache<H> {
         if let Some(slot) = g.arenas[k].ic_pool[ic_range]
             .iter_mut()
             .find(|s| s.branch_off == off)
-            && slot.patched_rip == 0
+            && !slot.bypassed
         {
-            let lit_addr = info.addr_of(slot.lit_off);
-            let slow_site = info.addr_of(slot.slow_site_off);
-            // SAFETY: 8-byte aligned literal in a live region of this epoch.
-            unsafe {
-                self.host
-                    .write_code(lit_addr as *const u8, &IC_DISABLED.to_le_bytes());
+            if slot.patched_rip == 0 {
+                let lit_addr = info.addr_of(slot.lit_off);
+                // SAFETY: 8-byte aligned literal in a live region of this epoch.
+                unsafe {
+                    self.host
+                        .write_code(lit_addr as *const u8, &IC_DISABLED.to_le_bytes());
+                    fence(Ordering::Release);
+                }
+                slot.patched_rip = IC_DISABLED;
             }
-            self.route_ic_slow_to_l1(slow_site);
-            slot.patched_rip = IC_DISABLED;
+            self.bypass_ic_slot(info, slot);
         }
     }
 
@@ -6427,7 +6664,7 @@ impl<H: Host> Cache<H> {
                 });
                 sites_len += 1;
                 if !sets_mxcsr {
-                    let is_call_cont = off_us >= 4 && {
+                    let is_call_cont = off_us >= 4 && off_us != hot && {
                         let prev = u32::from_le_bytes(
                             c.code[off_us - 4..off_us].try_into().unwrap_or([0; 4]),
                         );
@@ -7852,11 +8089,13 @@ impl<H: Host> Cache<H> {
         let src_has_call = src_info.has_call();
         let src_uses_fp = src_info.uses_fp();
         let src_pure_x87 = src_info.pure_x87();
-        let is_call_cont = site >= src_info.entry + 4 && {
-            // SAFETY: `site - 4` is the instruction preceding this exit site inside `src`.
-            let prev = unsafe { *((site - 4) as *const u32) };
-            (prev & 0xfc00_0000) == 0x9400_0000 || prev == 0xd63f_03c0
-        };
+        let is_call_cont = site >= src_info.entry + 4
+            && src_info.offset_of(site - 4, 4).is_some()
+            && {
+                // SAFETY: `site - 4` is the instruction preceding this exit site inside `src`.
+                let prev = unsafe { *((site - 4) as *const u32) };
+                (prev & 0xfc00_0000) == 0x9400_0000 || prev == 0xd63f_03c0
+            };
         let Some(orig) = g.arenas[k].sites_pool[src.sites_range()]
             .iter()
             .find(|s| s.off == off)
@@ -7980,7 +8219,7 @@ impl<H: Host> Cache<H> {
         let src_uses_fp = src_info.uses_fp();
         let src_pure_x87 = src_info.pure_x87();
         let ic_range = src.ic_range();
-        let Some((ic_idx, lit_off, lit_addr, slow_site, orig_branch, patched_rip, repatch_seq)) =
+        let Some((ic_idx, lit_off, lit_addr, orig_branch, patched_rip, repatch_seq)) =
             g.arenas[k].ic_pool[ic_range.clone()]
                 .iter()
                 .enumerate()
@@ -7990,7 +8229,6 @@ impl<H: Host> Cache<H> {
                         ic_range.start + i,
                         s.lit_off,
                         src_info.addr_of(s.lit_off),
-                        src_info.addr_of(s.slow_site_off),
                         s.orig_branch,
                         s.patched_rip,
                         s.repatch_isb_seq,
@@ -8000,6 +8238,7 @@ impl<H: Host> Cache<H> {
             return;
         };
         if patched_rip != 0 {
+            self.handle_ic_state1_miss(&mut g, k, src_slot, ic_idx, rip);
             return;
         }
         let Some(dst_slot) = self.active_slot_entry(&g, entry) else {
@@ -8043,32 +8282,45 @@ impl<H: Host> Cache<H> {
                 return;
             }
             let Some(w) = glue::branch_like(orig_branch, branch, veneer) else {
-                // Out of ±128 MiB range: permanently fall back to fast L1.
+                // Out of ±128 MiB range: permanently bypass to fast L1/L2.
                 // SAFETY: 8-byte aligned literal in a live region of this epoch.
                 unsafe {
                     self.host
                         .write_code(lit_addr as *const u8, &IC_DISABLED.to_le_bytes());
+                    fence(Ordering::Release);
                 }
-                self.route_ic_slow_to_l1(slow_site);
-                g.arenas[k].ic_pool[ic_idx].patched_rip = IC_DISABLED;
+                let src_info = g.arenas[k].metas[src_slot].info;
+                // SAFETY: `src_info` lives in the active arena's slab while `g` is held.
+                let src_info = unsafe { &*src_info };
+                let slot = &mut g.arenas[k].ic_pool[ic_idx];
+                slot.patched_rip = IC_DISABLED;
+                slot.patched_dst_slot = u32::MAX;
+                self.bypass_ic_slot(src_info, slot);
                 return;
             };
             w
         } else {
-            // Out of ±128 MiB range: permanently fall back to fast L1.
+            // Out of ±128 MiB range: permanently bypass to fast L1/L2.
             // SAFETY: 8-byte aligned literal in a live region of this epoch.
             unsafe {
                 self.host
                     .write_code(lit_addr as *const u8, &IC_DISABLED.to_le_bytes());
+                fence(Ordering::Release);
             }
-            self.route_ic_slow_to_l1(slow_site);
-            g.arenas[k].ic_pool[ic_idx].patched_rip = IC_DISABLED;
+            let src_info = g.arenas[k].metas[src_slot].info;
+            // SAFETY: `src_info` lives in the active arena's slab while `g` is held.
+            let src_info = unsafe { &*src_info };
+            let slot = &mut g.arenas[k].ic_pool[ic_idx];
+            slot.patched_rip = IC_DISABLED;
+            slot.patched_dst_slot = u32::MAX;
+            self.bypass_ic_slot(src_info, slot);
             return;
         };
         // Lock-free IC publish order:
         // 1. Patch `b target` at `branch` + flush I-cache.
         // 2. Release fence, then publish `rip` (8-byte Release store) into `lit_addr`.
-        // 3. Retarget `slow_site` straight to `b glue.indirect_exit` for fast polymorphic misses.
+        // Keep `.Lmiss = b .Lslow` and `.Lslow+4 = b ic_miss_stub` (0 overhead for
+        // monomorphic sites; enables delay-load recovery & polymorphic self-bypass).
         // SAFETY: `branch` and 8-byte aligned `lit_addr` lie inside live region `src_slot`.
         unsafe {
             self.host
@@ -8078,8 +8330,12 @@ impl<H: Host> Cache<H> {
             self.host
                 .write_code(lit_addr as *const u8, &rip.to_le_bytes());
         }
-        self.route_ic_slow_to_l1(slow_site);
-        g.arenas[k].ic_pool[ic_idx].patched_rip = rip;
+        let slot = &mut g.arenas[k].ic_pool[ic_idx];
+        slot.patched_rip = rip;
+        slot.patched_dst_slot = dst_slot as u32;
+        slot.last_miss_rip = 0;
+        slot.poly_misses = 0;
+        slot.same_miss_streak = 0;
         g.arenas[k].push_incoming(
             dst_slot,
             Incoming::ic(src_slot as u32, off, orig_branch, lit_off),
@@ -10003,18 +10259,22 @@ impl<H: Host> Cache<H> {
         if let Some(lit_off) = inc.ic_lit_offset() {
             let lit = src_info.addr_of(lit_off);
             let off = inc.site_off;
-            let ic_slice = &mut g.arenas[k].ic_pool[ic_range];
-            let disable = ic_slice
+            let ic_idx = g.arenas[k].ic_pool[ic_range.clone()]
                 .iter()
-                .find(|x| x.branch_off == off)
-                .is_some_and(|x| x.unpatches >= 1);
+                .position(|x| x.branch_off == off)
+                .map(|i| ic_range.start + i);
+            let (was_bypassed, disable) = ic_idx.map_or((false, false), |idx| {
+                let s = &g.arenas[k].ic_pool[idx];
+                (s.bypassed, s.bypassed || s.unpatches >= 1)
+            });
             let next_lit = if disable { IC_DISABLED } else { 0u64 };
             // Lock-free IC unpatch order:
             // 1. Update 8-byte literal (`0` for one-time SMC re-patch, or
-            //    `IC_DISABLED` for repeated SMC/JIT churn) so no new reader takes `branch`.
+            //    `IC_DISABLED` for bypassed / repeated SMC churn) so no new reader takes `branch`.
             // 2. Restore `b slow_offset` at `branch` + flush I-cache.
-            // 3. If re-patchable, restore `b ic_miss_stub` at `slow_site` and record
-            //    `repatch_isb_seq`; if disabled, keep `slow_site` on direct `b glue.indirect_exit`.
+            // 3. If already bypassed, NEVER restore `b ic_miss_stub`; if newly disabled,
+            //    promote via `bypass_ic_slot`; otherwise keep `b ic_miss_stub` and record
+            //    `repatch_isb_seq`.
             // SAFETY: 8-byte aligned `lit` and 4-byte `site` lie in live `src_slot`.
             unsafe {
                 self.host
@@ -10024,14 +10284,21 @@ impl<H: Host> Cache<H> {
                     .write_code(site as *const u8, &inc.orig.to_le_bytes());
                 self.host.flush_icache(site as *const u8, 4);
             }
-            if let Some(ic_slot) = ic_slice.iter_mut().find(|x| x.branch_off == off) {
+            if let Some(idx) = ic_idx {
+                let ic_slot = &mut g.arenas[k].ic_pool[idx];
                 ic_slot.unpatches = ic_slot.unpatches.saturating_add(1);
                 ic_slot.patched_rip = next_lit;
-                let slow_site = src_info.addr_of(ic_slot.slow_site_off);
-                let b_miss_stub = ic_slot.b_miss_stub;
+                ic_slot.patched_dst_slot = u32::MAX;
+                ic_slot.last_miss_rip = 0;
+                ic_slot.poly_misses = 0;
+                ic_slot.same_miss_streak = 0;
                 if disable {
-                    self.route_ic_slow_to_l1(slow_site);
+                    if !was_bypassed {
+                        self.bypass_ic_slot(src_info, ic_slot);
+                    }
                 } else {
+                    let slow_site = src_info.addr_of(ic_slot.slow_site_off);
+                    let b_miss_stub = ic_slot.b_miss_stub;
                     // SAFETY: `slow_site` is a 4-byte `b` instruction in live `src_slot`.
                     unsafe {
                         self.host
@@ -11974,11 +12241,19 @@ mod tests {
             branch_off: 0,
             lit_off: 8,
             slow_site_off: 4,
+            miss_off: u32::MAX,
+            gate_off: u32::MAX,
             orig_branch: 0x1400_0000,
             b_miss_stub: 0x1400_0000,
             patched_rip: 0,
+            patched_dst_slot: u32::MAX,
             repatch_isb_seq: 0,
+            last_miss_rip: 0,
             unpatches: 0,
+            poly_misses: 0,
+            same_miss_streak: 0,
+            is_call: false,
+            bypassed: false,
         });
         g.arenas[k].metas[slot].ic_start = ic_start;
         g.arenas[k].metas[slot].ic_len = 1;
