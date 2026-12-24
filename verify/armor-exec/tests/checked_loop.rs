@@ -588,8 +588,8 @@ fn neon_checked_stub_verifies_wide_region_preserves_xmm_and_nzcv() {
 
         // Preload distinct non-zero 128-bit bit patterns into all 16 XMM registers.
         let xmm_init: [u128; 16] = core::array::from_fn(|i| {
-            let lo = 0x1122_3344_5566_7700u64 ^ ((i as u64 + 1) * 0x0101_0101_0101_0101);
-            let hi = 0xfeed_face_cafe_be00u64 ^ ((i as u64 + 17) * 0x1020_3040_5060_7080);
+            let lo = 0x1122_3344_5566_7700u64 ^ (i as u64 + 1).wrapping_mul(0x0101_0101_0101_0101);
+            let hi = 0xfeed_face_cafe_be00u64 ^ (i as u64 + 17).wrapping_mul(0x1020_3040_5060_7080);
             (u128::from(hi) << 64) | u128::from(lo)
         });
 
