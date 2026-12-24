@@ -145,6 +145,7 @@ fn config(checked_inline: bool) -> Config {
         opts: armor_core::Options {
             policy: armor_core::policy::Policy::Proven,
             in_region_loops: true,
+            fuel_poll: false,
             inline_ras: true,
             indirect_ic: true,
             inline_l1_indirect: true,

@@ -9,6 +9,8 @@
 //! difffuzz probe  --a rosetta --b armor CODEHEX [x0=HEX ...] [mxcsr=HEX] [rax=HEX ...]
 //! ```
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod counted_loops;
 mod errata;
 mod generate;
 mod generate_ext;
@@ -118,9 +120,11 @@ fn make(name: &str) -> Result<Box<dyn Executor>, String> {
             opts.denormal_flag = true;
             // Enable AVX/AVX2/FMA3/F16C/BMI1/BMI2 translation unless disabled.
             opts.avx = std::env::var_os("DIFFFUZZ_NO_AVX").is_none();
-            // `DIFFFUZZ_LOOPS=1`: the production region options.
+            // `DIFFFUZZ_LOOPS=1`: the production region options (`fuel_poll = false`
+            // so `CountedChunk` loops actually compile; chunk yields still bound fuel).
             if std::env::var_os("DIFFFUZZ_LOOPS").is_some() {
                 opts.in_region_loops = true;
+                opts.fuel_poll = false;
                 opts.indirect_ic = true;
                 opts.inline_l1_indirect = true;
                 // `DIFFFUZZ_RAS=0`: the glue return stack instead.
@@ -1277,6 +1281,8 @@ fn main() {
         #[cfg(feature = "unicorn")]
         "serve-unicorn" => armor_oracle::unicorn::serve().map_err(|e| e.to_string()),
         "serve-armor" => serve_armor(),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        "counted-loops" => counted_loops::run(&o, make),
         "replay" => replay(&o),
         "probe" => probe(&o),
         "show" => {
