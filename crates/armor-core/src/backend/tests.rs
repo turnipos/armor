@@ -3764,3 +3764,127 @@ fn wave5_empty_side_exit_forwarding_sp_coalesce_and_half_nibble_af() {
         "sbb rax, rbx pre_store in-place:\n{l_sbb}"
     );
 }
+
+#[test]
+fn wave5_counted_chunk_x87_ymm_zero_and_inverted_latch() {
+    let opts = Options {
+        fuel_poll: false,
+        in_region_loops: true,
+        avx: true,
+        policy: crate::policy::Policy::Proven,
+        ..Options::default()
+    };
+    let dis_parts = |code: &[u8]| -> (String, String) {
+        let c = crate::translate(code, PC, &opts).unwrap();
+        let to_asm = |bytes: &[u8]| -> String {
+            let words: Vec<u32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&w| u32::from_le_bytes(w))
+                .collect();
+            super::a64::tests::disassemble(&words)
+                .unwrap_or_default()
+                .join("\n")
+        };
+        let hot = to_asm(&c.code[..c.hot()]);
+        let cold = to_asm(&c.code[c.hot()..]);
+        (hot, cold)
+    };
+
+    // 1. CountedChunk + LoopX87 (deferred FSW/FTW/FIP) with in-loop faulting memory load:
+    //    must use CountedChunk (no trip counter `sub w*, #1; cbnz w*`) AND fault stub must
+    //    test `cur_iv == iv_init` (`eor` + `cbz`, never `sub w16, ..., #4096`).
+    #[rustfmt::skip]
+    let x87_loop: &[u8] = &[
+        0xdd, 0x04, 0xc2,       // fld qword ptr [rdx + rax*8]
+        0xde, 0xc1,             // faddp st(1), st(0)
+        0x48, 0xff, 0xc0,       // inc rax
+        0x4c, 0x39, 0xc0,       // cmp rax, r8
+        0x72, 0xf3,             // jb loop_top
+        0xc3,                   // ret
+    ];
+    let (hot_x87, cold_x87) = dis_parts(x87_loop);
+    assert!(
+        !hot_x87.contains("cbnz w") && hot_x87.contains("b.lo #-"),
+        "LoopX87 should use CountedChunk:\n{hot_x87}"
+    );
+    assert!(
+        !cold_x87.contains("#4096"),
+        "LoopX87 CountedChunk fault stub must check iv_init, not trip chunk:\n{cold_x87}"
+    );
+
+    // 2. CountedChunk + ymm_zero_mask with faulting load BEFORE VEX.128 write:
+    //    fault stub must check `cur_iv == iv_init` (`eor x16, ...`), NEVER `sub w16, w0, #4096`!
+    #[rustfmt::skip]
+    let ymm_fault_loop: &[u8] = &[
+        0x03, 0x1c, 0x82,             // add ebx, [rdx + rax*4] (faults before vaddss!)
+        0xc5, 0xfa, 0x58, 0xc1,       // vaddss xmm0, xmm0, xmm1 (zeros ymm_hi[0])
+        0x48, 0xff, 0xc0,             // inc rax
+        0x4c, 0x39, 0xc0,             // cmp rax, r8
+        0x72, 0xf1,                   // jb loop_top
+        0xc3,                         // ret
+    ];
+    let (hot_ymm, cold_ymm) = dis_parts(ymm_fault_loop);
+    assert!(
+        !hot_ymm.contains("cbnz w") && hot_ymm.contains("b.lo #-"),
+        "ymm_zero_mask loop should use CountedChunk:\n{hot_ymm}"
+    );
+    assert!(
+        !cold_ymm.contains("#4096") && cold_ymm.contains("eor x16,"),
+        "ymm_zero_mask CountedChunk fault stub must check iv_init, not Reg::V(0):\n{cold_ymm}"
+    );
+
+    // 3. CountedChunk + post_unwritten_ymm_zero != 0 (early in-region exit before VEX.128 write).
+    #[rustfmt::skip]
+    let ymm_early_exit: &[u8] = &[
+        0x4d, 0x85, 0xc9,             // 0x00: test r9, r9
+        0x74, 0x0d,                   // 0x03: je +13 -> 0x12 (early_exit: ret)
+        0xc5, 0xfa, 0x58, 0xc1,       // 0x05: vaddss xmm0, xmm0, xmm1
+        0x48, 0xff, 0xc0,             // 0x09: inc rax
+        0x4c, 0x39, 0xc0,             // 0x0c: cmp rax, r8
+        0x72, 0xef,                   // 0x0f: jb -17 -> 0x00 (loop_top)
+        0xc3,                         // 0x11: normal exit: ret
+        0xc3,                         // 0x12: early_exit: ret (post_unwritten_ymm_zero != 0)
+    ];
+    let (hot_ye, cold_ye) = dis_parts(ymm_early_exit);
+    assert!(
+        !hot_ye.contains("cbnz w") && hot_ye.contains("b.lo #-"),
+        "post_unwritten_ymm_zero loop should use CountedChunk:\n{hot_ye}"
+    );
+    assert!(
+        !cold_ye.contains("#4096"),
+        "post_unwritten_ymm_zero CountedChunk must check iv_init:\n{cold_ye}"
+    );
+
+    // 4a. Inverted-latch CountedChunk (Shape 1: `jge exit; jmp loop_top; exit: ret`).
+    #[rustfmt::skip]
+    let inv_in_region: &[u8] = &[
+        0x03, 0x1c, 0x82,       // 0x00: add ebx, [rdx + rax*4]
+        0x48, 0xff, 0xc0,       // 0x03: inc rax
+        0x4c, 0x39, 0xc0,       // 0x06: cmp rax, r8
+        0x7d, 0x02,             // 0x09: jge +2 -> 0x0d (ret)
+        0xeb, 0xf3,             // 0x0b: jmp -13 -> 0x00 (loop_top)
+        0xc3,                   // 0x0d: ret
+    ];
+    let (hot_inv1, _) = dis_parts(inv_in_region);
+    assert!(
+        !hot_inv1.contains("cbnz w") && hot_inv1.contains("b.lt #-"),
+        "inverted-latch Shape 1 should use CountedChunk (`b.lt`):\n{hot_inv1}"
+    );
+
+    // 4b. Inverted-latch CountedChunk (Shape 2: `jae out_of_region; jmp loop_top`).
+    #[rustfmt::skip]
+    let inv_out_region: &[u8] = &[
+        0x03, 0x1c, 0x82,       // 0x00: add ebx, [rdx + rax*4]
+        0x48, 0xff, 0xc0,       // 0x03: inc rax
+        0x4c, 0x39, 0xc0,       // 0x06: cmp rax, r8
+        0x73, 0x20,             // 0x09: jae +32 (out of region)
+        0xeb, 0xf3,             // 0x0b: jmp -13 -> 0x00 (loop_top)
+    ];
+    let (hot_inv2, _) = dis_parts(inv_out_region);
+    assert!(
+        !hot_inv2.contains("cbnz w") && hot_inv2.contains("b.lo #-"),
+        "inverted-latch Shape 2 should use CountedChunk (`b.lo`):\n{hot_inv2}"
+    );
+}

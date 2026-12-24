@@ -187,9 +187,11 @@ pub(super) enum CountedKind {
 pub(super) struct CountedChunk {
     pub be_bi: usize,
     pub exit_bi: usize,
+    pub exit_before_be: bool,
     pub fl_src: Value,
     pub cond: Value,
     pub iv_gpr: u8,
+    pub iv0_val: Value,
     pub iv_next: Value,
     pub lim_val: Value,
     pub lim: CountedLimit,
@@ -624,9 +626,11 @@ impl Lower<'_> {
         let counted = self.detect_counted_loop(
             preds_list,
             &in_loop,
+            &is_backedge,
             backedges,
             flags,
             entry_flags,
+            ymm_zero_mask,
             post_unwritten_ymm_zero,
             x87.as_ref(),
         );
@@ -1381,9 +1385,12 @@ impl Lower<'_> {
     /// live in NEON `d` registers across back-edges and defer `FSW`/`FTW` stores.
     fn detect_loop_x87(&self, in_loop: &[bool], is_backedge: &[bool]) -> Option<LoopX87> {
         let f = self.f;
-        // Single loop body block `Block(0)`: every other `in_loop` block must be an empty back-edge.
+        // Single loop body block `Block(0)`: every other `in_loop` block must be a pure back-edge.
         for (bi, b) in f.blocks.iter().enumerate().skip(1) {
-            if in_loop[bi] && (!is_backedge[bi] || !b.insts.is_empty()) {
+            if in_loop[bi]
+                && (!is_backedge[bi]
+                    || !b.insts.iter().all(|&v| matches!(f.op(v), Op::GuestPc(_))))
+            {
                 return None;
             }
         }
@@ -2541,48 +2548,66 @@ impl Lower<'_> {
         &mut self,
         preds_list: &[Vec<usize>],
         in_loop: &[bool],
+        is_backedge: &[bool],
         backedges: &[(usize, &ExitState)],
         flags: LoopFlags,
         entry_flags: Option<Value>,
+        ymm_zero_mask: u16,
         post_unwritten_ymm_zero: u16,
         x87: Option<&LoopX87>,
     ) -> Option<CountedChunk> {
         let f = self.f;
         if self.fuel_poll
             || backedges.len() != 1
-            || post_unwritten_ymm_zero != 0
             || !matches!(flags, LoopFlags::Dead | LoopFlags::DeferredCold { .. })
-            || x87.is_some_and(|lx| {
-                lx.defer_fsw.is_some()
-                    || lx.defer_ftw.is_some()
-                    || lx.defer_fip.is_some()
-                    || lx.defer_mmx.is_some()
-            })
         {
             return None;
         }
         let (be_bi, s_back) = backedges[0];
-        if preds_list[be_bi].len() != 1 || !self.is_exit_only(Block(be_bi as u32)) {
+        let be_blk = &f.blocks[be_bi];
+        let be_pure_exit = matches!(be_blk.term, Some(Term::Exit { .. }))
+            && be_blk.params.is_empty()
+            && be_blk
+                .insts
+                .iter()
+                .all(|&v| matches!(f.op(v), Op::GuestPc(_)));
+        if preds_list[be_bi].len() != 1 || !be_pure_exit {
             return None;
         }
         let cmp_bi = preds_list[be_bi][0];
         let Some(Term::BrIf { cond, then, els }) = f.blocks[cmp_bi].term else {
             return None;
         };
-        let exit_bi = els.0 as usize;
-        if then.0 as usize != be_bi
-            || be_bi != cmp_bi + 1
-            || exit_bi != cmp_bi + 2
-            || exit_bi >= f.blocks.len()
+        let (exit_bi, inverted, exit_before_be) = if then.0 as usize == be_bi
+            && be_bi == cmp_bi + 1
+            && els.0 as usize == cmp_bi + 2
+        {
+            (els.0 as usize, false, false)
+        } else if els.0 as usize == be_bi
+            && be_bi == cmp_bi + 1
+            && then.0 as usize == cmp_bi + 2
+        {
+            (then.0 as usize, true, false)
+        } else if els.0 as usize == be_bi
+            && then.0 as usize == cmp_bi + 1
+            && be_bi == cmp_bi + 2
+            && self.is_exit_only(then)
+        {
+            (then.0 as usize, true, true)
+        } else {
+            return None;
+        };
+        if exit_bi >= f.blocks.len()
             || preds_list[exit_bi].len() != 1
             || !f.blocks[exit_bi].params.is_empty()
             || in_loop[exit_bi]
         {
             return None;
         }
-        let Op::Cond(fl, cc) = f.op(cond) else {
+        let Op::Cond(fl, raw_cc) = f.op(cond) else {
             return None;
         };
+        let cc = if inverted { raw_cc.negate() } else { raw_cc };
         if !matches!(
             cc,
             Cc::Ne | Cc::B | Cc::Be | Cc::A | Cc::Ae | Cc::L | Cc::Le | Cc::G | Cc::Ge
@@ -2656,17 +2681,17 @@ impl Lower<'_> {
         }
 
         // Match induction variable `iv_next = iv0 +/- step` against `s_back.gpr[iv_gpr]`.
-        let unwrap_getreg = |v: Value| -> Option<u8> {
+        let unwrap_getreg = |v: Value| -> Option<(u8, Value)> {
             match f.op(v) {
-                Op::GetReg(Gpr(g)) if g != Gpr::RSP.0 => Some(g),
+                Op::GetReg(Gpr(g)) if g != Gpr::RSP.0 => Some((g, v)),
                 Op::Cast(Cast::Trunc, inner) if sz == Sz::W => match f.op(inner) {
-                    Op::GetReg(Gpr(g)) if g != Gpr::RSP.0 => Some(g),
+                    Op::GetReg(Gpr(g)) if g != Gpr::RSP.0 => Some((g, inner)),
                     _ => None,
                 },
                 _ => None,
             }
         };
-        let match_iv = |v: Value| -> Option<(u8, i64)> {
+        let match_iv = |v: Value| -> Option<(u8, Value, i64)> {
             let (iv0, step) = match f.op(v) {
                 Op::Bin(BinOp::Add, x, y) => {
                     if let Some(k) = self.konst(y) {
@@ -2701,7 +2726,7 @@ impl Lower<'_> {
                 }
                 _ => return None,
             };
-            let g = unwrap_getreg(iv0)?;
+            let (g, iv0_val) = unwrap_getreg(iv0)?;
             if !(1..=4096).contains(&step.unsigned_abs()) {
                 return None;
             }
@@ -2709,14 +2734,14 @@ impl Lower<'_> {
             let back_matches = back_v == v
                 || (sz == Sz::W
                     && matches!(f.op(back_v), Op::Cast(Cast::Zext, inner) if inner == v));
-            back_matches.then_some((g, step))
+            back_matches.then_some((g, iv0_val, step))
         };
         let match_limit = |v: Value, iv_gpr: u8| -> Option<CountedLimit> {
             if let Some(c) = self.konst(v) {
                 let c_eff = if sz == Sz::W { c & 0xffff_ffff } else { c };
                 return Some(CountedLimit::Const(c_eff));
             }
-            let g = unwrap_getreg(v)?;
+            let (g, _) = unwrap_getreg(v)?;
             if g == iv_gpr {
                 return None;
             }
@@ -2787,26 +2812,27 @@ impl Lower<'_> {
             }
             reads
         };
-        let (is_result_cmp, iv_on_left, iv_next, iv_gpr, step, lim_val, lim) = if cc == Cc::Ne
+        let (is_result_cmp, iv_on_left, iv_next, iv_gpr, iv0_val, step, lim_val, lim) = if cc
+            == Cc::Ne
             && matches!(flags, LoopFlags::Dead)
             && s_back.flags_live.0 == 0
             && !exit_reads_fl_src
-            && let Some((g, s)) = match_iv(r)
+            && let Some((g, iv0_v, s)) = match_iv(r)
             && s.unsigned_abs().is_power_of_two()
         {
-            (true, true, r, g, s, b, CountedLimit::Const(0))
+            (true, true, r, g, iv0_v, s, b, CountedLimit::Const(0))
         } else {
             if fl_op != FlagOp::Sub || self.hot_uses[r.0 as usize] > 1 {
                 return None;
             }
-            if let Some((g, s)) = match_iv(a)
+            if let Some((g, iv0_v, s)) = match_iv(a)
                 && let Some(lim) = match_limit(b, g)
             {
-                (false, true, a, g, s, b, lim)
-            } else if let Some((g, s)) = match_iv(b)
+                (false, true, a, g, iv0_v, s, b, lim)
+            } else if let Some((g, iv0_v, s)) = match_iv(b)
                 && let Some(lim) = match_limit(a, g)
             {
-                (false, false, b, g, s, a, lim)
+                (false, false, b, g, iv0_v, s, a, lim)
             } else {
                 return None;
             }
@@ -2825,16 +2851,29 @@ impl Lower<'_> {
             _ => return None,
         };
 
-        let needs_iv_init = matches!(flags, LoopFlags::DeferredCold { .. });
-        if needs_iv_init {
+        let gpr_unmod = |st: &ExitState, g: u8| match st.gpr[g as usize] {
+            None => true,
+            Some(v) => f.op(v) == Op::GetReg(Gpr(g)),
+        };
+        let has_unwritten_ymm_zero = |st: &ExitState, mask: u16| -> bool {
+            mask != 0
+                && (0..16u8).any(|y| (mask & (1 << y)) != 0 && st.ymm_hi[y as usize].is_none())
+        };
+        let flags_needs_iv_init = matches!(flags, LoopFlags::DeferredCold { .. });
+        let x87_has_defer = x87.is_some_and(|lx| {
+            lx.defer_fsw.is_some()
+                || lx.defer_ftw.is_some()
+                || lx.defer_fip.is_some()
+                || lx.defer_mmx.is_some()
+        });
+        let mut x87_needs_iv_init = false;
+        let mut ymm_needs_iv_init = post_unwritten_ymm_zero != 0;
+
+        if flags_needs_iv_init {
             // Verify `iv_gpr` (and `lim_g` if register) are unmodified in every `ef`-reading
             // cold state so `finish_loop_exit_cold` can test `HOMES[iv_gpr] == iv_init` and
             // recompute `subs zr, real_lhs, real_rhs` on `iter > 0`.
             let ef = entry_flags?;
-            let gpr_unmod = |st: &ExitState, g: u8| match st.gpr[g as usize] {
-                None => true,
-                Some(v) => f.op(v) == Op::GetReg(Gpr(g)),
-            };
             let check_st = |st: &ExitState| -> bool {
                 let Some(sfl) = st.flags else {
                     return true;
@@ -2858,16 +2897,86 @@ impl Lower<'_> {
                 }
             }
             for (bi, blk) in f.blocks.iter().enumerate() {
-                if in_loop[bi]
-                    && let Some(Term::BrIf { then: t, .. }) = &blk.term
-                    && self.is_trap_exit(*t)
-                    && let Some(Term::Exit { state, .. }) = &f.block(*t).term
-                    && !check_st(state)
-                {
-                    return None;
+                if in_loop[bi] {
+                    if let Some(Term::BrIf { then: t, .. }) = &blk.term
+                        && self.is_trap_exit(*t)
+                        && let Some(Term::Exit { state, .. }) = &f.block(*t).term
+                        && !check_st(state)
+                    {
+                        return None;
+                    }
+                    if !is_backedge[bi]
+                        && let Some(Term::Exit { state, .. }) = &blk.term
+                        && !check_st(state)
+                    {
+                        return None;
+                    }
                 }
             }
         }
+
+        if x87_has_defer || ymm_zero_mask != 0 {
+            for (bi, blk) in f.blocks.iter().enumerate() {
+                if in_loop[bi] {
+                    for &v in &blk.insts {
+                        if let Op::GuestPc(pc) = f.op(v)
+                            && let Some(snap) = f.snapshot(pc)
+                        {
+                            if x87_has_defer {
+                                if !gpr_unmod(snap, iv_gpr) {
+                                    return None;
+                                }
+                                x87_needs_iv_init = true;
+                            }
+                            if has_unwritten_ymm_zero(snap, ymm_zero_mask) {
+                                if !gpr_unmod(snap, iv_gpr) {
+                                    return None;
+                                }
+                                ymm_needs_iv_init = true;
+                            }
+                        }
+                    }
+                    if !is_backedge[bi]
+                        && let Some(Term::Exit { state, .. }) = &blk.term
+                        && has_unwritten_ymm_zero(state, ymm_zero_mask)
+                    {
+                        if !gpr_unmod(state, iv_gpr) {
+                            return None;
+                        }
+                        ymm_needs_iv_init = true;
+                    }
+                    if let Some(Term::BrIf { then: t, .. }) = &blk.term
+                        && !in_loop[t.0 as usize]
+                        && self.is_exit_only(*t)
+                        && let Some(Term::Exit { state, .. }) = &f.block(*t).term
+                        && has_unwritten_ymm_zero(state, ymm_zero_mask)
+                    {
+                        if !gpr_unmod(state, iv_gpr) {
+                            return None;
+                        }
+                        ymm_needs_iv_init = true;
+                    }
+                } else if post_unwritten_ymm_zero != 0 {
+                    if let Some(Term::Exit { state, .. }) = &blk.term
+                        && has_unwritten_ymm_zero(state, post_unwritten_ymm_zero)
+                        && !gpr_unmod(state, iv_gpr)
+                    {
+                        return None;
+                    }
+                    for &v in &blk.insts {
+                        if let Op::GuestPc(pc) = f.op(v)
+                            && let Some(snap) = f.snapshot(pc)
+                            && has_unwritten_ymm_zero(snap, post_unwritten_ymm_zero)
+                            && !gpr_unmod(snap, iv_gpr)
+                        {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+
+        let needs_iv_init = flags_needs_iv_init || x87_needs_iv_init || ymm_needs_iv_init;
 
         // Skip hot emission of `r = Sub(a, b)` for `cmp` (not countdown `dec` where `r` IS `iv_next`);
         // always clear `flags_of[r]` so the hot loop compares directly against `chunk_limit`.
@@ -2879,9 +2988,11 @@ impl Lower<'_> {
         Some(CountedChunk {
             be_bi,
             exit_bi,
+            exit_before_be,
             fl_src,
             cond,
             iv_gpr,
+            iv0_val,
             iv_next,
             lim_val,
             lim,
@@ -4857,18 +4968,126 @@ impl Lower<'_> {
         Ok(())
     }
 
+    /// Branch to `skip` iff the active loop is still on iteration 0 (0 NZCV clobber).
+    /// Handles `fuel_poll` (`fuel_base + trip == state.FUEL`), `CountedChunk`
+    /// (`cur_iv == iv_init`), and trip-counted loops (`trip == chunk`).
+    fn emit_loop_skip_if_iter0(
+        &mut self,
+        skip: Label,
+        state: Option<&ExitState>,
+    ) -> Result<(), Error> {
+        let Some((trip, fuel_base, counted)) = self.loop_info.as_ref().map(|li| {
+            (
+                Reg::V(li.trip),
+                li.fuel_base,
+                li.counted
+                    .as_ref()
+                    .map(|c| (c.iv_gpr, c.iv0_val, c.iv_init, c.sz)),
+            )
+        }) else {
+            return Ok(());
+        };
+        let x16 = Reg::P(SCRATCH0);
+        let x17 = Reg::P(SCRATCH1);
+        if let Some(fb) = fuel_base {
+            self.out.push(MInst::I(Inst::Alu {
+                op: AluOp::Add,
+                sz: Sz::X,
+                rd: x16,
+                rn: fb,
+                rm: trip,
+                shift: Shift::Lsl,
+                amt: 0,
+            }));
+            self.out.push(MInst::I(Inst::Ld {
+                sz: MSz::X,
+                rt: x17,
+                rn: Reg::P(STATE),
+                off: state::FUEL as i32,
+                acq: false,
+            }));
+            self.out.push(MInst::I(Inst::Alu {
+                op: AluOp::Eor,
+                sz: Sz::X,
+                rd: x17,
+                rn: x16,
+                rm: x17,
+                shift: Shift::Lsl,
+                amt: 0,
+            }));
+            self.out.push(MInst::I(Inst::Cbz {
+                nz: false,
+                sz: Sz::X,
+                rt: x17,
+                target: skip,
+            }));
+        } else if let Some((iv_gpr, iv0_val, iv_init_opt, sz)) = counted {
+            let iv_init = iv_init_opt.ok_or_else(|| {
+                Error::Internal("CountedChunk iter==0 check missing iv_init".into())
+            })?;
+            let (cur_iv, reserve_home) = match state.and_then(|s| s.gpr[iv_gpr as usize]) {
+                Some(v) => (self.val(v)?, None),
+                None if state.is_some() => {
+                    let home = HOMES[iv_gpr as usize];
+                    (Reg::P(home), Some(home))
+                }
+                None => (self.val(iv0_val)?, None),
+            };
+            self.out.push(MInst::I(Inst::Alu {
+                op: AluOp::Eor,
+                sz,
+                rd: x16,
+                rn: cur_iv,
+                rm: iv_init,
+                shift: Shift::Lsl,
+                amt: 0,
+            }));
+            if let Some(home) = reserve_home {
+                let at = self.out.len();
+                self.reserve_home(home, at);
+            }
+            self.out.push(MInst::I(Inst::Cbz {
+                nz: false,
+                sz,
+                rt: x16,
+                target: skip,
+            }));
+        } else {
+            let (_, sub_imm12, sub_lsl12) = self.loop_chunk();
+            self.out.push(MInst::I(Inst::AddImm {
+                op: AddOp::Sub,
+                sz: Sz::W,
+                rd: x16,
+                rn: trip,
+                imm12: sub_imm12,
+                lsl12: sub_lsl12,
+            }));
+            self.out.push(MInst::I(Inst::Cbz {
+                nz: false,
+                sz: Sz::W,
+                rt: x16,
+                target: skip,
+            }));
+        }
+        Ok(())
+    }
+
     /// Flush `LoopX87` state inside an in-loop cold `fault_stub` BEFORE `flush_x87_snapshot(xs)`:
     /// - When `iter > 0`, applies deferred `FSW`/`FTW` updates to `CpuState` so lazy `val(fsw0)`
     ///   and `val(ftw0)` inside `flush_x87_snapshot` read exact start-of-iteration `FSW`/`FTW`.
     /// - Stores every `st_home` not already overwritten by `xs.st` from its physical `Reg::P(home)`
     ///   and reserves that home up through this fault stub (0 NZCV clobber).
-    pub(super) fn flush_loop_x87_fault_stub(&mut self, xs: Option<&X87Snapshot>) {
-        let (trip, fuel_base, fsw_clear, ftw_clear, ftw_set, fip, mmx_clear, to_store) = {
+    pub(super) fn flush_loop_x87_fault_stub(
+        &mut self,
+        xs: Option<&X87Snapshot>,
+        state: &ExitState,
+    ) -> Result<(), Error> {
+        let (fsw_clear, ftw_clear, ftw_set, fip, mmx_clear, to_store) = {
             let Some(li) = &self.loop_info else {
-                return;
+                return Ok(());
             };
             let Some(lx) = &li.x87 else {
-                return;
+                return Ok(());
             };
             let mut covered = [false; 8];
             if let Some(xs) = xs
@@ -4890,16 +5109,7 @@ impl Lower<'_> {
             let (ftw_c, ftw_s) = lx.defer_ftw.map_or((0, 0), |(_, _, c, s)| (c, s));
             let fip = lx.defer_fip.map(|(_, ip)| ip);
             let mmx_c = lx.defer_mmx.map_or(0, |(_, _, c)| c);
-            (
-                Reg::V(li.trip),
-                li.fuel_base,
-                fsw_c,
-                ftw_c,
-                ftw_s,
-                fip,
-                mmx_c,
-                to_store,
-            )
+            (fsw_c, ftw_c, ftw_s, fip, mmx_c, to_store)
         };
         let x16 = Reg::P(SCRATCH0);
         let x17 = Reg::P(SCRATCH1);
@@ -4908,55 +5118,7 @@ impl Lower<'_> {
         //    since `finish_loop_exit_cold` compares `fuel_base + trip` with `state.FUEL`!).
         if fsw_clear != 0 || (ftw_clear | ftw_set) != 0 || fip.is_some() || mmx_clear != 0 {
             let skip_ctrl = self.label();
-            if let Some(fb) = fuel_base {
-                self.out.push(MInst::I(Inst::Alu {
-                    op: AluOp::Add,
-                    sz: Sz::X,
-                    rd: x16,
-                    rn: fb,
-                    rm: trip,
-                    shift: Shift::Lsl,
-                    amt: 0,
-                }));
-                self.out.push(MInst::I(Inst::Ld {
-                    sz: MSz::X,
-                    rt: x17,
-                    rn: Reg::P(STATE),
-                    off: state::FUEL as i32,
-                    acq: false,
-                }));
-                self.out.push(MInst::I(Inst::Alu {
-                    op: AluOp::Eor,
-                    sz: Sz::X,
-                    rd: x17,
-                    rn: x16,
-                    rm: x17,
-                    shift: Shift::Lsl,
-                    amt: 0,
-                }));
-                self.out.push(MInst::I(Inst::Cbz {
-                    nz: false,
-                    sz: Sz::X,
-                    rt: x17,
-                    target: skip_ctrl,
-                }));
-            } else {
-                let (_, sub_imm12, sub_lsl12) = self.loop_chunk();
-                self.out.push(MInst::I(Inst::AddImm {
-                    op: AddOp::Sub,
-                    sz: Sz::W,
-                    rd: x16,
-                    rn: trip,
-                    imm12: sub_imm12,
-                    lsl12: sub_lsl12,
-                }));
-                self.out.push(MInst::I(Inst::Cbz {
-                    nz: false,
-                    sz: Sz::W,
-                    rt: x16,
-                    target: skip_ctrl,
-                }));
-            }
+            self.emit_loop_skip_if_iter0(skip_ctrl, Some(state))?;
             self.emit_x87_ctrl_flush_cold(fsw_clear, ftw_clear, ftw_set, fip, mmx_clear);
             self.out.push(MInst::Label(skip_ctrl));
         }
@@ -4977,6 +5139,20 @@ impl Lower<'_> {
                 self.reserve_home(home, at);
             }
         }
+        Ok(())
+    }
+
+    /// True if `BrIf { cond, then, els }` is the latch of an active `CountedChunk`
+    /// loop (either normal `then == be_bi` or inverted `els == be_bi`).
+    pub(super) fn is_counted_latch(&self, cond: Value, then: Block, els: Block) -> bool {
+        self.loop_info
+            .as_ref()
+            .and_then(|li| li.counted.as_ref())
+            .is_some_and(|c| {
+                c.cond == cond
+                    && ((c.be_bi == then.0 as usize && c.exit_bi == els.0 as usize)
+                        || (c.be_bi == els.0 as usize && c.exit_bi == then.0 as usize))
+            })
     }
 
     /// True if `b` is an in-region back-edge block (`Direct { target: f.pc, backedge: true }`).
@@ -5119,80 +5295,41 @@ impl Lower<'_> {
     /// Zero `CpuState.ymm_hi` lanes in `mask` only when `iter > 0` (so an exit or
     /// fault on iteration 0 before the VEX.128 write preserves entry `ymm_hi`).
     /// Uses only `x16`/`x17`/`xzr`; zero `NZCV` clobber.
-    pub(super) fn emit_loop_iter_gt0_zero_ymm(&mut self, mask: u16, lazy: bool) {
-        let Some((trip, fuel_base)) = self
-            .loop_info
-            .as_ref()
-            .map(|li| (Reg::V(li.trip), li.fuel_base))
-        else {
-            return;
-        };
-        let x16 = Reg::P(SCRATCH0);
-        let x17 = Reg::P(SCRATCH1);
-        let skip = self.label();
-        if let Some(fb) = fuel_base {
-            self.emit(Inst::Alu {
-                op: AluOp::Add,
-                sz: Sz::X,
-                rd: x16,
-                rn: fb,
-                rm: trip,
-                shift: Shift::Lsl,
-                amt: 0,
-            });
-            self.emit(Inst::Ld {
-                sz: MSz::X,
-                rt: x17,
-                rn: Reg::P(STATE),
-                off: state::FUEL as i32,
-                acq: false,
-            });
-            self.alu_to(AluOp::Eor, Sz::X, x17, x16, x17, Shift::Lsl, 0);
-            self.emit(Inst::Cbz {
-                nz: false,
-                sz: Sz::X,
-                rt: x17,
-                target: skip,
-            });
-        } else {
-            let (_, sub_imm12, sub_lsl12) = self.loop_chunk();
-            self.emit(Inst::AddImm {
-                op: AddOp::Sub,
-                sz: Sz::W,
-                rd: x16,
-                rn: trip,
-                imm12: sub_imm12,
-                lsl12: sub_lsl12,
-            });
-            self.emit(Inst::Cbz {
-                nz: false,
-                sz: Sz::W,
-                rt: x16,
-                target: skip,
-            });
+    pub(super) fn emit_loop_iter_gt0_zero_ymm(
+        &mut self,
+        mask: u16,
+        lazy: bool,
+        state: Option<&ExitState>,
+    ) -> Result<(), Error> {
+        if self.loop_info.is_none() {
+            return Ok(());
         }
+        let skip = self.label();
+        self.emit_loop_skip_if_iter0(skip, state)?;
         self.zero_ymm_hi(mask, lazy);
         self.out.push(MInst::Label(skip));
+        Ok(())
     }
 
-    /// Transition cleanly from `in_loop` to a `!in_loop` post-loop block:
+    /// Transition cleanly from `in_loop` to `!in_loop` block `target_bi`:
     /// restore SSE `FPCR`/`FPSR`, flush exact `state.fuel`, flush `LoopX87` state,
     /// flush any loop-pinned `ymm_hi` homes left unwritten on `!in_loop` paths, and emit
     /// `MInst::LoopExit` so RA unlocks loop registers and stops counting hot-loop spills.
-    pub(super) fn leave_loop_to_post(&mut self) -> Result<(), Error> {
+    pub(super) fn leave_loop_to_post(&mut self, target_bi: usize) -> Result<(), Error> {
         if !self.in_loop_active {
             return Ok(());
         }
         self.leave_x87_fp();
         self.flush_loop_fuel();
         self.flush_loop_x87_to_post()?;
-        let (to_flush, post_zero, post_upper) = match &self.loop_info {
+        let (to_flush, post_zero, post_upper, at_counted_exit) = match &self.loop_info {
             Some(li) => (
                 li.post_unwritten_ymm.clone(),
                 li.post_unwritten_ymm_zero,
                 li.post_restore_upper.clone(),
+                li.counted.as_ref().is_some_and(|c| c.exit_bi == target_bi),
             ),
-            None => (Vec::new(), 0, Vec::new()),
+            None => (Vec::new(), 0, Vec::new(), false),
         };
         if !to_flush.is_empty() {
             for &(y, home) in &to_flush {
@@ -5209,7 +5346,13 @@ impl Lower<'_> {
             }
         }
         if post_zero != 0 {
-            self.emit_loop_iter_gt0_zero_ymm(post_zero, to_flush.is_empty());
+            if at_counted_exit {
+                // At the counted loop's own latch exit, every `ymm_zero_mask`
+                // lane has already been zeroed on iteration 0.
+                self.zero_ymm_hi(post_zero, to_flush.is_empty());
+            } else {
+                self.emit_loop_iter_gt0_zero_ymm(post_zero, to_flush.is_empty(), None)?;
+            }
         }
         // Restore `!afp` upper lanes of any `in_loop` scalar values demanded by `!in_loop`
         // consumers ONCE here before `MInst::LoopExit` unlocks `saved_scalar_xmm`.
@@ -5779,25 +5922,32 @@ impl Lower<'_> {
     ) -> Result<(usize, bool), Error> {
         let counted_match = self.loop_info.as_ref().and_then(|li| {
             let c = li.counted.as_ref()?;
-            (c.be_bi == then.0 as usize && c.exit_bi == els.0 as usize && c.cond == cond).then_some(
-                (
-                    li.loop_top,
-                    li.flags,
-                    c.fl_src,
-                    c.iv_next,
-                    c.lim_val,
-                    c.lim,
-                    c.iv_on_left,
-                    c.kind,
-                    c.sz,
-                    c.is_result_cmp,
-                    c.chunk_limit,
-                ),
-            )
+            let matches = c.cond == cond
+                && ((c.be_bi == then.0 as usize && c.exit_bi == els.0 as usize)
+                    || (c.be_bi == els.0 as usize && c.exit_bi == then.0 as usize));
+            matches.then_some((
+                li.loop_top,
+                li.flags,
+                c.be_bi,
+                c.exit_bi,
+                c.exit_before_be,
+                c.fl_src,
+                c.iv_next,
+                c.lim_val,
+                c.lim,
+                c.iv_on_left,
+                c.kind,
+                c.sz,
+                c.is_result_cmp,
+                c.chunk_limit,
+            ))
         });
         if let Some((
             loop_top,
             flags_mode,
+            be_bi,
+            exit_bi,
+            exit_before_be,
             fl_src,
             iv_next,
             lim_val,
@@ -5809,8 +5959,10 @@ impl Lower<'_> {
             chunk_limit,
         )) = counted_match
         {
-            let Some(Term::Exit { state: s_back, .. }) = &self.f.block(then).term else {
-                return Err(Error::Internal(format!("{then} is not a back-edge exit")));
+            let be_blk = Block(be_bi as u32);
+            let exit_blk = Block(exit_bi as u32);
+            let Some(Term::Exit { state: s_back, .. }) = &self.f.block(be_blk).term else {
+                return Err(Error::Internal(format!("{be_blk} is not a back-edge exit")));
             };
             // Materialize any deferred non-const GPR values BEFORE touching `NZCV`.
             for &g in s_back.gpr.iter().flatten() {
@@ -5870,9 +6022,9 @@ impl Lower<'_> {
             self.in_loop_active = saved.2;
 
             // Loop-exit disambiguator (runs ONCE per chunk/exit):
-            // 1. `chunk_limit == real_limit` (0 NZCV clobber!) -> real exit at `els`.
+            // 1. `chunk_limit == real_limit` (0 NZCV clobber!) -> real exit at `exit_blk`.
             // 2. Otherwise re-compare against `real_limit`: if still continuing -> cold yield,
-            //    else fall through to `els` with exact `NZCV` from `subs zr, real_lhs, real_rhs`.
+            //    else fall through to `exit_blk` with exact `NZCV` from `subs zr, real_lhs, real_rhs`.
             let x16 = Reg::P(SCRATCH0);
             let x17 = Reg::P(SCRATCH1);
             let yield_lbl = self.label();
@@ -5891,7 +6043,7 @@ impl Lower<'_> {
                 nz: false,
                 sz,
                 rt: x16,
-                target: block_labels[els.0 as usize],
+                target: block_labels[exit_bi],
             });
             let (real_lhs, real_rhs) = if iv_on_left {
                 (iv_r, real_lim)
@@ -5934,7 +6086,13 @@ impl Lower<'_> {
             } else {
                 Some((fl_src, Form::Sub))
             };
-            return Ok((els.0 as usize, true));
+            if exit_before_be {
+                self.out.push(MInst::Label(block_labels[exit_bi]));
+                self.leave_loop_to_post(exit_bi)?;
+                self.terminate(exit_blk)?;
+                return Ok((be_bi + 1, false));
+            }
+            return Ok((exit_bi, true));
         }
         self.branch_unless(cond, block_labels[els.0 as usize])?;
         let saved = (self.save_path_state(), self.x87_fp, self.in_loop_active);
