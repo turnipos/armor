@@ -39,6 +39,20 @@ pub(super) const LOOP_CHUNK_CHECKED: u16 = 512;
 /// one `sub w, w, #1, lsl #12` while amortizing preheader/x87/yield cost 64x.
 pub(super) const LOOP_CHUNK_FAST: u16 = 4096;
 
+/// Reusable scratch buffers for [`Lower::detect_loop`] and loop analyses.
+#[derive(Default)]
+pub(super) struct LoopBufs {
+    seen: Vec<(u32, FlagSet)>,
+    seen_gen: u32,
+    work: Vec<(Value, FlagSet)>,
+    cold_trap: Vec<bool>,
+    in_loop_pcs: Vec<u64>,
+    needs_const_reg: Vec<bool>,
+    hosts: Vec<Value>,
+    consts: Vec<Value>,
+    seen_const: Vec<(u64, Sz)>,
+}
+
 /// How cold `FaultStub` / `Trap` / yield sites reconstruct `PF`/`AF` from
 /// post-iteration guest `HOMES` without clobbering `NZCV`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,7 +270,9 @@ impl Lower<'_> {
 
         // 1. Collect all direct back-edges targeting `f.pc` (Block(0)).
         let mut is_backedge = vec![false; nb];
-        let mut backedges: Vec<(usize, &ExitState)> = Vec::new();
+        let mut backedges_buf = [(0usize, 0usize); 16];
+        let mut n_be = 0usize;
+        let mut backedges_overflow: Vec<(usize, &ExitState)> = Vec::new();
         for (bi, b) in f.blocks.iter().enumerate() {
             if let Some(Term::Exit {
                 kind:
@@ -269,23 +285,83 @@ impl Lower<'_> {
                 && *target == f.pc
             {
                 is_backedge[bi] = true;
-                backedges.push((bi, state));
+                if n_be < backedges_buf.len() && backedges_overflow.is_empty() {
+                    backedges_buf[n_be] = (bi, state as *const ExitState as usize);
+                    n_be += 1;
+                } else {
+                    if backedges_overflow.is_empty() {
+                        backedges_overflow.reserve(n_be + 1);
+                        for &(bbi, ptr) in &backedges_buf[..n_be] {
+                            // SAFETY: `ptr` was taken from `&ExitState` borrowed from `f` above.
+                            backedges_overflow.push((bbi, unsafe { &*(ptr as *const ExitState) }));
+                        }
+                    }
+                    backedges_overflow.push((bi, state));
+                }
             }
         }
-        if backedges.is_empty() {
+        if n_be == 0 {
             return None;
         }
+        let mut backedges_inline = [(
+            0usize,
+            match &f.blocks[backedges_buf[0].0].term {
+                Some(Term::Exit { state, .. }) => state,
+                _ => unreachable!(),
+            },
+        ); 16];
+        if backedges_overflow.is_empty() {
+            for k in 0..n_be {
+                let (bbi, ptr) = backedges_buf[k];
+                // SAFETY: `ptr` was taken from `&ExitState` borrowed from `f` in this function.
+                backedges_inline[k] = (bbi, unsafe { &*(ptr as *const ExitState) });
+            }
+        }
+        let backedges: &[(usize, &ExitState)] = if backedges_overflow.is_empty() {
+            &backedges_inline[..n_be]
+        } else {
+            &backedges_overflow
+        };
 
         // 2. Compute `in_loop`: every block that can reach a back-edge to `f.pc`.
         let mut in_loop = vec![false; nb];
-        let mut stack: Vec<usize> = backedges.iter().map(|&(bi, _)| bi).collect();
-        while let Some(bi) = stack.pop() {
+        let mut stack_buf = [0usize; 32];
+        let mut sp = 0usize;
+        let mut stack_vec: Vec<usize> = Vec::new();
+        for &(bi, _) in backedges {
+            if sp < stack_buf.len() && stack_vec.is_empty() {
+                stack_buf[sp] = bi;
+                sp += 1;
+            } else {
+                if stack_vec.is_empty() {
+                    stack_vec.extend_from_slice(&stack_buf[..sp]);
+                }
+                stack_vec.push(bi);
+            }
+        }
+        loop {
+            let bi = if !stack_vec.is_empty() {
+                stack_vec.pop().unwrap()
+            } else if sp > 0 {
+                sp -= 1;
+                stack_buf[sp]
+            } else {
+                break;
+            };
             if core::mem::replace(&mut in_loop[bi], true) {
                 continue;
             }
             for &p in &preds_list[bi] {
                 if !in_loop[p] {
-                    stack.push(p);
+                    if sp < stack_buf.len() && stack_vec.is_empty() {
+                        stack_buf[sp] = p;
+                        sp += 1;
+                    } else {
+                        if stack_vec.is_empty() {
+                            stack_vec.extend_from_slice(&stack_buf[..sp]);
+                        }
+                        stack_vec.push(p);
+                    }
                 }
             }
         }
@@ -335,7 +411,7 @@ impl Lower<'_> {
                 }
             }
         }
-        for &(_, state) in &backedges {
+        for &(_, state) in backedges {
             let want = self.canonical_rsp(state.gpr[Gpr::RSP.0 as usize]);
             if self.sp_delta(want, SpState::Entry) != Some(0) {
                 return None;
@@ -500,13 +576,13 @@ impl Lower<'_> {
             .iter()
             .copied()
             .find(|&v| f.op(v) == Op::GetFlags);
-        let flags = self.classify_loop_flags(entry_flags, &in_loop, &is_backedge, &backedges);
+        let flags = self.classify_loop_flags(entry_flags, &in_loop, &is_backedge, backedges);
 
         // 6. Check for preheader-hoistable mod-16/32 loop-invariant alignment checks in Block(0)
         //    and deferred checks along the unconditional in-loop spine.
-        let preheader_align = self.detect_preheader_align(&backedges, entry_flags);
+        let preheader_align = self.detect_preheader_align(backedges, entry_flags);
         let deferred_align =
-            self.detect_deferred_preheader_align(&in_loop, &backedges, &preheader_align);
+            self.detect_deferred_preheader_align(&in_loop, backedges, &preheader_align);
 
         // 7. Detect register-kept x87 stack slots / deferred control words (`LoopX87`)
         //    for pure-x87 loops. When `self.pure_x87`, skip hoisting `enter_x87_fp` (runtime arms it).
@@ -525,7 +601,7 @@ impl Lower<'_> {
         let counted = self.detect_counted_loop(
             preds_list,
             &in_loop,
-            &backedges,
+            backedges,
             flags,
             entry_flags,
             post_unwritten_ymm_zero,
@@ -590,7 +666,7 @@ impl Lower<'_> {
 
     /// Classify whether `Op::GetFlags` is dead, cold-only reconstructible, NZCV-only, or hot-live.
     fn classify_loop_flags(
-        &self,
+        &mut self,
         entry_flags: Option<Value>,
         in_loop: &[bool],
         is_backedge: &[bool],
@@ -601,35 +677,75 @@ impl Lower<'_> {
         };
         let f = self.f;
         let nb = f.blocks.len();
+        let mut lb = self
+            .loop_bufs
+            .take()
+            .unwrap_or_else(|| Box::new(LoopBufs::default()));
 
-        let mut cold_trap = vec![false; nb];
+        lb.cold_trap.clear();
+        lb.cold_trap.resize(nb, false);
         for (bi, b) in f.blocks.iter().enumerate() {
             if let Some(Term::BrIf { then, .. }) = &b.term
                 && self.is_trap_exit(*then)
             {
-                cold_trap[then.0 as usize] = in_loop[bi];
+                lb.cold_trap[then.0 as usize] = in_loop[bi];
             }
         }
 
-        // Precompute `Term::Br` incoming edges for tracing through `Ty::Flags` block params.
-        let mut br_preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
+        // Precompute `Term::Br` incoming edges using zero-alloc stack buckets (or rare fallback).
+        let mut br_cnt = [0u8; 32];
+        let mut br_edges = [[0u16; 8]; 32];
+        let mut br_preds_heap: Vec<Vec<usize>> = Vec::new();
+        let use_heap_br = nb > 32;
+        if use_heap_br {
+            br_preds_heap.resize_with(nb, Vec::new);
+        }
         for (bi, b) in f.blocks.iter().enumerate() {
             if let Some(Term::Br(t, _)) = &b.term {
-                br_preds[t.0 as usize].push(bi);
+                let ti = t.0 as usize;
+                if !use_heap_br && (br_cnt[ti] as usize) < 8 {
+                    br_edges[ti][br_cnt[ti] as usize] = bi as u16;
+                    br_cnt[ti] += 1;
+                } else {
+                    if br_preds_heap.is_empty() {
+                        br_preds_heap.resize_with(nb, Vec::new);
+                        for j in 0..nb.min(32) {
+                            for &edge in br_edges[j].iter().take(br_cnt[j] as usize) {
+                                br_preds_heap[j].push(edge as usize);
+                            }
+                        }
+                    }
+                    br_preds_heap[ti].push(bi);
+                }
             }
         }
 
-        // Mask-aware reachability to `ef`: respects `Op::FlagsMerge` masks so e.g.
-        // `decl eax; jne` (`Cond(_, Ne)` reading only `ZF`) does NOT see `old = ef`.
-        let reaches_ef_mask = |start: Value, need: FlagSet| -> bool {
-            let mut seen = vec![FlagSet(0); f.insts.len()];
-            let mut work = vec![(start, need)];
-            while let Some((v, m)) = work.pop() {
-                let fresh = FlagSet(m.0 & !seen[v.0 as usize].0);
+        // Mask-aware reachability to `ef`: generation-stamped `lb.seen` avoids O(N) zero-fill/alloc.
+        let n_insts = f.insts.len();
+        if lb.seen.len() < n_insts {
+            lb.seen.resize(n_insts, (0, FlagSet(0)));
+        }
+        let reaches_ef_mask = |lb: &mut LoopBufs, start: Value, need: FlagSet| -> bool {
+            lb.seen_gen = lb.seen_gen.wrapping_add(1);
+            if lb.seen_gen == 0 {
+                lb.seen.fill((0, FlagSet(0)));
+                lb.seen_gen = 1;
+            }
+            let cur_gen = lb.seen_gen;
+            lb.work.clear();
+            lb.work.push((start, need));
+            while let Some((v, m)) = lb.work.pop() {
+                let entry = &mut lb.seen[v.0 as usize];
+                let prev = if entry.0 == cur_gen {
+                    entry.1
+                } else {
+                    FlagSet(0)
+                };
+                let fresh = FlagSet(m.0 & !prev.0);
                 if fresh.0 == 0 {
                     continue;
                 }
-                seen[v.0 as usize] = FlagSet(seen[v.0 as usize].0 | fresh.0);
+                *entry = (cur_gen, FlagSet(prev.0 | fresh.0));
                 if v == ef {
                     return true;
                 }
@@ -638,22 +754,34 @@ impl Lower<'_> {
                         let m_new = FlagSet(fresh.0 & mask.0);
                         let m_old = FlagSet(fresh.0 & !mask.0);
                         if m_new.0 != 0 {
-                            work.push((new, m_new));
+                            lb.work.push((new, m_new));
                         }
                         if m_old.0 != 0 {
-                            work.push((old, m_old));
+                            lb.work.push((old, m_old));
                         }
                     }
                     Op::FlagsSel { new, old, .. } => {
-                        work.push((new, fresh));
-                        work.push((old, fresh));
+                        lb.work.push((new, fresh));
+                        lb.work.push((old, fresh));
                     }
                     Op::Param(b, pi) => {
-                        for &pred in &br_preds[b.0 as usize] {
-                            if let Some(Term::Br(_, args)) = &f.blocks[pred].term
-                                && let Some(&a) = args.get(pi as usize)
-                            {
-                                work.push((a, fresh));
+                        let bi = b.0 as usize;
+                        if br_preds_heap.is_empty() {
+                            for &edge in br_edges[bi].iter().take(br_cnt[bi] as usize) {
+                                let pred = edge as usize;
+                                if let Some(Term::Br(_, args)) = &f.blocks[pred].term
+                                    && let Some(&a) = args.get(pi as usize)
+                                {
+                                    lb.work.push((a, fresh));
+                                }
+                            }
+                        } else {
+                            for &pred in &br_preds_heap[bi] {
+                                if let Some(Term::Br(_, args)) = &f.blocks[pred].term
+                                    && let Some(&a) = args.get(pi as usize)
+                                {
+                                    lb.work.push((a, fresh));
+                                }
                             }
                         }
                     }
@@ -672,39 +800,39 @@ impl Lower<'_> {
                 }
                 match f.op(v) {
                     Op::Cond(fl, cc) => {
-                        if reaches_ef_mask(fl, cc.reads()) {
+                        if reaches_ef_mask(&mut lb, fl, cc.reads()) {
                             used_hot = true;
                         }
                     }
                     Op::FlagsBits(fl) => {
-                        if reaches_ef_mask(fl, FlagSet::ALL) {
+                        if reaches_ef_mask(&mut lb, fl, FlagSet::ALL) {
                             used_hot = true;
                         }
                     }
                     Op::FlagsSel { new, old, .. }
-                        if reaches_ef_mask(new, FlagSet::ALL)
-                            || reaches_ef_mask(old, FlagSet::ALL) =>
+                        if reaches_ef_mask(&mut lb, new, FlagSet::ALL)
+                            || reaches_ef_mask(&mut lb, old, FlagSet::ALL) =>
                     {
                         used_hot = true;
                     }
                     _ => {}
                 }
             }
-            if !cold_trap[bi]
+            if !lb.cold_trap[bi]
                 && !is_backedge[bi]
                 && let Some(Term::Exit { state, .. }) = &b.term
                 && let Some(fl) = state.flags
-                && reaches_ef_mask(fl, FlagSet::ALL)
+                && reaches_ef_mask(&mut lb, fl, FlagSet::ALL)
             {
                 used_hot = true;
             }
-            if !in_loop[bi] && !cold_trap[bi] {
+            if !in_loop[bi] && !lb.cold_trap[bi] {
                 for &v in &b.insts {
                     match f.op(v) {
-                        Op::Cond(fl, cc) if reaches_ef_mask(fl, cc.reads()) => {
+                        Op::Cond(fl, cc) if reaches_ef_mask(&mut lb, fl, cc.reads()) => {
                             used_hot = true;
                         }
-                        Op::FlagsBits(fl) if reaches_ef_mask(fl, FlagSet::ALL) => {
+                        Op::FlagsBits(fl) if reaches_ef_mask(&mut lb, fl, FlagSet::ALL) => {
                             used_hot = true;
                         }
                         _ => {}
@@ -713,56 +841,88 @@ impl Lower<'_> {
             }
         }
         if used_hot {
+            self.loop_bufs = Some(lb);
             return LoopFlags::Full;
         }
 
         // Collect PCs inside `in_loop` so we can verify every `ef`-reading snapshot is inside `in_loop`.
-        let mut in_loop_pcs: Vec<u64> = Vec::new();
+        lb.in_loop_pcs.clear();
         for (bi, b) in f.blocks.iter().enumerate() {
             if in_loop[bi] {
                 for &v in &b.insts {
                     if let Op::GuestPc(pc) = f.op(v) {
-                        in_loop_pcs.push(pc);
+                        lb.in_loop_pcs.push(pc);
                     }
                 }
             }
         }
 
-        // Check cold uses (fault snapshots and in-loop cold trap exits).
-        let mut cold_states: Vec<(&ExitState, FlagSet)> = Vec::new();
+        // Check cold uses (fault snapshots and in-loop cold trap exits), accumulating
+        // modified-GPR bitmasks so `DeferredCold` checks run in O(1) with zero allocs.
+        let mod_gprs = |st: &ExitState| -> u16 {
+            let mut m = 0u16;
+            for g in 0..16u8 {
+                if let Some(v) = st.gpr[g as usize]
+                    && f.op(v) != Op::GetReg(Gpr(g))
+                {
+                    m |= 1u16 << g;
+                }
+            }
+            m
+        };
+        let mut any_cold = false;
+        let mut any_cold_pf_af = false;
+        let mut any_cold_cf = false;
+        let mut cold_pf_af_mod = 0u16;
+        let mut cold_cf_mod = 0u16;
         for (pc, snap) in &f.snapshots {
             if let Some(fl) = snap.flags
-                && reaches_ef_mask(fl, FlagSet::ALL)
+                && reaches_ef_mask(&mut lb, fl, FlagSet::ALL)
             {
-                if !in_loop_pcs.contains(pc) {
+                if !lb.in_loop_pcs.contains(pc) {
+                    self.loop_bufs = Some(lb);
                     return LoopFlags::Full;
                 }
                 let Some(ef_mask) = self.cold_ef_mask(fl, ef) else {
+                    self.loop_bufs = Some(lb);
                     return LoopFlags::Full;
                 };
-                cold_states.push((snap, ef_mask));
+                any_cold = true;
+                if ef_mask.has(Flag::Pf) || ef_mask.has(Flag::Af) {
+                    any_cold_pf_af = true;
+                    cold_pf_af_mod |= mod_gprs(snap);
+                }
+                if ef_mask.has(Flag::Cf) {
+                    any_cold_cf = true;
+                    cold_cf_mod |= mod_gprs(snap);
+                }
             }
         }
         for (bi, b) in f.blocks.iter().enumerate() {
-            if cold_trap[bi]
+            if lb.cold_trap[bi]
                 && let Some(Term::Exit { state, .. }) = &b.term
                 && let Some(fl) = state.flags
-                && reaches_ef_mask(fl, FlagSet::ALL)
+                && reaches_ef_mask(&mut lb, fl, FlagSet::ALL)
             {
                 let Some(ef_mask) = self.cold_ef_mask(fl, ef) else {
+                    self.loop_bufs = Some(lb);
                     return LoopFlags::Full;
                 };
-                cold_states.push((state, ef_mask));
+                any_cold = true;
+                if ef_mask.has(Flag::Pf) || ef_mask.has(Flag::Af) {
+                    any_cold_pf_af = true;
+                    cold_pf_af_mod |= mod_gprs(state);
+                }
+                if ef_mask.has(Flag::Cf) {
+                    any_cold_cf = true;
+                    cold_cf_mod |= mod_gprs(state);
+                }
             }
         }
-        if cold_states.is_empty() {
+        self.loop_bufs = Some(lb);
+        if !any_cold {
             return LoopFlags::Dead;
         }
-
-        let any_cold_pf_af = cold_states
-            .iter()
-            .any(|&(_, m)| m.has(Flag::Pf) || m.has(Flag::Af));
-        let any_cold_cf = cold_states.iter().any(|&(_, m)| m.has(Flag::Cf));
 
         // 1. Try `DeferredCold`: all back-edges share a single `fl_back` (either direct `Op::Flags`
         //    or `Op::FlagsMerge { mask: !CF, new: fl_nzv, old: fl_cf }`), giving 0 hot flag ops.
@@ -787,10 +947,6 @@ impl Lower<'_> {
                     Some(fl_cf) => self.build_cf_recon(fl_cf, s_back, backedges, Some(ef), true),
                 };
                 if let Some(cf_recon) = cf_recon_opt {
-                    let gpr_unmodified = |st: &ExitState, g: u8| match st.gpr[g as usize] {
-                        None => true,
-                        Some(v) => f.op(v) == Op::GetReg(Gpr(g)),
-                    };
                     let pf_af_ok = if any_cold_pf_af {
                         let need_gprs: [Option<u8>; 2] = match recon {
                             ColdFlagRecon::Logic { gpr }
@@ -798,13 +954,10 @@ impl Lower<'_> {
                             | ColdFlagRecon::ArithImm { gpr, .. } => [Some(gpr), None],
                             ColdFlagRecon::ArithRegs { ga, gb, .. } => [Some(ga), gb],
                         };
-                        cold_states.iter().all(|&(st, ef_mask)| {
-                            (!ef_mask.has(Flag::Pf) && !ef_mask.has(Flag::Af))
-                                || need_gprs
-                                    .into_iter()
-                                    .flatten()
-                                    .all(|g| gpr_unmodified(st, g))
-                        })
+                        need_gprs
+                            .into_iter()
+                            .flatten()
+                            .all(|g| (cold_pf_af_mod & (1u16 << g)) == 0)
                     } else {
                         true
                     };
@@ -816,10 +969,10 @@ impl Lower<'_> {
                             ColdCfRecon::ArithImm { gpr, .. } => [Some(gpr), None],
                             ColdCfRecon::ArithRegs { ga, gb, .. } => [Some(ga), gb],
                         };
-                        cold_states.iter().all(|&(st, ef_mask)| {
-                            !ef_mask.has(Flag::Cf)
-                                || cf_gprs.into_iter().flatten().all(|g| gpr_unmodified(st, g))
-                        })
+                        cf_gprs
+                            .into_iter()
+                            .flatten()
+                            .all(|g| (cold_cf_mod & (1u16 << g)) == 0)
                     } else {
                         true
                     };
@@ -1010,8 +1163,19 @@ impl Lower<'_> {
     /// return the exact mask of status flags in `fl` whose source is `ef`.
     fn cold_ef_mask(&self, fl: Value, ef: Value) -> Option<FlagSet> {
         let mut mask = FlagSet(0);
-        let mut stack = vec![(fl, FlagSet::ALL)];
-        while let Some((v, need)) = stack.pop() {
+        let mut stack_buf = [(Value(0), FlagSet(0)); 32];
+        let mut sp = 1usize;
+        stack_buf[0] = (fl, FlagSet::ALL);
+        let mut overflow: Vec<(Value, FlagSet)> = Vec::new();
+        loop {
+            let (v, need) = if !overflow.is_empty() {
+                overflow.pop().unwrap()
+            } else if sp > 0 {
+                sp -= 1;
+                stack_buf[sp]
+            } else {
+                break;
+            };
             if need.0 == 0 {
                 continue;
             }
@@ -1021,8 +1185,17 @@ impl Lower<'_> {
             }
             match self.f.op(v) {
                 Op::FlagsMerge { mask: m, new, old } => {
-                    stack.push((new, FlagSet(need.0 & m.0)));
-                    stack.push((old, FlagSet(need.0 & !m.0)));
+                    for pair in [(new, FlagSet(need.0 & m.0)), (old, FlagSet(need.0 & !m.0))] {
+                        if sp < stack_buf.len() && overflow.is_empty() {
+                            stack_buf[sp] = pair;
+                            sp += 1;
+                        } else {
+                            if overflow.is_empty() {
+                                overflow.extend_from_slice(&stack_buf[..sp]);
+                            }
+                            overflow.push(pair);
+                        }
+                    }
                 }
                 Op::FlagsSel { .. } | Op::Param(..) => return None,
                 _ => {}
@@ -2696,7 +2869,7 @@ impl Lower<'_> {
     /// Select up to `budget` loop-invariant `ReadHost` / non-immediate `Const`
     /// values inside `in_loop` to hoist into the preheader.
     fn select_hoist_vals(
-        &self,
+        &mut self,
         in_loop: &[bool],
         hoist_x87_fp: bool,
         needs_entry_nzcv: bool,
@@ -2732,9 +2905,14 @@ impl Lower<'_> {
                 .any(|(rep, _, _, _, dups)| *rep == v || dups.contains(&v))
         };
 
+        let mut lb = self
+            .loop_bufs
+            .take()
+            .unwrap_or_else(|| Box::new(LoopBufs::default()));
         // Identify which `Op::Const` values actually need a register materialization
         // on the hot path (as opposed to being folded into immediate operands).
-        let mut needs_const_reg = vec![false; n];
+        lb.needs_const_reg.clear();
+        lb.needs_const_reg.resize(n, false);
         for (bi, b) in f.blocks.iter().enumerate() {
             if !in_loop[bi] {
                 continue;
@@ -2748,7 +2926,7 @@ impl Lower<'_> {
                         if let Some(ca) = self.konst(a)
                             && ca != 0
                         {
-                            needs_const_reg[a.0 as usize] = true;
+                            lb.needs_const_reg[a.0 as usize] = true;
                         }
                         if let Some(cb) = self.konst(b)
                             && cb != 0
@@ -2770,19 +2948,19 @@ impl Lower<'_> {
                                 _ => false,
                             };
                             if !folded {
-                                needs_const_reg[b.0 as usize] = true;
+                                lb.needs_const_reg[b.0 as usize] = true;
                             }
                         }
                     }
                     Op::Load { addr, .. } => {
                         if self.konst(addr).is_some_and(|c| c != 0) {
-                            needs_const_reg[addr.0 as usize] = true;
+                            lb.needs_const_reg[addr.0 as usize] = true;
                         }
                     }
                     Op::Store { addr, v: x, .. } | Op::Rmw { addr, v: x, .. } => {
                         for operand in [addr, x] {
                             if self.konst(operand).is_some_and(|c| c != 0) {
-                                needs_const_reg[operand.0 as usize] = true;
+                                lb.needs_const_reg[operand.0 as usize] = true;
                             }
                         }
                     }
@@ -2794,30 +2972,30 @@ impl Lower<'_> {
                     } => {
                         for operand in [addr, expected, new] {
                             if self.konst(operand).is_some_and(|c| c != 0) {
-                                needs_const_reg[operand.0 as usize] = true;
+                                lb.needs_const_reg[operand.0 as usize] = true;
                             }
                         }
                     }
                     Op::Cas128 { addr, .. } => {
                         if self.konst(addr).is_some_and(|c| c != 0) {
-                            needs_const_reg[addr.0 as usize] = true;
+                            lb.needs_const_reg[addr.0 as usize] = true;
                         }
                     }
                     Op::VFromInt(x) | Op::VSetLane { v: x, .. } | Op::FFromInt { v: x, .. } => {
                         if self.konst(x).is_some_and(|c| c != 0) {
-                            needs_const_reg[x.0 as usize] = true;
+                            lb.needs_const_reg[x.0 as usize] = true;
                         }
                     }
                     Op::Select(_, a, b) => {
                         for x in [a, b] {
                             if self.konst(x).is_some_and(|c| c != 0) {
-                                needs_const_reg[x.0 as usize] = true;
+                                lb.needs_const_reg[x.0 as usize] = true;
                             }
                         }
                     }
                     Op::Icmp(cc, a, b) => {
                         if self.konst(a).is_some_and(|c| c != 0) {
-                            needs_const_reg[a.0 as usize] = true;
+                            lb.needs_const_reg[a.0 as usize] = true;
                         }
                         if let Some(cb) = self.konst(b)
                             && cb != 0
@@ -2825,7 +3003,7 @@ impl Lower<'_> {
                                 || matches!(cc, IntCc::Slt | IntCc::Sle | IntCc::Sgt | IntCc::Sge)
                                     && f.ty(a).bits() < 32)
                         {
-                            needs_const_reg[b.0 as usize] = true;
+                            lb.needs_const_reg[b.0 as usize] = true;
                         }
                     }
                     _ => {}
@@ -2833,9 +3011,9 @@ impl Lower<'_> {
             }
         }
 
-        let mut hosts = Vec::new();
-        let mut consts = Vec::new();
-        let mut seen_const: Vec<(u64, Sz)> = Vec::new();
+        lb.hosts.clear();
+        lb.consts.clear();
+        lb.seen_const.clear();
         for (bi, b) in f.blocks.iter().enumerate() {
             if !in_loop[bi] {
                 continue;
@@ -2847,13 +3025,13 @@ impl Lower<'_> {
                 match f.op(v) {
                     Op::ReadHost(HostReg::FsBase) if f.x86 => {}
                     Op::ReadHost(HostReg::FsBase | HostReg::GsBase | HostReg::CounterFreq) => {
-                        hosts.push(v);
+                        lb.hosts.push(v);
                     }
-                    Op::Const(c) if c != 0 && needs_const_reg[v.0 as usize] => {
+                    Op::Const(c) if c != 0 && lb.needs_const_reg[v.0 as usize] => {
                         let key = (c, sz_of(f.ty(v)));
-                        if !seen_const.contains(&key) {
-                            seen_const.push(key);
-                            consts.push(v);
+                        if !lb.seen_const.contains(&key) {
+                            lb.seen_const.push(key);
+                            lb.consts.push(v);
                         }
                     }
                     _ => {}
@@ -2869,23 +3047,28 @@ impl Lower<'_> {
                 _ => 0,
             }
         };
-        for i in 1..consts.len() {
-            let v = consts[i];
+        for i in 1..lb.consts.len() {
+            let v = lb.consts[i];
             let cv = cost(v);
             let mut j = i;
-            while j > 0 && cost(consts[j - 1]) < cv {
-                consts[j] = consts[j - 1];
+            while j > 0 && cost(lb.consts[j - 1]) < cv {
+                lb.consts[j] = lb.consts[j - 1];
                 j -= 1;
             }
-            consts[j] = v;
+            lb.consts[j] = v;
         }
-        let mut out = Vec::with_capacity(budget);
-        for v in hosts.into_iter().chain(consts) {
+        let mut out = if lb.hosts.is_empty() && lb.consts.is_empty() {
+            Vec::new()
+        } else {
+            Vec::with_capacity(budget.min(lb.hosts.len() + lb.consts.len()))
+        };
+        for &v in lb.hosts.iter().chain(lb.consts.iter()) {
             if out.len() >= budget {
                 break;
             }
             out.push(v);
         }
+        self.loop_bufs = Some(lb);
         out
     }
 
@@ -5075,8 +5258,11 @@ impl Lower<'_> {
     /// (covering GPRs, XMMs, loop-pinned `ymm_homes`, and `LoopX87` `st_homes`).
     fn emit_backedge_parmove(&mut self, s_back: &ExitState) -> Result<(), Error> {
         self.emit_sp(SpState::Entry)?;
-        let mut moves = Vec::with_capacity(16);
-        let mut unwritten = Vec::new();
+        // Max entries: 10 ymm_homes + 8 x87_ends + 15 GPR + 16 XMM + 8 x87 = 57.
+        let mut moves = [(PReg::ZR, ZR); 64];
+        let mut n_moves = 0usize;
+        let mut unwritten = [PReg::ZR; 64];
+        let mut n_unwritten = 0usize;
         let mut dirty = false;
         let ymm_zero_mask = self.loop_info.as_ref().map_or(0, |li| li.ymm_zero_mask);
         for (i, &y) in s_back.ymm_hi.iter().enumerate() {
@@ -5086,8 +5272,14 @@ impl Lower<'_> {
             }
             if let Some(home) = self.loop_ymm_home(idx) {
                 match y {
-                    Some(yv) => moves.push((home, self.val(yv)?)),
-                    None => unwritten.push(home),
+                    Some(yv) => {
+                        moves[n_moves] = (home, self.val(yv)?);
+                        n_moves += 1;
+                    }
+                    None => {
+                        unwritten[n_unwritten] = home;
+                        n_unwritten += 1;
+                    }
                 }
             } else if let Some(yv) = y
                 && self.f.op(yv) != Op::GetYmmHi(idx)
@@ -5104,44 +5296,65 @@ impl Lower<'_> {
         if dirty {
             self.ymm_dirty();
         }
-        let x87_ends: Vec<(PReg, Value)> = self
-            .loop_info
-            .as_ref()
-            .and_then(|li| li.x87.as_ref())
-            .map(|lx| lx.st_homes.iter().map(|&(_, h, _, ev)| (h, ev)).collect())
-            .unwrap_or_default();
-        for (home, ev) in x87_ends {
-            moves.push((home, self.val_d(ev)?));
+        let mut x87_ends = [(PReg::ZR, Value(0)); 8];
+        let mut n_x87 = 0usize;
+        if let Some(lx) = self.loop_info.as_ref().and_then(|li| li.x87.as_ref()) {
+            for &(_, h, _, ev) in &lx.st_homes {
+                x87_ends[n_x87] = (h, ev);
+                n_x87 += 1;
+            }
+        }
+        for &(home, ev) in &x87_ends[..n_x87] {
+            moves[n_moves] = (home, self.val_d(ev)?);
+            n_moves += 1;
         }
         for (i, &g) in s_back.gpr.iter().enumerate() {
             match g {
                 _ if i == Gpr::RSP.0 as usize => {}
-                Some(g) => moves.push((HOMES[i], self.val(g)?)),
+                Some(g) => {
+                    moves[n_moves] = (HOMES[i], self.val(g)?);
+                    n_moves += 1;
+                }
                 None if super::dead_gpr(self.f, i) => {}
-                None => unwritten.push(HOMES[i]),
+                None => {
+                    unwritten[n_unwritten] = HOMES[i];
+                    n_unwritten += 1;
+                }
             }
         }
         for (i, &x) in s_back.xmm.iter().enumerate() {
             match x {
-                Some(x) => moves.push((PReg::v(i as u8), self.val(x)?)),
+                Some(x) => {
+                    moves[n_moves] = (PReg::v(i as u8), self.val(x)?);
+                    n_moves += 1;
+                }
                 None if super::dead_xmm(self.f, i) => {}
-                None => unwritten.push(PReg::v(i as u8)),
+                None => {
+                    unwritten[n_unwritten] = PReg::v(i as u8);
+                    n_unwritten += 1;
+                }
             }
         }
         if self.f.x86 && !self.x87_mem {
             for (p, &x) in s_back.x87.iter().enumerate() {
                 let home = super::lower::x87_home(p as u8);
                 match x {
-                    Some(x) => moves.push((home, self.val_d(x)?)),
-                    None => unwritten.push(home),
+                    Some(x) => {
+                        moves[n_moves] = (home, self.val_d(x)?);
+                        n_moves += 1;
+                    }
+                    None => {
+                        unwritten[n_unwritten] = home;
+                        n_unwritten += 1;
+                    }
                 }
             }
         }
         let at = self.out.len();
-        for home in unwritten {
+        for &home in &unwritten[..n_unwritten] {
             self.reserve_home(home, at);
         }
-        self.push_par_move(&moves);
+        self.push_par_move(&moves[..n_moves]);
         Ok(())
     }
 

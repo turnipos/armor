@@ -84,7 +84,7 @@ impl<T: Copy, const N: usize> core::ops::Deref for Few<T, N> {
 /// read-written ones (`UseDef`).
 fn operands(inst: &Inst<Reg>) -> (Few<u32, 4>, Few<u32, 4>, Few<u32, 4>) {
     let (mut us, mut defs, mut usedefs) = (Few::new(0), Few::new(0), Few::new(0));
-    inst.map(&mut |r, k| {
+    inst.visit_regs(&mut |r, k| {
         if let Reg::V(v) = r {
             match k {
                 Kind::Use => us.push(v),
@@ -137,16 +137,16 @@ impl Uses {
         let s = self.start[v as usize] as usize;
         &self.pos[s..s + self.len[v as usize] as usize]
     }
-
-    fn last(&self, v: u32) -> Option<usize> {
-        self.of(v).last().map(|&x| x as usize)
-    }
 }
 
 #[derive(Clone)]
 struct State {
     loc: Vec<Option<PReg>>,
     occ: [Option<u32>; NREGS],
+    /// Bitmasks of occupied registers (`occ_gpr` bit `p` for GPR `p < 32`,
+    /// `occ_vec` bit `p - 64` for SIMD&FP `64 <= p < 96`).
+    occ_gpr: u32,
+    occ_vec: u32,
     /// The spill slot holds the vreg's current value.
     stored: Vec<bool>,
     /// Bit per vreg: `loc` or `stored` is set (kept by [`State::sync`]), so
@@ -160,15 +160,46 @@ impl State {
         State {
             loc: Vec::new(),
             occ: [None; NREGS],
+            occ_gpr: 0,
+            occ_vec: 0,
             stored: Vec::new(),
             held: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn set_occ(&mut self, p: PReg, v: u32) {
+        self.occ[p.0 as usize] = Some(v);
+        if p.0 < 32 {
+            self.occ_gpr |= 1u32 << p.0;
+        } else if p.0 >= 64 {
+            self.occ_vec |= 1u32 << (p.0 - 64);
+        }
+    }
+
+    #[inline]
+    fn clear_occ(&mut self, p: PReg) {
+        self.occ[p.0 as usize] = None;
+        if p.0 < 32 {
+            self.occ_gpr &= !(1u32 << p.0);
+        } else if p.0 >= 64 {
+            self.occ_vec &= !(1u32 << (p.0 - 64));
+        }
+    }
+
+    #[inline]
+    fn clear_all_occ(&mut self) {
+        self.occ.fill(None);
+        self.occ_gpr = 0;
+        self.occ_vec = 0;
     }
 
     /// `self = src`, reusing `self`'s buffers.
     fn copy_from(&mut self, src: &State) {
         self.loc.clone_from(&src.loc);
         self.occ = src.occ;
+        self.occ_gpr = src.occ_gpr;
+        self.occ_vec = src.occ_vec;
         self.stored.clone_from(&src.stored);
         self.held.clone_from(&src.held);
     }
@@ -215,8 +246,14 @@ struct Alloc {
     next_slot: u16,
     next_vslot: u16,
     vec: Vec<bool>,
-    /// Use positions of each vreg, ascending.
+    /// Use positions of each vreg, ascending (built lazily from `raw_uses`
+    /// only on spill or multi-block cross-arm `dies_at`).
     uses: Uses,
+    uses_built: bool,
+    /// Last use position of each vreg (`u32::MAX` = unused), populated in the
+    /// backward pass so spill-free single-trace compiles skip `Uses::build`.
+    last_use: Vec<u32>,
+    raw_uses: Vec<(u32, u32)>,
     hint: Vec<Option<PReg>>,
     /// Exit-home hint from non-fault exits only (guards faulting-load home reuse).
     hot_hint: Vec<Option<PReg>>,
@@ -224,6 +261,9 @@ struct Alloc {
     /// Per register: an exit at this code index (or later) still needs the
     /// guest value in it, so nothing else may take it before then.
     reserved_until: Vec<Option<usize>>,
+    /// Bitmasks of registers that have any entry in `reserved_until`.
+    ever_res_gpr: u32,
+    ever_res_vec: u32,
     /// Spill stores and reloads emitted.
     spills: u32,
     /// Spill stores and reloads on the hot preheader / in-loop path (excluding cold
@@ -324,10 +364,15 @@ impl Alloc {
             next_vslot: 0,
             vec: Vec::new(),
             uses: Uses::default(),
+            uses_built: false,
+            last_use: Vec::new(),
+            raw_uses: Vec::new(),
             hint: Vec::new(),
             hot_hint: Vec::new(),
             out: Vec::new(),
             reserved_until: Vec::new(),
+            ever_res_gpr: 0,
+            ever_res_vec: 0,
             spills: 0,
             hot_loop_spills: 0,
             hot_loop_active: false,
@@ -352,7 +397,16 @@ impl Alloc {
         if self.x86 { &POOL_X86 } else { &POOL }
     }
 
+    #[inline]
+    fn ensure_uses(&mut self) {
+        if !self.uses_built {
+            self.uses.build(self.last_use.len(), &self.raw_uses);
+            self.uses_built = true;
+        }
+    }
+
     fn next_use(&self, v: u32, i: usize) -> usize {
+        debug_assert!(self.uses_built);
         let u = self.uses.of(v);
         u.get(u.partition_point(|&x| x as usize <= i))
             .map_or(usize::MAX, |&x| x as usize)
@@ -364,25 +418,24 @@ impl Alloc {
     }
 
     /// True if `v` has no further uses on any path after instruction `i` in `cur_rb`.
-    fn dies_at(&self, v: u32, i: usize, cur_rb: usize) -> bool {
+    fn dies_at(&mut self, v: u32, i: usize, cur_rb: usize) -> bool {
         if !self.live_out.is_empty()
             && Self::bit_in(&self.live_out, self.live_words, cur_rb, v as usize)
         {
             return false;
         }
         let end = self.block_ends[cur_rb];
-        let u = self.uses.of(v);
-        match u.last() {
-            // No use after `i` at all.
-            None => true,
-            Some(&l) if l as usize <= i => true,
-            // The last use is after `i` and inside this block.
-            Some(&l) if (l as usize) < end => false,
-            _ => {
-                let next = u.get(u.partition_point(|&x| x as usize <= i)).copied();
-                next.is_none_or(|x| x as usize >= end)
-            }
+        let l = self.last_use[v as usize];
+        if l == u32::MAX || l as usize <= i {
+            return true;
         }
+        if (l as usize) < end {
+            return false;
+        }
+        self.ensure_uses();
+        let u = self.uses.of(v);
+        let next = u.get(u.partition_point(|&x| x as usize <= i)).copied();
+        next.is_none_or(|x| x as usize >= end)
     }
 
     /// Free every value in a register with no use after `i` (after a side
@@ -483,7 +536,7 @@ impl Alloc {
                 let wi = w as usize;
                 if let Some(p) = self.st.loc[wi] {
                     target.loc[wi] = Some(p);
-                    target.occ[p.0 as usize] = Some(w);
+                    target.set_occ(p, w);
                     // On merge blocks, never assume another predecessor already stored `w`.
                     target.stored[wi] = if is_merge { false } else { self.st.stored[wi] };
                 } else if self.st.stored[wi] {
@@ -533,7 +586,7 @@ impl Alloc {
                 };
                 if let Some(p) = chosen {
                     target.loc[pv as usize] = Some(p);
-                    target.occ[p.0 as usize] = Some(pv);
+                    target.set_occ(p, pv);
                     target.stored[pv as usize] = false;
                 } else {
                     self.alloc_slot(pv)?;
@@ -644,7 +697,7 @@ impl Alloc {
         if let Some(p) = self.st.loc[v as usize]
             && self.st.occ[p.0 as usize] == Some(v)
         {
-            self.st.occ[p.0 as usize] = None;
+            self.st.clear_occ(p);
         }
         self.st.loc[v as usize] = None;
         self.st.sync(v as usize);
@@ -713,7 +766,8 @@ impl Alloc {
                                 cur_rb,
                                 old_v as usize,
                             ))
-                        && self.uses.last(old_v).is_some_and(|u| u < hint_limit) =>
+                        && self.last_use[old_v as usize] != u32::MAX
+                        && (self.last_use[old_v as usize] as usize) < hint_limit =>
                 {
                     self.free(old_v);
                     return Ok((h, Some(old_v)));
@@ -728,10 +782,40 @@ impl Alloc {
         {
             return Ok((p, None));
         }
-        if let Some(p) = pool().find(|&p| self.st.occ[p as usize].is_none()) {
-            return Ok((PReg(p), None));
+        // Fast O(1) free-register lookup matching exact POOL / POOL_X86 / VPOOL priority order.
+        if self.vec[v as usize] {
+            let free = !self.st.occ_vec;
+            if (self.ever_res_vec & 0x7FFF_0000) == 0 {
+                let hi = free & 0x7FFF_0000;
+                if hi != 0 {
+                    return Ok((PReg(64 + hi.trailing_zeros() as u8), None));
+                }
+                if self.ever_res_vec == 0 {
+                    let lo = free & 0x0000_FFFF;
+                    if lo != 0 {
+                        return Ok((PReg(64 + lo.trailing_zeros() as u8), None));
+                    }
+                }
+            }
+            if let Some(p) = pool().find(|&p| self.st.occ[p as usize].is_none()) {
+                return Ok((PReg(p), None));
+            }
+        } else {
+            if (self.ever_res_gpr & 0x0000_FE00) == 0 {
+                let s1 = (!self.st.occ_gpr) & 0x0000_FE00;
+                if s1 != 0 {
+                    return Ok((PReg(s1.trailing_zeros() as u8), None));
+                }
+            }
+            if let Some(p) = pool().find(|&p| self.st.occ[p as usize].is_none()) {
+                return Ok((PReg(p), None));
+            }
         }
-        let victim = pool()
+        self.ensure_uses();
+        let victim = base
+            .iter()
+            .copied()
+            .filter(|&p| self.reserved_until[p as usize].is_none_or(|u| u < i))
             .map(PReg)
             .filter(|p| !keep.contains(p) && !(self.lock_active && self.locked[p.0 as usize]))
             .max_by_key(|p| self.st.occ[p.0 as usize].map_or(usize::MAX, |v| self.next_use(v, i)))
@@ -764,7 +848,7 @@ impl Alloc {
             self.record_spill(1);
             self.st.stored[v as usize] = true;
         }
-        self.st.occ[p.0 as usize] = None;
+        self.st.clear_occ(p);
         self.st.loc[v as usize] = None;
         self.st.sync(v as usize);
         Ok(())
@@ -782,7 +866,7 @@ impl Alloc {
         self.out.push(AInst::I(slot_access(p, s, true)));
         self.record_spill(1);
         self.st.loc[v as usize] = Some(p);
-        self.st.occ[p.0 as usize] = Some(v);
+        self.st.set_occ(p, v);
         self.st.sync(v as usize);
         Ok(p)
     }
@@ -814,7 +898,7 @@ impl Saved {
         let mut s = self.spare.pop().unwrap_or_else(|| Box::new(State::new()));
         s.loc.clear();
         s.loc.resize(n, None);
-        s.occ.fill(None);
+        s.clear_all_occ();
         s.stored.clear();
         s.stored.resize(n, false);
         s.held.clear();
@@ -836,7 +920,7 @@ impl Saved {
 /// Prune allocation state `st` to keep only vregs whose bit in `live` is set
 /// (in place; big `State` temporaries would push `allocate_loop` past `__chkstk`).
 fn prune_in_place(st: &mut State, live: &[u64]) {
-    st.occ.fill(None);
+    st.clear_all_occ();
     for k in 0..st.held.len() {
         let keep = live.get(k).copied().unwrap_or(0);
         let mut drop_bits = st.held[k] & !keep;
@@ -852,7 +936,7 @@ fn prune_in_place(st: &mut State, live: &[u64]) {
             let v = (k << 6) + kept.trailing_zeros() as usize;
             kept &= kept - 1;
             if let Some(p) = st.loc[v] {
-                st.occ[p.0 as usize] = Some(v as u32);
+                st.set_occ(p, v as u32);
             }
         }
     }
@@ -968,9 +1052,12 @@ pub(super) fn allocate_loop(
     }
 
     let mut ra_succs: Vec<Vec<usize>> = core::mem::take(&mut bufs.ra_succs);
-    ra_succs.truncate(nrb);
-    ra_succs.iter_mut().for_each(Vec::clear);
-    ra_succs.resize_with(nrb, Vec::new);
+    if ra_succs.len() < nrb {
+        ra_succs.resize_with(nrb, Vec::new);
+    }
+    for row in &mut ra_succs[..nrb] {
+        row.clear();
+    }
     let mut block_preds: Vec<u32> = filled(&mut a.block_preds, nrb, 0);
     let mut edge_srcs = empty(&mut a.edge_srcs);
     let words = n.div_ceil(64);
@@ -988,7 +1075,9 @@ pub(super) fn allocate_loop(
         for rb in 0..nrb {
             for m in &code[block_starts[rb]..block_ends[rb]] {
                 match m {
-                    MInst::Edge { to, moves } => {
+                    MInst::Edge { to, start, len } => {
+                        let moves =
+                            &low.edge_moves[*start as usize..*start as usize + *len as usize];
                         let to_rb = ir_to_ra[*to as usize];
                         ra_succs[rb].push(to_rb);
                         block_preds[to_rb] += 1;
@@ -1020,10 +1109,13 @@ pub(super) fn allocate_loop(
     let mut in_loop_ra = filled(&mut a.in_loop_ra, nrb, false);
     if has_loop {
         let mut ra_preds = core::mem::take(&mut bufs.ra_preds);
-        ra_preds.truncate(nrb);
-        ra_preds.iter_mut().for_each(Vec::clear);
-        ra_preds.resize_with(nrb, Vec::new);
-        for (rb, succs) in ra_succs.iter().enumerate() {
+        if ra_preds.len() < nrb {
+            ra_preds.resize_with(nrb, Vec::new);
+        }
+        for row in &mut ra_preds[..nrb] {
+            row.clear();
+        }
+        for (rb, succs) in ra_succs[..nrb].iter().enumerate() {
             for &s in succs {
                 ra_preds[s].push(rb);
             }
@@ -1055,6 +1147,7 @@ pub(super) fn allocate_loop(
     let mut dead = core::mem::take(&mut bufs.dead);
     // (vreg, position) of every use, in descending position order.
     let mut raw_uses: Vec<(u32, u32)> = empty(&mut bufs.raw_uses);
+    let mut last_use: Vec<u32> = empty(&mut a.last_use);
     let mut hint: Vec<Option<PReg>> = empty(&mut a.hint);
     let mut hot_hint: Vec<Option<PReg>> = empty(&mut a.hot_hint);
     let mut live_in: Vec<u64> = filled(&mut a.live_in, rows * words, 0u64);
@@ -1072,6 +1165,8 @@ pub(super) fn allocate_loop(
         dead.clear();
         dead.resize(code.len(), false);
         raw_uses.clear();
+        last_use.clear();
+        last_use.resize(n, u32::MAX);
         hint.clear();
         hint.resize(n, None);
         hot_hint.clear();
@@ -1113,6 +1208,9 @@ pub(super) fn allocate_loop(
                         for &u in us.iter() {
                             let ui = u as usize;
                             live[ui >> 6] |= 1u64 << (ui & 63);
+                            if last_use[ui] == u32::MAX {
+                                last_use[ui] = i as u32;
+                            }
                             raw_uses.push((u, i as u32));
                         }
                     }
@@ -1123,6 +1221,9 @@ pub(super) fn allocate_loop(
                             if let Reg::V(v) = src {
                                 let vi = v as usize;
                                 live[vi >> 6] |= 1u64 << (vi & 63);
+                                if last_use[vi] == u32::MAX {
+                                    last_use[vi] = i as u32;
+                                }
                                 raw_uses.push((v, i as u32));
                                 hint[vi].get_or_insert(dst);
                                 if in_fault == 0 {
@@ -1131,7 +1232,9 @@ pub(super) fn allocate_loop(
                             }
                         }
                     }
-                    MInst::Edge { to, moves } => {
+                    MInst::Edge { to, start, len } => {
+                        let moves =
+                            &low.edge_moves[*start as usize..*start as usize + *len as usize];
                         let to_rb = ir_to_ra[*to as usize];
                         for &(pv, src) in moves {
                             if Alloc::bit_in(&live_in, words, to_rb, pv as usize)
@@ -1139,6 +1242,9 @@ pub(super) fn allocate_loop(
                             {
                                 let vi = v as usize;
                                 live[vi >> 6] |= 1u64 << (vi & 63);
+                                if last_use[vi] == u32::MAX {
+                                    last_use[vi] = i as u32;
+                                }
                                 raw_uses.push((v, i as u32));
                                 if let Some(h) = hint[pv as usize] {
                                     hint[vi].get_or_insert(h);
@@ -1154,6 +1260,9 @@ pub(super) fn allocate_loop(
                     MInst::LoopDec { trip, .. } => {
                         let ti = *trip as usize;
                         live[ti >> 6] |= 1u64 << (ti & 63);
+                        if last_use[ti] == u32::MAX {
+                            last_use[ti] = i as u32;
+                        }
                         raw_uses.push((*trip, i as u32));
                     }
                     _ => {}
@@ -1182,7 +1291,8 @@ pub(super) fn allocate_loop(
             pin_home[v as usize] = Some(p);
         }
         for m in code {
-            if let MInst::Edge { moves, .. } = m {
+            if let MInst::Edge { start, len, .. } = m {
+                let moves = &low.edge_moves[*start as usize..*start as usize + *len as usize];
                 for &(pv, src) in moves {
                     if hint[pv as usize].is_none()
                         && let Reg::V(sv) = src
@@ -1194,7 +1304,8 @@ pub(super) fn allocate_loop(
             }
         }
         for m in code.iter().rev() {
-            if let MInst::Edge { moves, .. } = m {
+            if let MInst::Edge { start, len, .. } = m {
+                let moves = &low.edge_moves[*start as usize..*start as usize + *len as usize];
                 for &(pv, src) in moves {
                     if let Reg::V(sv) = src
                         && let Some(h) = hint[pv as usize]
@@ -1207,10 +1318,11 @@ pub(super) fn allocate_loop(
         bufs.pin_home = pin_home;
     }
 
-    a.uses.build(n, &raw_uses);
-    bufs.raw_uses = raw_uses;
+    a.uses_built = false;
+    a.last_use = last_use;
+    a.raw_uses = raw_uses;
     a.st.loc = filled(&mut a.st.loc, n, None);
-    a.st.occ.fill(None);
+    a.st.clear_all_occ();
     a.st.stored = filled(&mut a.st.stored, n, false);
     a.st.held = filled(&mut a.st.held, n.div_ceil(64), 0);
     a.slot = filled(&mut a.slot, n, None);
@@ -1222,6 +1334,8 @@ pub(super) fn allocate_loop(
     a.out = empty(&mut bufs.out);
     a.out.reserve(code.len());
     a.reserved_until = filled(&mut a.reserved_until, NREGS, None);
+    a.ever_res_gpr = 0;
+    a.ever_res_vec = 0;
     a.spills = 0;
     a.hot_loop_spills = 0;
     a.hot_loop_active = has_loop;
@@ -1238,12 +1352,17 @@ pub(super) fn allocate_loop(
     a.lock_active = false;
     for &(p, at) in &low.reserved {
         a.reserved_until[p.0 as usize] = Some(at);
+        if p.0 < 32 {
+            a.ever_res_gpr |= 1u32 << p.0;
+        } else if p.0 >= 64 {
+            a.ever_res_vec |= 1u32 << (p.0 - 64);
+        }
     }
     if !has_loop {
         for &(v, p) in &low.pinned {
-            if a.uses.last(v).is_some() {
+            if a.last_use[v as usize] != u32::MAX {
                 a.st.loc[v as usize] = Some(p);
-                a.st.occ[p.0 as usize] = Some(v);
+                a.st.set_occ(p, v);
                 a.st.sync(v as usize);
             }
         }
@@ -1352,7 +1471,7 @@ pub(super) fn allocate_loop(
                         fault_clobbered = Some((old_v, p, d));
                     }
                     a.st.loc[d as usize] = Some(p);
-                    a.st.occ[p.0 as usize] = Some(d);
+                    a.st.set_occ(p, d);
                     a.st.stored[d as usize] = false;
                     a.st.sync(d as usize);
                     keep.push(p);
@@ -1450,12 +1569,12 @@ pub(super) fn allocate_loop(
                     }
                 }
                 for &(v, p) in &low.pinned {
-                    if a.uses.last(v).is_some() {
+                    if a.last_use[v as usize] != u32::MAX {
                         if a.st.occ[p.0 as usize].is_some() {
                             return Err(Error::RegAlloc);
                         }
                         a.st.loc[v as usize] = Some(p);
-                        a.st.occ[p.0 as usize] = Some(v);
+                        a.st.set_occ(p, v);
                         a.st.sync(v as usize);
                     }
                 }
@@ -1494,7 +1613,8 @@ pub(super) fn allocate_loop(
                         Some(saved.take_pruned(&a.st, &a.live_in[row..row + a.live_words]));
                 }
             }
-            MInst::Edge { to, moves } => {
+            MInst::Edge { to, start, len } => {
+                let moves = &low.edge_moves[*start as usize..*start as usize + *len as usize];
                 let to_rb = ir_to_ra[*to as usize];
                 a.alloc_edge(to_rb, moves, &mut block_entry, &mut saved)?;
             }
@@ -1523,7 +1643,7 @@ pub(super) fn allocate_loop(
                         a.st.sync(new_d as usize);
                     }
                     a.st.loc[old_v as usize] = Some(p);
-                    a.st.occ[p.0 as usize] = Some(old_v);
+                    a.st.set_occ(p, old_v);
                     a.st.sync(old_v as usize);
                 }
             }
@@ -1607,6 +1727,7 @@ pub(super) fn allocate_loop(
     a.out.append(&mut cold);
     let out = core::mem::take(&mut a.out);
     let (spills, hot) = (a.spills, a.hot_loop_spills);
+    bufs.raw_uses = core::mem::take(&mut a.raw_uses);
     bufs.alloc = Some(a);
     bufs.ir_to_ra = ir_to_ra;
     bufs.ra_succs = ra_succs;
@@ -1819,6 +1940,7 @@ mod tests {
         let low = Lowered {
             code,
             par_moves: Vec::new(),
+            edge_moves: Vec::new(),
             nvregs: nv,
             pinned: Vec::new(),
             labels: 1,

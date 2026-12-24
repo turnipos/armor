@@ -71,7 +71,7 @@ pub enum Reg {
 pub const ZR: Reg = Reg::P(PReg::ZR);
 
 /// Lowered code before register allocation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MInst {
     I(Inst<Reg>),
     Label(Label),
@@ -105,11 +105,12 @@ pub(crate) enum MInst {
     /// block's incoming register allocation state).
     BlockBegin(u32),
     /// Internal CFG edge targeting IR block `to`, binding its non-flags block
-    /// params `(param_vreg, arg_reg)`. Reconciles register homes without
-    /// modifying NZCV.
+    /// params `(param_vreg, arg_reg)` indexed in `Lowered::edge_moves[start..start+len]`.
+    /// Reconciles register homes without modifying NZCV.
     Edge {
         to: u32,
-        moves: Vec<(u32, Reg)>,
+        start: u32,
+        len: u16,
     },
     /// Conditional branch fork to two single-predecessor, param-free blocks
     /// (captures the current register allocation state for both targets).

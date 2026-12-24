@@ -100,6 +100,33 @@ impl<K: Hash + Eq + Copy, V: Copy> FxMap<K, V> {
         self.used.clear();
         self.len = 0;
     }
+
+    /// Copy `src` into `self`, reusing `self`'s buffers when capacity suffices.
+    pub fn copy_from(&mut self, src: &Self) {
+        self.clear();
+        if src.len == 0 {
+            return;
+        }
+        if self.slots.len() == src.slots.len() {
+            for &i in &src.used {
+                self.slots[i as usize] = src.slots[i as usize];
+            }
+            self.used.extend_from_slice(&src.used);
+            self.len = src.len;
+        } else {
+            if self.slots.len() < src.slots.len() {
+                self.slots.resize(src.slots.len(), None);
+            }
+            for &i in &src.used {
+                if let Some((k, v)) = src.slots[i as usize] {
+                    let dst = self.slot(&k);
+                    self.slots[dst] = Some((k, v));
+                    self.used.push(dst as u32);
+                    self.len += 1;
+                }
+            }
+        }
+    }
 }
 
 /// Unordered association list: tiny tables with cheap `retain`.
@@ -128,5 +155,13 @@ impl<K: Eq, V> VecMap<K, V> {
 
     pub fn clear(&mut self) {
         self.0.clear();
+    }
+}
+
+impl<K: Eq + Copy, V: Copy> VecMap<K, V> {
+    /// Copy `src` into `self`, reusing `self`'s buffer.
+    pub fn copy_from(&mut self, src: &Self) {
+        self.0.clear();
+        self.0.extend_from_slice(&src.0);
     }
 }

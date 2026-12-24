@@ -35,6 +35,8 @@ const VEC_GVN_WINDOW: u32 = 12;
 /// same-base disjointness checks (1 GiB).
 const MAX_DISJOINT_OFF: i64 = 1 << 30;
 
+type DomSnapBuf = (FxMap<GvnKey, (Value, u32)>, VecMap<(MemAddr, u8), MemEntry>);
+
 type DomSnap = (
     usize,
     FxMap<GvnKey, (Value, u32)>,
@@ -56,6 +58,7 @@ pub struct Scratch {
     gvn: Option<FxMap<GvnKey, (Value, u32)>>,
     mem: Option<VecMap<(MemAddr, u8), MemEntry>>,
     dom_snaps: Vec<DomSnap>,
+    dom_snap_pool: Vec<DomSnapBuf>,
     active: Vec<u64>,
     dce_keep: Vec<bool>,
     df_preds: Vec<Vec<usize>>,
@@ -63,6 +66,15 @@ pub struct Scratch {
     df_def_block: Vec<u32>,
     df_hot: Vec<bool>,
     df_to_join: Vec<bool>,
+    df_args: Vec<Value>,
+    df_seen: Vec<Value>,
+    df_leaves: Vec<Value>,
+    df_memo: Vec<(Value, Value)>,
+    df_zeros: Vec<Value>,
+    df_new_insts: Vec<Value>,
+    df_groups: Vec<Value>,
+    df_sel_of: Vec<u64>,
+    df_consts: Vec<Value>,
 }
 
 impl core::fmt::Debug for Scratch {
@@ -126,9 +138,11 @@ pub fn run_with(f: &mut Func, s: &mut Scratch) {
 pub fn run_cfg(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
     fold_const_cf_merges(f);
     dce_with(f, s);
-    optimize(f, s, cfg);
-    prune_snapshots(f, s);
-    dce_with(f, s);
+    let opt_changed = optimize(f, s, cfg);
+    let pruned = prune_snapshots(f, s);
+    if opt_changed || pruned {
+        dce_with(f, s);
+    }
     if fold_trivial_brif(f) {
         dce_with(f, s);
     }
@@ -653,49 +667,56 @@ fn defer_join_flags(f: &mut Func, s: &mut Scratch) -> bool {
         if stubs > DEFER_STUBS {
             continue;
         }
-        let mut args = Vec::with_capacity(np);
+        s.df_args.clear();
         for &pred in pj {
             match &f.blocks[pred].term {
-                Some(Term::Br(_, a)) => args.push(a[pi]),
+                Some(Term::Br(_, a)) => s.df_args.push(a[pi]),
                 _ => break,
             }
         }
-        if args.len() != np {
+        if s.df_args.len() != np {
             continue;
         }
         // Dry run: every arg rebuilds from dominating values within budget.
         let def = |v: Value| def_block.get(v.0 as usize).copied().unwrap_or(u32::MAX) as usize;
         let avail = |v: Value| def(v) < nb && dominates(def(v), j);
-        let mut seen: Vec<Value> = Vec::new();
-        let mut leaves: Vec<Value> = Vec::new();
-        if !args.iter().all(|&a| {
-            clonable(f, a, !has_set_mxcsr, &avail, &mut seen, &mut leaves)
-                && seen.len() <= DEFER_CLONES
-        }) || leaves.iter().any(|&l| def(l) >= nb)
-            || f.blocks[j].params.len() + leaves.len() > max_params
+        s.df_seen.clear();
+        s.df_leaves.clear();
+        if !s.df_args.iter().all(|&a| {
+            clonable(
+                f,
+                a,
+                !has_set_mxcsr,
+                &avail,
+                &mut s.df_seen,
+                &mut s.df_leaves,
+            ) && s.df_seen.len() <= DEFER_CLONES
+        }) || s.df_leaves.iter().any(|&l| def(l) >= nb)
+            || f.blocks[j].params.len() + s.df_leaves.len() > max_params
         {
             continue;
         }
         // Worth it: the flags the edges would build cost more than the moves.
-        let build: u32 = args.iter().map(|&a| edge_flag_cost(f, a)).sum();
-        let moves = (np * (1 + 2 * leaves.len())) as u32;
+        let build: u32 = s.df_args.iter().map(|&a| edge_flag_cost(f, a)).sum();
+        let moves = (np * (1 + 2 * s.df_leaves.len())) as u32;
         if build < moves + DEFER_MARGIN {
             continue;
         }
         // Leaves arrive as params: the value where it dominates the edge, else 0.
         let block = crate::ir::Block(j as u32);
-        let mut memo: Vec<(Value, Value)> = Vec::new();
-        let mut zeros: Vec<Value> = Vec::new();
-        for &l in &leaves {
+        s.df_memo.clear();
+        s.df_zeros.clear();
+        for li in 0..s.df_leaves.len() {
+            let l = s.df_leaves[li];
             let ty = f.ty(l);
             let lp = f.add_param(block, ty);
-            memo.push((l, lp));
+            s.df_memo.push((l, lp));
             for &pred in pj {
                 let a = if dominates(def(l), pred) {
                     l
                 } else {
                     let z = f.push(crate::ir::Block(0), Op::Const(0), ty);
-                    zeros.push(z);
+                    s.df_zeros.push(z);
                     z
                 };
                 if let Some(Term::Br(_, args)) = &mut f.blocks[pred].term {
@@ -704,53 +725,58 @@ fn defer_join_flags(f: &mut Func, s: &mut Scratch) -> bool {
             }
         }
         // Rebuild, then chain the distinct incoming flags behind the selector.
-        let mut new_insts: Vec<Value> = Vec::new();
-        let mut groups: Vec<Value> = Vec::new();
-        let mut sel_of: Vec<u64> = Vec::with_capacity(np);
-        for &a in &args {
-            let c = rebuild(f, a, &avail, &mut memo, &mut new_insts);
-            let k = groups.iter().position(|&g| g == c).unwrap_or_else(|| {
-                groups.push(c);
-                groups.len() - 1
+        s.df_new_insts.clear();
+        s.df_groups.clear();
+        s.df_sel_of.clear();
+        for ai in 0..s.df_args.len() {
+            let a = s.df_args[ai];
+            let c = rebuild(f, a, &avail, &mut s.df_memo, &mut s.df_new_insts);
+            let k = s.df_groups.iter().position(|&g| g == c).unwrap_or_else(|| {
+                s.df_groups.push(c);
+                s.df_groups.len() - 1
             });
-            sel_of.push(k as u64);
+            s.df_sel_of.push(k as u64);
         }
-        let mut consts: Vec<Value> = Vec::new();
-        let fs = if groups.len() == 1 {
-            groups[0]
+        s.df_consts.clear();
+        let fs = if s.df_groups.len() == 1 {
+            s.df_groups[0]
         } else {
             let sel = f.add_param(block, Ty::I32);
-            for k in 0..groups.len() as u64 {
-                consts.push(f.push(crate::ir::Block(0), Op::Const(k), Ty::I32));
+            for k in 0..s.df_groups.len() as u64 {
+                s.df_consts
+                    .push(f.push(crate::ir::Block(0), Op::Const(k), Ty::I32));
             }
-            for (&pred, &k) in pj.iter().zip(&sel_of) {
+            for (&pred, &k) in pj.iter().zip(&s.df_sel_of) {
                 if let Some(Term::Br(_, a)) = &mut f.blocks[pred].term {
-                    a.push(consts[k as usize]);
+                    a.push(s.df_consts[k as usize]);
                 }
             }
-            let mut v = *groups.last().unwrap_or(&p);
-            for k in (0..groups.len() - 1).rev() {
+            let mut v = *s.df_groups.last().unwrap_or(&p);
+            for k in (0..s.df_groups.len() - 1).rev() {
                 let count = if k == 0 {
                     sel
                 } else {
-                    let x = f.make(Op::Bin(BinOp::Xor, sel, consts[k]), Ty::I32);
-                    new_insts.push(x);
+                    let x = f.make(Op::Bin(BinOp::Xor, sel, s.df_consts[k]), Ty::I32);
+                    s.df_new_insts.push(x);
                     x
                 };
                 v = f.make(
                     Op::FlagsSel {
                         count,
                         new: v,
-                        old: groups[k],
+                        old: s.df_groups[k],
                     },
                     Ty::Flags,
                 );
-                new_insts.push(v);
+                s.df_new_insts.push(v);
             }
             v
         };
-        let body = core::mem::take(&mut f.blocks[j].insts);
-        f.blocks[j].insts = new_insts.into_iter().chain(body).collect();
+        let orig_len = f.blocks[j].insts.len();
+        let add_len = s.df_new_insts.len();
+        f.blocks[j].insts.extend_from_slice(&s.df_new_insts);
+        f.blocks[j].insts.rotate_right(add_len);
+        debug_assert_eq!(f.blocks[j].insts.len(), orig_len + add_len);
         let sub = |a: Value| if a == p { fs } else { a };
         for b in &mut f.blocks {
             for &v in &b.insts {
@@ -765,7 +791,7 @@ fn defer_join_flags(f: &mut Func, s: &mut Scratch) -> bool {
         }
         // New values live in `j`, the constants in the entry block.
         def_block.resize(f.insts.len(), j as u32);
-        for &c in consts.iter().chain(&zeros) {
+        for &c in s.df_consts.iter().chain(&s.df_zeros) {
             def_block[c.0 as usize] = 0;
         }
         hot.resize(f.insts.len(), false);
@@ -808,11 +834,13 @@ fn edge_flag_cost(f: &Func, v: Value) -> u32 {
         Some(FlagOp::Raw) => 1,
         _ => 0,
     };
-    let mut srcs: Vec<Value> = Vec::new();
+    let mut srcs = [Value(0); 4];
+    let mut n_srcs = 0usize;
     for fl in [Flag::Zf, Flag::Sf, Flag::Cf, Flag::Of] {
         let s = flag_src(f, v, fl);
-        if !srcs.contains(&s) {
-            srcs.push(s);
+        if !srcs[..n_srcs].contains(&s) {
+            srcs[n_srcs] = s;
+            n_srcs += 1;
         }
     }
     // One producer is usually still in NZCV at the edge: free in the exit
@@ -822,21 +850,29 @@ fn edge_flag_cost(f: &Func, v: Value) -> u32 {
         Some(FlagOp::Add | FlagOp::Logic) => 0,
         _ => 1,
     };
-    pf + af + nzcv + 3 * (srcs.len() as u32 - 1)
+    pf + af + nzcv + 3 * (n_srcs as u32 - 1)
 }
 
 /// Flags value `v` takes some of its flags from `p` (through merges and selects).
 fn reads_flags(f: &Func, v: Value, p: Value) -> bool {
-    let mut work = alloc::vec![v];
+    let mut work = [Value(0); 64];
+    let mut sp = 1usize;
+    work[0] = v;
     let mut steps = 0;
-    while let Some(x) = work.pop() {
+    while sp > 0 {
+        sp -= 1;
+        let x = work[sp];
         steps += 1;
         if x == p || steps > 64 {
             return true;
         }
         if let Op::FlagsMerge { new, old, .. } | Op::FlagsSel { new, old, .. } = f.op(x) {
-            work.push(new);
-            work.push(old);
+            if sp + 2 > work.len() {
+                return true;
+            }
+            work[sp] = new;
+            work[sp + 1] = old;
+            sp += 2;
         }
     }
     false
@@ -954,11 +990,15 @@ fn dce_with(f: &mut Func, s: &mut Scratch) {
         return;
     }
 
-    // Precompute incoming `Term::Br` predecessors for every block.
+    // Precompute incoming `Term::Br` predecessors for every block (without
+    // truncating outer rows so inner `Vec` capacities stay warm across compiles).
     let mut br_preds: Vec<Vec<usize>> = core::mem::take(&mut s.br_preds);
-    br_preds.truncate(nb);
-    br_preds.iter_mut().for_each(Vec::clear);
-    br_preds.resize_with(nb, Vec::new);
+    if br_preds.len() < nb {
+        br_preds.resize_with(nb, Vec::new);
+    }
+    for row in &mut br_preds[..nb] {
+        row.clear();
+    }
     for (bi, b) in f.blocks.iter().enumerate() {
         if let Some(Term::Br(t, _)) = &b.term
             && (t.0 as usize) < nb
@@ -971,7 +1011,7 @@ fn dce_with(f: &mut Func, s: &mut Scratch) {
     //    value) in topological order so cascading diamonds simplify completely.
     let mut subst: Vec<Value> = identity(&mut s.subst, n);
     let mut any_trivial = false;
-    for (bi, preds) in br_preds.iter().enumerate() {
+    for (bi, preds) in br_preds[..nb].iter().enumerate() {
         if f.blocks[bi].params.is_empty() || preds.is_empty() {
             continue;
         }
@@ -1068,7 +1108,7 @@ fn dce_with(f: &mut Func, s: &mut Scratch) {
     // 3. Prune dead params and their incoming `Term::Br` args in place,
     //    renumbering surviving `Op::Param(b, idx)` slots (0 fresh Vec allocs).
     let mut keep = empty(&mut s.dce_keep);
-    for (bi, preds) in br_preds.iter().enumerate() {
+    for (bi, preds) in br_preds[..nb].iter().enumerate() {
         if f.blocks[bi].params.is_empty() {
             continue;
         }
@@ -1112,10 +1152,11 @@ fn dce_with(f: &mut Func, s: &mut Scratch) {
 
 /// Drop `f.snapshots` entries for guest instructions whose accesses were all
 /// eliminated (e.g. forwarded `Plain` loads), so DCE can free their inputs.
-fn prune_snapshots(f: &mut Func, s: &mut Scratch) {
+fn prune_snapshots(f: &mut Func, s: &mut Scratch) -> bool {
     if f.snapshots.is_empty() && f.x87_snapshots.is_empty() {
-        return;
+        return false;
     }
+    let before = f.snapshots.len() + f.x87_snapshots.len();
     let mut active = empty(&mut s.active);
     let mut pc = f.pc;
     for b in &f.blocks {
@@ -1133,6 +1174,7 @@ fn prune_snapshots(f: &mut Func, s: &mut Scratch) {
     f.x87_snapshots
         .retain(|(p, _)| active.binary_search(p).is_ok());
     s.active = active;
+    f.snapshots.len() + f.x87_snapshots.len() != before
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2448,13 +2490,13 @@ fn map_term_uses(t: &mut Term, mut f: impl FnMut(Value) -> Value) {
     }
 }
 
-fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
+fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
     let fwd = cfg.tso_forward;
     let wrap32 = fwd && f.x86;
     let n = f.insts.len();
     let nb = f.blocks.len();
     if n == 0 || nb == 0 {
-        return;
+        return false;
     }
     let [
         cold_trap,
@@ -2599,10 +2641,15 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
             }
         }
     }
-    let mut dom_snaps = empty(&mut s.dom_snaps);
+    let mut dom_snaps = core::mem::take(&mut s.dom_snaps);
+    let mut dom_snap_pool = core::mem::take(&mut s.dom_snap_pool);
+    for (_, sg, sm, _) in dom_snaps.drain(..) {
+        dom_snap_pool.push((sg, sm));
+    }
 
     let mut subst: Vec<Value> = identity(&mut s.subst, n);
     let mut eliminated = filled(eliminated, n, false);
+    let mut any_changed = false;
     let mut gvn: FxMap<GvnKey, (Value, u32)> = s.gvn.take().unwrap_or_else(FxMap::new);
     gvn.clear();
     let mut mem: VecMap<(MemAddr, u8), MemEntry> = s.mem.take().unwrap_or_else(VecMap::new);
@@ -2627,13 +2674,14 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
                     dom_children[p] = dom_children[p].saturating_sub(1);
                     if dom_children[p] == 0 {
                         let (_, sg, sm, se) = dom_snaps.swap_remove(pos);
-                        gvn = sg;
-                        mem = sm;
+                        let old_g = core::mem::replace(&mut gvn, sg);
+                        let old_m = core::mem::replace(&mut mem, sm);
+                        dom_snap_pool.push((old_g, old_m));
                         epoch = se;
                     } else {
                         let (_, ref sg, ref sm, se) = dom_snaps[pos];
-                        gvn = sg.clone();
-                        mem = sm.clone();
+                        gvn.copy_from(sg);
+                        mem.copy_from(sm);
                         epoch = se;
                     }
                 } else {
@@ -2880,7 +2928,12 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
             map_term_uses(term, |a| subst[a.0 as usize]);
         }
         if dom_children[bi] > 1 {
-            dom_snaps.push((bi, gvn.clone(), mem.clone(), epoch));
+            let (mut sg, mut sm) = dom_snap_pool
+                .pop()
+                .unwrap_or_else(|| (FxMap::new(), VecMap::new()));
+            sg.copy_from(&gvn);
+            sm.copy_from(&mem);
+            dom_snaps.push((bi, sg, sm, epoch));
         }
 
         // Only advance `last_state_block` for blocks that carry control forward
@@ -2891,17 +2944,28 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
         }
     }
 
-    for (_, snap) in &mut f.snapshots {
-        map_exit_state(snap, |a| subst[a.0 as usize]);
+    for (vi, &sv) in subst.iter().enumerate() {
+        if sv.0 as usize != vi || eliminated[vi] {
+            any_changed = true;
+            break;
+        }
     }
-    for (_, xs) in &mut f.x87_snapshots {
-        map_x87_snapshot(xs, |a| subst[a.0 as usize]);
+    if any_changed {
+        for (_, snap) in &mut f.snapshots {
+            map_exit_state(snap, |a| subst[a.0 as usize]);
+        }
+        for (_, xs) in &mut f.x87_snapshots {
+            map_x87_snapshot(xs, |a| subst[a.0 as usize]);
+        }
+        for (_, xs) in &mut f.x87_exits {
+            map_x87_snapshot(xs, |a| subst[a.0 as usize]);
+        }
+        for b in &mut f.blocks {
+            b.insts.retain(|v| !eliminated[v.0 as usize]);
+        }
     }
-    for (_, xs) in &mut f.x87_exits {
-        map_x87_snapshot(xs, |a| subst[a.0 as usize]);
-    }
-    for b in &mut f.blocks {
-        b.insts.retain(|v| !eliminated[v.0 as usize]);
+    for (_, sg, sm, _) in dom_snaps.drain(..) {
+        dom_snap_pool.push((sg, sm));
     }
     s.flags = [
         cold_trap,
@@ -2920,6 +2984,8 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
     s.gvn = Some(gvn);
     s.mem = Some(mem);
     s.dom_snaps = dom_snaps;
+    s.dom_snap_pool = dom_snap_pool;
+    any_changed
 }
 
 fn map_x87_snapshot(xs: &mut X87Snapshot, mut f: impl FnMut(Value) -> Value) {
