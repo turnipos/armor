@@ -517,3 +517,134 @@ fn cross_thread_rewrite_reaches_a_protected_spinner() {
         }
     }
 }
+
+/// Real-hardware test of the 128/256-bit NEON `checked_stub` path (`len >= 64`):
+/// runs a 73-byte Checked loop body carrying live `CF = 1` across the back-edge
+/// and distinct non-zero patterns in all 16 `XMM0..XMM15` registers, then flips
+/// single bytes in pair 0 (`[0..32)`), pair 1 (`[32..64)`), and the trailing
+/// overlapping 16-byte chunk (`[len-16..len)`), verifying zero XMM/NZCV clobber
+/// and immediate detection of every single-byte rewrite.
+#[test]
+fn neon_checked_stub_verifies_wide_region_preserves_xmm_and_nzcv() {
+    const WIDE: u64 = 0x300;
+    // Build the 81-byte function (`L1` loop body at +8..+81 = 73 bytes).
+    let mut wide = Vec::with_capacity(81);
+    wide.extend_from_slice(&[0xb9, 0, 0, 0, 0]); // +0:  mov ecx, imm32
+    wide.extend_from_slice(&[0x31, 0xc0]); // +5:  xor eax, eax
+    wide.push(0xf9); // +7:  stc (CF=1 on iter 1)
+    let loop_head = wide.len(); // +8
+    wide.extend_from_slice(&[0x48, 0x83, 0xd0, 0x00]); // +8:  adc rax, 0 (reads live CF!)
+    wide.extend_from_slice(&[0x48, 0x01, 0xc8]); // +12: add rax, rcx
+    for _ in 0..14 {
+        wide.extend_from_slice(&[0x4d, 0x8d, 0x52, 0x01]); // +15..+71: lea r10, [r10 + 1]
+    }
+    wide.extend_from_slice(&[0x49, 0x83, 0xc3, 0x01]); // +71: add r11, 1 (imm8 at +74)
+    wide.push(0xf9); // +75: stc (sets CF=1 before dec/jnz)
+    wide.extend_from_slice(&[0xff, 0xc9]); // +76: dec ecx (preserves CF=1)
+    let jnz_next = wide.len() + 2; // +80
+    let rel8 = (loop_head as isize - jnz_next as isize) as i8 as u8;
+    wide.extend_from_slice(&[0x75, rel8]); // +78: jnz L1 (-72 = 0xb8)
+    wide.push(0xc3); // +80: ret
+    assert_eq!(wide.len(), 81);
+    assert_eq!(wide.len() - loop_head, 73);
+
+    // Driver to rewrite 1 byte at `[rdi]` to `sil` and call `WIDE` (in `rbx`).
+    // `mov [rdi], sil; call rbx; ret`
+    const WIDE_DRIVE: u64 = PS as u64 + 0x300;
+    const PATCH_AND_CALL: [u8; 6] = [0x40, 0x88, 0x37, 0xff, 0xd3, 0xc3];
+
+    for in_region_loops in [false, true] {
+        let m = Mem::new(3 * PS);
+        m.put(SUM, &LOOP);
+        m.put(WIDE, &wide);
+        m.put(DRIVER, &DRIVE);
+        m.put(WIDE_DRIVE, &PATCH_AND_CALL);
+        let mut cfg = config(true);
+        cfg.opts.in_region_loops = in_region_loops;
+        let cache = Cache::new(MacHost::new(), cfg).unwrap();
+        let fetch = fetcher(&m);
+        let _armed = arm(&cache, &m);
+
+        // First promote page 0 to Checked using `DRIVE` over `SUM`.
+        let mut t = cache.attach().unwrap();
+        let mut stack = vec![0u64; 512];
+        let top = stack.len() - 8;
+        stack[top] = STOP;
+        t.state.rip = m.base + DRIVER;
+        t.state.gpr[4] = &stack[top] as *const u64 as u64;
+        t.state.gpr[6] = 200;
+        t.state.gpr[7] = m.base + SUM;
+        t.state.gpr[8] = 0;
+        t.state.gpr[9] = 10;
+        t.state.fuel = u64::MAX / 2;
+        t.state.mxcsr = 0x1f80;
+        assert_eq!(cache.run(&mut t, &fetch, Some(STOP)), Stop::Done);
+        assert!(cache.stats.checked_pages.load(Relaxed) >= 1);
+
+        // Set `WIDE`'s loop count `n = 40_000` (exceeds `CHECK_BUDGET = 16384` twice
+        // so both countdown refills and inline NEON checks execute).
+        let n = 40_000u32;
+        m.put(WIDE + 1, &n.to_le_bytes());
+
+        // Preload distinct non-zero 128-bit bit patterns into all 16 XMM registers.
+        let xmm_init: [u128; 16] = core::array::from_fn(|i| {
+            let lo = 0x1122_3344_5566_7700u64 ^ ((i as u64 + 1) * 0x0101_0101_0101_0101);
+            let hi = 0xfeed_face_cafe_be00u64 ^ ((i as u64 + 17) * 0x1020_3040_5060_7080);
+            (u128::from(hi) << 64) | u128::from(lo)
+        });
+
+        let mut run_patch = |patch_off: u64, new_byte: u8| -> (u64, u64, u64) {
+            stack[top] = STOP;
+            t.state.rip = m.base + WIDE_DRIVE;
+            t.state.gpr[4] = &stack[top] as *const u64 as u64;
+            t.state.gpr[3] = m.base + WIDE; // rbx
+            t.state.gpr[7] = m.base + WIDE + patch_off; // rdi
+            t.state.gpr[6] = u64::from(new_byte); // sil
+            t.state.gpr[10] = 0; // r10
+            t.state.gpr[11] = 0; // r11
+            t.state.xmm = xmm_init;
+            t.state.fuel = u64::MAX / 2;
+            t.state.mxcsr = 0x1f80;
+            assert_eq!(cache.run(&mut t, &fetch, Some(STOP)), Stop::Done);
+            // NEON `checked_stub` must NEVER clobber any of XMM0..XMM15.
+            assert_eq!(
+                t.state.xmm, xmm_init,
+                "in_region_loops={in_region_loops} patch_off={patch_off}: XMM clobbered"
+            );
+            (t.state.gpr[0], t.state.gpr[10], t.state.gpr[11])
+        };
+
+        let n64 = u64::from(n);
+        let want_rax = sum_to(n64) + n64; // `+ n64` proves live `CF = 1` survived every iter!
+
+        // 1. Baseline run (no-op rewrite of `+74` to `1`).
+        let (rax, r10, r11) = run_patch(74, 1);
+        assert_eq!((rax, r10, r11), (want_rax, 14 * n64, n64));
+        // Confirm the loop head compiled as a Checked region with `guest_bytes.len() >= 64`.
+        let head_entry = cache
+            .lookup(m.base + WIDE + loop_head as u64)
+            .expect("wide loop head compiled");
+        let head_info = cache.index().region_at(head_entry).expect("head info");
+        assert!(head_info.checked() && head_info.check_entry().is_some());
+        assert!(
+            head_info.guest_bytes().len() >= 64,
+            "expected >= 64-byte NEON checked_stub, got {}",
+            head_info.guest_bytes().len()
+        );
+
+        // 2. Flip byte in trailing overlapping 16B chunk (`+74`: `add r11, 1` -> `add r11, 2`).
+        let (rax, r10, r11) = run_patch(74, 2);
+        assert_eq!((rax, r10, r11), (want_rax, 14 * n64, 2 * n64));
+
+        // 3. Flip byte in pair 0 (`+18`: first `lea r10, [r10 + 1]` -> `[r10 + 2]`).
+        let (rax, r10, r11) = run_patch(18, 2);
+        assert_eq!((rax, r10, r11), (want_rax, 15 * n64, 2 * n64));
+
+        // 4. Flip byte in pair 1 (`+50`: 9th `lea r10, [r10 + 1]` -> `[r10 + 2]`).
+        let (rax, r10, r11) = run_patch(50, 2);
+        assert_eq!((rax, r10, r11), (want_rax, 16 * n64, 2 * n64));
+
+        cache.detach(t);
+        cache.release_pages(m.base, m.base + m.len as u64);
+    }
+}

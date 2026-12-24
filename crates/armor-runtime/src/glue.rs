@@ -13,8 +13,9 @@
 //!   back into MXCSR and restores the host's FPCR/FPSR.
 //! - [`prologue_for`]: the bytes in front of every region (`poll_entry:
 //!   ldr x16, [x28, poll]; cbnz`, then `fp_entry` when the region uses FP;
-//!   40 bytes, 24 without FP); their slow path, which leaves through `poll`,
-//!   is a [`slow_stub`] in the region's cold part.
+//!   8–28 bytes depending on `(uses_fp, has_xpwl)`); their slow path, which
+//!   leaves through `poll`, and any cold FP-arming stub live in the region's
+//!   cold part.
 
 use crate::rt::{
     OFF_FP_ARMED, OFF_X87_ARMED, W_GLUE_POLL, W_IN_SIM, W_ISB_SEQ, W_L1, W_POLL, W_RAS_EPOCH,
@@ -24,7 +25,8 @@ use crate::thread::L1_SET_MASK_BYTES;
 use alloc::vec::Vec;
 use armor_core::Error;
 use armor_core::backend::a64::{
-    AddOp, AluOp, Asm, Barrier, BfOp, FpReg, Inst, LogOp, MSz, MovOp, PReg, Shift, Sz, Un1, mov_imm,
+    AddOp, AluOp, Asm, BfOp, FpReg, Inst, LogOp, MSz, MovOp, PReg, Shift, Sz, Un1, V2Op, VLog,
+    mov_imm,
 };
 use armor_core::backend::{FS_BASE_REG, HOMES, RAS_SP_REG, SCRATCH0, SCRATCH1, STATE, fpenv};
 use armor_core::state;
@@ -85,33 +87,40 @@ impl Built {
     }
 }
 
-/// Bytes of [`prologue_for`] for a region that uses FP: `b slow` at 0,
-/// `arm_fp_stub` at 8, `poll_entry` at 12, `fp_entry` at 32, `entry` at 40
-/// (8 mod 16 after the 16-byte header).
-pub const PROLOGUE: usize = 40;
-pub const ARM_FP_STUB: usize = 8;
-pub const POLL_ENTRY: usize = 12;
-pub const FP_ENTRY: usize = 32;
-/// Bytes of [`prologue_for`] for a region without FP: `b slow` at 0,
-/// `poll_entry` at 4, `entry` at 24 (still 8 mod 16 after the header). No
-/// `arm_fp_stub` or `fp_entry`: nothing enters it to arm FPCR.
-pub const COMPACT_PROLOGUE: usize = 24;
-/// `entry - poll_entry` in either prologue when the host polls `W_XPWL`.
-pub const POLL_BACK: [usize; 2] = [COMPACT_PROLOGUE - 4, PROLOGUE - POLL_ENTRY];
-/// `entry - poll_entry` when the host has no cross-process work list
-/// (`Host::has_xpwl == false`), skipping the 3 dead `W_XPWL` instructions.
-pub const POLL_BACK_NO_XPWL: [usize; 2] = [COMPACT_PROLOGUE - 16, PROLOGUE - 24];
+/// Bytes of [`prologue_for_mode`] for an FP region when `has_xpwl` is true:
+/// `poll_entry` at 0 (20 B), `fp_entry` at 20 (8 B), `entry` at 28.
+pub const PROLOGUE: usize = 28;
+/// Bytes of [`prologue_for_mode`] for a non-FP region when `has_xpwl` is true:
+/// `poll_entry` at 0 (20 B), `entry` at 20.
+pub const COMPACT_PROLOGUE: usize = 20;
+/// Bytes of [`prologue_for_mode`] for an FP region when `has_xpwl` is false:
+/// `poll_entry` at 0 (8 B), `fp_entry` at 8 (8 B), `entry` at 16.
+pub const NO_XPWL_PROLOGUE: usize = 16;
+/// Bytes of [`prologue_for_mode`] for a non-FP region when `has_xpwl` is false:
+/// `poll_entry` at 0 (8 B), `entry` at 8.
+pub const NO_XPWL_COMPACT_PROLOGUE: usize = 8;
+/// `entry - fp_entry` for an FP region (`ldrb w16, [x28, ...]; cbz w16, ...`).
+pub const FP_CHECK_BYTES: usize = 8;
+/// Bytes of the cold FP-arming stub placed immediately before [`slow_stub`]:
+/// `+0: bl glue.arm_fp/arm_x87`, `+4: b entry`.
+pub const COLD_ARM_FP_STUB: usize = 8;
 
-/// `entry - poll_entry` for a region prologue.
-pub const fn poll_back(uses_fp: bool, has_xpwl: bool) -> usize {
-    if has_xpwl {
-        POLL_BACK[uses_fp as usize]
-    } else {
-        POLL_BACK_NO_XPWL[uses_fp as usize]
+/// Prologue bytes in front of a region's entry for `(uses_fp, has_xpwl)`.
+pub const fn prologue_len_for(uses_fp: bool, has_xpwl: bool) -> usize {
+    match (uses_fp, has_xpwl) {
+        (true, true) => PROLOGUE,
+        (false, true) => COMPACT_PROLOGUE,
+        (true, false) => NO_XPWL_PROLOGUE,
+        (false, false) => NO_XPWL_COMPACT_PROLOGUE,
     }
 }
 
-/// Prologue bytes in front of a region's entry (see [`prologue_for`]).
+/// `entry - poll_entry` for a region prologue (`poll_entry` sits at offset 0).
+pub const fn poll_back(uses_fp: bool, has_xpwl: bool) -> usize {
+    prologue_len_for(uses_fp, has_xpwl)
+}
+
+/// Prologue bytes in front of a region's entry (with `W_XPWL`, see [`prologue_for`]).
 pub const fn prologue_len(uses_fp: bool) -> usize {
     if uses_fp { PROLOGUE } else { COMPACT_PROLOGUE }
 }
@@ -123,7 +132,7 @@ pub const fn prologue_uses_fp(last: u32) -> bool {
     last >> 31 == 0
 }
 
-/// A region's prologue, [`prologue_len`] bytes of [`Prologue::bytes`].
+/// A region's prologue, [`prologue_len_for`] bytes of [`Prologue::bytes`].
 #[derive(Clone, Copy, Debug)]
 pub struct Prologue {
     buf: [u8; PROLOGUE],
@@ -279,6 +288,42 @@ fn movz0(rd: PReg) -> Inst<PReg> {
     }
 }
 
+/// Emit an Acquire load from `[rn + off]`: uses LRCPC2 `ldapur` (1 insn) when
+/// `lrcpc2 && off != 0`, else `add tmp, rn, #off` + `ldapr`/`ldar`.
+fn emit_ld_acq(a: &mut Asm, rt: PReg, rn: PReg, off: u16, tmp: PReg, lrcpc: bool, lrcpc2: bool) {
+    if off == 0 {
+        a.push(Inst::LdAcq {
+            sz: MSz::X,
+            rt,
+            rn,
+            rcpc: lrcpc,
+        });
+    } else if lrcpc2 {
+        a.push(Inst::Ld {
+            sz: MSz::X,
+            rt,
+            rn,
+            off: off as i32,
+            acq: true,
+        });
+    } else {
+        a.push(Inst::AddImm {
+            op: AddOp::Add,
+            sz: Sz::X,
+            rd: tmp,
+            rn,
+            imm12: off,
+            lsl12: false,
+        });
+        a.push(Inst::LdAcq {
+            sz: MSz::X,
+            rt,
+            rn: tmp,
+            rcpc: lrcpc,
+        });
+    }
+}
+
 pub fn build() -> Result<Built, Error> {
     build_opts(true, true)
 }
@@ -288,7 +333,7 @@ pub fn build_for(afp: bool) -> Result<Built, Error> {
 }
 
 pub fn build_opts(afp: bool, check_fuel: bool) -> Result<Built, Error> {
-    build_full(afp, check_fuel, false, 0, true, true, true)
+    build_full(afp, check_fuel, false, 0, true, true, true, true)
 }
 
 /// [`build_opts`] for a [`armor_core::Mode`]: `x87_homes` ([`armor_core::Mode::X86`])
@@ -296,7 +341,8 @@ pub fn build_opts(afp: bool, check_fuel: bool) -> Result<Built, Error> {
 /// (`FS_BASE_REG`) to `CpuState.seg_base[0]` while translated code runs, instead
 /// of XMM8–15 / R8–R15 (which that mode lacks). When `shared_lookup` is non-zero
 /// (`&Cache.shared`), `l2_probe` probes L2 and fills the 2-way L1 inline in
-/// assembly before falling back to Rust (`lrcpc`: use `ldapr` instead of `ldar`).
+/// assembly before falling back to Rust (`lrcpc`: use `ldapr` instead of `ldar`;
+/// `lrcpc2`: fold non-zero offsets into `ldapur`).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn build_full(
@@ -307,6 +353,7 @@ pub fn build_full(
     has_xpwl: bool,
     live_fpsr: bool,
     lrcpc: bool,
+    lrcpc2: bool,
 ) -> Result<Built, Error> {
     let mut a = Asm::new();
     // XMM homes the glue loads and saves.
@@ -685,27 +732,9 @@ pub fn build_full(
             a.push(inst);
         }
         // s1 = shared.inval_seq (+8, Acquire BEFORE reading L2!)
-        a.push(Inst::AddImm {
-            op: AddOp::Add,
-            sz: Sz::X,
-            rd: x(9),
-            rn: x(7),
-            imm12: 8,
-            lsl12: false,
-        });
-        a.push(Inst::LdAcq {
-            sz: MSz::X,
-            rt: x(6),
-            rn: x(9),
-            rcpc: lrcpc,
-        });
+        emit_ld_acq(&mut a, x(6), x(7), 8, x(9), lrcpc, lrcpc2);
         // table = shared.l2 (+0, Acquire); x12 = slots_ptr, x13 = mask
-        a.push(Inst::LdAcq {
-            sz: MSz::X,
-            rt: x(11),
-            rn: x(7),
-            rcpc: lrcpc,
-        });
+        emit_ld_acq(&mut a, x(11), x(7), 0, x(9), lrcpc, lrcpc2);
         a.push(Inst::LdpX {
             rt: x(12),
             rt2: x(13),
@@ -826,26 +855,8 @@ pub fn build_full(
         a.push(Inst::B(miss));
         a.bind(l2_match);
         // Load tagged s.host (+8, Acquire), then closing Acquire re-read of s.guest (ABA check).
-        a.push(Inst::AddImm {
-            op: AddOp::Add,
-            sz: Sz::X,
-            rd: x(9),
-            rn: x(15),
-            imm12: 8,
-            lsl12: false,
-        });
-        a.push(Inst::LdAcq {
-            sz: MSz::X,
-            rt: lr,
-            rn: x(9),
-            rcpc: lrcpc,
-        });
-        a.push(Inst::LdAcq {
-            sz: MSz::X,
-            rt: x(14),
-            rn: x(15),
-            rcpc: lrcpc,
-        });
+        emit_ld_acq(&mut a, lr, x(15), 8, x(9), lrcpc, lrcpc2);
+        emit_ld_acq(&mut a, x(14), x(15), 0, x(9), lrcpc, lrcpc2);
         a.push(Inst::Alu {
             op: AluOp::Eor,
             sz: Sz::X,
@@ -906,20 +917,7 @@ pub fn build_full(
             rt: x(9),
             target: l2_fill_l1,
         });
-        a.push(Inst::AddImm {
-            op: AddOp::Add,
-            sz: Sz::X,
-            rd: x(9),
-            rn: x(7),
-            imm12: 16,
-            lsl12: false,
-        });
-        a.push(Inst::LdAcq {
-            sz: MSz::X,
-            rt: x(9),
-            rn: x(9),
-            rcpc: lrcpc,
-        });
+        emit_ld_acq(&mut a, x(9), x(7), 16, x(9), lrcpc, lrcpc2);
         a.push(ldr(x(10), STATE, off(W_ISB_SEQ)));
         a.push(Inst::Alu {
             op: AluOp::Eor,
@@ -1047,13 +1045,6 @@ pub fn build_full(
         });
         a.bind(l2_write_l1);
         a.push(str(lr, x(11), 8));
-        a.push(Inst::StRel {
-            sz: MSz::X,
-            rt: SCRATCH0,
-            rn: x(11),
-        });
-        // Dekker barrier + inval_seq re-check (§3.2).
-        a.push(Inst::Dmb(Barrier::Ish));
         a.push(Inst::AddImm {
             op: AddOp::Add,
             sz: Sz::X,
@@ -1062,11 +1053,19 @@ pub fn build_full(
             imm12: 8,
             lsl12: false,
         });
+        a.push(Inst::StRel {
+            sz: MSz::X,
+            rt: SCRATCH0,
+            rn: x(11),
+        });
+        // RCsc Dekker check (`stlr` -> `ldar`, NOT `ldapr`/`ldapur`, paired with
+        // `unlink_batch`'s `inval_seq.fetch_add(SeqCst)` -> `e.guest.load(SeqCst)`):
+        // enforces SC ordering without a `dmb ish` pipeline drain (§3.2).
         a.push(Inst::LdAcq {
             sz: MSz::X,
             rt: x(14),
             rn: x(9),
-            rcpc: lrcpc,
+            rcpc: false,
         });
         a.push(Inst::Alu {
             op: AluOp::Eor,
@@ -1439,12 +1438,13 @@ pub fn build_full(
     a.push(Inst::B(l1_probe));
 
     // arm_fp (in-register SSE FPCR/FPSR arming, §5b): called via `bl glue.arm_fp`
-    // from a region's ARM_FP_STUB (offset 8), so `lr` points at POLL_ENTRY (+12)
-    // and `b slow` is at `lr - 12`. Handles both fresh `Int -> SSE` (saving host
-    // FPCR and, when `!live_fpsr`, host FPSR) and bidirectional `!live_fpsr`
-    // `x87 -> SSE` (folding x87 FPSR.IOC into `x87_fsw.IE` and clearing FPSR).
-    // Bounces to `slow` if any MXCSR exception is unmasked (#XM) or if `live_fpsr`
-    // transitions out of x87. Flag-free: preserves NZCV, SP, and all guest homes.
+    // from a region's cold `cold_arm_fp_stub` immediately before `slow_stub`, so
+    // `lr` points at `b entry` (+4) and `slow_stub` sits at `lr + 4`. Handles
+    // both fresh `Int -> SSE` (saving host FPCR and, when `!live_fpsr`, host
+    // FPSR) and bidirectional `!live_fpsr` `x87 -> SSE` (folding x87 FPSR.IOC
+    // into `x87_fsw.IE` and clearing FPSR). Bounces to `slow_stub` (`lr + 4`)
+    // if any MXCSR exception is unmasked (#XM) or if `live_fpsr` transitions
+    // out of x87. Flag-free: preserves NZCV, SP, and all guest homes.
     let arm_fp = a.offset();
     let arm_fp_slow = a.label();
     let arm_fp_from_int = a.label();
@@ -1591,20 +1591,21 @@ pub fn build_full(
     a.push(Inst::Ret(lr));
     a.bind(arm_fp_slow);
     a.push(Inst::AddImm {
-        op: AddOp::Sub,
+        op: AddOp::Add,
         sz: Sz::X,
         rd: lr,
         rn: lr,
-        imm12: POLL_ENTRY as u16,
+        imm12: 4,
         lsl12: false,
     });
     a.push(Inst::Br(lr));
 
     // arm_x87 (in-register x87 FPCR/FPSR arming): called via `bl glue.arm_x87`
-    // from a pure-x87 region's ARM_FP_STUB (offset 8). Handles both fresh
-    // `Int -> x87` (saving host FPCR+FPSR) and bidirectional `!live_fpsr`
-    // `SSE -> x87` (folding SSE FPSR into `MXCSR`, clearing FPSR, arming x87
-    // FPCR, and writing `OFF_FP_ARMED = 0x0100`). Zero JIT exits, zero `NZCV` clobber.
+    // from a pure-x87 region's cold `cold_arm_fp_stub` immediately before
+    // `slow_stub`. Handles both fresh `Int -> x87` (saving host FPCR+FPSR) and
+    // bidirectional `!live_fpsr` `SSE -> x87` (folding SSE FPSR into `MXCSR`,
+    // clearing FPSR, arming x87 FPCR, and writing `OFF_FP_ARMED = 0x0100`).
+    // Zero JIT exits, zero `NZCV` clobber.
     let arm_x87 = a.offset();
     let arm_x87_from_int = a.label();
     let arm_x87_read_fpcr = a.label();
@@ -1753,25 +1754,24 @@ pub fn build_full(
     })
 }
 
-/// The region prologue placed at host address `at`, whose slow path is the
-/// [`slow_stub`] at `slow` (above `at`, within ±1 MiB). With `uses_fp`, 40
-/// bytes:
-/// `+0:  b slow` (where `glue.arm_fp` bounces to)
-/// `+4:  nop`
-/// `+8:  arm_fp_stub: bl glue.arm_fp` (when `arm_fp` is in range) or `nop`
-/// `+12: poll_entry: ldr x16, [x28, poll]; ldr x17, [x28, xpwl]; ldr w17, [x17];`
-/// `             orr x16, x16, x17; cbnz x16, slow`
-/// `+32: fp_entry: ldr w16, [x28, OFF_FP_ARMED]; cbz w16, arm_fp_stub/slow`
-/// `+40: entry: …`
-///
-/// Without, 24 bytes ([`COMPACT_PROLOGUE`]): `+0: b slow` (never run, keeps
-/// the entry 8 mod 16), `+4: poll_entry` as above, `+24: entry`.
-///
-/// `None` if `slow` is out of reach.
+/// Cold 8-byte FP-arming stub placed immediately before [`slow_stub`]:
+/// `+0: bl arm_target` (`glue.arm_fp` / `glue.arm_x87` or island trampoline;
+/// sets `lr = at + 4`, so `ret lr` runs `b entry` and `arm_fp_slow`'s
+/// `add lr, lr, #4; br lr` lands on `slow_stub`),
+/// `+4: b entry`.
+pub fn cold_arm_fp_stub(at: u64, arm_target: u64, entry: u64) -> Option<[u8; COLD_ARM_FP_STUB]> {
+    let bl = branch_like(0x9400_0000, at, arm_target)?;
+    let b = branch(at + 4, entry)?;
+    let mut out = [0u8; COLD_ARM_FP_STUB];
+    out[0..4].copy_from_slice(&bl.to_le_bytes());
+    out[4..8].copy_from_slice(&b.to_le_bytes());
+    Some(out)
+}
+
 /// Which lazy FP mode a region's prologue checks at `fp_entry`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FpPrologue {
-    /// Pure integer / integer-NEON region (`COMPACT_PROLOGUE`).
+    /// Pure integer / integer-NEON region (no `fp_entry`).
     None,
     /// SSE / mixed FP region: checks `OFF_FP_ARMED` (byte `+4`).
     Sse,
@@ -1779,7 +1779,27 @@ pub enum FpPrologue {
     X87,
 }
 
-pub fn prologue_for(at: u64, slow: u64, uses_fp: bool, arm_fp: Option<u64>) -> Option<Prologue> {
+/// The region prologue placed at host address `at`, whose slow path is the
+/// [`slow_stub`] at `slow` (above `at`, within ±1 MiB). `arm_fp_stub`, when
+/// `Some`, is the cold [`cold_arm_fp_stub`] immediately before `slow`.
+///
+/// With `has_xpwl`:
+/// `+0:  poll_entry: ldr x16, [x28, poll]; ldr x17, [x28, xpwl]; ldr w17, [x17];`
+/// `                 orr x16, x16, x17; cbnz x16, slow` (20 bytes)
+/// `+20: fp_entry (if uses_fp): ldrb w16, [x28, OFF_FP_ARMED/X87]; cbz w16, arm_fp_stub/slow` (8 bytes)
+///
+/// Without `has_xpwl`:
+/// `+0:  poll_entry: ldr x16, [x28, poll]; cbnz x16, slow` (8 bytes)
+/// `+8:  fp_entry (if uses_fp): ldrb w16, [x28, OFF_FP_ARMED/X87]; cbz w16, arm_fp_stub/slow` (8 bytes)
+///
+/// Zero dead padding or `b slow` words in the hot stream. `None` if `slow` or
+/// `arm_fp_stub` is out of ±1 MiB `cbz`/`cbnz` reach.
+pub fn prologue_for(
+    at: u64,
+    slow: u64,
+    uses_fp: bool,
+    arm_fp_stub: Option<u64>,
+) -> Option<Prologue> {
     prologue_for_mode(
         at,
         slow,
@@ -1788,107 +1808,98 @@ pub fn prologue_for(at: u64, slow: u64, uses_fp: bool, arm_fp: Option<u64>) -> O
         } else {
             FpPrologue::None
         },
-        arm_fp,
+        arm_fp_stub,
         true,
     )
 }
 
-/// [`prologue_for`], omitting the 3-instruction `W_XPWL` poll when
-/// `has_xpwl` is `false` and selecting SSE vs pure-x87 `fp_entry` check
-/// while keeping the fixed 24/40-byte layout and `prologue_uses_fp` tag.
+/// [`prologue_for`], omitting the 3-instruction `W_XPWL` poll when `has_xpwl`
+/// is `false` and selecting SSE vs pure-x87 `fp_entry` check.
 pub fn prologue_for_mode(
     at: u64,
     slow: u64,
     fp: FpPrologue,
-    arm_fp: Option<u64>,
+    arm_fp_stub: Option<u64>,
     has_xpwl: bool,
 ) -> Option<Prologue> {
     let uses_fp = fp != FpPrologue::None;
-    let arm_bl = if uses_fp {
-        arm_fp.and_then(|target| branch_like(0x9400_0000, at + ARM_FP_STUB as u64, target))
-    } else {
-        None
+    // Offsets from `at`; `slow` (and any cold `arm_fp_stub`) lie above `at`.
+    let slow_off = u32::try_from(slow.checked_sub(at)?).ok()?;
+    let arm_off = match arm_fp_stub.filter(|_| uses_fp) {
+        Some(addr) => Some(u32::try_from(addr.checked_sub(at)?).ok()?),
+        None => None,
     };
-    // Offsets from `at`; `slow` lies above it.
-    let slow = u32::try_from(slow.checked_sub(at)?).ok()?;
-    let arm_stub = ARM_FP_STUB as u32;
-    let label = |l: armor_core::backend::a64::Label| if l.0 == 0 { slow } else { arm_stub };
+    let label = |l: armor_core::backend::a64::Label| {
+        if l.0 == 0 {
+            slow_off
+        } else {
+            arm_off.unwrap_or(slow_off)
+        }
+    };
     let (slow_l, arm_l) = (
         armor_core::backend::a64::Label(0),
         armor_core::backend::a64::Label(1),
     );
-    let mut words = if uses_fp {
-        [Inst::B(slow_l), Inst::Nop, Inst::Nop].to_vec()
-    } else {
-        [Inst::B(slow_l)].to_vec()
-    };
-    // poll_entry: check the thread poll word (and the host's cross-process
+    let mut words: [Inst<PReg>; 7] = [Inst::Nop; 7];
+    let mut n;
+    // poll_entry at +0: check the thread poll word (and the host's cross-process
     // work-list header when `has_xpwl`) without touching flags (§4.4, §5.5).
     if has_xpwl {
-        words.extend([
-            ldr(SCRATCH0, STATE, off(W_POLL)),
-            ldr(SCRATCH1, STATE, off(W_XPWL)),
-            ldr32(SCRATCH1, SCRATCH1, 0),
-            Inst::Alu {
-                op: AluOp::Orr,
-                sz: Sz::X,
-                rd: SCRATCH0,
-                rn: SCRATCH0,
-                rm: SCRATCH1,
-                shift: Shift::Lsl,
-                amt: 0,
-            },
-            Inst::Cbz {
-                nz: true,
-                sz: Sz::X,
-                rt: SCRATCH0,
-                target: slow_l,
-            },
-        ]);
+        words[0] = ldr(SCRATCH0, STATE, off(W_POLL));
+        words[1] = ldr(SCRATCH1, STATE, off(W_XPWL));
+        words[2] = ldr32(SCRATCH1, SCRATCH1, 0);
+        words[3] = Inst::Alu {
+            op: AluOp::Orr,
+            sz: Sz::X,
+            rd: SCRATCH0,
+            rn: SCRATCH0,
+            rm: SCRATCH1,
+            shift: Shift::Lsl,
+            amt: 0,
+        };
+        words[4] = Inst::Cbz {
+            nz: true,
+            sz: Sz::X,
+            rt: SCRATCH0,
+            target: slow_l,
+        };
+        n = 5;
     } else {
-        words.extend([
-            Inst::Nop,
-            Inst::Nop,
-            Inst::Nop,
-            ldr(SCRATCH0, STATE, off(W_POLL)),
-            Inst::Cbz {
-                nz: true,
-                sz: Sz::X,
-                rt: SCRATCH0,
-                target: slow_l,
-            },
-        ]);
+        words[0] = ldr(SCRATCH0, STATE, off(W_POLL));
+        words[1] = Inst::Cbz {
+            nz: true,
+            sz: Sz::X,
+            rt: SCRATCH0,
+            target: slow_l,
+        };
+        n = 2;
     }
     // fp_entry: if this region uses SSE or pure-x87 FP and the matching mode
-    // is not yet armed for this run, arm FPCR in-register (SSE live-FPSR mode)
-    // or bounce to the dispatcher once (§5b).
+    // is not yet armed for this run, jump to the cold `cold_arm_fp_stub` (which
+    // arms FPCR/FPSR in-register and branches back to `entry`) or `slow` (§5b).
     if uses_fp {
         let armed_off = if fp == FpPrologue::X87 {
             OFF_X87_ARMED
         } else {
             OFF_FP_ARMED
         };
-        words.extend([
-            ldr8(SCRATCH0, STATE, armed_off),
-            Inst::Cbz {
-                nz: false,
-                sz: Sz::W,
-                rt: SCRATCH0,
-                target: if arm_bl.is_some() { arm_l } else { slow_l },
-            },
-        ]);
+        words[n] = ldr8(SCRATCH0, STATE, armed_off);
+        words[n + 1] = Inst::Cbz {
+            nz: false,
+            sz: Sz::W,
+            rt: SCRATCH0,
+            target: if arm_off.is_some() { arm_l } else { slow_l },
+        };
+        n += 2;
     }
     let mut out = Prologue {
         buf: [0u8; PROLOGUE],
-        len: prologue_len(uses_fp),
+        len: prologue_len_for(uses_fp, has_xpwl),
     };
-    debug_assert_eq!(4 * words.len(), out.len);
-    for (k, i) in words.iter().enumerate() {
+    debug_assert_eq!(4 * n, out.len);
+    for (k, i) in words[..n].iter().enumerate() {
         let w = i.encode(4 * k as u32, &label).ok()?;
         out.buf[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
-    }
-    if let Some(bl) = arm_bl {
-        out.buf[ARM_FP_STUB..ARM_FP_STUB + 4].copy_from_slice(&bl.to_le_bytes());
     }
     Some(out)
 }
@@ -1912,19 +1923,19 @@ pub fn slow_stub(guest: u64) -> [u8; SLOW_STUB] {
 }
 
 /// Most guest bytes a Checked region may cover and still get a
-/// [`checked_stub`]: 32 eight-byte compares.
+/// [`checked_stub`]: 8 × 32-byte NEON pairs.
 pub const CHECK_MAX_BYTES: usize = 256;
 /// A thread leaves an inline check for the dispatcher once per this many
-/// entries (`CpuState::chk_count`), so its Rust check keeps counting hits
-/// and quiet Checked pages still demote (§4.1).
+/// entries (`CpuState::chk_count` countdown), so its Rust check keeps counting
+/// hits and quiet Checked pages still demote (§4.1).
 pub const CHECK_BUDGET: u32 = 16384;
 /// Bytes of a [`checked_stub`]'s fault-recovery trap.
 const CHECK_TRAP: usize = 28;
 
-/// The guest loads `(offset, log2 size)` a [`checked_stub`] compares for a
-/// region of `len` bytes: the widest size that fits, the last load
-/// overlapping the one before rather than reading past `len`.
-fn check_loads(len: usize) -> impl Iterator<Item = (usize, u8)> {
+/// Scalar guest loads `(offset, log2 size)` for `1 <= len < 16` (1 or 2
+/// loads, the second overlapping the first rather than reading past `len`).
+fn check_loads_scalar(len: usize) -> ([Option<(usize, u8)>; 2], usize) {
+    debug_assert!((1..16).contains(&len));
     let lg: u8 = match len {
         8.. => 3,
         4..=7 => 2,
@@ -1932,28 +1943,76 @@ fn check_loads(len: usize) -> impl Iterator<Item = (usize, u8)> {
         _ => 0,
     };
     let w = 1usize << lg;
-    let full = (0..=len.saturating_sub(w)).step_by(w);
-    let tail = (!len.is_multiple_of(w)).then(|| len - w);
-    full.chain(tail).map(move |o| (o, lg))
+    if len == w {
+        ([Some((0, lg)), None], 1)
+    } else {
+        ([Some((0, lg)), Some((len - w, lg))], 2)
+    }
+}
+
+/// Padding before the `guest` literal in [`checked_stub`] at 4-byte-aligned `at`:
+/// - `len < 16`: 8-byte aligns `guest` (0 or 4 B).
+/// - `len >= 16`: aligns `guest` to `8 mod 16` so `exp_lits = guest + 8` is
+///   16-byte aligned for all NEON `ldr q`/`ldp q` literal loads (0, 4, 8, or 12 B).
+fn checked_stub_pad(at: u64, len: usize) -> usize {
+    if len >= 16 {
+        (8u64.wrapping_sub(at) % 16) as usize
+    } else {
+        (at.wrapping_neg() % 8) as usize
+    }
+}
+
+/// Literal bytes (`guest` + expected bytes) for a [`checked_stub`] of `len` bytes.
+fn checked_stub_lit_bytes(len: usize) -> usize {
+    if len >= 16 {
+        8 + 16 * len.div_ceil(16)
+    } else {
+        let (_, k) = check_loads_scalar(len);
+        8 * (1 + k)
+    }
 }
 
 /// Bytes of a [`checked_stub`]'s code, its last part: the inline-checked
 /// entry is this many bytes before the end of the region's cold part.
 pub fn checked_stub_code_len(len: usize) -> usize {
-    4 * (7 + 4 * check_loads(len).count())
+    let words = if len < 16 {
+        let (_, k) = check_loads_scalar(len);
+        // 5 header (`ldr w16; ldr x30; cbz; sub; str`) + 4*k compare + 1 (`b poll`).
+        6 + 4 * k
+    } else if len == 16 {
+        // 6 header (`+ adr x17`) + 3 (`ldr q28; ldr q29; eor`) + 4 (`umaxv; fmov; cbnz; b`).
+        13
+    } else if len < 32 {
+        // 6 header + 6 (`ldr q28; ldur q29; ldp q30,q31; 2*eor; orr`) + 4 tail.
+        16
+    } else {
+        let n32 = len / 32;
+        let rem = len % 32;
+        let tail = match rem {
+            0 => 0,
+            1..=16 => 4,
+            _ => 8,
+        };
+        // 6 header + 5 (pair 0) + 7*(n32-1) + tail + 4 reduction/branch.
+        6 + 5 + 7 * (n32 - 1) + tail + 4
+    };
+    4 * words
 }
 
 /// Bytes a [`checked_stub`] for `len` guest bytes takes at a cold address
 /// `at` (4-byte aligned).
 pub fn checked_stub_len(at: u64, len: usize) -> usize {
-    let pad = (at.wrapping_neg() % 8) as usize;
-    pad + 8 * (1 + check_loads(len).count()) + CHECK_TRAP + checked_stub_code_len(len)
+    checked_stub_pad(at, len)
+        + checked_stub_lit_bytes(len)
+        + CHECK_TRAP
+        + checked_stub_code_len(len)
 }
 
 /// Most bytes a [`checked_stub`] for `len` guest bytes takes anywhere (with
 /// the alignment padding): what a region reserves for it.
 pub fn checked_stub_max_len(len: usize) -> usize {
-    4 + 8 * (1 + check_loads(len).count()) + CHECK_TRAP + checked_stub_code_len(len)
+    let max_pad = if len >= 16 { 12 } else { 4 };
+    max_pad + checked_stub_lit_bytes(len) + CHECK_TRAP + checked_stub_code_len(len)
 }
 
 /// A [`checked_stub`]: its bytes, the offsets (from its first byte) of
@@ -1972,23 +2031,18 @@ pub struct CheckedStub {
 /// from `src`; `slow` is its prologue's slow stub (re-dispatch at
 /// `guest`), `poll_entry` its prologue's poll entry.
 ///
-/// Layout: padding to 8 bytes; literals (`guest`, then each load's expected
-/// bytes, zero-extended); the trap; the code:
+/// Uses a flag-free countdown on `CpuState::chk_count` (`0` bounces straight
+/// to `slow`, where `dispatch` reloads [`CHECK_BUDGET`]) and compares:
+/// - `1..16` bytes: 1 or 2 scalar loads (`x16`/`x17`/`x30`), single branch.
+/// - `16..=256` bytes: 128/256-bit NEON (`ldp q`/`ldr q`/`ldur q` + `eor`/`orr`
+///   into `v28`, single `umaxv s28, v28.4s; fmov w16, s28; cbnz w16, slow`)
+///   using only dead scratch NEON regs `v28..v31` (never touches `v0..v15` or
+///   `NZCV`).
 ///
-/// ```text
-/// ldr w16, [x28, #CHK_COUNT]; add w16, w16, #1; str w16, [x28, #CHK_COUNT]
-/// and w16, w16, #(CHECK_BUDGET - 1); cbz w16, slow   // budget: Rust checks
-/// ldr x30, =guest
-/// per load: ldr{b,h,w,x} x16, [x30, #o]; ldr x17, =expected
-///           eor x16, x16, x17; cbnz x16, slow        // changed: Rust redoes it
-/// b poll_entry
-/// ```
-///
-/// Flag-free (NZCV holds the guest's flags); writes only x16, x17 and x30,
-/// which no region entry reads. A guest load that faults (the page went
-/// away under a stale link) resumes at the trap: `Reason::Access` at
-/// `guest`. `None` if `src` is empty or longer than [`CHECK_MAX_BYTES`],
-/// or a branch is out of range.
+/// Every guest load's exact offset is recorded in [`CheckedStub::loads`] so a
+/// faulting load (unmapped page under a stale link) resumes at the trap
+/// (`Reason::Access` at `guest`). `None` if `src` is empty or longer than
+/// [`CHECK_MAX_BYTES`], or a branch is out of range.
 pub fn checked_stub(
     at: u64,
     guest: u64,
@@ -1996,47 +2050,40 @@ pub fn checked_stub(
     slow: u64,
     poll_entry: u64,
 ) -> Option<CheckedStub> {
-    if src.is_empty() || src.len() > CHECK_MAX_BYTES || !at.is_multiple_of(4) {
+    let len = src.len();
+    if len == 0 || len > CHECK_MAX_BYTES || !at.is_multiple_of(4) {
         return None;
     }
-    let loads: Vec<(usize, u8)> = check_loads(src.len()).collect();
-    let lits = at + at.wrapping_neg() % 8;
-    let trap = lits + 8 * (1 + loads.len() as u64);
+    let pad = checked_stub_pad(at, len);
+    let lits = at + pad as u64;
+    let lit_len = checked_stub_lit_bytes(len);
+    let trap = lits + lit_len as u64;
     let code = trap + CHECK_TRAP as u64;
-    let total = checked_stub_len(at, src.len());
-    debug_assert_eq!(
-        code + checked_stub_code_len(src.len()) as u64,
-        at + total as u64
-    );
+    let total = checked_stub_len(at, len);
+    debug_assert_eq!(code + checked_stub_code_len(len) as u64, at + total as u64);
     // Every address involved lies at or above `poll_entry` (the cold part
     // lies above the region's entry): encode relative to it.
     if slow < poll_entry || at < poll_entry || at + total as u64 - poll_entry > u32::MAX as u64 {
         return None;
     }
     use armor_core::backend::a64::Label;
-    let (l_slow, l_poll, l_guest) = (Label(0), Label(1), Label(2));
-    let lit = |i: usize| Label(3 + i as u32);
+    let (l_slow, l_poll, l_guest, l_exp0, l_exp1) =
+        (Label(0), Label(1), Label(2), Label(3), Label(4));
     let addr = |l: Label| match l.0 {
         0 => slow,
         1 => poll_entry,
-        n => lits + 8 * (n as u64 - 2),
+        2 => lits,
+        3 => lits + 8,
+        _ => lits + 16,
     };
     let rel = |l: Label| (addr(l) - poll_entry) as u32;
     let mut out = alloc::vec![0u8; total];
-    let mut put = |pc: u64, i: Inst<PReg>| -> Option<()> {
+    let put = |out: &mut [u8], pc: u64, i: Inst<PReg>| -> Option<()> {
         let w = i.encode((pc - poll_entry) as u32, &rel).ok()?;
         let o = (pc - at) as usize;
         out[o..o + 4].copy_from_slice(&w.to_le_bytes());
         Some(())
     };
-    // Literals.
-    let o = (lits - at) as usize;
-    let mut lit_bytes = alloc::vec![0u8; 8 * (1 + loads.len())];
-    lit_bytes[..8].copy_from_slice(&guest.to_le_bytes());
-    for (i, &(off, lg)) in loads.iter().enumerate() {
-        let n = 1usize << lg;
-        lit_bytes[8 * (1 + i)..8 * (1 + i) + n].copy_from_slice(&src[off..off + n]);
-    }
     // The trap: `mov x16, #guest` (4 words); `movz x17, #Access`;
     // `ldr x30, [x28, #GLUE_TRAP]; br x30`.
     let mut t = mov_imm(SCRATCH0, PReg::ZR, guest, Sz::X);
@@ -2054,54 +2101,58 @@ pub fn checked_stub(
     t.push(Inst::Br(PReg::LR));
     debug_assert_eq!(4 * t.len(), CHECK_TRAP);
     for (k, i) in t.into_iter().enumerate() {
-        put(trap + 4 * k as u64, i)?;
+        put(&mut out, trap + 4 * k as u64, i)?;
     }
-    // The code.
+
+    let o = (lits - at) as usize;
+    out[o..o + 8].copy_from_slice(&guest.to_le_bytes());
+
     let w16 = SCRATCH0;
-    let mut words: Vec<Inst<PReg>> = Vec::with_capacity(7 + 4 * loads.len());
-    words.extend([
-        ldr32(w16, STATE, state::CHK_COUNT),
-        Inst::AddImm {
-            op: AddOp::Add,
-            sz: Sz::W,
-            rd: w16,
-            rn: w16,
-            imm12: 1,
-            lsl12: false,
-        },
-        str32(w16, STATE, state::CHK_COUNT),
-        Inst::LogImm {
-            op: LogOp::And,
-            sz: Sz::W,
-            rd: w16,
-            rn: w16,
-            imm: u64::from(CHECK_BUDGET - 1),
-        },
-        Inst::Cbz {
-            nz: false,
-            sz: Sz::W,
-            rt: w16,
-            target: l_slow,
-        },
-        Inst::LdrLit {
-            rd: PReg::LR,
-            target: l_guest,
-        },
-    ]);
-    let mut load_at = Vec::with_capacity(loads.len());
-    for (i, &(off, lg)) in loads.iter().enumerate() {
+    let mut words: Vec<Inst<PReg>> = Vec::with_capacity(checked_stub_code_len(len) / 4);
+    let mut load_at = Vec::new();
+
+    if len < 16 {
+        let (loads, k) = check_loads_scalar(len);
+        for (i, load) in loads[..k].iter().enumerate() {
+            let (off, lg) = load.expect("scalar load");
+            let n = 1usize << lg;
+            out[o + 8 * (1 + i)..o + 8 * (1 + i) + n].copy_from_slice(&src[off..off + n]);
+        }
+        words.extend([
+            ldr32(w16, STATE, state::CHK_COUNT),
+            Inst::LdrLit {
+                rd: PReg::LR,
+                target: l_guest,
+            },
+            Inst::Cbz {
+                nz: false,
+                sz: Sz::W,
+                rt: w16,
+                target: l_slow,
+            },
+            Inst::AddImm {
+                op: AddOp::Sub,
+                sz: Sz::W,
+                rd: w16,
+                rn: w16,
+                imm12: 1,
+                lsl12: false,
+            },
+            str32(w16, STATE, state::CHK_COUNT),
+        ]);
+        let (off0, lg0) = loads[0].expect("load 0");
         load_at.push((code - at) as u32 + 4 * words.len() as u32);
         words.extend([
             Inst::Ld {
-                sz: [MSz::B, MSz::H, MSz::W, MSz::X][lg as usize],
+                sz: [MSz::B, MSz::H, MSz::W, MSz::X][lg0 as usize],
                 rt: w16,
                 rn: PReg::LR,
-                off: off as i32,
+                off: off0 as i32,
                 acq: false,
             },
             Inst::LdrLit {
                 rd: SCRATCH1,
-                target: lit(i),
+                target: l_exp0,
             },
             Inst::Alu {
                 op: AluOp::Eor,
@@ -2112,19 +2163,339 @@ pub fn checked_stub(
                 shift: Shift::Lsl,
                 amt: 0,
             },
+        ]);
+        if k == 2 {
+            let (off1, lg1) = loads[1].expect("load 1");
+            load_at.push((code - at) as u32 + 4 * words.len() as u32);
+            words.extend([
+                Inst::Ld {
+                    sz: [MSz::B, MSz::H, MSz::W, MSz::X][lg1 as usize],
+                    rt: PReg::LR,
+                    rn: PReg::LR,
+                    off: off1 as i32,
+                    acq: false,
+                },
+                Inst::LdrLit {
+                    rd: SCRATCH1,
+                    target: l_exp1,
+                },
+                Inst::Alu {
+                    op: AluOp::Eor,
+                    sz: Sz::X,
+                    rd: SCRATCH1,
+                    rn: PReg::LR,
+                    rm: SCRATCH1,
+                    shift: Shift::Lsl,
+                    amt: 0,
+                },
+                Inst::Alu {
+                    op: AluOp::Orr,
+                    sz: Sz::X,
+                    rd: w16,
+                    rn: w16,
+                    rm: SCRATCH1,
+                    shift: Shift::Lsl,
+                    amt: 0,
+                },
+            ]);
+        }
+        words.extend([
             Inst::Cbz {
                 nz: true,
                 sz: Sz::X,
                 rt: w16,
                 target: l_slow,
             },
+            Inst::B(l_poll),
+        ]);
+    } else {
+        let (v28, v29, v30, v31) = (PReg::v(28), PReg::v(29), PReg::v(30), PReg::v(31));
+        let exp_base = o + 8;
+        debug_assert!((lits + 8).is_multiple_of(16));
+        words.extend([
+            ldr32(w16, STATE, state::CHK_COUNT),
+            Inst::LdrLit {
+                rd: PReg::LR,
+                target: l_guest,
+            },
+            Inst::Adr {
+                rd: SCRATCH1,
+                target: l_exp0,
+            },
+            Inst::Cbz {
+                nz: false,
+                sz: Sz::W,
+                rt: w16,
+                target: l_slow,
+            },
+            Inst::AddImm {
+                op: AddOp::Sub,
+                sz: Sz::W,
+                rd: w16,
+                rn: w16,
+                imm12: 1,
+                lsl12: false,
+            },
+            str32(w16, STATE, state::CHK_COUNT),
+        ]);
+        if len == 16 {
+            out[exp_base..exp_base + 16].copy_from_slice(&src[0..16]);
+            load_at.push((code - at) as u32 + 4 * words.len() as u32);
+            words.extend([
+                Inst::LdQ {
+                    rt: v28,
+                    rn: PReg::LR,
+                    off: 0,
+                },
+                Inst::LdQ {
+                    rt: v29,
+                    rn: SCRATCH1,
+                    off: 0,
+                },
+                Inst::VLogic {
+                    op: VLog::Eor,
+                    rd: v28,
+                    rn: v28,
+                    rm: v29,
+                },
+            ]);
+        } else if len < 32 {
+            out[exp_base..exp_base + 16].copy_from_slice(&src[0..16]);
+            out[exp_base + 16..exp_base + 32].copy_from_slice(&src[len - 16..len]);
+            load_at.push((code - at) as u32 + 4 * words.len() as u32);
+            words.push(Inst::LdQ {
+                rt: v28,
+                rn: PReg::LR,
+                off: 0,
+            });
+            load_at.push((code - at) as u32 + 4 * words.len() as u32);
+            words.extend([
+                Inst::LdQ {
+                    rt: v29,
+                    rn: PReg::LR,
+                    off: (len - 16) as i32,
+                },
+                Inst::LdpQ {
+                    rt: v30,
+                    rt2: v31,
+                    rn: SCRATCH1,
+                    off: 0,
+                },
+                Inst::VLogic {
+                    op: VLog::Eor,
+                    rd: v28,
+                    rn: v28,
+                    rm: v30,
+                },
+                Inst::VLogic {
+                    op: VLog::Eor,
+                    rd: v29,
+                    rn: v29,
+                    rm: v31,
+                },
+                Inst::VLogic {
+                    op: VLog::Orr,
+                    rd: v28,
+                    rn: v28,
+                    rm: v29,
+                },
+            ]);
+        } else {
+            let n32 = len / 32;
+            let rem = len % 32;
+            // Pair 0 (`[0..32)`): all 4 scratch NEON regs `v28..v31` are free.
+            out[exp_base..exp_base + 32].copy_from_slice(&src[0..32]);
+            load_at.push((code - at) as u32 + 4 * words.len() as u32);
+            words.extend([
+                Inst::LdpQ {
+                    rt: v28,
+                    rt2: v29,
+                    rn: PReg::LR,
+                    off: 0,
+                },
+                Inst::LdpQ {
+                    rt: v30,
+                    rt2: v31,
+                    rn: SCRATCH1,
+                    off: 0,
+                },
+                Inst::VLogic {
+                    op: VLog::Eor,
+                    rd: v28,
+                    rn: v28,
+                    rm: v30,
+                },
+                Inst::VLogic {
+                    op: VLog::Eor,
+                    rd: v29,
+                    rn: v29,
+                    rm: v31,
+                },
+                Inst::VLogic {
+                    op: VLog::Orr,
+                    rd: v28,
+                    rn: v28,
+                    rm: v29,
+                },
+            ]);
+            // Pairs `1..n32`: `v28` holds the running diff mask, `v29..v31` scratch.
+            for k in 1..n32 {
+                let off = 32 * k;
+                out[exp_base + off..exp_base + off + 32].copy_from_slice(&src[off..off + 32]);
+                load_at.push((code - at) as u32 + 4 * words.len() as u32);
+                words.extend([
+                    Inst::LdpQ {
+                        rt: v29,
+                        rt2: v30,
+                        rn: PReg::LR,
+                        off: off as i16,
+                    },
+                    Inst::LdQ {
+                        rt: v31,
+                        rn: SCRATCH1,
+                        off: off as i32,
+                    },
+                    Inst::VLogic {
+                        op: VLog::Eor,
+                        rd: v29,
+                        rn: v29,
+                        rm: v31,
+                    },
+                    Inst::VLogic {
+                        op: VLog::Orr,
+                        rd: v28,
+                        rn: v28,
+                        rm: v29,
+                    },
+                    Inst::LdQ {
+                        rt: v31,
+                        rn: SCRATCH1,
+                        off: (off + 16) as i32,
+                    },
+                    Inst::VLogic {
+                        op: VLog::Eor,
+                        rd: v30,
+                        rn: v30,
+                        rm: v31,
+                    },
+                    Inst::VLogic {
+                        op: VLog::Orr,
+                        rd: v28,
+                        rn: v28,
+                        rm: v30,
+                    },
+                ]);
+            }
+            let tail_lit = 32 * n32;
+            if (1..=16).contains(&rem) {
+                out[exp_base + tail_lit..exp_base + tail_lit + 16]
+                    .copy_from_slice(&src[len - 16..len]);
+                load_at.push((code - at) as u32 + 4 * words.len() as u32);
+                words.extend([
+                    Inst::LdQ {
+                        rt: v29,
+                        rn: PReg::LR,
+                        off: (len - 16) as i32,
+                    },
+                    Inst::LdQ {
+                        rt: v31,
+                        rn: SCRATCH1,
+                        off: tail_lit as i32,
+                    },
+                    Inst::VLogic {
+                        op: VLog::Eor,
+                        rd: v29,
+                        rn: v29,
+                        rm: v31,
+                    },
+                    Inst::VLogic {
+                        op: VLog::Orr,
+                        rd: v28,
+                        rn: v28,
+                        rm: v29,
+                    },
+                ]);
+            } else if rem > 16 {
+                out[exp_base + tail_lit..exp_base + tail_lit + 16]
+                    .copy_from_slice(&src[tail_lit..tail_lit + 16]);
+                out[exp_base + tail_lit + 16..exp_base + tail_lit + 32]
+                    .copy_from_slice(&src[len - 16..len]);
+                load_at.push((code - at) as u32 + 4 * words.len() as u32);
+                words.push(Inst::LdQ {
+                    rt: v29,
+                    rn: PReg::LR,
+                    off: tail_lit as i32,
+                });
+                load_at.push((code - at) as u32 + 4 * words.len() as u32);
+                words.extend([
+                    Inst::LdQ {
+                        rt: v30,
+                        rn: PReg::LR,
+                        off: (len - 16) as i32,
+                    },
+                    Inst::LdQ {
+                        rt: v31,
+                        rn: SCRATCH1,
+                        off: tail_lit as i32,
+                    },
+                    Inst::VLogic {
+                        op: VLog::Eor,
+                        rd: v29,
+                        rn: v29,
+                        rm: v31,
+                    },
+                    Inst::VLogic {
+                        op: VLog::Orr,
+                        rd: v28,
+                        rn: v28,
+                        rm: v29,
+                    },
+                    Inst::LdQ {
+                        rt: v31,
+                        rn: SCRATCH1,
+                        off: (tail_lit + 16) as i32,
+                    },
+                    Inst::VLogic {
+                        op: VLog::Eor,
+                        rd: v30,
+                        rn: v30,
+                        rm: v31,
+                    },
+                    Inst::VLogic {
+                        op: VLog::Orr,
+                        rd: v28,
+                        rn: v28,
+                        rm: v30,
+                    },
+                ]);
+            }
+        }
+        words.extend([
+            Inst::V2 {
+                op: V2Op::Umaxv,
+                esz: 2,
+                q: true,
+                rd: v28,
+                rn: v28,
+            },
+            Inst::FmovFromV {
+                sz: Sz::W,
+                rd: w16,
+                rn: v28,
+            },
+            Inst::Cbz {
+                nz: true,
+                sz: Sz::W,
+                rt: w16,
+                target: l_slow,
+            },
+            Inst::B(l_poll),
         ]);
     }
-    words.push(Inst::B(l_poll));
+    debug_assert_eq!(4 * words.len(), checked_stub_code_len(len));
     for (k, i) in words.into_iter().enumerate() {
-        put(code + 4 * k as u64, i)?;
+        put(&mut out, code + 4 * k as u64, i)?;
     }
-    out[o..o + lit_bytes.len()].copy_from_slice(&lit_bytes);
     Some(CheckedStub {
         bytes: out,
         loads: load_at,
@@ -2477,53 +2848,57 @@ pub fn direct_ec_stub(
 mod tests {
     /// Run a [`super::checked_stub`] in a small interpreter of the forms it
     /// emits, with `chk_count` = `count` and the live guest bytes `live`
-    /// (`None`: unreadable). Returns where it left (`"slow"`, `"poll"` or
-    /// `"fault"`, with the pc of the faulting load) and the new count.
+    /// (`fault_on`: optional 0-based guest load index that faults). Returns
+    /// where it left (`"slow"`, `"poll"` or `"fault"`, with the pc of the
+    /// faulting load), the new count, and total guest loads executed.
     fn run_stub(
         st: &super::CheckedStub,
         at: u64,
         (guest, len): (u64, usize),
-        live: Option<&[u8]>,
+        live: &[u8],
+        fault_on: Option<usize>,
         count: u32,
         (slow, poll): (u64, u64),
-    ) -> (&'static str, u64, u32) {
+    ) -> (&'static str, u64, u32, usize) {
         use armor_core::state::CHK_COUNT;
         const STATE: u64 = 0x7000_0000;
         let mut x = [0u64; 32];
         x[28] = STATE;
+        let sentinel = [0xa5u8; 16];
+        let mut v = [sentinel; 32];
         let mut chk = count;
+        let mut guest_loads = 0usize;
         let code_at = at + st.bytes.len() as u64 - super::checked_stub_code_len(len) as u64;
         let mut pc = code_at;
         let word = |a: u64| {
             let o = (a - at) as usize;
             u32::from_le_bytes(st.bytes[o..o + 4].try_into().unwrap())
         };
-        let lit = |a: u64| {
+        let lit64 = |a: u64| {
             let o = (a - at) as usize;
             u64::from_le_bytes(st.bytes[o..o + 8].try_into().unwrap())
         };
+        let lit128 = |a: u64| -> [u8; 16] {
+            let o = (a - at) as usize;
+            st.bytes[o..o + 16].try_into().unwrap()
+        };
         let sext = |v: u64, bits: u32| (v << (64 - bits)) as i64 >> (64 - bits);
-        let and_w16 = super::Inst::LogImm {
-            op: super::LogOp::And,
-            sz: super::Sz::W,
-            rd: super::SCRATCH0,
-            rn: super::SCRATCH0,
-            imm: u64::from(super::CHECK_BUDGET - 1),
-        }
-        .encode(0, &|_| 0)
-        .unwrap();
         for _ in 0..1000 {
             if pc == slow {
-                return ("slow", 0, chk);
+                assert!(v[..28].iter().all(|r| *r == sentinel), "clobbered v0..v27");
+                return ("slow", 0, chk, guest_loads);
             }
             if pc == poll {
-                return ("poll", 0, chk);
+                assert!(v[..28].iter().all(|r| *r == sentinel), "clobbered v0..v27");
+                return ("poll", 0, chk, guest_loads);
             }
             let w = word(pc);
             let (rt, rn) = ((w & 31) as usize, ((w >> 5) & 31) as usize);
             let mut next = pc + 4;
+            let mut wrote_gpr: Option<usize> = None;
+            let mut wrote_vec: [Option<usize>; 2] = [None, None];
             if w & 0x3fc0_0000 == 0x3940_0000 || w & 0x3fe0_0c00 == 0x3840_0000 {
-                // ldr / ldur (immediate)
+                // scalar ldr / ldur (immediate)
                 let size = w >> 30;
                 let off = if w & 0x3fc0_0000 == 0x3940_0000 {
                     (((w >> 10) & 0xfff) << size) as i64
@@ -2537,41 +2912,129 @@ mod tests {
                     u64::from(chk)
                 } else {
                     assert_eq!(rn, 30, "guest loads use x30");
-                    let Some(b) = live else {
-                        return ("fault", pc, chk);
-                    };
+                    if fault_on == Some(guest_loads) {
+                        return ("fault", pc, chk, guest_loads);
+                    }
+                    guest_loads += 1;
                     let o = (a - guest) as usize;
                     assert!(
-                        a >= guest && o + n <= len && b.len() == len,
-                        "load past the region"
+                        a >= guest && o + n <= len && live.len() == len,
+                        "scalar load past the region"
                     );
-                    let mut v = [0u8; 8];
-                    v[..n].copy_from_slice(&b[o..o + n]);
-                    u64::from_le_bytes(v)
+                    let mut buf = [0u8; 8];
+                    buf[..n].copy_from_slice(&live[o..o + n]);
+                    u64::from_le_bytes(buf)
                 };
+                wrote_gpr = Some(rt);
+            } else if w & 0xffc0_0000 == 0x3dc0_0000 || w & 0xffe0_0c00 == 0x3cc0_0000 {
+                // ldr q / ldur q
+                let off = if w & 0xffc0_0000 == 0x3dc0_0000 {
+                    (((w >> 10) & 0xfff) << 4) as i64
+                } else {
+                    sext(u64::from((w >> 12) & 0x1ff), 9)
+                };
+                let a = x[rn].wrapping_add(off as u64);
+                if rn == 30 {
+                    if fault_on == Some(guest_loads) {
+                        return ("fault", pc, chk, guest_loads);
+                    }
+                    guest_loads += 1;
+                    let o = (a - guest) as usize;
+                    assert!(
+                        a >= guest && o + 16 <= len && live.len() == len,
+                        "ldr q past the region"
+                    );
+                    v[rt].copy_from_slice(&live[o..o + 16]);
+                } else {
+                    assert_eq!(rn, 17, "literal ldr q uses x17");
+                    assert!(a.is_multiple_of(16), "expected literal must be 16B aligned");
+                    v[rt] = lit128(a);
+                }
+                wrote_vec[0] = Some(rt);
+            } else if w & 0xffc0_0000 == 0xad40_0000 {
+                // ldp q, q, [rn, #off]
+                let rt2 = ((w >> 10) & 31) as usize;
+                let off = sext(u64::from((w >> 15) & 0x7f), 7) * 16;
+                let a = x[rn].wrapping_add(off as u64);
+                if rn == 30 {
+                    if fault_on == Some(guest_loads) {
+                        return ("fault", pc, chk, guest_loads);
+                    }
+                    guest_loads += 1;
+                    let o = (a - guest) as usize;
+                    assert!(
+                        a >= guest && o + 32 <= len && live.len() == len,
+                        "ldp q past the region"
+                    );
+                    v[rt].copy_from_slice(&live[o..o + 16]);
+                    v[rt2].copy_from_slice(&live[o + 16..o + 32]);
+                } else {
+                    assert_eq!(rn, 17, "literal ldp q uses x17");
+                    assert!(a.is_multiple_of(16), "expected literal must be 16B aligned");
+                    v[rt] = lit128(a);
+                    v[rt2] = lit128(a + 16);
+                }
+                wrote_vec = [Some(rt), Some(rt2)];
+            } else if w & 0xffe0_fc00 == 0x6e20_1c00 {
+                // eor vd.16b, vn.16b, vm.16b
+                let rm = ((w >> 16) & 31) as usize;
+                let (a, b) = (v[rn], v[rm]);
+                v[rt] = core::array::from_fn(|i| a[i] ^ b[i]);
+                wrote_vec[0] = Some(rt);
+            } else if w & 0xffe0_fc00 == 0x4ea0_1c00 {
+                // orr vd.16b, vn.16b, vm.16b
+                let rm = ((w >> 16) & 31) as usize;
+                let (a, b) = (v[rn], v[rm]);
+                v[rt] = core::array::from_fn(|i| a[i] | b[i]);
+                wrote_vec[0] = Some(rt);
+            } else if w & 0xffff_fc00 == 0x6eb0_a800 {
+                // umaxv sd, vn.4s
+                let mut m = 0u32;
+                for lane in 0..4 {
+                    let val = u32::from_le_bytes(v[rn][4 * lane..4 * lane + 4].try_into().unwrap());
+                    m = m.max(val);
+                }
+                v[rt] = [0u8; 16];
+                v[rt][..4].copy_from_slice(&m.to_le_bytes());
+                wrote_vec[0] = Some(rt);
+            } else if w & 0xffff_fc00 == 0x1e26_0000 {
+                // fmov wd, sn
+                x[rt] = u64::from(u32::from_le_bytes(v[rn][..4].try_into().unwrap()));
+                wrote_gpr = Some(rt);
             } else if w & 0xffc0_0000 == 0xb900_0000 {
                 // str w16, [x28, #CHK_COUNT]
                 assert_eq!((rn, ((w >> 10) & 0xfff) * 4), (28, CHK_COUNT));
                 chk = x[rt] as u32;
-            } else if w & 0xff80_0000 == 0x1100_0000 {
-                // add w, w, #imm
-                x[rt] = u64::from((x[rn] as u32).wrapping_add((w >> 10) & 0xfff));
-            } else if w == and_w16 {
-                x[16] &= u64::from(super::CHECK_BUDGET - 1);
+            } else if w & 0xff80_0000 == 0x5100_0000 {
+                // sub w, w, #imm
+                x[rt] = u64::from((x[rn] as u32).wrapping_sub((w >> 10) & 0xfff));
+                wrote_gpr = Some(rt);
             } else if w & 0xff20_fc00 == 0xca00_0000 {
                 // eor xd, xn, xm
                 x[rt] = x[rn] ^ x[((w >> 16) & 31) as usize];
+                wrote_gpr = Some(rt);
+            } else if w & 0xff20_fc00 == 0xaa00_0000 {
+                // orr xd, xn, xm
+                x[rt] = x[rn] | x[((w >> 16) & 31) as usize];
+                wrote_gpr = Some(rt);
             } else if w & 0xff00_0000 == 0x5800_0000 {
                 // ldr x, literal
-                x[rt] = lit(pc.wrapping_add((sext(u64::from((w >> 5) & 0x7ffff), 19) * 4) as u64));
+                x[rt] =
+                    lit64(pc.wrapping_add((sext(u64::from((w >> 5) & 0x7ffff), 19) * 4) as u64));
+                wrote_gpr = Some(rt);
+            } else if w & 0x9f00_0000 == 0x1000_0000 {
+                // adr xd, label
+                let imm = u64::from((((w >> 5) & 0x7_ffff) << 2) | ((w >> 29) & 3));
+                x[rt] = pc.wrapping_add(sext(imm, 21) as u64);
+                wrote_gpr = Some(rt);
             } else if w & 0x7e00_0000 == 0x3400_0000 {
                 // cbz / cbnz
-                let v = if w >> 31 != 0 {
+                let v_reg = if w >> 31 != 0 {
                     x[rt]
                 } else {
                     x[rt] & 0xffff_ffff
                 };
-                if (v == 0) != (w & (1 << 24) != 0) {
+                if (v_reg == 0) != (w & (1 << 24) != 0) {
                     next = pc.wrapping_add((sext(u64::from((w >> 5) & 0x7ffff), 19) * 4) as u64);
                 }
             } else if w & 0xfc00_0000 == 0x1400_0000 {
@@ -2579,47 +3042,63 @@ mod tests {
             } else {
                 panic!("unexpected word {w:#010x} at {pc:#x}");
             }
-            assert!(
-                matches!(rt, 16 | 17 | 30)
-                    || w & 0xffc0_0000 == 0xb900_0000
-                    || w & 0x7e00_0000 == 0x3400_0000
-                    || w & 0xfc00_0000 == 0x1400_0000,
-                "writes x{rt}"
-            );
+            if let Some(r) = wrote_gpr {
+                assert!(matches!(r, 16 | 17 | 30), "writes forbidden GPR x{r}");
+            }
+            for r in wrote_vec.into_iter().flatten() {
+                assert!((28..=31).contains(&r), "writes forbidden NEON v{r}");
+            }
             pc = next;
         }
         panic!("no exit");
     }
 
-    /// Every length the stub takes: it never reads outside the region,
-    /// passes unchanged bytes to the poll entry, sends any one changed
-    /// byte to the slow stub, leaves for the dispatcher once per
-    /// `CHECK_BUDGET` entries, and every load that faults has the trap.
+    /// Every length the stub takes (`1..=CHECK_MAX_BYTES`) across all 4 mod-16
+    /// alignments: never reads outside the region, never clobbers `v0..v27` or
+    /// non-scratch GPRs, passes unchanged bytes to `poll_entry`, sends any
+    /// single-byte flip to `slow`, leaves for the dispatcher when countdown
+    /// hits `0`, and records every guest load as a fault point.
     #[test]
     fn checked_stub_checks_every_byte() {
         let (poll, slow) = (0x40_0000u64, 0x40_1000u64);
         let guest = 0x1234_5670_0003u64;
         for len in 1..=super::CHECK_MAX_BYTES {
             let src: alloc::vec::Vec<u8> = (0..len).map(|i| (i * 37 + len) as u8).collect();
-            for at in [0x40_2000u64, 0x40_2004] {
+            for at in [0x40_2000u64, 0x40_2004, 0x40_2008, 0x40_200c] {
                 let st = super::checked_stub(at, guest, &src, slow, poll).unwrap();
                 assert_eq!(st.bytes.len(), super::checked_stub_len(at, len));
                 assert!(st.bytes.len() <= super::checked_stub_max_len(len));
-                let r = |live: Option<&[u8]>, count| {
-                    run_stub(&st, at, (guest, len), live, count, (slow, poll))
+                let r = |live: &[u8], fault_on, count| {
+                    run_stub(&st, at, (guest, len), live, fault_on, count, (slow, poll))
                 };
-                assert_eq!(r(Some(&src), 5).0, "poll", "len {len}");
-                assert_eq!(r(Some(&src), 5).2, 6, "counts the entry");
-                assert_eq!(r(Some(&src), super::CHECK_BUDGET - 1).0, "slow", "budget");
-                assert_eq!(r(Some(&src), u32::MAX).0, "slow", "wraps to 0");
+                // Countdown: `5 -> 4`, `1 -> 0` (both pass), `0 -> slow` (stays 0).
+                let (how, _, chk, n_loads) = r(&src, None, 5);
+                assert_eq!((how, chk), ("poll", 4), "len {len}");
+                assert_eq!(n_loads, st.loads.len(), "len {len}: exact load count");
+                let (how1, _, chk1, _) = r(&src, None, 1);
+                assert_eq!((how1, chk1), ("poll", 0), "len {len}: last budget entry");
+                let (how0, _, chk0, loads0) = r(&src, None, 0);
+                assert_eq!(
+                    (how0, chk0, loads0),
+                    ("slow", 0, 0),
+                    "len {len}: 0 budget bails before loads"
+                );
+                // Every single byte flip must branch to `slow`.
                 for i in 0..len {
                     let mut b = src.clone();
                     b[i] ^= 0x40;
-                    assert_eq!(r(Some(&b), 5).0, "slow", "len {len}: byte {i} changed");
+                    assert_eq!(r(&b, None, 5).0, "slow", "len {len}: byte {i} changed");
                 }
-                let (how, pc, _) = r(None, 5);
-                assert_eq!(how, "fault");
-                assert!(st.loads.contains(&((pc - at) as u32)), "fault point");
+                // Every single guest load must be registered in `st.loads`.
+                for load_idx in 0..st.loads.len() {
+                    let (how, pc, _, _) = r(&src, Some(load_idx), 5);
+                    assert_eq!(how, "fault");
+                    assert_eq!(
+                        st.loads[load_idx],
+                        (pc - at) as u32,
+                        "len {len}: load {load_idx} fault point"
+                    );
+                }
                 // The trap: `movz x17, #Access; ldr x30, [x28, #GLUE_TRAP]; br x30`.
                 let w = |o: u32| {
                     u32::from_le_bytes(st.bytes[o as usize..o as usize + 4].try_into().unwrap())
@@ -2671,12 +3150,65 @@ mod tests {
             48
         );
         // With `shared_lookup != 0`, asm L2 probe + arm_x87 stay well inside GLUE_AREA (4096 B).
-        let with_l2 =
-            super::build_full(true, true, false, 0x0000_1234_5678_9000, true, false, true).unwrap();
+        let with_l2 = super::build_full(
+            true,
+            true,
+            false,
+            0x0000_1234_5678_9000,
+            true,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
         assert!(
             with_l2.code.len() <= 2048,
             "glue too large: {}",
             with_l2.code.len()
+        );
+        // LRCPC2 folds 3 `add + ldapr` pairs into 3 `ldapur` instructions (-12 B).
+        let no_lrcpc2 = super::build_full(
+            true,
+            true,
+            false,
+            0x0000_1234_5678_9000,
+            true,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(no_lrcpc2.code.len() - with_l2.code.len(), 12);
+        // Verify `l2_probe` emits 0 `dmb ish`, uses `ldapur` when `lrcpc2`, and
+        // uses RCsc `stlr -> ldar` for the Dekker `inval_seq` re-check.
+        let l2_words = |b: &super::Built| -> alloc::vec::Vec<u32> {
+            b.code[b.l2_probe as usize..b.poll as usize]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c))
+                .collect()
+        };
+        let w_rcpc2 = l2_words(&with_l2);
+        assert!(
+            !w_rcpc2.contains(&0xd503_3bbf),
+            "l2_probe must not emit dmb ish"
+        );
+        // 3 `ldapur x` instructions (`bits[31:21] = 1101_1001_010` -> `0xd940_0000`).
+        let ldapur_cnt = w_rcpc2
+            .iter()
+            .filter(|&&w| w & 0xffe0_0c00 == 0xd940_0000)
+            .count();
+        assert_eq!(ldapur_cnt, 3, "expected 3 ldapur in l2_probe");
+        // Final `stlr x16, [x11]` (`0xc89f_fd70`) immediately followed by RCsc `ldar x14, [x9]` (`0xc8df_fd2e`).
+        let stlr_pos = w_rcpc2
+            .iter()
+            .position(|&w| w == 0xc89f_fd70)
+            .expect("stlr x16, [x11]");
+        assert_eq!(
+            w_rcpc2[stlr_pos + 1],
+            0xc8df_fd2e,
+            "RCsc ldar x14, [x9] must immediately follow stlr"
         );
     }
 
@@ -2700,63 +3232,93 @@ mod tests {
     #[test]
     fn prologue_has_fixed_offsets() {
         let w = |p: &[u8], i: usize| u32::from_le_bytes(p[4 * i..4 * i + 4].try_into().unwrap());
-        // `slow` 4 KiB above the prologue: `b` +4096, `cbnz` from +28, `cbz` from +36.
         let (at, slow) = (0x10_0000u64, 0x10_1000u64);
-        // No FP: 24 bytes, `b slow` then `poll_entry`; the entry stays 8 mod 16.
+        let cold_arm = slow - super::COLD_ARM_FP_STUB as u64;
+        // With `has_xpwl`: 20 B without FP, 28 B with FP, `poll_entry` at +0.
         let p_int = super::prologue_for(at, slow, false, None).unwrap();
         let p_int = p_int.bytes();
         assert_eq!(p_int.len(), super::COMPACT_PROLOGUE);
-        assert_eq!((16 + p_int.len()) % 16, 8);
-        assert_eq!(w(p_int, 0), 0x1400_0000 | (4096 / 4), "b slow");
         assert_eq!(
-            w(p_int, 1) & 0xffc0_03ff,
+            w(p_int, 0) & 0xffc0_03ff,
             0xf940_0000 | (28 << 5) | 16,
-            "ldr x16"
+            "ldr x16 at +0"
         );
         assert_eq!(
-            w(p_int, 5),
-            0xb500_0010 | ((4096 - 20) / 4) << 5,
+            w(p_int, 4),
+            0xb500_0010 | ((4096 - 16) / 4) << 5,
             "cbnz x16, slow"
         );
         let p_fp = super::prologue_for(at, slow, true, None).unwrap();
         let p_fp = p_fp.bytes();
         assert_eq!(p_fp.len(), super::PROLOGUE);
-        assert_eq!(w(p_fp, 1), 0xd503_201f, "nop");
-        assert_eq!(w(p_fp, 2), 0xd503_201f, "nop arm_fp_stub");
         assert_eq!(
-            w(p_fp, 7),
-            0xb500_0010 | ((4096 - 28) / 4) << 5,
+            w(p_fp, 4),
+            0xb500_0010 | ((4096 - 16) / 4) << 5,
             "cbnz x16, slow"
         );
         assert_eq!(
-            w(p_fp, 9),
-            0x3400_0010 | ((4096 - 36) / 4) << 5,
+            w(p_fp, 6),
+            0x3400_0010 | ((4096 - 24) / 4) << 5,
             "cbz w16, slow"
         );
-        // `poll_entry` is `POLL_BACK` before the entry in both, and the last
-        // word tells the two apart.
-        for (p, fp) in [(p_int, false), (p_fp, true)] {
-            let poll = p.len() - super::POLL_BACK[fp as usize];
-            assert_eq!(w(p, poll / 4), w(p_int, 1), "ldr x16 at poll_entry");
+        // Without `has_xpwl`: 8 B without FP, 16 B with FP (zero dead nops!).
+        let p_nx_int =
+            super::prologue_for_mode(at, slow, super::FpPrologue::None, None, false).unwrap();
+        let p_nx_int = p_nx_int.bytes();
+        assert_eq!(p_nx_int.len(), super::NO_XPWL_COMPACT_PROLOGUE);
+        assert_eq!(w(p_nx_int, 0), w(p_int, 0), "ldr x16 at +0");
+        assert_eq!(
+            w(p_nx_int, 1),
+            0xb500_0010 | ((4096 - 4) / 4) << 5,
+            "cbnz x16, slow"
+        );
+        let p_nx_fp =
+            super::prologue_for_mode(at, slow, super::FpPrologue::Sse, Some(cold_arm), false)
+                .unwrap();
+        let p_nx_fp = p_nx_fp.bytes();
+        assert_eq!(p_nx_fp.len(), super::NO_XPWL_PROLOGUE);
+        assert_eq!(
+            w(p_nx_fp, 3),
+            0x3400_0010 | (((cold_arm - (at + 12)) / 4) as u32) << 5,
+            "cbz w16, cold_arm"
+        );
+        // All 4 combinations: `poll_entry` is `poll_back` before `entry` (i.e. +0),
+        // and the last word tells FP vs non-FP apart.
+        for (p, fp, xpwl) in [
+            (p_int, false, true),
+            (p_fp, true, true),
+            (p_nx_int, false, false),
+            (p_nx_fp, true, false),
+        ] {
+            assert_eq!(p.len(), super::prologue_len_for(fp, xpwl));
+            assert_eq!(p.len(), super::poll_back(fp, xpwl));
+            assert_eq!(w(p, 0), w(p_int, 0), "ldr x16 at poll_entry");
             assert_eq!(super::prologue_uses_fp(w(p, p.len() / 4 - 1)), fp);
-            assert_eq!(super::prologue_len(fp), p.len());
         }
-        let p_arm = super::prologue_for(at, slow, true, Some(at - 0x1000)).unwrap();
-        let p_arm = p_arm.bytes();
-        assert_eq!(w(p_arm, 2) & 0xfc00_0000, 0x9400_0000, "bl arm_fp");
-        let back = ((8 - 36) / 4) as u32 & 0x7_ffff;
-        assert_eq!(w(p_arm, 9), 0x3400_0010 | back << 5, "cbz w16, arm_fp_stub");
-        // No FP: never a `bl arm_fp`, whatever `arm_fp` says.
-        let p_noarm = super::prologue_for(at, slow, false, Some(at - 0x1000)).unwrap();
+        // Cold 8-byte `cold_arm_fp_stub`: `+0: bl arm_target; +4: b entry`.
+        let entry = at + p_fp.len() as u64;
+        let arm_stub = super::cold_arm_fp_stub(cold_arm, at - 0x1000, entry).unwrap();
+        assert_eq!(w(&arm_stub, 0) & 0xfc00_0000, 0x9400_0000, "bl arm_fp");
+        assert_eq!(
+            w(&arm_stub, 1),
+            super::branch(cold_arm + 4, entry).unwrap(),
+            "b entry"
+        );
+        let p_arm = super::prologue_for(at, slow, true, Some(cold_arm)).unwrap();
+        assert_eq!(
+            w(p_arm.bytes(), 6),
+            0x3400_0010 | (((cold_arm - (at + 24)) / 4) as u32) << 5,
+            "cbz w16, cold_arm"
+        );
+        // No FP: ignores `arm_fp_stub`.
+        let p_noarm = super::prologue_for(at, slow, false, Some(cold_arm)).unwrap();
         assert_eq!(p_noarm.bytes(), p_int);
-        // `glue.arm_fp` returns to `poll_entry`, its slow path to `b slow`.
-        assert_eq!(super::POLL_ENTRY, super::ARM_FP_STUB + 4);
         // `slow` must be above the prologue and within `cbnz` reach.
         assert!(super::prologue_for(at, at - 4, false, None).is_none());
-        assert!(super::prologue_for(at, at + (1 << 20) + 28, true, None).is_none());
-        assert!(super::prologue_for(at, at + (1 << 20) + 24, true, None).is_some());
-        assert!(super::prologue_for(at, at + (1 << 20) + 20, false, None).is_none());
-        assert!(super::prologue_for(at, at + (1 << 20) + 16, false, None).is_some());
+        assert!(super::prologue_for(at, at + (1 << 20) + 16, true, None).is_none());
+        assert!(super::prologue_for(at, at + (1 << 20) + 12, true, None).is_some());
+        assert!(super::prologue_for(at, at + (1 << 20) + 16, false, None).is_none());
+        assert!(super::prologue_for(at, at + (1 << 20) + 12, false, None).is_some());
         for g in [0u64, 0x1000, 0x80_0000_0000, u64::MAX] {
             let s = super::slow_stub(g);
             assert_eq!(
