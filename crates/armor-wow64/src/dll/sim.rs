@@ -1870,10 +1870,17 @@ unsafe fn handle_unaligned(arm: *mut u8, pc: u64) -> Unaligned {
 /// Wine's dispatch.
 pub fn reset_to_consistent_state(ptrs: *mut ExceptionPointers) -> NTSTATUS {
     // SAFETY: Wine's EXCEPTION_POINTERS with the native ARM64 context.
-    let (code, kind, addr, arm) = unsafe {
+    let (code, nparams, kind, addr, arm) = unsafe {
         let rec = &*(*ptrs).record;
-        (rec.code, rec.info[0], rec.info[1], (*ptrs).context)
+        (
+            rec.code,
+            rec.nparams,
+            rec.info[0],
+            rec.info[1],
+            (*ptrs).context,
+        )
     };
+    let has_params = nparams == 2;
     // SAFETY: ARM64_NT_CONTEXT.Pc.
     let pc = unsafe { (arm.add(ARM_PC) as *const u64).read_unaligned() };
     // A fault proves the page's cached answer wrong or about to change (the
@@ -1899,7 +1906,12 @@ pub fn reset_to_consistent_state(ptrs: *mut ExceptionPointers) -> NTSTATUS {
             // SAFETY: this thread's data and faulting native context; no guest state was mutated.
             unsafe {
                 (*td).thread.state.rt[W_FAULT_ADDR] = addr;
-                (*td).fault = Some(DataFault { code, kind, addr });
+                (*td).fault = Some(DataFault {
+                    code,
+                    kind,
+                    addr,
+                    has_params,
+                });
                 (arm.add(ARM_PC) as *mut u64)
                     .write_unaligned(armor_wow64_unixcall_fault as *const () as u64);
                 NtContinue(arm, 0);
@@ -2000,6 +2012,7 @@ pub fn reset_to_consistent_state(ptrs: *mut ExceptionPointers) -> NTSTATUS {
                                 code: fault_code,
                                 kind: fault_kind,
                                 addr: fault_addr,
+                                has_params: true,
                             });
                             (arm.add(ARM_PC) as *mut u64).write_unaligned(stub);
                             NtContinue(arm, 0);
@@ -2023,7 +2036,12 @@ pub fn reset_to_consistent_state(ptrs: *mut ExceptionPointers) -> NTSTATUS {
             // SAFETY: this thread's data and state; the native context's PC.
             unsafe {
                 (*td).thread.state.rt[W_FAULT_ADDR] = addr;
-                (*td).fault = Some(DataFault { code, kind, addr });
+                (*td).fault = Some(DataFault {
+                    code,
+                    kind,
+                    addr,
+                    has_params,
+                });
                 (arm.add(ARM_PC) as *mut u64).write_unaligned(stub);
                 NtContinue(arm, 0);
             }
