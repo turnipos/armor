@@ -105,23 +105,40 @@ impl Lower<'_> {
         Ok(())
     }
 
+    /// Emit the NZCV transform turning raw `fcmp` flags into `Form::Sub`
+    /// (`Z = ZF`, `C = !CF`, `N = V = 0`). Uses `axflag` on FlagM2, or a
+    /// zero-GPR 3-instruction `b.vc; ccmp; rmif` sequence without `mrs`/`msr`.
+    pub(super) fn emit_fcmp_axflag_seq(&mut self) {
+        if self.feat().flagm2 {
+            self.emit(Inst::Axflag);
+        } else {
+            // `fcmp` outputs: == (0110), > (0010), < (1000), unord (0011).
+            // If ordered (`vc`), skip `ccmp`; if unordered (`vs`), `ccmp ..., vc`
+            // forces `NZCV = #4` (`0100`). Then `rmif xzr, #0, #9` clears N and V
+            // (`==` -> 0110, `>` -> 0010, `<` -> 0000, `unord` -> 0100).
+            let ordered = self.label();
+            self.emit(Inst::Bcond(Cond::Vc, ordered));
+            self.emit(Inst::CcmpImm {
+                sz: Sz::W,
+                rn: ZR,
+                imm5: 0,
+                nzcv: 4,
+                cond: Cond::Vc,
+            });
+            self.out.push(MInst::Label(ordered));
+            self.emit(Inst::Rmif {
+                rn: ZR,
+                rot: 0,
+                mask: 9,
+            });
+        }
+    }
+
     /// NZCV in `Sub` form for a float compare: AXFLAG makes Z = ZF
     /// (equal or unordered), C = !CF, N = V = 0 (SF = OF = 0).
     pub(super) fn fcmp_axflag(&mut self, f: Value) -> Result<Form, Error> {
         self.fcmp(f)?;
-        if self.feat().flagm2 {
-            self.emit(Inst::Axflag);
-        } else {
-            // V (bit 28) into Z (30) and out of C (29); keep only Z and C.
-            let t = self.new_v();
-            self.emit(Inst::MrsNzcv { rd: t });
-            let v = self.and_imm(t, 1 << 28);
-            let (z, c) = (self.new_v(), self.new_v());
-            self.alu_to(AluOp::Orr, Sz::W, z, t, v, Shift::Lsl, 2);
-            self.alu_to(AluOp::Bic, Sz::W, c, z, v, Shift::Lsl, 1);
-            let zc = self.and_imm(c, 0b11 << 29);
-            self.emit(Inst::MsrNzcv { rn: zc });
-        }
+        self.emit_fcmp_axflag_seq();
         self.nzcv = Some((f, Form::Sub));
         Ok(Form::Sub)
     }
@@ -235,17 +252,23 @@ impl Lower<'_> {
         let op = if sub { AluOp::Subs } else { AluOp::Adds };
         if bits >= 32 {
             let sz = sz_of(ty);
+            let sp_rn = (!self.f.x86
+                && sz == Sz::X
+                && self.cur_sp_is_entry()
+                && self.f.op(a) == Op::GetReg(Gpr::RSP))
+            .then_some(Reg::P(super::a64::PReg::SP));
+            let rn_imm = sp_rn.unwrap_or(ra);
             let k_eff = self.konst(b).map(|c| c & ty.mask());
-            if let Some((i, lsl12)) = k_eff.and_then(imm12).filter(|_| ra != ZR) {
+            if let Some((i, lsl12)) = k_eff.and_then(imm12).filter(|_| rn_imm != ZR) {
                 self.emit(Inst::AddImm {
                     op: if sub { AddOp::Subs } else { AddOp::Adds },
                     sz,
                     rd: ZR,
-                    rn: ra,
+                    rn: rn_imm,
                     imm12: i,
                     lsl12,
                 });
-            } else if let Some(c) = k_eff.filter(|&c| c != 0 && ra != ZR)
+            } else if let Some(c) = k_eff.filter(|&c| c != 0 && rn_imm != ZR)
                 && let Some((i, lsl12)) = imm12(c.wrapping_neg() & ty.mask())
             {
                 // `adds zr, ra, -k` == `subs zr, ra, #k` (Form::Add) and
@@ -255,7 +278,7 @@ impl Lower<'_> {
                     op: if sub { AddOp::Adds } else { AddOp::Subs },
                     sz,
                     rd: ZR,
-                    rn: ra,
+                    rn: rn_imm,
                     imm12: i,
                     lsl12,
                 });
@@ -433,10 +456,11 @@ impl Lower<'_> {
             }
             let mut form = self.ensure_nzcv(s)?;
             if form == Form::Fcmp {
-                // CF = less or unordered (N != V); CF|ZF adds equal.
+                // CF = less or unordered (N != V); CF|ZF adds equal; SF = OF = 0 always.
                 match pos {
                     Cc::B => return Ok(fin(Cond::Lt)),
                     Cc::Be => return Ok(fin(Cond::Le)),
+                    Cc::O | Cc::S | Cc::L => return self.const_cond(false, neg),
                     _ => form = self.fcmp_axflag(s)?,
                 }
             }
@@ -678,11 +702,30 @@ impl Lower<'_> {
                 self.parity_even(rr)
             }
             (F::Add | F::Sub | F::Adc | F::Sbb, Af) => {
-                let ra = self.val(a)?;
-                let t = self.eor_val(ra, b)?;
-                let rr = self.val(r)?;
-                let t = self.alu(AluOp::Eor, Sz::X, t, rr);
-                self.ubfx(Sz::W, t, 4, 1)
+                // Exact constant-AF identities:
+                // - Add/Sub with `(c & 0xf) == 0`: zero carry/borrow across bit 3 -> AF = 0.
+                // - Any Add/Sub/Adc/Sbb with const `c`: bit 4 only depends on `c & 0x10`.
+                if matches!(op, F::Add | F::Sub) && self.konst(b).is_some_and(|c| (c & 0xf) == 0) {
+                    ZR
+                } else {
+                    let ra = self.val(a)?;
+                    let t = match self.konst(b) {
+                        Some(c) if (c & 0x10) == 0 => ra,
+                        Some(_) => self.logimm(LogOp::Eor, Sz::X, ra, 0x10),
+                        None => self.eor_val(ra, b)?,
+                    };
+                    let rr = self.val(r)?;
+                    let t = if t == rr {
+                        ZR
+                    } else {
+                        self.alu(AluOp::Eor, Sz::X, t, rr)
+                    };
+                    if t == ZR {
+                        ZR
+                    } else {
+                        self.ubfx(Sz::W, t, 4, 1)
+                    }
+                }
             }
             (_, Af) => ZR,
             (F::Logic, Cf | Of) => ZR,
@@ -991,25 +1034,32 @@ impl Lower<'_> {
                 b,
                 r,
             } => {
+                // For Add/Sub with `(c & 0xf) == 0`, no carry/borrow crosses bit 3 -> AF = 0.
+                if matches!(op, FlagOp::Add | FlagOp::Sub)
+                    && self.konst(b).is_some_and(|c| (c & 0xf) == 0)
+                {
+                    self.store_byte(ZR, state::AF);
+                    return Ok(());
+                }
                 let ra = match op {
                     FlagOp::Add => self.cold_arith_lhs(false, a, b, r)?,
                     FlagOp::Sub => self.cold_arith_lhs(true, a, b, r)?,
                     _ => self.val(a)?,
                 };
-                if self.konst(b) == Some(0) {
-                    // `a ^ 0 ^ r`: 0 when `a` and `r` share a register (`cmp x, 0`).
-                    let rr = self.val(r)?;
-                    let t = if ra == rr {
-                        ZR
-                    } else {
-                        self.alu(AluOp::Eor, Sz::X, ra, rr)
-                    };
-                    self.store_byte(t, state::AF);
-                    return Ok(());
-                }
-                let t = self.eor_val(ra, b)?;
+                // Only bit 4 of `CpuState.af` is read: for any constant `c`,
+                // `(a ^ c ^ r)[4]` reduces to `(a ^ r)[4]` (`c & 0x10 == 0`) or
+                // `(a ^ 0x10 ^ r)[4]` (`c & 0x10 != 0`), never materialising `c`.
+                let t = match self.konst(b) {
+                    Some(c) if (c & 0x10) == 0 => ra,
+                    Some(_) => self.logimm(LogOp::Eor, Sz::X, ra, 0x10),
+                    None => self.eor_val(ra, b)?,
+                };
                 let rr = self.val(r)?;
-                let t = self.alu(AluOp::Eor, Sz::X, t, rr);
+                let t = if t == rr {
+                    ZR
+                } else {
+                    self.alu(AluOp::Eor, Sz::X, t, rr)
+                };
                 self.store_byte(t, state::AF);
             }
             Op::Flags {
@@ -1144,23 +1194,17 @@ impl Lower<'_> {
             if kept.iter().all(|&k| k) {
                 // All four NZCV bits already match `old`.
             } else if kept.iter().any(|&k| k) {
-                let mut patches = [(Flag::Zf, ZR); 4];
+                let mut patches = [(ZR, 0u8, 0u8); 4];
                 let mut n_patches = 0usize;
                 for (i, &fl) in order.iter().enumerate() {
                     if !kept[i] {
-                        patches[n_patches] = (fl, self.bit(new, fl)?);
+                        patches[n_patches] = self.rmif_patch(new, fl)?;
                         n_patches += 1;
                     }
                 }
                 if self.nzcv == Some((old, Form::Add)) {
-                    for &(fl, r) in &patches[..n_patches] {
-                        let (rot, mask) = match fl {
-                            Flag::Sf => (61, 8),
-                            Flag::Zf => (62, 4),
-                            Flag::Cf => (63, 2),
-                            _ => (0, 1),
-                        };
-                        self.emit(Inst::Rmif { rn: r, rot, mask });
+                    for &(rn, rot, mask) in &patches[..n_patches] {
+                        self.emit(Inst::Rmif { rn, rot, mask });
                     }
                 } else {
                     self.edge_nzcv(new, demand)?;
@@ -1238,6 +1282,76 @@ impl Lower<'_> {
         self.cmp0 = Some(count);
     }
 
+    /// Direct-rotated `(rn, rot, mask)` for `Rmif` patching flag `fl` of `f`
+    /// without an intermediate `ubfx` whenever the bit sits directly in a
+    /// source/result GPR.
+    fn rmif_patch(&mut self, f: Value, fl: Flag) -> Result<(Reg, u8, u8), Error> {
+        let (base_rot, mask) = match fl {
+            Flag::Sf => (61u8, 8u8),
+            Flag::Zf => (62u8, 4u8),
+            Flag::Cf => (63u8, 2u8),
+            _ => (0u8, 1u8),
+        };
+        let rot_of = |bit: u32| ((bit as u8).wrapping_add(base_rot)) & 63;
+        let s = self.src(f, fl);
+        // Only try direct-bit extraction when `bit()` wasn't already cached.
+        if self.bits_get((s.0, fl as u8)).is_none()
+            && let Op::Flags { op, a, b, r } = self.f.op(s)
+        {
+            let bits = self.f.ty(a).bits();
+            use Flag::*;
+            use FlagOp as F;
+            let direct_bit: Option<(Value, u32)> = match (op, fl) {
+                (F::Raw, _) if fl.pos() < bits => Some((a, fl.pos())),
+                (F::Raw, _) => return Ok((ZR, 0, mask)),
+                (F::Shl, Cf) => match self.konst(b) {
+                    Some(n) => {
+                        let n = n as u32;
+                        if n == 0 || n > bits {
+                            return Ok((ZR, 0, mask));
+                        }
+                        Some((a, bits - n))
+                    }
+                    None => None,
+                },
+                (F::Shr | F::Sar | F::Shrd, Cf) => match self.konst(b) {
+                    Some(n) => {
+                        let n = n as u32;
+                        if n == 0 || (n > bits && op != F::Sar) {
+                            return Ok((ZR, 0, mask));
+                        }
+                        Some((a, (n - 1).min(bits - 1)))
+                    }
+                    None => None,
+                },
+                (F::Shr, Of) => Some((a, bits - 1)),
+                (F::Sar, Of) | (F::Logic, Cf | Of) | (F::FCmp { .. }, Sf | Of) => {
+                    return Ok((ZR, 0, mask));
+                }
+                (F::Rol, Cf) => Some((r, 0)),
+                (F::Ror, Cf) => Some((r, bits - 1)),
+                (F::Shl | F::Shr | F::Sar | F::Shrd | F::Rol | F::Ror | F::Adc | F::Sbb, Sf)
+                    if self.held(s).is_none() =>
+                {
+                    Some((r, bits - 1))
+                }
+                _ => None,
+            };
+            if let Some((val, pos)) = direct_bit {
+                if let Some(c) = self.konst(val) {
+                    if ((c >> pos) & 1) == 0 {
+                        return Ok((ZR, 0, mask));
+                    }
+                } else {
+                    let rn = self.val(val)?;
+                    return Ok((rn, rot_of(pos), mask));
+                }
+            }
+        }
+        let r = self.bit(f, fl)?;
+        Ok((r, base_rot, mask))
+    }
+
     /// NZCV in the edge format (C = x86 CF when `CF` is demanded) for flags `f`.
     fn edge_nzcv(&mut self, f: Value, demand: FlagSet) -> Result<Form, Error> {
         let order = [Flag::Zf, Flag::Sf, Flag::Cf, Flag::Of];
@@ -1307,13 +1421,30 @@ impl Lower<'_> {
             ) if (demand.has(Flag::Zf) || demand.has(Flag::Sf)) && srcs[1] == srcs[0] => Some(r),
             _ => None,
         };
-        let mut patches = [(Flag::Zf, ZR); 4];
+        let mut patches = [(ZR, 0u8, 0u8); 4];
         let mut npatches = 0usize;
         // Flags kept from region entry or a Flags block param: one RMIF per source.
         let mut saved_masks = [(Value(0), 0u8); 4];
         let mut nsaved = 0usize;
+        // `FlagOp::Raw` (SAHF/POPF) holds ZF at bit 6 and SF at bit 7, matching
+        // ARM64 NZCV Z (bit 2) and N (bit 3): merge both into one `rmif ra, #4, #12`.
+        let raw_sf_zf = demand.has(Flag::Zf)
+            && demand.has(Flag::Sf)
+            && tst.is_none()
+            && srcs[0] == srcs[1]
+            && Some(srcs[0]) != base
+            && matches!(self.f.op(srcs[0]), Op::Flags { op: FlagOp::Raw, a, .. } if self.f.ty(a).bits() > 7);
+        if raw_sf_zf && let Op::Flags { a, .. } = self.f.op(srcs[0]) {
+            let rn = self.val(a)?;
+            patches[npatches] = (rn, 4, 12);
+            npatches += 1;
+        }
         for (i, &fl) in order.iter().enumerate() {
-            if !demand.has(fl) || Some(srcs[i]) == base || (tst.is_some() && i < 2) {
+            if !demand.has(fl)
+                || Some(srcs[i]) == base
+                || (tst.is_some() && i < 2)
+                || (raw_sf_zf && i < 2)
+            {
                 continue;
             }
             if matches!(self.f.op(srcs[i]), Op::GetFlags | Op::Param(..)) {
@@ -1333,7 +1464,7 @@ impl Lower<'_> {
                     nsaved += 1;
                 }
             } else {
-                patches[npatches] = (fl, self.bit(f, fl)?);
+                patches[npatches] = self.rmif_patch(f, fl)?;
                 npatches += 1;
             }
         }
@@ -1383,14 +1514,8 @@ impl Lower<'_> {
                 mask,
             });
         }
-        for &(fl, r) in &patches[..npatches] {
-            let (rot, mask) = match fl {
-                Flag::Sf => (61, 8),
-                Flag::Zf => (62, 4),
-                Flag::Cf => (63, 2),
-                _ => (0, 1),
-            };
-            self.emit(Inst::Rmif { rn: r, rot, mask });
+        for &(rn, rot, mask) in &patches[..npatches] {
+            self.emit(Inst::Rmif { rn, rot, mask });
         }
         Ok(out_form)
     }

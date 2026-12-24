@@ -703,6 +703,108 @@ impl Alloc {
         self.st.sync(v as usize);
     }
 
+    /// Check whether a non-vec vreg `v` hinted to `SCRATCH0`/`SCRATCH1` can
+    /// live directly in that scratch register from its definition `i` straight
+    /// to its final exit `ParMove`, eliminating a trailing `mov x16/x17, xTmp`.
+    fn can_use_scratch_hint(
+        &self,
+        low: &Lowered,
+        i: usize,
+        cur_rb: usize,
+        v: u32,
+        h: PReg,
+        keep: &[PReg],
+    ) -> bool {
+        let code = &low.code;
+        let par_moves = &low.par_moves;
+        if self.vec[v as usize]
+            || (h != SCRATCH0 && h != SCRATCH1)
+            || self.st.occ[h.0 as usize].is_some()
+            || keep.contains(&h)
+            || self.reserved_until[h.0 as usize].is_some_and(|u| u >= i)
+        {
+            return false;
+        }
+        if !self.live_out.is_empty()
+            && Self::bit_in(&self.live_out, self.live_words, cur_rb, v as usize)
+        {
+            return false;
+        }
+        let lu = self.last_use[v as usize] as usize;
+        if lu == u32::MAX as usize || lu <= i || lu >= code.len() {
+            return false;
+        }
+        let MInst::ParMove(start, len) = code[lu] else {
+            return false;
+        };
+        let moves = &par_moves[start as usize..start as usize + len as usize];
+        let other = if h == SCRATCH0 { SCRATCH1 } else { SCRATCH0 };
+        if !moves.iter().any(|&(d, s)| d == h && s == Reg::V(v))
+            || moves.iter().any(|&(d, _)| d == other)
+        {
+            return false;
+        }
+        let mut k = i + 1;
+        while k < lu {
+            match &code[k] {
+                MInst::I(inst) => {
+                    if matches!(inst, Inst::Bl(_) | Inst::Blr(_) | Inst::Ret(_)) {
+                        return false;
+                    }
+                    let mut touches_h = false;
+                    inst.visit_regs(&mut |r, _| {
+                        if r == Reg::P(h) {
+                            touches_h = true;
+                        }
+                    });
+                    if touches_h {
+                        return false;
+                    }
+                    k += 1;
+                }
+                MInst::FaultBegin => {
+                    // Precise abort skips directly to the fault stub and never returns
+                    // to the hot path; safe if the fault stub does not read `v`.
+                    let mut depth = 1u32;
+                    k += 1;
+                    while k < lu && depth > 0 {
+                        match &code[k] {
+                            MInst::FaultBegin => depth += 1,
+                            MInst::FaultEnd => depth -= 1,
+                            MInst::I(inst) => {
+                                let mut uses_v = false;
+                                inst.visit_regs(&mut |r, _| {
+                                    if r == Reg::V(v) {
+                                        uses_v = true;
+                                    }
+                                });
+                                if uses_v {
+                                    return false;
+                                }
+                            }
+                            MInst::ParMove(s, l) => {
+                                let ms = &par_moves[*s as usize..*s as usize + *l as usize];
+                                if ms.iter().any(|&(_, src)| src == Reg::V(v)) {
+                                    return false;
+                                }
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    if depth != 0 {
+                        return false;
+                    }
+                }
+                MInst::FaultPoint(_) | MInst::GuestPc(_) => {
+                    k += 1;
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// A free register (the hint when possible), evicting the occupant
     /// with the furthest next use if needed. `keep`: registers in use by
     /// the current instruction.
@@ -1465,8 +1567,13 @@ pub(super) fn allocate_loop(
                     _ => None,
                 };
                 for &d in defs.iter() {
-                    let (p, clob) =
-                        a.take_with_hint_limit(i, cur_rb, d, &keep, fault_hint_limit, copy_prefer)?;
+                    let (p, clob) = if let Some(h) = a.hint[d as usize]
+                        && a.can_use_scratch_hint(low, i, cur_rb, d, h, &keep)
+                    {
+                        (h, None)
+                    } else {
+                        a.take_with_hint_limit(i, cur_rb, d, &keep, fault_hint_limit, copy_prefer)?
+                    };
                     if let Some(old_v) = clob {
                         fault_clobbered = Some((old_v, p, d));
                     }

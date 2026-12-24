@@ -31,20 +31,18 @@ sum loop body: add eax,[rcx+rdx*4]; inc rdx; cmp rdx,r8; jl short 00000080000000
     movk x16, #128, lsl #32
     ldr x30, [x28, #184]
     br x30
-MSVC prologue: mov [rsp+8],rbx; mov [rsp+10h],rsi; push rdi; sub rsp,30h; mov rdi,rcx; mov rsi,rdx; call 000000800000101Ah | 7 guest → 29 host insts (+21 in fault stubs) | 0 spill accesses
+MSVC prologue: mov [rsp+8],rbx; mov [rsp+10h],rsi; push rdi; sub rsp,30h; mov rdi,rcx; mov rsi,rdx; call 000000800000101Ah | 7 guest → 27 host insts (+21 in fault stubs) | 0 spill accesses
     mov x9, sp
     stlur x27, [x9, #8]
     stlur x25, [x9, #16]
-    sub x10, x9, #8
-    sub sp, x9, #8
+    sub x10, sp, #8
+    sub sp, sp, #8
     stlur x26, [x9, #-8]
-    eor x11, x10, #0x30
     subs x10, x10, #48
     strb w10, [x28, #200]
-    eor x11, x11, x10
-    strb w11, [x28, #201]
+    strb wzr, [x28, #201]
     cfinv
-    sub sp, x10, #8
+    sub sp, sp, #56
     mov x15, #26
     movk x15, #128, lsl #32
     stlur x15, [x9, #-64]
@@ -61,49 +59,44 @@ MSVC prologue: mov [rsp+8],rbx; mov [rsp+10h],rsi; push rdi; sub rsp,30h; mov rd
     adr x17, #-20
     ldr x30, [x28, #184]
     br x30
-MSVC epilogue: mov rbx,[rsp+40h]; mov rsi,[rsp+48h]; add rsp,30h; pop rdi; ret | 5 guest → 14 host insts (+19 in fault stubs) | 0 spill accesses
+MSVC epilogue: mov rbx,[rsp+40h]; mov rsi,[rsp+48h]; add rsp,30h; pop rdi; ret | 5 guest → 11 host insts (+19 in fault stubs) | 0 spill accesses
     mov x9, sp
     ldapur x27, [x9, #64]
     ldapur x25, [x9, #72]
-    eor x10, x9, #0x30
-    adds x11, x9, #48
-    strb w11, [x28, #200]
-    eor x10, x10, x11
-    strb w10, [x28, #201]
+    adds x10, sp, #48
+    strb w10, [x28, #200]
+    strb wzr, [x28, #201]
     ldapur x26, [x9, #48]
-    ldapur x9, [x9, #56]
-    add sp, x11, #16
-    mov x16, x9
+    ldapur x16, [x9, #56]
+    add sp, sp, #64
     ldr x30, [x28, #1624]
     br x30
-switch jump table: cmp ecx,7; ja short 000000800000001Ah; mov eax,ecx; lea rdx,[800000100Eh]; mov ecx,[rdx+rax*4+2000h]; add rcx,rdx; jmp rcx | 7 guest → 27 host insts (+10 in fault stubs) | 0 spill accesses
+switch jump table: cmp ecx,7; ja short 000000800000001Ah; mov eax,ecx; lea rdx,[800000100Eh]; mov ecx,[rdx+rax*4+2000h]; add rcx,rdx; jmp rcx | 7 guest → 25 host insts (+9 in fault stubs) | 0 spill accesses
     subs w9, w0, #7
-    b.hi #80
+    b.hi #76
     mov w8, w0
     mov x1, #4110
     movk x1, #128, lsl #32
     add x10, x1, x8, lsl #2
     add x10, x10, #2, lsl #12
     ldapur w10, [x10]
-    eor x9, x10, x1
     adds x0, x10, x1
     strb w0, [x28, #200]
-    eor x9, x9, x0
+    eor x9, x10, x0
     strb w9, [x28, #201]
     mov x16, x0
     mov x17, #0
     b #16
-    adr x17, #40
+    adr x17, #36
     mov x16, #26
     movk x16, #128, lsl #32
     ldr x30, [x28, #184]
     br x30
     strb w9, [x28, #200]
-    eor x10, x0, #0x7
-    eor x10, x10, x9
+    eor x10, x0, x9
     strb w10, [x28, #201]
     cfinv
-    b #-40
+    b #-36
 memcpy loop: movdqu xmm0,[rdx+rax]; movdqu [rcx+rax],xmm0; add rax,10h; cmp rax,r8; jb short 0000008000000000h | 5 guest → 38 host insts (+7 in fault stubs) | 0 spill accesses
     ldr q0, [x1, x8]
     dmb ishld
@@ -147,7 +140,7 @@ vtable call setup: mov rax,[rcx]; mov rdx,rbx; mov r8d,1; mov rax,[rax+18h]; cal
     mov x9, sp
     ldapur x10, [x0]
     ldapur x8, [x10, #24]
-    sub sp, x9, #8
+    sub sp, sp, #8
     mov x15, #18
     movk x15, #128, lsl #32
     stlur x15, [x9, #-8]
@@ -160,7 +153,7 @@ vtable call setup: mov rax,[rcx]; mov rdx,rbx; mov r8d,1; mov rax,[rax+18h]; cal
     adr x17, #-4
     ldr x30, [x28, #184]
     br x30
-SSE dot product: movaps xmm0,[rcx]; mulps xmm0,[rdx]; movaps xmm1,xmm0; shufps xmm1,xmm0,4Eh; addps xmm0,xmm1; movaps xmm1,xmm0; shufps xmm1,xmm0,0B1h; addps xmm0,xmm1; movss [r8],xmm0 | 9 guest → 29 host insts (+10 in fault stubs) | 0 spill accesses
+SSE dot product: movaps xmm0,[rcx]; mulps xmm0,[rdx]; movaps xmm1,xmm0; shufps xmm1,xmm0,4Eh; addps xmm0,xmm1; movaps xmm1,xmm0; shufps xmm1,xmm0,0B1h; addps xmm0,xmm1; movss [r8],xmm0 | 9 guest → 28 host insts (+10 in fault stubs) | 0 spill accesses
     and x9, x0, #0xf
     cbnz x9, #80
     ldr q0, [x0]
@@ -188,7 +181,6 @@ SSE dot product: movaps xmm0,[rcx]; mulps xmm0,[rdx]; movaps xmm1,xmm0; shufps x
     br x30
     mov x16, #3
     movk x16, #128, lsl #32
-    mov x17, #5
     b #-20
 scalar float compare: cvtsi2ss xmm0,eax; mulss xmm0,[800000010Ch]; addss xmm0,xmm1; comiss xmm0,xmm2; jbe short 0000008000000015h | 5 guest → 18 host insts (+5 in fault stubs) | 0 spill accesses
     scvtf s0, w8
@@ -258,14 +250,13 @@ vector push_back: mov eax,[rcx+10h]; cmp eax,[rcx+14h]; jae short 00000080000000
     ldr x30, [x28, #184]
     br x30
     b #-28
-refcount release: mov eax,0FFFFFFFFh; lock xadd [rcx+8],eax; cmp eax,1; jne short 000000800000000Fh | 4 guest → 15 host insts (+7 in fault stubs) | 0 spill accesses
+refcount release: mov eax,0FFFFFFFFh; lock xadd [rcx+8],eax; cmp eax,1; jne short 000000800000000Fh | 4 guest → 14 host insts (+7 in fault stubs) | 0 spill accesses
     add x9, x0, #8
     mov w10, #-1
     ldaddal w10, w8, [x9]
-    eor x9, x8, #0x1
-    subs w10, w8, #1
-    strb w10, [x28, #200]
-    eor x9, x9, x10
+    subs w9, w8, #1
+    strb w9, [x28, #200]
+    eor x9, x8, x9
     strb w9, [x28, #201]
     cfinv
     b #4
@@ -275,4 +266,4 @@ refcount release: mov eax,0FFFFFFFFh; lock xadd [rcx+8],eax; cmp eax,1; jne shor
     ldr x30, [x28, #184]
     br x30
 
-total 262 host insts over 11 blocks
+total 253 host insts over 11 blocks

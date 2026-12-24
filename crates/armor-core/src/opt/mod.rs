@@ -2552,6 +2552,14 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
     // Mark hot live flag-fused arithmetic and ADC/SBB carry-chain producers so we
     // never disrupt `lower.rs`'s `ADDS`/`SUBS`/`ANDS`/`ADCS`/`SBCS` fusion.
     let mut fused_flag = filled(fused_flag, n, false);
+    let same_val = |x: Value, y: Value| -> bool {
+        x == y
+            || match (f.insts[x.0 as usize].op, f.insts[y.0 as usize].op) {
+                (Op::Cast(Cast::Trunc, ax), Op::Cast(Cast::Trunc, ay)) => ax == ay,
+                (Op::Extract(ax, lx), Op::Extract(ay, ly)) => ax == ay && lx == ly,
+                _ => false,
+            }
+    };
     for b in &f.blocks {
         for &v in &b.insts {
             if !hot_live[v.0 as usize] {
@@ -2563,21 +2571,40 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
                         (FlagOp::Add, Op::Bin(BinOp::Add, x, y))
                         | (FlagOp::Sub, Op::Bin(BinOp::Sub, x, y)) => x == a && y == b,
                         (FlagOp::Logic, Op::Bin(BinOp::And, _, _)) => true,
-                        (FlagOp::Logic, Op::Bin(BinOp::Xor | BinOp::Or, x, y)) => x == y,
+                        (FlagOp::Logic, Op::Bin(BinOp::Xor | BinOp::Or, x, y)) => same_val(x, y),
                         _ => false,
                     };
                     if feeds && f.insts[r.0 as usize].ty.bits() >= 32 {
                         fused_flag[r.0 as usize] = true;
                     }
+                    if matches!(op, FlagOp::Adc | FlagOp::Sbb)
+                        && matches!(f.insts[r.0 as usize].ty, Ty::I32 | Ty::I64)
+                        && let Op::Bin(bo, t, _) = f.insts[r.0 as usize].op
+                        && matches!(bo, BinOp::Add | BinOp::Sub)
+                    {
+                        fused_flag[r.0 as usize] = true;
+                        fused_flag[t.0 as usize] = true;
+                    }
                 }
                 Op::Bin(op @ (BinOp::Add | BinOp::Sub), t, z)
                     if matches!(f.insts[v.0 as usize].ty, Ty::I32 | Ty::I64)
-                        && matches!(f.insts[t.0 as usize].op, Op::Bin(o, ..) if o == op)
+                        && let Op::Bin(o, tx, ty) = f.insts[t.0 as usize].op
+                        && o == op
                         && let Op::Cast(Cast::Zext, c) = f.insts[z.0 as usize].op
                         && matches!(f.insts[c.0 as usize].op, Op::Cond(_, Cc::B)) =>
                 {
-                    fused_flag[v.0 as usize] = true;
-                    fused_flag[t.0 as usize] = true;
+                    // Let dead-flag `sbb r, r` (`Sub(Sub(x,x), zext(CF))`) simplify to `Sub(0, zext(CF))`
+                    // -> `csetm` and dead-flag `adc r, 0` (`Add(Add(x,0), zext(CF))`) simplify to
+                    // `Add(x, zext(CF))` -> `cinc` (zero `cfinv`, zero false dependency on `r`).
+                    let simplifies_to_csel = match op {
+                        BinOp::Sub => same_val(tx, ty),
+                        BinOp::Add => konst(f, tx) == Some(0) || konst(f, ty) == Some(0),
+                        _ => false,
+                    };
+                    if !simplifies_to_csel {
+                        fused_flag[v.0 as usize] = true;
+                        fused_flag[t.0 as usize] = true;
+                    }
                 }
                 _ => {}
             }

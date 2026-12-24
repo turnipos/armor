@@ -598,6 +598,52 @@ fn encodings_match_llvm_mc() {
             "csel x1, x2, x3, eq"
         ),
         (
+            CcmpImm {
+                sz: Sz::W,
+                rn: ZR,
+                imm5: 0,
+                nzcv: 4,
+                cond: Cond::Vc,
+            },
+            0,
+            "ccmp wzr, #0, #4, vc"
+        ),
+        (
+            CcmpImm {
+                sz: Sz::X,
+                rn: x(5),
+                imm5: 17,
+                nzcv: 0b1010,
+                cond: Cond::Ne,
+            },
+            0,
+            "ccmp x5, #17, #10, ne"
+        ),
+        (
+            VShift {
+                op: VSh::Rshrn,
+                esz: 1,
+                q: false,
+                rd: v(2),
+                rn: v(3),
+                amt: 15,
+            },
+            0,
+            "rshrn v2.4h, v3.4s, #15"
+        ),
+        (
+            VShift {
+                op: VSh::Rshrn,
+                esz: 1,
+                q: true,
+                rd: v(2),
+                rn: v(4),
+                amt: 15,
+            },
+            0,
+            "rshrn2 v2.8h, v4.4s, #15"
+        ),
+        (
             Csel {
                 op: CsOp::Csinc,
                 sz: Sz::W,

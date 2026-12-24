@@ -432,6 +432,10 @@ pub(super) struct Lower<'a> {
     exit_glue_label: Option<Label>,
     /// Shared `ldr x30, [x28, #GLUE_TRAP]; br x30` tail for non-fault traps.
     trap_glue_label: Option<Label>,
+    /// Per-reason `mov x17, #reason; b trap_glue` tails so multiple traps with
+    /// the same `Reason` share the reason load as well as `GLUE_TRAP`.
+    trap_reason_labels: [(Reason, Label); 8],
+    trap_reason_len: usize,
     /// Direct-exit stub entries `(stub_label, site_label, target)` grouped by target at end.
     direct_stubs: Vec<(Label, Label, u64)>,
     /// Return-continuation stub entries `(stub_label, site_label)` (x16 already set by glue_ret).
@@ -618,6 +622,8 @@ impl<'a> Lower<'a> {
             unaligned_fallback: None,
             exit_glue_label: None,
             trap_glue_label: None,
+            trap_reason_labels: [(Reason::Exit, Label(0)); 8],
+            trap_reason_len: 0,
             direct_stubs: empty(&mut bufs.direct_stubs),
             cont_stubs: empty(&mut bufs.cont_stubs),
             has_stub_exits: false,
@@ -1641,6 +1647,27 @@ impl<'a> Lower<'a> {
                             self.fold[a.0 as usize] = true;
                         } else if try_mul(b_arg, &self.fold) {
                             self.fold[b_arg.0 as usize] = true;
+                        } else {
+                            // Dead-flag `Add(a, zext(cond))` -> `cinc` (`csinc rd, ra, ra, !cc`)
+                            // and `Sub(0, zext(cond))` -> `csetm` (`csinv rd, zr, zr, !cc`).
+                            let try_zext_cond = |z: Value, fold: &[bool]| -> bool {
+                                matches!(f.op(z), Op::Cast(Cast::Zext, c)
+                                    if self.uses[c.0 as usize] == 1
+                                        && matches!(f.op(c), Op::Cond(..) | Op::Icmp(..)))
+                                    && def_block[z.0 as usize] == bi
+                                    && self.uses[z.0 as usize] == 1
+                                    && !fold[z.0 as usize]
+                            };
+                            if op == BinOp::Add && try_zext_cond(b_arg, &self.fold) {
+                                self.fold[b_arg.0 as usize] = true;
+                            } else if op == BinOp::Add && try_zext_cond(a, &self.fold) {
+                                self.fold[a.0 as usize] = true;
+                            } else if op == BinOp::Sub
+                                && self.konst(a) == Some(0)
+                                && try_zext_cond(b_arg, &self.fold)
+                            {
+                                self.fold[b_arg.0 as usize] = true;
+                            }
                         }
                     }
                     // `And(Lshr(x, k), mask)` -> single `ubfx`, and `And`/`Or`/`Xor`
@@ -1687,18 +1714,50 @@ impl<'a> Lower<'a> {
                             self.fold[a.0 as usize] = true;
                         }
                     }
-                    // Peel redundant `And(cnt, 31/63)` before `ShiftV` (A64 masks hardware shift count).
-                    Op::Bin(BinOp::Shl | BinOp::Lshr | BinOp::Ashr, _, cnt)
+                    // Peel redundant `And(cnt, 31/63)` before `ShiftV` (A64 masks hardware shift count),
+                    // and fold `Ashr/Lshr(Shl(x, k1), k2)` -> `sbfx`/`sbfiz`/`ubfx`/`ubfiz` and
+                    // `Shl(And(x, (1<<w)-1), k)` -> `ubfiz`.
+                    Op::Bin(sop @ (BinOp::Shl | BinOp::Lshr | BinOp::Ashr), lhs, cnt)
                         if matches!(f.ty(v), Ty::I32 | Ty::I64)
-                            && self.konst(cnt).is_none()
-                            && def_block[cnt.0 as usize] == bi
+                            && self.flags_of[v.0 as usize].is_none()
+                            && !self.fold[v.0 as usize] =>
+                    {
+                        let ty = f.ty(v);
+                        let bits = ty.bits() as u64;
+                        if let Some(k2) = self.konst(cnt) {
+                            if k2 > 0
+                                && k2 < bits
+                                && def_block[lhs.0 as usize] == bi
+                                && self.uses[lhs.0 as usize] == 1
+                                && self.flags_of[lhs.0 as usize].is_none()
+                                && !self.fold[lhs.0 as usize]
+                                && f.ty(lhs) == ty
+                            {
+                                match (sop, f.op(lhs)) {
+                                    (BinOp::Ashr | BinOp::Lshr, Op::Bin(BinOp::Shl, _, k1))
+                                        if self.konst(k1).is_some_and(|c| c > 0 && c < bits) =>
+                                    {
+                                        self.fold[lhs.0 as usize] = true;
+                                    }
+                                    (BinOp::Shl, Op::Bin(BinOp::And, _, m))
+                                        if self.konst(m).is_some_and(|mask| {
+                                            mask > 0 && (mask & (mask + 1)) == 0
+                                        }) =>
+                                    {
+                                        self.fold[lhs.0 as usize] = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        } else if def_block[cnt.0 as usize] == bi
                             && self.uses[cnt.0 as usize] == 1
                             && self.flags_of[cnt.0 as usize].is_none()
                             && !self.fold[cnt.0 as usize]
                             && let Op::Bin(BinOp::And, _, m) = f.op(cnt)
-                            && self.konst(m) == Some((f.ty(v).bits() - 1) as u64) =>
-                    {
-                        self.fold[cnt.0 as usize] = true;
+                            && self.konst(m) == Some(bits - 1)
+                        {
+                            self.fold[cnt.0 as usize] = true;
+                        }
                     }
                     // `Trunc.I8(Insert(_, Cast(Zext, c: B1), 0))` (`setcc al; movzx eax, al`):
                     // fold the dead `Insert` when only its low byte is read.
@@ -3667,9 +3726,8 @@ impl<'a> Lower<'a> {
                 ..
             }
         );
-        // Non-float JP/JNP tests parity in NZCV and clobbers `fl`; float JP/JNP
-        // without FlagM2 needs temp registers after the branch for AXFLAG emulation.
-        if matches!(cc, Cc::P | Cc::Np) && (!is_fcmp || !self.feat.flagm2) {
+        // Non-float JP/JNP tests parity in NZCV and clobbers `fl`.
+        if matches!(cc, Cc::P | Cc::Np) && !is_fcmp {
             return Ok(false);
         }
         self.leave_x87_fp();
@@ -3700,8 +3758,10 @@ impl<'a> Lower<'a> {
                 }
             }
             Form::Fcmp => {
-                l.emit(Inst::Axflag);
-                l.emit(Inst::Cfinv);
+                l.emit_fcmp_axflag_seq();
+                if need_cf {
+                    l.emit(Inst::Cfinv);
+                }
             }
         };
         self.out.push(MInst::Label(then_label));
@@ -5188,19 +5248,84 @@ impl<'a> Lower<'a> {
                 }
             }
             Op::Select(c, a, b) => {
-                let ra = self.val(a)?;
-                let rb = self.val(b)?;
+                let sz = sz_of(ty);
+                let ka = self.konst(a);
+                let kb = self.konst(b);
+                let all1 = full.then_some(ty.mask());
+                let is_add1 = |x: Value, y: Value| -> bool {
+                    full && matches!(self.f.op(x), Op::Bin(BinOp::Add, l, r)
+                        if (l == y && self.konst(r) == Some(1))
+                            || (r == y && self.konst(l) == Some(1)))
+                };
+                let is_not = |x: Value, y: Value| -> bool {
+                    full && matches!(self.f.op(x), Op::Un(UnOp::Not, u) if u == y)
+                };
+                let is_neg = |x: Value, y: Value| -> bool {
+                    full && (matches!(self.f.op(x), Op::Un(UnOp::Neg, u) if u == y)
+                        || matches!(self.f.op(x), Op::Bin(BinOp::Sub, z, u)
+                            if u == y && self.konst(z) == Some(0)))
+                };
+                // Lower constant / unary-offset selects directly into `csinc`/`csinv`/`csneg`
+                // without materialising `1`, `-1`, `x + 1`, `~x`, or `-x`.
+                let (op, rn, rm, inv, z) = if ka == Some(0) && kb == Some(1) {
+                    (CsOp::Csinc, ZR, ZR, false, true)
+                } else if ka == Some(1) && kb == Some(0) {
+                    (CsOp::Csinc, ZR, ZR, true, true)
+                } else if all1.is_some() && ka == Some(0) && kb == all1 {
+                    (CsOp::Csinv, ZR, ZR, false, true)
+                } else if all1.is_some() && ka == all1 && kb == Some(0) {
+                    (CsOp::Csinv, ZR, ZR, true, true)
+                } else if is_add1(b, a) {
+                    let ra = self.val(a)?;
+                    (CsOp::Csinc, ra, ra, false, true)
+                } else if is_add1(a, b) {
+                    let rb = self.val(b)?;
+                    (CsOp::Csinc, rb, rb, true, true)
+                } else if is_not(b, a) {
+                    let ra = self.val(a)?;
+                    (CsOp::Csinv, ra, ra, false, true)
+                } else if is_not(a, b) {
+                    let rb = self.val(b)?;
+                    (CsOp::Csinv, rb, rb, true, true)
+                } else if is_neg(b, a) {
+                    let ra = self.val(a)?;
+                    (CsOp::Csneg, ra, ra, false, true)
+                } else if is_neg(a, b) {
+                    let rb = self.val(b)?;
+                    (CsOp::Csneg, rb, rb, true, true)
+                } else if kb == Some(1) {
+                    let ra = self.val(a)?;
+                    (CsOp::Csinc, ra, ZR, false, full || self.zx[a.0 as usize])
+                } else if ka == Some(1) {
+                    let rb = self.val(b)?;
+                    (CsOp::Csinc, rb, ZR, true, full || self.zx[b.0 as usize])
+                } else if all1.is_some() && kb == all1 {
+                    let ra = self.val(a)?;
+                    (CsOp::Csinv, ra, ZR, false, true)
+                } else if all1.is_some() && ka == all1 {
+                    let rb = self.val(b)?;
+                    (CsOp::Csinv, rb, ZR, true, true)
+                } else {
+                    let ra = self.val(a)?;
+                    let rb = self.val(b)?;
+                    (
+                        CsOp::Csel,
+                        ra,
+                        rb,
+                        false,
+                        full || (self.zx[a.0 as usize] && self.zx[b.0 as usize]),
+                    )
+                };
                 let cond = self.cond_of(c)?;
                 let d = self.new_v();
                 self.emit(Inst::Csel {
-                    op: CsOp::Csel,
-                    sz: sz_of(ty),
+                    op,
+                    sz,
                     rd: d,
-                    rn: ra,
-                    rm: rb,
-                    cond,
+                    rn,
+                    rm,
+                    cond: if inv { cond.invert() } else { cond },
                 });
-                let z = full || (self.zx[a.0 as usize] && self.zx[b.0 as usize]);
                 self.set(v, d, z);
             }
             Op::Flags {
@@ -5342,7 +5467,8 @@ impl<'a> Lower<'a> {
                             let mask = self.v3(V3Op::Fcmgt, esz, x, y);
                             if self.uses[a.0 as usize] == 1
                                 && a != b
-                                && matches!(self.f.op(a), Op::GetXmm(x) if (self.written_xmm >> x) & 1 != 0)
+                                && matches!(self.f.op(a), Op::Param(..) | Op::GetXmm(_))
+                                && !matches!(self.f.op(a), Op::GetXmm(x) if (self.written_xmm >> x) & 1 == 0)
                             {
                                 let d = self.copy_q(a)?;
                                 self.emit(Inst::Bif {
@@ -5353,7 +5479,8 @@ impl<'a> Lower<'a> {
                                 d
                             } else if self.uses[b.0 as usize] == 1
                                 && a != b
-                                && matches!(self.f.op(b), Op::GetXmm(x) if (self.written_xmm >> x) & 1 != 0)
+                                && matches!(self.f.op(b), Op::Param(..) | Op::GetXmm(_))
+                                && !matches!(self.f.op(b), Op::GetXmm(x) if (self.written_xmm >> x) & 1 == 0)
                             {
                                 let d = self.copy_q(b)?;
                                 self.emit(Inst::Bit {
@@ -8426,26 +8553,26 @@ impl<'a> Lower<'a> {
                 self.vlog(VLog::Orr, keep, flip)
             }
             VOp::MulHrsw => {
+                // `((s16 * s16) + 0x4000) >> 15` low 16 bits == `rshrn #15` on the 32-bit
+                // signed product (even for `-32768 * -32768 = 0x4000_0000 -> 0x8000`).
                 let lo = self.mull(true, 1, false, ra, rb);
                 let hi = self.mull(true, 1, true, ra, rb);
-                let c = self.mov_const(0x4000, Sz::W);
-                let bias = self.new_q();
-                self.emit(Inst::DupGpr {
-                    esz: 2,
-                    rd: bias,
-                    rn: c,
+                let d = self.new_q();
+                self.emit(Inst::VShift {
+                    op: VSh::Rshrn,
+                    esz: 1,
+                    q: false,
+                    rd: d,
+                    rn: lo,
+                    amt: 15,
                 });
-                let lo = self.v3(V3Op::Add, 2, lo, bias);
-                let hi = self.v3(V3Op::Add, 2, hi, bias);
-                let lo = self.vshift(VSh::Sshr, 2, lo, 15);
-                let hi = self.vshift(VSh::Sshr, 2, hi, 15);
-                let d = self.v2(V2Op::Xtn, 1, false, lo);
-                self.emit(Inst::V2 {
-                    op: V2Op::Xtn,
+                self.emit(Inst::VShift {
+                    op: VSh::Rshrn,
                     esz: 1,
                     q: true,
                     rd: d,
                     rn: hi,
+                    amt: 15,
                 });
                 d
             }
@@ -9072,25 +9199,112 @@ impl<'a> Lower<'a> {
         }
         let in_a = (0..n).filter(|&i| sel[i as usize] == i).count();
         let in_b = (0..n).filter(|&i| sel[i as usize] == n + i).count();
-        // Check whether a single-source `ext ra, ra, #(j<<esz)` places strictly more
-        // lanes in their final positions (turns 3D cross-product `0xC9` `[1,2,0,3]` and
-        // `0xD2` `[2,0,1,3]` from 4 insns into 3: `ext + 2×ins`).
-        let mut best_ext: Option<(u8, usize)> = None;
-        for j in 1..n {
-            let hits = (0..n).filter(|&i| sel[i as usize] == (i + j) % n).count();
-            if hits > in_a.max(in_b) && best_ext.is_none_or(|(_, bh)| hits > bh) {
-                best_ext = Some((j, hits));
+        // Check whether a 2-instruction `ext`/`zip`/`uzp`/`trn` + 1×`ins` beats
+        // `copy_q + k×ins` (covers 2-source `shufps`/`blendps` and 3D cross-products).
+        let mut best_ext: Option<(u8, Reg, u8, Reg, u8, usize)> = None;
+        for &(x, rx, y, ry) in pairs {
+            for j in 1..n {
+                let hits = (0..n)
+                    .filter(|&i| {
+                        let want = if j + i < n { x + j + i } else { y + j + i - n };
+                        sel[i as usize] == want
+                    })
+                    .count();
+                if hits > in_a.max(in_b) && best_ext.is_none_or(|t| hits > t.5) {
+                    best_ext = Some((x, rx, y, ry, j, hits));
+                }
             }
         }
-        let (d, fixed, ext_j) = if let Some((j, _)) = best_ext {
+        if best_ext.is_none_or(|t| t.5 < (n - 1) as usize) && in_a.max(in_b) < (n - 1) as usize {
+            for &(x, rx, y, ry) in pairs {
+                for op in [
+                    V3Op::Zip1,
+                    V3Op::Zip2,
+                    V3Op::Uzp1,
+                    V3Op::Uzp2,
+                    V3Op::Trn1,
+                    V3Op::Trn2,
+                ] {
+                    let mut miss = u8::MAX;
+                    let mut misses = 0u8;
+                    for i in 0..n {
+                        let want = match op {
+                            V3Op::Zip1 => {
+                                if i & 1 == 0 {
+                                    x + i / 2
+                                } else {
+                                    y + i / 2
+                                }
+                            }
+                            V3Op::Zip2 => {
+                                if i & 1 == 0 {
+                                    x + half + i / 2
+                                } else {
+                                    y + half + i / 2
+                                }
+                            }
+                            V3Op::Uzp1 => {
+                                if i < half {
+                                    x + 2 * i
+                                } else {
+                                    y + 2 * (i - half)
+                                }
+                            }
+                            V3Op::Uzp2 => {
+                                if i < half {
+                                    x + 2 * i + 1
+                                } else {
+                                    y + 2 * (i - half) + 1
+                                }
+                            }
+                            V3Op::Trn1 => {
+                                if i & 1 == 0 {
+                                    x + i
+                                } else {
+                                    y + i - 1
+                                }
+                            }
+                            V3Op::Trn2 => {
+                                if i & 1 == 0 {
+                                    x + i + 1
+                                } else {
+                                    y + i
+                                }
+                            }
+                            _ => unreachable!(),
+                        };
+                        if sel[i as usize] != want {
+                            miss = i;
+                            misses += 1;
+                            if misses > 1 {
+                                break;
+                            }
+                        }
+                    }
+                    if misses == 1 {
+                        let d = self.v3(op, esz, rx, ry);
+                        let (rn, si) = src(sel[miss as usize]);
+                        self.emit(Inst::InsElem {
+                            esz,
+                            rd: d,
+                            di: miss,
+                            rn,
+                            si,
+                        });
+                        return Ok(d);
+                    }
+                }
+            }
+        }
+        let (d, fixed, ext_cfg) = if let Some((x, rx, y, ry, j, _)) = best_ext {
             let d = self.new_q();
             self.emit(Inst::Ext {
                 rd: d,
-                rn: ra,
-                rm: ra,
+                rn: rx,
+                rm: ry,
                 idx: j << esz,
             });
-            (d, u8::MAX, Some(j))
+            (d, u8::MAX, Some((x, y, j)))
         } else if in_a == 0 && in_b == 0 {
             let (rn, si) = src(sel[0]);
             let d = self.new_q();
@@ -9101,11 +9315,12 @@ impl<'a> Lower<'a> {
         } else {
             (self.copy_q(a)?, u8::MAX, None)
         };
-        let base_b = ext_j.is_none() && in_b > in_a;
+        let base_b = ext_cfg.is_none() && in_b > in_a;
         for i in 0..n {
             let s = sel[i as usize];
-            let placed = if let Some(j) = ext_j {
-                s == (i + j) % n
+            let placed = if let Some((x, y, j)) = ext_cfg {
+                let want = if j + i < n { x + j + i } else { y + j + i - n };
+                s == want
             } else if fixed != u8::MAX {
                 s == fixed
             } else if base_b {
@@ -9148,6 +9363,24 @@ impl<'a> Lower<'a> {
                 amt: half - packed,
             });
             packed *= 2;
+        }
+        if esz == 0 {
+            // Pack byte 8 into byte 1 inside NEON, then one 16-bit `umov` (1 domain hop).
+            self.emit(Inst::InsElem {
+                esz: 0,
+                rd: t,
+                di: 1,
+                rn: t,
+                si: 8,
+            });
+            let d = self.new_v();
+            self.emit(Inst::Umov {
+                esz: 1,
+                rd: d,
+                rn: t,
+                si: 0,
+            });
+            return Ok(d);
         }
         let lo = self.new_v();
         self.emit(Inst::Umov {
@@ -11067,8 +11300,68 @@ impl<'a> Lower<'a> {
         };
         match op {
             BinOp::Add | BinOp::Sub => {
-                // Fuse single-use `Mul` into `madd` / `msub`.
+                // Fuse single-use `Mul` into `madd` / `msub`, or folded `zext(cond)` into `cinc` / `csetm`.
                 if fl.is_none() && !narrow && matches!(ty, Ty::I32 | Ty::I64) {
+                    let zext_cond = |z: Value| -> Option<Value> {
+                        if self.fold[z.0 as usize]
+                            && self.vreg[z.0 as usize].is_none()
+                            && let Op::Cast(Cast::Zext, c) = self.f.op(z)
+                        {
+                            Some(c)
+                        } else {
+                            None
+                        }
+                    };
+                    if op == BinOp::Add
+                        && let Some(c) = zext_cond(b)
+                    {
+                        let cond = self.cond_of(c)?;
+                        let d = self.new_v();
+                        self.emit(Inst::Csel {
+                            op: CsOp::Csinc,
+                            sz,
+                            rd: d,
+                            rn: ra,
+                            rm: ra,
+                            cond: cond.invert(),
+                        });
+                        self.set(v, d, true);
+                        return Ok(());
+                    }
+                    if op == BinOp::Add
+                        && let Some(c) = zext_cond(a)
+                    {
+                        let rb = self.val(b)?;
+                        let cond = self.cond_of(c)?;
+                        let d = self.new_v();
+                        self.emit(Inst::Csel {
+                            op: CsOp::Csinc,
+                            sz,
+                            rd: d,
+                            rn: rb,
+                            rm: rb,
+                            cond: cond.invert(),
+                        });
+                        self.set(v, d, true);
+                        return Ok(());
+                    }
+                    if op == BinOp::Sub
+                        && self.konst(a) == Some(0)
+                        && let Some(c) = zext_cond(b)
+                    {
+                        let cond = self.cond_of(c)?;
+                        let d = self.new_v();
+                        self.emit(Inst::Csel {
+                            op: CsOp::Csinv,
+                            sz,
+                            rd: d,
+                            rn: ZR,
+                            rm: ZR,
+                            cond: cond.invert(),
+                        });
+                        self.set(v, d, true);
+                        return Ok(());
+                    }
                     let mul_args = |m: Value| -> Option<(Value, Value)> {
                         if self.fold[m.0 as usize]
                             && self.vreg[m.0 as usize].is_none()
@@ -11126,6 +11419,43 @@ impl<'a> Lower<'a> {
                 }
                 let d = if only_flags { ZR } else { self.new_v() };
                 let sub = op == BinOp::Sub;
+                // Non-flag `RSP +/- small_off` relative to live hardware `SP` uses `SP` directly,
+                // letting `ra.rs` delete an otherwise-dead `mov x, sp` for `GetReg(RSP)`.
+                if fl.is_none()
+                    && !self.f.x86
+                    && sz == Sz::X
+                    && d != ZR
+                    && let Some(cur) = self.cur_sp
+                    && let Some(c) = kb
+                    && (c <= 4096 || c.wrapping_neg() <= 4096)
+                {
+                    let off = if sub {
+                        (c as i64).wrapping_neg()
+                    } else {
+                        c as i64
+                    };
+                    if let Some(delta) = self.sp_delta(SpState::Val(a, off), cur)
+                        && let Some((imm, lsl12)) =
+                            u64::try_from(delta.unsigned_abs()).ok().and_then(imm12)
+                    {
+                        self.emit(Inst::AddImm {
+                            op: if delta < 0 { AddOp::Sub } else { AddOp::Add },
+                            sz: Sz::X,
+                            rd: d,
+                            rn: Reg::P(PReg::SP),
+                            imm12: imm,
+                            lsl12,
+                        });
+                        self.set(v, d, true);
+                        return Ok(());
+                    }
+                }
+                let sp_rn = (!self.f.x86
+                    && sz == Sz::X
+                    && self.cur_sp == Some(SpState::Entry)
+                    && self.f.op(a) == Op::GetReg(Gpr::RSP))
+                .then_some(Reg::P(PReg::SP));
+                let rn_imm = sp_rn.unwrap_or(ra);
                 let arith = |s: bool, sub: bool| match (s, sub) {
                     (false, false) => AluOp::Add,
                     (false, true) => AluOp::Sub,
@@ -11133,7 +11463,7 @@ impl<'a> Lower<'a> {
                     (true, true) => AluOp::Subs,
                 };
                 let imm = kb.and_then(|c| {
-                    if ra == ZR {
+                    if rn_imm == ZR {
                         return None;
                     }
                     if let Some(i) = imm12(c) {
@@ -11167,7 +11497,7 @@ impl<'a> Lower<'a> {
                         op,
                         sz,
                         rd,
-                        rn: ra,
+                        rn: rn_imm,
                         imm12: i,
                         lsl12,
                     });
@@ -11348,10 +11678,27 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// Before an ADDS/SUBS whose flags every reachable exit stores: `a ^ b` for AF.
-    fn pre_store(&mut self, fl: Option<Value>, ra: Reg, b: Value) -> Result<Option<Reg>, Error> {
+    /// Before an ADDS/SUBS whose flags every reachable exit stores: `a ^ b` for AF
+    /// (`Some(None)` when AF is statically 0, e.g. `(c & 0xf) == 0`).
+    fn pre_store(
+        &mut self,
+        fl: Option<Value>,
+        ra: Reg,
+        b: Value,
+    ) -> Result<Option<Option<Reg>>, Error> {
         match fl {
-            Some(f) if self.eager_flags[f.0 as usize] => Ok(Some(self.eor_val(ra, b)?)),
+            Some(f) if self.eager_flags[f.0 as usize] => {
+                if let Some(c) = self.konst(b) {
+                    if (c & 0xf) == 0 {
+                        return Ok(Some(None));
+                    }
+                    if (c & 0x10) == 0 {
+                        return Ok(Some(Some(ra)));
+                    }
+                    return Ok(Some(Some(self.logimm(LogOp::Eor, Sz::X, ra, 0x10))));
+                }
+                Ok(Some(Some(self.eor_val(ra, b)?)))
+            }
             _ => Ok(None),
         }
     }
@@ -11363,7 +11710,7 @@ impl<'a> Lower<'a> {
         fl: Option<Value>,
         sub: bool,
         full: bool,
-        pre: Option<Reg>,
+        pre: Option<Option<Reg>>,
     ) -> Result<(), Error> {
         if d != ZR {
             self.set(v, d, full);
@@ -11372,8 +11719,17 @@ impl<'a> Lower<'a> {
             self.nzcv = Some((f, if sub { Form::Sub } else { Form::Add }));
             if let Some(x) = pre {
                 self.store_pf(d);
-                let t = self.alu(AluOp::Eor, Sz::X, x, d);
-                self.store_byte(t, state::AF);
+                match x {
+                    None => self.store_byte(ZR, state::AF),
+                    Some(x) => {
+                        let t = if x == d {
+                            ZR
+                        } else {
+                            self.alu(AluOp::Eor, Sz::X, x, d)
+                        };
+                        self.store_byte(t, state::AF);
+                    }
+                }
                 self.mark_stored(f);
             }
             if sub && self.eager_flags[f.0 as usize] && !self.needs_sub_form[f.0 as usize] {
@@ -11427,6 +11783,63 @@ impl<'a> Lower<'a> {
         let sz = sz_of(ty);
         if let Some(k) = self.konst(b) {
             let k = k as u32;
+            // Fold `Ashr/Lshr(Shl(x, k1), k2)` -> `sbfx`/`sbfiz`/`ubfx`/`ubfiz`
+            // and `Shl(And(x, (1<<w)-1), k)` -> `ubfiz`.
+            if full
+                && k > 0
+                && k < bits
+                && self.fold[a.0 as usize]
+                && self.vreg[a.0 as usize].is_none()
+            {
+                match (op, self.f.op(a)) {
+                    (BinOp::Ashr | BinOp::Lshr, Op::Bin(BinOp::Shl, x, k1))
+                        if let Some(c1) = self.konst(k1).filter(|&c| c > 0 && c < bits as u64) =>
+                    {
+                        let k1 = c1 as u32;
+                        let rx = self.val(x)?;
+                        let d = self.new_v();
+                        let bop = if op == BinOp::Ashr {
+                            BfOp::Sbfm
+                        } else {
+                            BfOp::Ubfm
+                        };
+                        let (immr, imms) = if k >= k1 {
+                            (k - k1, bits - 1 - k1)
+                        } else {
+                            (bits - (k1 - k), bits - 1 - k1)
+                        };
+                        self.emit(Inst::Bitfield {
+                            op: bop,
+                            sz,
+                            rd: d,
+                            rn: rx,
+                            immr: immr as u8,
+                            imms: imms as u8,
+                        });
+                        self.set(v, d, true);
+                        return Ok(());
+                    }
+                    (BinOp::Shl, Op::Bin(BinOp::And, x, m))
+                        if let Some(mask) =
+                            self.konst(m).filter(|&m| m > 0 && (m & (m + 1)) == 0) =>
+                    {
+                        let w = mask.trailing_ones().min(bits - k);
+                        let rx = self.val(x)?;
+                        let d = self.new_v();
+                        self.emit(Inst::Bitfield {
+                            op: BfOp::Ubfm,
+                            sz,
+                            rd: d,
+                            rn: rx,
+                            immr: (bits - k) as u8,
+                            imms: (w - 1) as u8,
+                        });
+                        self.set(v, d, true);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
             let ra = self.val(a)?;
             if k == 0 {
                 let z = self.zx[a.0 as usize];
@@ -11979,23 +12392,36 @@ impl<'a> Lower<'a> {
         let ty = self.f.ty(a);
         let ra = self.widen32(a, signed)?;
         let sz = sz_of(ty);
-        match self
-            .konst(b)
+        let kb = self.konst(b).map(|c| c & ty.mask());
+        if let Some((i, lsl12)) = kb
             .and_then(imm12)
             .filter(|_| ra != ZR && (ty.bits() >= 32 || !signed))
         {
-            Some((i, lsl12)) => self.emit(Inst::AddImm {
+            self.emit(Inst::AddImm {
                 op: AddOp::Subs,
                 sz,
                 rd: ZR,
                 rn: ra,
                 imm12: i,
                 lsl12,
-            }),
-            None => {
-                let rb = self.widen32(b, signed)?;
-                self.alu_to(AluOp::Subs, sz, ZR, ra, rb, Shift::Lsl, 0);
-            }
+            });
+        } else if ty.bits() >= 32
+            && ra != ZR
+            && let Some(c) = kb.filter(|&c| c != 0)
+            && let Some((i, lsl12)) = imm12(c.wrapping_neg() & ty.mask())
+        {
+            // `cmp ra, -k` == `cmn ra, #k`: exact N/Z/C/V for `1 <= k <= 0xfff000 < 2^(bits-1)`.
+            self.emit(Inst::AddImm {
+                op: AddOp::Adds,
+                sz,
+                rd: ZR,
+                rn: ra,
+                imm12: i,
+                lsl12,
+            });
+        } else {
+            let rb = self.widen32(b, signed)?;
+            self.alu_to(AluOp::Subs, sz, ZR, ra, rb, Shift::Lsl, 0);
         }
         Ok(match cc {
             IntCc::Eq => Cond::Eq,
@@ -12218,12 +12644,33 @@ impl<'a> Lower<'a> {
         self.emit_sp(want)
     }
 
+    /// True when hardware `SP` currently holds exact region-entry `RSP`.
+    pub(super) fn cur_sp_is_entry(&self) -> bool {
+        self.cur_sp == Some(SpState::Entry)
+    }
+
     /// Emit an `SP` update so hardware `SP` holds `want`, if it does not already.
     pub(super) fn emit_sp(&mut self, want: SpState) -> Result<(), Error> {
         if let Some(cur) = self.cur_sp
-            && self.sp_delta(want, cur) == Some(0)
+            && let Some(delta) = self.sp_delta(want, cur)
         {
-            return Ok(());
+            if delta == 0 {
+                return Ok(());
+            }
+            if !self.f.x86
+                && let Some((imm, lsl12)) = u64::try_from(delta.unsigned_abs()).ok().and_then(imm12)
+            {
+                self.emit(Inst::AddImm {
+                    op: if delta < 0 { AddOp::Sub } else { AddOp::Add },
+                    sz: Sz::X,
+                    rd: Reg::P(PReg::SP),
+                    rn: Reg::P(PReg::SP),
+                    imm12: imm,
+                    lsl12,
+                });
+                self.cur_sp = Some(want);
+                return Ok(());
+            }
         }
         match want {
             SpState::Entry => {
@@ -12537,12 +12984,28 @@ impl<'a> Lower<'a> {
     fn emit_shared_trap(
         out: &mut Vec<MInst>,
         glue: &mut Option<Label>,
+        reason_labels: &mut [(Reason, Label); 8],
+        reason_len: &mut usize,
         labels: &mut u32,
         pc: u64,
         reason: Reason,
     ) {
         for i in mov_imm_seq(Reg::P(SCRATCH0), ZR, pc, Sz::X) {
             out.push(MInst::I(i));
+        }
+        if let Some(&(_, rl)) = reason_labels[..*reason_len]
+            .iter()
+            .find(|&&(r, _)| r == reason)
+        {
+            out.push(MInst::I(Inst::B(rl)));
+            return;
+        }
+        if *reason_len < reason_labels.len() {
+            let rl = Label(*labels);
+            *labels += 1;
+            reason_labels[*reason_len] = (reason, rl);
+            *reason_len += 1;
+            out.push(MInst::Label(rl));
         }
         out.push(MInst::I(Inst::MovWide {
             op: MovOp::Z,
@@ -12625,6 +13088,8 @@ impl<'a> Lower<'a> {
                     Self::emit_shared_trap(
                         &mut self.stubs,
                         &mut self.trap_glue_label,
+                        &mut self.trap_reason_labels,
+                        &mut self.trap_reason_len,
                         &mut self.labels,
                         target,
                         Reason::Timeout,
@@ -12750,6 +13215,8 @@ impl<'a> Lower<'a> {
                     Self::emit_shared_trap(
                         &mut self.stubs,
                         &mut self.trap_glue_label,
+                        &mut self.trap_reason_labels,
+                        &mut self.trap_reason_len,
                         &mut self.labels,
                         target,
                         Reason::Timeout,
@@ -12985,6 +13452,8 @@ impl<'a> Lower<'a> {
                 Self::emit_shared_trap(
                     &mut self.out,
                     &mut self.trap_glue_label,
+                    &mut self.trap_reason_labels,
+                    &mut self.trap_reason_len,
                     &mut self.labels,
                     pc,
                     reason,
