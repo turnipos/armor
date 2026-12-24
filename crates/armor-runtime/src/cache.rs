@@ -1305,8 +1305,12 @@ struct Inner {
     /// proved read-only host page address to active-arena slots that relied on
     /// that page being read-only.
     ro_deps_by_page: BTreeMap<u64, Vec<u32>>,
-    /// Fallback slot list for `.armorcache`-loaded regions whose `used_ro_hint`
-    /// predates per-page RO range tracking.
+    /// Per-module slot lists for `.armorcache`-loaded `used_ro_hint` regions,
+    /// keyed by `(mod_base, mod_end)` so unloading or tainting an unrelated DLL
+    /// never unlinks another module's warm-loaded regions.
+    ro_blocks_by_mod: BTreeMap<(u64, u64), Vec<u32>>,
+    /// Fallback slot list for live regions whose `used_ro_hint` lacked explicit
+    /// per-page RO range tracking.
     ro_blocks_legacy: Vec<u32>,
     /// Live regions compiled with unmasked `#XM` exception masks (`masks != 0x3f`),
     /// kept out of L2/L1/RAS so the all-masked (`0x3f`) fast path stays untouched.
@@ -2036,6 +2040,10 @@ pub struct Cache<H: Host> {
     page_mut_seq: AtomicU64,
     has_single: AtomicBool,
     hints_gen: AtomicU64,
+    /// Count of in-flight `invalidate_readonly_hints` calls whose `make_writable`
+    /// actually removed/split a `readonly_ranges` entry and are still running
+    /// `taint_ro_range` + `unlink_ro_deps`.
+    ro_invalidating: AtomicU32,
     /// Timestamp (`host.now_ns()`) of the last quiescent `.armorcache` checkpoint.
     disk_checkpoint_ns: AtomicU64,
     /// Bumped under the `disk` lock whenever an invalidation touches a
@@ -2838,6 +2846,7 @@ impl<H: Host> Cache<H> {
             by_guest_free: NO_BY_GUEST,
             flag_deps_by_target: BTreeMap::new(),
             ro_deps_by_page: BTreeMap::new(),
+            ro_blocks_by_mod: BTreeMap::new(),
             ro_blocks_legacy: Vec::new(),
             unmasked: BTreeMap::new(),
             native_stubs: BTreeMap::new(),
@@ -2907,6 +2916,7 @@ impl<H: Host> Cache<H> {
             page_mut_seq: AtomicU64::new(0),
             has_single: AtomicBool::new(false),
             hints_gen: AtomicU64::new(0),
+            ro_invalidating: AtomicU32::new(0),
             disk_checkpoint_ns: AtomicU64::new(0),
             disk_inval_seq: AtomicU64::new(0),
             cold,
@@ -3102,6 +3112,19 @@ impl<H: Host> Cache<H> {
         let page_hi = hi.saturating_add(ps - 1) & !(ps - 1);
         let mut g = self.lock_code(None);
         let mut slots = core::mem::take(&mut g.ro_blocks_legacy);
+        if !g.ro_blocks_by_mod.is_empty() && lo < hi {
+            let mods: Vec<(u64, u64)> = g
+                .ro_blocks_by_mod
+                .keys()
+                .copied()
+                .filter(|&(m_base, m_end)| m_base < hi && m_end > lo)
+                .collect();
+            for k in mods {
+                if let Some(s) = g.ro_blocks_by_mod.remove(&k) {
+                    slots.extend(s);
+                }
+            }
+        }
         if !g.ro_deps_by_page.is_empty() && page_lo < page_hi {
             let pages: Vec<u64> = g
                 .ro_deps_by_page
@@ -3133,15 +3156,42 @@ impl<H: Host> Cache<H> {
         if !Self::bloom_may_hit(&self.module_bloom, lo, hi) {
             return 0;
         }
-        if self.cfg.disk_cache {
-            self.disk_invalidate(lo, hi, |d| d.taint_writable_range(lo, hi));
+        struct RoInvalGuard<'a>(&'a AtomicU32);
+        impl Drop for RoInvalGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
         }
-        {
+        let ro_changed = {
             let mut h = self.cold.hints.lock_with(|| {});
             let (changed, _) = h.make_writable(lo, hi);
             if changed {
                 self.hints_gen.fetch_add(1, Ordering::AcqRel);
+                self.ro_invalidating.fetch_add(1, Ordering::AcqRel);
             }
+            changed
+        };
+        if !ro_changed {
+            // Still remove any `exec_ranges` code pages overlapping `[lo, hi)`
+            // (e.g. `VirtualProtect(RW)` on `.text` before first miss), without
+            // tainting `ro_tainted` or unlinking unrelated RO-hinted regions.
+            if self.cfg.disk_cache {
+                self.disk_invalidate(lo, hi, |d| d.taint_writable_range(lo, hi));
+            }
+            // Wait if a concurrent `VirtualProtect` on the same RO range is
+            // still finishing `taint_ro_range` + `unlink_ro_deps`.
+            while self.ro_invalidating.load(Ordering::Acquire) != 0 {
+                self.host.yield_now();
+            }
+            return 0;
+        }
+        let _guard = RoInvalGuard(&self.ro_invalidating);
+        if self.cfg.disk_cache {
+            self.disk_invalidate(lo, hi, |d| {
+                let a = d.taint_writable_range(lo, hi);
+                let b = d.taint_ro_range(lo, hi);
+                a || b
+            });
         }
         self.unlink_ro_deps(lo, hi)
     }
@@ -5641,7 +5691,7 @@ impl<H: Host> Cache<H> {
         if !self.cfg.disk_cache {
             return None;
         }
-        let (base, identity, filename, exec_ranges, code_ranges) = loop {
+        let (base, identity, filename, exec_ranges, code_ranges, ro_tainted) = loop {
             let state = self.cold.disk.lock_with(|| {}).begin_load_for_pc(rip);
             match state {
                 None => return None,
@@ -5669,8 +5719,8 @@ impl<H: Host> Cache<H> {
                         }
                     }
                 }
-                Some((base, LoadState::Unloaded, Some((id, fname, exec, code)))) => {
-                    break (base, id, fname, exec, code);
+                Some((base, LoadState::Unloaded, Some((id, fname, exec, code, ro_t)))) => {
+                    break (base, id, fname, exec, code, ro_t);
                 }
                 Some((_, LoadState::Unloaded, None)) => return None,
             }
@@ -5683,6 +5733,7 @@ impl<H: Host> Cache<H> {
             identity,
             &filename,
             [&exec_ranges, &code_ranges],
+            ro_tainted,
         );
         let dt = self.host.now_ns().saturating_sub(t0);
         self.stats.disk_load_ns.fetch_add(dt, Ordering::Relaxed);
@@ -5992,6 +6043,7 @@ impl<H: Host> Cache<H> {
     /// compact 8 B/record [`LazyExec`] index and demand-publish only the tight
     /// cluster around `rip`.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn load_claimed_module(
         &self,
         st: *mut CpuState,
@@ -6000,6 +6052,7 @@ impl<H: Host> Cache<H> {
         identity: crate::hints::PeIdentity,
         filename: &str,
         [exec_ranges, code_ranges]: [&[armor_core::policy::AddrRange]; 2],
+        ro_tainted: Arc<AtomicBool>,
     ) -> Option<Target> {
         use crate::diskcache::{
             CacheKey, EAGER_BATCH_CHUNK, LAZY_EXEC_THRESHOLD, Lazy, LazyExec,
@@ -6067,10 +6120,10 @@ impl<H: Host> Cache<H> {
         // tight clusters on miss instead of stalling for ~1.5s under `CodeLock`.
         if exec_spans.len() > LAZY_EXEC_THRESHOLD {
             let lazy_exec_count = exec_spans.len();
-            let ro_hints_gen = if exec_spans.iter().any(RecordSpan::used_ro_hint) {
+            let lazy_ro_tainted = if exec_spans.iter().any(RecordSpan::used_ro_hint) {
                 let mut h = self.cold.hints.lock_with(|| {});
                 h.mark_all_ro_cached();
-                Some(self.hints_gen.load(Ordering::Acquire))
+                Some(ro_tainted)
             } else {
                 None
             };
@@ -6101,7 +6154,7 @@ impl<H: Host> Cache<H> {
                 None
             };
             let lazy_exec =
-                LazyExec::from_backing(backing, lazy_exec_index, ro_hints_gen, load_disk_seq);
+                LazyExec::from_backing(backing, lazy_exec_index, lazy_ro_tainted, load_disk_seq);
             let has_le = lazy_exec.is_some();
             let retired = {
                 let mut d = self.cold.disk.lock_with(|| {});
@@ -6156,10 +6209,10 @@ impl<H: Host> Cache<H> {
             &mut rejected,
         );
 
-        let ro_hints_gen = if exec_spans.iter().any(RecordSpan::used_ro_hint) {
+        let eager_ro_tainted = if exec_spans.iter().any(RecordSpan::used_ro_hint) {
             let mut h = self.cold.hints.lock_with(|| {});
             h.mark_all_ro_cached();
-            Some(self.hints_gen.load(Ordering::Acquire))
+            Some(ro_tainted)
         } else {
             None
         };
@@ -6176,7 +6229,7 @@ impl<H: Host> Cache<H> {
                     identity.size_of_image,
                     &buf,
                     chunk,
-                    ro_hints_gen,
+                    eager_ro_tainted.as_deref(),
                     &mut slot.batch,
                     Some((load_disk_seq, base, end)),
                     load_epoch,
@@ -6429,7 +6482,7 @@ impl<H: Host> Cache<H> {
                 cluster.img_size,
                 &backing,
                 &spans,
-                cluster.ro_hints_gen,
+                cluster.ro_tainted.as_deref(),
                 &mut slot.batch,
                 Some((pre_seq, span_lo, span_hi)),
                 ep0,
@@ -6495,7 +6548,7 @@ impl<H: Host> Cache<H> {
         img_size: u32,
         buf: &[u8],
         spans: &[crate::diskcache::RecordSpan],
-        ro_hints_gen: Option<u64>,
+        ro_tainted: Option<&AtomicBool>,
         batch: &mut DecodeBatch,
         check_inval: Option<(u64, u64, u64)>,
         ep0: u64,
@@ -6515,8 +6568,7 @@ impl<H: Host> Cache<H> {
         // Step 1 (OUTSIDE `CodeLock`): decode every span into `batch.items` so
         // any cold `mmap` page fault or legacy `uses_fp_code` scan never stalls
         // threads waiting on `CodeLock`.
-        let ro_stale_pre =
-            ro_hints_gen.is_some_and(|hgen| self.hints_gen.load(Ordering::Acquire) != hgen);
+        let ro_stale_pre = ro_tainted.is_some_and(|f| f.load(Ordering::Acquire));
         batch.items.reserve(spans.len());
         for sp in spans {
             if sp.used_ro_hint() && ro_stale_pre {
@@ -6565,8 +6617,7 @@ impl<H: Host> Cache<H> {
         {
             return (0, 0);
         }
-        let ro_stale =
-            ro_hints_gen.is_some_and(|hgen| self.hints_gen.load(Ordering::Acquire) != hgen);
+        let ro_stale = ro_tainted.is_some_and(|f| f.load(Ordering::Acquire));
         let k = g.active;
         let arena_base = self.arena_base(k);
         let reused = g.arenas[k].reused;
@@ -6791,7 +6842,10 @@ impl<H: Host> Cache<H> {
                 }
             }
             if rf.used_ro_hint {
-                g.ro_blocks_legacy.push(slot);
+                g.ro_blocks_by_mod
+                    .entry((base, base.saturating_add(u64::from(img_size))))
+                    .or_default()
+                    .push(slot);
             }
             if rf.used_ext_flags {
                 for x in &c.exits {
@@ -10632,6 +10686,7 @@ impl<H: Host> Cache<H> {
             g.clear_by_guest();
             g.flag_deps_by_target.clear();
             g.ro_deps_by_page.clear();
+            g.ro_blocks_by_mod.clear();
             g.ro_blocks_legacy.clear();
             if self.cfg.smc {
                 let mut pg = self.pages.lock_with(|| {});
