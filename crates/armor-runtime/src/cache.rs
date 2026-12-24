@@ -3074,8 +3074,9 @@ impl<H: Host> Cache<H> {
             }
         }
         let removed = self.cold.hints.lock_with(|| {}).remove_containing(addr);
-        if removed.is_some() {
+        if let Some((base, end)) = removed {
             self.hints_gen.fetch_add(1, Ordering::AcqRel);
+            self.unlink_ro_deps(base, end);
         }
         removed
     }
@@ -3088,32 +3089,14 @@ impl<H: Host> Cache<H> {
         let removed = self.cold.hints.lock_with(|| {}).remove_overlap(lo, hi);
         if removed {
             self.hints_gen.fetch_add(1, Ordering::AcqRel);
+            self.unlink_ro_deps(lo, hi);
         }
         removed
     }
 
-    /// Remove or split any `readonly_ranges` overlapping `[lo, hi)` when pages
-    /// become writable (`NotifyMemoryProtect`), and selectively unlink any live
-    /// translations that relied on `PROOF_READONLY_PAGE` (no full cache flush).
-    /// Returns the number of live regions unlinked.
-    pub fn invalidate_readonly_hints(&self, lo: u64, hi: u64) -> usize {
-        if !Self::bloom_may_hit(&self.module_bloom, lo, hi) {
-            return 0;
-        }
-        if self.cfg.disk_cache {
-            self.disk_invalidate(lo, hi, |d| d.taint_writable_range(lo, hi));
-        }
-        let needs_unlink = {
-            let mut h = self.cold.hints.lock_with(|| {});
-            let (changed, needs_flush) = h.make_writable(lo, hi);
-            if changed {
-                self.hints_gen.fetch_add(1, Ordering::AcqRel);
-            }
-            needs_flush
-        };
-        if !needs_unlink {
-            return 0;
-        }
+    /// Selectively unlink any live regions whose `PROOF_READONLY_PAGE` / static
+    /// RO jump-table dependencies overlap `[lo, hi)`.
+    fn unlink_ro_deps(&self, lo: u64, hi: u64) -> usize {
         let ps = self.host.page_size() as u64;
         let page_lo = lo & !(ps - 1);
         let page_hi = hi.saturating_add(ps - 1) & !(ps - 1);
@@ -3139,6 +3122,28 @@ impl<H: Host> Cache<H> {
             slots.dedup();
         }
         self.unlink_batch(&mut g, &slots)
+    }
+
+    /// Remove or split any `readonly_ranges` overlapping `[lo, hi)` when pages
+    /// become writable or non-readable/guarded (`NotifyMemoryProtect`), and
+    /// selectively unlink any live translations that relied on `PROOF_READONLY_PAGE`
+    /// or static RO jump tables (no full cache flush). Returns the number of live
+    /// regions unlinked.
+    pub fn invalidate_readonly_hints(&self, lo: u64, hi: u64) -> usize {
+        if !Self::bloom_may_hit(&self.module_bloom, lo, hi) {
+            return 0;
+        }
+        if self.cfg.disk_cache {
+            self.disk_invalidate(lo, hi, |d| d.taint_writable_range(lo, hi));
+        }
+        {
+            let mut h = self.cold.hints.lock_with(|| {});
+            let (changed, _) = h.make_writable(lo, hi);
+            if changed {
+                self.hints_gen.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        self.unlink_ro_deps(lo, hi)
     }
 
     /// Drain retired `Arc<CacheBuf>` views, waiting briefly for any concurrent
@@ -3747,7 +3752,8 @@ impl<H: Host> Cache<H> {
                 let w = word(&c.code, o);
                 if (w & 0xfc00_0000) == 0x9400_0000 {
                     let prev = word(&c.code, o - 4);
-                    if (prev & 0xfc00_0000) == 0x9400_0000
+                    if o < hot
+                        && (prev & 0xfc00_0000) == 0x9400_0000
                         && let Some(t) = resolve_branch(o - 4, prev)
                         && t + 8 <= c.code.len()
                         && word(&c.code, t) == ldr_ras_push
@@ -4261,22 +4267,21 @@ impl<H: Host> Cache<H> {
             return;
         };
         let ic_range = src.ic_range();
-        let Some((ic_idx, lit_off, lit_addr, orig_branch, patched_rip, repatch_seq)) =
-            g.arenas[k].ic_pool[ic_range.clone()]
-                .iter()
-                .enumerate()
-                .find(|(_, s)| s.branch_off == off)
-                .map(|(i, s)| {
-                    (
-                        ic_range.start + i,
-                        s.lit_off,
-                        src_info.addr_of(s.lit_off),
-                        s.orig_branch,
-                        s.patched_rip,
-                        s.repatch_isb_seq,
-                    )
-                })
-        else {
+        let Some((ic_idx, lit_off, lit_addr, orig_branch, patched_rip, repatch_seq)) = g.arenas[k]
+            .ic_pool[ic_range.clone()]
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.branch_off == off)
+        .map(|(i, s)| {
+            (
+                ic_range.start + i,
+                s.lit_off,
+                src_info.addr_of(s.lit_off),
+                s.orig_branch,
+                s.patched_rip,
+                s.repatch_isb_seq,
+            )
+        }) else {
             return;
         };
         if patched_rip != 0 {
@@ -4364,6 +4369,13 @@ impl<H: Host> Cache<H> {
                 self.shared.pub_seq.load(Ordering::Acquire),
                 Ordering::Release,
             );
+        }
+        // Dekker barrier against concurrent `enter_sim` (`W_IN_SIM = 1` -> `isb()`
+        // when `has_reused` is set) so no thread entering simulation can miss
+        // `repatch_isb_seq` while `min_isb_seq` saw `W_IN_SIM == 0`.
+        match self.barrier {
+            BarrierMode::Membarrier => self.host.process_barrier(),
+            BarrierMode::Fence => fence(Ordering::SeqCst),
         }
         if self.min_isb_seq() >= need {
             return false;
@@ -4493,7 +4505,7 @@ impl<H: Host> Cache<H> {
             }
         }
         let slow_site = src_info.addr_of(slot.slow_site_off);
-        self.route_ic_slow_to_l1(slow_site);
+        self.route_ic_slow_to_l1(slow_site, slot.miss_off != u32::MAX);
         if slot.miss_off != u32::MAX && slot.gate_off != u32::MAX {
             let gate_addr = src_info.addr_of(slot.gate_off);
             let target = src_info.addr_of(slot.miss_off + 4);
@@ -4575,6 +4587,9 @@ impl<H: Host> Cache<H> {
                     entry.incoming.retain(|&x| x != inc);
                 }
             }
+            // Ensure threads re-entering from `W_IN_SIM == 0` execute `isb()`
+            // before observing the subsequent IC re-patch (`A1` CMODX barrier).
+            self.shared.has_reused.store(true, Ordering::SeqCst);
             let next_seq = self.shared.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
             let slot = &mut g.arenas[k].ic_pool[ic_idx];
             slot.patched_rip = 0;
@@ -4594,8 +4609,8 @@ impl<H: Host> Cache<H> {
     /// from `b ic_miss_stub` straight to `b glue.l2_probe` (when `inline_l1_indirect`
     /// already probed L1!) or `b glue.indirect_exit` (`B → B`, CMODX-safe) so
     /// polymorphic misses skip `ic_miss_stub` and probe L2 + fill L1 in assembly.
-    fn route_ic_slow_to_l1(&self, slow_site: u64) {
-        let direct_target = if self.cfg.opts.inline_l1_indirect {
+    fn route_ic_slow_to_l1(&self, slow_site: u64, has_inline_l1: bool) {
+        let direct_target = if has_inline_l1 {
             self.glue.l2_probe
         } else {
             self.glue.indirect_exit
@@ -4659,21 +4674,20 @@ impl<H: Host> Cache<H> {
             return;
         };
         let ic_range = src.ic_range();
-        let Some((ic_idx, lit_addr, orig_branch, patched_rip, repatch_seq)) =
-            g.arenas[k].ic_pool[ic_range.clone()]
-                .iter()
-                .enumerate()
-                .find(|(_, s)| s.branch_off == off)
-                .map(|(i, s)| {
-                    (
-                        ic_range.start + i,
-                        src_info.addr_of(s.lit_off),
-                        s.orig_branch,
-                        s.patched_rip,
-                        s.repatch_isb_seq,
-                    )
-                })
-        else {
+        let Some((ic_idx, lit_addr, orig_branch, patched_rip, repatch_seq)) = g.arenas[k].ic_pool
+            [ic_range.clone()]
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.branch_off == off)
+        .map(|(i, s)| {
+            (
+                ic_range.start + i,
+                src_info.addr_of(s.lit_off),
+                s.orig_branch,
+                s.patched_rip,
+                s.repatch_isb_seq,
+            )
+        }) else {
             return;
         };
         if patched_rip != 0 {
@@ -5538,7 +5552,11 @@ impl<H: Host> Cache<H> {
             // ONLY the bits already mirrored in hardware `FPSR` (never software `DE`
             // `0x02` or explicit `ldmxcsr` sticky bits, and never on Linux/WoW64
             // hosts that clear `FPSR` between runs).
-            if self.cfg.live_fpsr_ec && (s.mxcsr & 0x1f80) == 0x1f80 && (s.mxcsr & 0x3d) != 0 {
+            if self.cfg.live_fpsr
+                && self.cfg.live_fpsr_ec
+                && (s.mxcsr & 0x1f80) == 0x1f80
+                && (s.mxcsr & 0x3d) != 0
+            {
                 #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
                 {
                     let hw_fpsr: u64;
@@ -6518,9 +6536,9 @@ impl<H: Host> Cache<H> {
                 batch.items.push(BatchItem::Corrupt);
                 continue;
             };
-            let uses_fp = rf
-                .uses_fp
-                .unwrap_or_else(|| compiled.pure_x87 || compiled.x87_sync || uses_fp_code(&compiled.code));
+            let uses_fp = rf.uses_fp.unwrap_or_else(|| {
+                compiled.pure_x87 || compiled.x87_sync || uses_fp_code(&compiled.code)
+            });
             batch.items.push(BatchItem::Ready {
                 rip_rva: sp.rip_rva,
                 r_rip: base + u64::from(sp.rip_rva),
@@ -6594,7 +6612,10 @@ impl<H: Host> Cache<H> {
                 continue;
             }
             if self.lookup(r_rip).is_some()
-                || batch.targets.binary_search_by_key(&r_rip, |&(g, _)| g).is_ok()
+                || batch
+                    .targets
+                    .binary_search_by_key(&r_rip, |&(g, _)| g)
+                    .is_ok()
             {
                 if let Some(out) = tombstoned_out.as_deref_mut() {
                     out.push(rip_rva);
@@ -6676,12 +6697,13 @@ impl<H: Host> Cache<H> {
                 });
                 sites_len += 1;
                 if !sets_mxcsr {
-                    let is_call_cont = off_us >= 4 && off_us != hot && {
-                        let prev = u32::from_le_bytes(
-                            c.code[off_us - 4..off_us].try_into().unwrap_or([0; 4]),
-                        );
-                        (prev & 0xfc00_0000) == 0x9400_0000 || prev == 0xd63f_03c0
-                    };
+                    let is_call_cont =
+                        (orig & 0xfc00_0000) == 0x1400_0000 && off_us >= 4 && off_us != hot && {
+                            let prev = u32::from_le_bytes(
+                                c.code[off_us - 4..off_us].try_into().unwrap_or([0; 4]),
+                            );
+                            (prev & 0xfc00_0000) == 0x9400_0000 || prev == 0xd63f_03c0
+                        };
                     let site = if off_us < hot {
                         entry + x.offset as u64
                     } else {
@@ -6875,9 +6897,7 @@ impl<H: Host> Cache<H> {
             };
             let target_host = if exit.target_rip > exit.src_guest {
                 if dst.uses_fp
-                    && (exit.is_call_cont
-                        || !exit.src_uses_fp
-                        || exit.src_pure_x87 != dst.pure_x87)
+                    && (exit.is_call_cont || !exit.src_uses_fp || exit.src_pure_x87 != dst.pure_x87)
                 {
                     dst.fp_entry
                 } else {
@@ -7451,17 +7471,7 @@ impl<H: Host> Cache<H> {
                             }
                             cur = m_end.min(host_end);
                         }
-                        // SAFETY: `self.host.query` verified every page covering
-                        // `[host_start, host_end)` is committed, readable, non-guard,
-                        // and (under SMC) read-only.
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                host_start as *const u8,
-                                dst.as_mut_ptr(),
-                                dst.len(),
-                            );
-                        }
-                        true
+                        self.host.read_readonly(host_start, dst)
                     };
                     let ctx = armor_core::CompileCtx {
                         target_flags: &target_flags_cb,
@@ -8168,13 +8178,6 @@ impl<H: Host> Cache<H> {
         let src_has_call = src_info.has_call();
         let src_uses_fp = src_info.uses_fp();
         let src_pure_x87 = src_info.pure_x87();
-        let is_call_cont = site >= src_info.entry + 4
-            && src_info.offset_of(site - 4, 4).is_some()
-            && {
-                // SAFETY: `site - 4` is the instruction preceding this exit site inside `src`.
-                let prev = unsafe { *((site - 4) as *const u32) };
-                (prev & 0xfc00_0000) == 0x9400_0000 || prev == 0xd63f_03c0
-            };
         let Some(orig) = g.arenas[k].sites_pool[src.sites_range()]
             .iter()
             .find(|s| s.off == off)
@@ -8182,6 +8185,14 @@ impl<H: Host> Cache<H> {
         else {
             return;
         };
+        let is_call_cont = (orig & 0xfc00_0000) == 0x1400_0000
+            && site >= src_info.entry + 4
+            && src_info.offset_of(site - 4, 4).is_some()
+            && {
+                // SAFETY: `site - 4` is the instruction preceding this exit site inside `src`.
+                let prev = unsafe { *((site - 4) as *const u32) };
+                (prev & 0xfc00_0000) == 0x9400_0000 || prev == 0xd63f_03c0
+            };
         let Some(dst_slot) = self.active_slot_entry(&g, entry) else {
             self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
             return;
@@ -8298,22 +8309,21 @@ impl<H: Host> Cache<H> {
         let src_uses_fp = src_info.uses_fp();
         let src_pure_x87 = src_info.pure_x87();
         let ic_range = src.ic_range();
-        let Some((ic_idx, lit_off, lit_addr, orig_branch, patched_rip, repatch_seq)) =
-            g.arenas[k].ic_pool[ic_range.clone()]
-                .iter()
-                .enumerate()
-                .find(|(_, s)| s.branch_off == off)
-                .map(|(i, s)| {
-                    (
-                        ic_range.start + i,
-                        s.lit_off,
-                        src_info.addr_of(s.lit_off),
-                        s.orig_branch,
-                        s.patched_rip,
-                        s.repatch_isb_seq,
-                    )
-                })
-        else {
+        let Some((ic_idx, lit_off, lit_addr, orig_branch, patched_rip, repatch_seq)) = g.arenas[k]
+            .ic_pool[ic_range.clone()]
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.branch_off == off)
+        .map(|(i, s)| {
+            (
+                ic_range.start + i,
+                s.lit_off,
+                src_info.addr_of(s.lit_off),
+                s.orig_branch,
+                s.patched_rip,
+                s.repatch_isb_seq,
+            )
+        }) else {
             return;
         };
         if patched_rip != 0 {
@@ -10407,6 +10417,7 @@ impl<H: Host> Cache<H> {
                             .write_code(slow_site as *const u8, &b_miss_stub.to_le_bytes());
                         self.host.flush_icache(slow_site as *const u8, 4);
                     }
+                    self.shared.has_reused.store(true, Ordering::SeqCst);
                     ic_slot.repatch_isb_seq =
                         self.shared.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 }
@@ -12828,9 +12839,12 @@ mod tests {
             ro_page,
             ro_page + 0x1000
         ));
-        let mut tr =
-            armor_core::translate(&[0xb8, 1, 0, 0, 0, 0xc3], mod_base + 0x1000, &Options::default())
-                .unwrap();
+        let mut tr = armor_core::translate(
+            &[0xb8, 1, 0, 0, 0, 0xc3],
+            mod_base + 0x1000,
+            &Options::default(),
+        )
+        .unwrap();
         tr.ro_ranges
             .push(armor_core::policy::AddrRange::new(ro_page, ro_page + 8));
         {

@@ -4317,12 +4317,7 @@ fn static_ro_jump_table_lowers_x86_abs32_x64_abs64_and_rel32() {
     // 2. Mode::X64 abs64 with architectural `RAX` preservation (`mov rax, [rbx + rcx*8]; jmp rax`).
     let pc64: u64 = 0x1_4001_0000;
     let tab64: u64 = 0x1_4005_0000;
-    let targets64: [u64; 4] = [
-        0x1_4001_1000,
-        0x1_4001_1040,
-        0x1_4001_1080,
-        0x1_4001_10c0,
-    ];
+    let targets64: [u64; 4] = [0x1_4001_1000, 0x1_4001_1040, 0x1_4001_1080, 0x1_4001_10c0];
     let mut tab64_bytes = [0u8; 32];
     for (i, &t) in targets64.iter().enumerate() {
         tab64_bytes[i * 8..i * 8 + 8].copy_from_slice(&t.to_le_bytes());

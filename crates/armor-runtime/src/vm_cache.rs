@@ -264,7 +264,12 @@ mod tests {
     fn vm_cache_capacity_eviction_and_thread_cache() {
         let mut c = Box::new(VmCache::new());
         for i in 0..VM_CACHE_CAP as u64 {
-            c.insert(info(0x10_0000 + i * 0x2000, 0x10_0000 + i * 0x2000, 0x1000, 0x04));
+            c.insert(info(
+                0x10_0000 + i * 0x2000,
+                0x10_0000 + i * 0x2000,
+                0x1000,
+                0x04,
+            ));
         }
         assert_eq!(c.len(), VM_CACHE_CAP);
         c.insert(info(0x1000, 0x1000, 0x1000, 0x20));

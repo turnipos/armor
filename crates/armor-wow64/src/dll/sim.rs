@@ -2075,12 +2075,21 @@ fn writable(prot: u32) -> bool {
     matches!(prot & 0xff, 0x04 | 0x08 | 0x40 | 0x80)
 }
 
+/// True when `prot` is anything other than plain readable non-writable
+/// (`PAGE_READONLY` / `PAGE_EXECUTE_READ` without `PAGE_GUARD`), invalidating
+/// `PROOF_READONLY_PAGE` and dead-load-eliminated RO jump tables (`B1a`).
+fn breaks_ro(prot: u32) -> bool {
+    !matches!(prot & 0xff, 0x02 | 0x20) || (prot & 0x100) != 0
+}
+
 pub fn begin_protect(addr: u64, len: u64, prot: u32) {
     if let Some((lo, hi)) = mem::guest_range(addr, len) {
         let c = cache();
         if writable(prot) {
             // Code about to become writable: drop its frame proofs (re-indexed once read-only again).
             pdata_writable(lo, hi);
+        }
+        if breaks_ro(prot) {
             c.invalidate_readonly_hints(lo, hi);
         }
         c.begin_protect(lo, hi, false);
@@ -2090,7 +2099,7 @@ pub fn begin_protect(addr: u64, len: u64, prot: u32) {
 pub fn end_protect(addr: u64, len: u64, ok: bool, prot: u32) {
     if let Some((lo, hi)) = mem::guest_range(addr, len) {
         let c = cache();
-        if ok && writable(prot) {
+        if ok && breaks_ro(prot) {
             c.invalidate_readonly_hints(lo, hi);
         }
         c.end_protect(lo, hi, ok, writable(prot), false);
@@ -2120,6 +2129,8 @@ pub fn end_commit(addr: u64, len: u64, ok: bool, prot: u32) {
         let c = cache();
         if ok && writable(prot) {
             pdata_writable(lo, hi);
+        }
+        if ok && breaks_ro(prot) {
             c.invalidate_readonly_hints(lo, hi);
         }
         c.end_commit(lo, hi, ok, writable(prot), false);

@@ -552,6 +552,15 @@ impl Host for LinuxHost {
         true
     }
 
+    fn read_readonly(&self, host_addr: u64, dst: &mut [u8]) -> bool {
+        if dst.is_empty() {
+            return true;
+        }
+        // Fault-safe guest read via `armor_uaccess_copy` so even a concurrent
+        // `munmap`/`mprotect(PROT_NONE)` cannot crash translation.
+        super::mem::read_partial(host_addr, dst) == dst.len()
+    }
+
     fn query(&self, addr: u64) -> Option<MemInfo> {
         let host = {
             let fast = {

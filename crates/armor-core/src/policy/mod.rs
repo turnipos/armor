@@ -392,7 +392,7 @@ fn intersect_range(base: Option<(u64, u64)>, lo: u64, hi: u64) -> Option<(u64, u
             let nh = bh.min(hi);
             (nl <= nh).then_some((nl, nh))
         }
-        None => Some((lo, hi)),
+        None => (lo <= hi).then_some((lo, hi)),
     }
 }
 
@@ -448,8 +448,7 @@ fn range_in_block(
     if depth > 0 {
         match v_op {
             Op::Cast(Cast::Zext, inner) if f.insts[inner.0 as usize].ty.bits() <= 32 => {
-                if let Some((lo, hi)) =
-                    range_in_block(f, inner, bi, const_val, ar, bb, depth - 1)
+                if let Some((lo, hi)) = range_in_block(f, inner, bi, const_val, ar, bb, depth - 1)
                     && hi <= f.insts[inner.0 as usize].ty.mask()
                 {
                     r = intersect_range(r, lo, hi);
@@ -460,8 +459,7 @@ fn range_in_block(
                     && f.insts[inner.0 as usize].ty.bits() <= 64 =>
             {
                 let bits = f.insts[inner.0 as usize].ty.bits();
-                if let Some((lo, hi)) =
-                    range_in_block(f, inner, bi, const_val, ar, bb, depth - 1)
+                if let Some((lo, hi)) = range_in_block(f, inner, bi, const_val, ar, bb, depth - 1)
                     && hi < (1u64 << (bits - 1))
                 {
                     r = intersect_range(r, lo, hi);
@@ -469,8 +467,7 @@ fn range_in_block(
             }
             Op::Cast(Cast::Trunc, inner) => {
                 let mask = v_ty.mask();
-                if let Some((lo, hi)) =
-                    range_in_block(f, inner, bi, const_val, ar, bb, depth - 1)
+                if let Some((lo, hi)) = range_in_block(f, inner, bi, const_val, ar, bb, depth - 1)
                     && hi <= mask
                 {
                     r = intersect_range(r, lo, hi);
@@ -504,30 +501,27 @@ fn propagate_edge_bounds(
 ) {
     let nb = f.blocks.len();
     let cur_bb = block_bound[bi];
-    let apply_refined = |target_bb: &mut BlockBounds,
-                         cur_bb: &BlockBounds,
-                         rv: Value,
-                         lo: u64,
-                         hi: u64| {
-        push_block_bound(target_bb, rv, lo, hi);
-        match f.insts[rv.0 as usize].op {
-            Op::Cast(Cast::Zext, inner) => {
-                push_block_bound(target_bb, inner, lo, hi);
-            }
-            Op::Cast(Cast::Trunc, inner) => {
-                let mut r = addr_range[inner.0 as usize];
-                for slot in cur_bb.iter().flatten() {
-                    if slot.0 == inner {
-                        r = intersect_range(r, slot.1, slot.2);
-                    }
-                }
-                if r.is_some_and(|(_, h)| h <= f.insts[rv.0 as usize].ty.mask()) {
+    let apply_refined =
+        |target_bb: &mut BlockBounds, cur_bb: &BlockBounds, rv: Value, lo: u64, hi: u64| {
+            push_block_bound(target_bb, rv, lo, hi);
+            match f.insts[rv.0 as usize].op {
+                Op::Cast(Cast::Zext, inner) => {
                     push_block_bound(target_bb, inner, lo, hi);
                 }
+                Op::Cast(Cast::Trunc, inner) => {
+                    let mut r = addr_range[inner.0 as usize];
+                    for slot in cur_bb.iter().flatten() {
+                        if slot.0 == inner {
+                            r = intersect_range(r, slot.1, slot.2);
+                        }
+                    }
+                    if r.is_some_and(|(_, h)| h <= f.insts[rv.0 as usize].ty.mask()) {
+                        push_block_bound(target_bb, inner, lo, hi);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
-    };
+        };
     match &f.blocks[bi].term {
         Some(Term::Br(t, args)) => {
             let ti = t.0 as usize;
@@ -727,7 +721,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                 if tainted || seen_br != preds[bi] {
                     rsp_taint[p.0 as usize] = true;
                 }
-                if ro_ok && seen_br > 0 {
+                if ro_ok && seen_br == preds[bi] && seen_br > 0 {
                     addr_range[p.0 as usize] = acc;
                 }
             }
@@ -1203,13 +1197,15 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                             })
                     });
                 let readonly_span = if track_ro && is_load && size > 0 {
-                    range_in_block(f, addr, bi, &const_val, &addr_range, &block_bound, 4).and_then(|(lo, hi)| {
-                        let glo = lo.checked_sub(guest_base)?;
-                        let ghi = hi.checked_sub(guest_base)?;
-                        let span = (ghi - glo).checked_add(size as u64)?;
-                        find_range(hints.readonly_ranges, glo, span)?;
-                        Some(AddrRange::new(glo, glo.saturating_add(span)))
-                    })
+                    range_in_block(f, addr, bi, &const_val, &addr_range, &block_bound, 4).and_then(
+                        |(lo, hi)| {
+                            let glo = lo.checked_sub(guest_base)?;
+                            let ghi = hi.checked_sub(guest_base)?;
+                            let span = (ghi - glo).checked_add(size as u64)?;
+                            find_range(hints.readonly_ranges, glo, span)?;
+                            Some(AddrRange::new(glo, glo.saturating_add(span)))
+                        },
+                    )
                 } else {
                     None
                 };
@@ -1396,6 +1392,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
 /// `0 <= idx <= K_max`, `1 <= N <= 64`, `total_exits + N <= 384`), read the `N`
 /// entries via `read_ro`, validate canonical targets, record `[table_base, table_end)`
 /// in `f.ro_ranges`, and populate `f.jump_tables`.
+#[inline(never)]
 pub fn detect_jump_tables(
     f: &mut Func,
     hints: &PolicyHints<'_>,
@@ -1413,10 +1410,15 @@ pub fn detect_jump_tables(
             .provenance
             .iter()
             .any(|r| r.why == Provenance::Proof(PROOF_READONLY_PAGE))
-        || !f
-            .blocks
-            .iter()
-            .any(|b| matches!(b.term, Some(Term::Exit { kind: ExitKind::Indirect(_), .. })))
+        || !f.blocks.iter().any(|b| {
+            matches!(
+                b.term,
+                Some(Term::Exit {
+                    kind: ExitKind::Indirect(_),
+                    ..
+                })
+            )
+        })
     {
         return;
     }
@@ -1804,7 +1806,8 @@ pub fn detect_jump_tables(
         let Some(table_base) = host_base.checked_sub(guest_base) else {
             continue;
         };
-        let Some((_, k_max)) = range_in_block(f, idx, bi, &const_val, &addr_range, &block_bound, 4) else {
+        let Some((_, k_max)) = range_in_block(f, idx, bi, &const_val, &addr_range, &block_bound, 4)
+        else {
             continue;
         };
         if k_max >= MAX_JT_CASES {
@@ -1836,9 +1839,7 @@ pub fn detect_jump_tables(
                 JtTarget::Abs32(_) => {
                     u32::from_le_bytes(slice[off..off + 4].try_into().unwrap()) as u64
                 }
-                JtTarget::Load64(_) => {
-                    u64::from_le_bytes(slice[off..off + 8].try_into().unwrap())
-                }
+                JtTarget::Load64(_) => u64::from_le_bytes(slice[off..off + 8].try_into().unwrap()),
                 JtTarget::Rel32Sext(_, base2) => {
                     let rel = i32::from_le_bytes(slice[off..off + 4].try_into().unwrap()) as i64;
                     base2.wrapping_add(rel as u64)

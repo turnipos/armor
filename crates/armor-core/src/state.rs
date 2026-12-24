@@ -227,7 +227,7 @@ pub const L1_SET_MASK_BYTES: u64 = (L1_SETS - 1) << 5;
 pub const RAS_EPOCH: u32 = RT + 8 * 8;
 /// Base of the thread's return address stack: guard-page bracketed buffer of
 /// `1 << RAS_BITS` bytes (`16 KiB = 1024 × 16 B`). Slot 0 holds sentinel
-/// `{RAS_EMPTY, 0}` so an empty RAS never underflow-faults on `RET`.
+/// `{RAS_EMPTY, ret_empty_stub}` so an empty RAS never underflow-faults on `RET`.
 pub const RAS_BASE: u32 = RT + 8 * 11;
 /// Address of the next free RAS entry (pinned in `x23` while executing
 /// translated code; synced back at glue/EC exit). Reset value is
@@ -237,7 +237,7 @@ pub const RAS_SP: u32 = RT + 8 * 12;
 pub const RAS_BITS: u8 = 14;
 /// Total usable bytes in the RAS buffer (between the lower and upper guard pages).
 pub const RAS_BYTES: u64 = 1 << RAS_BITS;
-/// Initial `RAS_SP` offset from `RAS_BASE` (slot 0 is the sentinel `{RAS_EMPTY, 0}`).
+/// Initial `RAS_SP` offset from `RAS_BASE` (slot 0 is the sentinel `{RAS_EMPTY, ret_empty_stub}`).
 pub const RAS_INIT_OFF: u64 = 16;
 /// Byte-offset mask of an entry in the RAS buffer.
 pub const RAS_MASK: u64 = (1 << RAS_BITS) - 16;

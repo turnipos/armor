@@ -822,6 +822,15 @@ impl Host for Wow64Host {
         true
     }
 
+    fn read_readonly(&self, host_addr: u64, dst: &mut [u8]) -> bool {
+        // SAFETY: caller verified `[host_addr, host_addr + dst.len())` lies inside
+        // a registered PE read-only range with committed readable pages.
+        unsafe {
+            core::ptr::copy_nonoverlapping(host_addr as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+        true
+    }
+
     fn cache_read(&self, name: &str, max_bytes: usize) -> Option<Vec<u8>> {
         let dir = self.cache_dir.as_deref()?;
         diskio::read_file(dir, name, max_bytes)

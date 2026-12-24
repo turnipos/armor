@@ -2901,8 +2901,11 @@ pub fn begin_protect(a: u64, len: usize, prot: u32) {
     ntdll_redir_clear_if_overlaps(a, hi);
     pdata_on_protect(a, hi, prot);
     cache().invalidate_native_range(a, hi);
-    let writable_new = matches!(prot & 0xff, 0x04 | 0x08 | 0x40 | 0x80);
-    if writable_new {
+    // Any protection other than plain readable non-writable (`PAGE_READONLY` /
+    // `PAGE_EXECUTE_READ` without `PAGE_GUARD`) breaks `PROOF_READONLY_PAGE`
+    // and dead-load-eliminated static RO jump tables (`B1a`).
+    let breaks_ro = !matches!(prot & 0xff, 0x02 | 0x20) || (prot & 0x100) != 0;
+    if breaks_ro {
         cache().invalidate_readonly_hints(a, hi);
     }
     cache().begin_protect(a, hi, in_drain());
@@ -2925,11 +2928,12 @@ pub fn end_protect(a: u64, len: usize, ok: bool, prot: u32) {
         return;
     }
     let writable_new = matches!(prot & 0xff, 0x04 | 0x08 | 0x40 | 0x80);
+    let breaks_ro = !matches!(prot & 0xff, 0x02 | 0x20) || (prot & 0x100) != 0;
     if ok {
         ntdll_redir_clear_if_overlaps(a, hi);
         pdata_on_protect(a, hi, prot);
         cache().invalidate_native_range(a, hi);
-        if writable_new {
+        if breaks_ro {
             cache().invalidate_readonly_hints(a, hi);
         }
     }
@@ -2973,11 +2977,12 @@ pub fn end_commit(a: u64, len: usize, ok: bool, prot: u32) {
         return;
     }
     let writable_new = matches!(prot & 0xff, 0x04 | 0x08 | 0x40 | 0x80);
+    let breaks_ro = !matches!(prot & 0xff, 0x02 | 0x20) || (prot & 0x100) != 0;
     if ok {
         ntdll_redir_clear_if_overlaps(a, hi);
         pdata_on_protect(a, hi, prot);
         cache().invalidate_native_range(a, hi);
-        if writable_new {
+        if breaks_ro {
             cache().invalidate_readonly_hints(a, hi);
         }
     }

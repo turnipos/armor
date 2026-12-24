@@ -263,14 +263,14 @@ impl PolicyHintTable {
         normalize_ranges(&mut module.readonly_ranges);
         normalize_ranges(&mut module.metadata_ranges);
         module.volatile_ranges.retain(|r| r.start < r.end);
-        module.volatile_ranges.sort_unstable_by_key(|r| (r.start, r.end));
+        module
+            .volatile_ranges
+            .sort_unstable_by_key(|r| (r.start, r.end));
         module.volatile_ranges.dedup();
         normalize_ranges(&mut module.frame_ranges);
         normalize_ranges(&mut module.frame_derived_ranges);
-        let metadata: Arc<[AddrRange]> =
-            Arc::from(core::mem::take(&mut module.metadata_ranges));
-        let volatile: Arc<[AddrRange]> =
-            Arc::from(core::mem::take(&mut module.volatile_ranges));
+        let metadata: Arc<[AddrRange]> = Arc::from(core::mem::take(&mut module.metadata_ranges));
+        let volatile: Arc<[AddrRange]> = Arc::from(core::mem::take(&mut module.volatile_ranges));
         self.modules
             .retain(|m| m.hints.end <= module.base || m.hints.base >= module.end);
         self.modules.push(ModuleEntry {
@@ -1155,7 +1155,10 @@ mod tests {
         let mut table = PolicyHintTable::new();
         table.add_module(m);
         assert_eq!(
-            table.snapshot().volatile_overlapping(base, base + 0x5000).len(),
+            table
+                .snapshot()
+                .volatile_overlapping(base, base + 0x5000)
+                .len(),
             3
         );
         table.remove_containing(base);
@@ -1317,7 +1320,10 @@ mod tests {
                 AddrRange::new(base + 0x1051, base + 0x1200),
             ]
         );
-        assert!(snap.metadata_overlapping(base + 0x3000, base + 0x3100).is_empty());
+        assert!(
+            snap.metadata_overlapping(base + 0x3000, base + 0x3100)
+                .is_empty()
+        );
 
         // Unmap clears both readonly and metadata ranges.
         assert_eq!(
@@ -1337,7 +1343,10 @@ mod tests {
         let mut table = PolicyHintTable::new();
         table.add_module(m);
         assert_eq!(
-            table.snapshot().volatile_overlapping(base, base + 0x5000).len(),
+            table
+                .snapshot()
+                .volatile_overlapping(base, base + 0x5000)
+                .len(),
             2
         );
         assert!(table.forget_code(base + 0x1060, base + 0x1068));

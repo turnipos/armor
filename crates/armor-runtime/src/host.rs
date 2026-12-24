@@ -309,6 +309,15 @@ pub trait Host: Sync {
         let _ = (addr, dst);
         false
     }
+    /// Read immutable guest bytes at `host_addr` for static RO jump-table
+    /// lowering (`B1a`), after `Cache::compile` has verified every page in
+    /// `[host_addr, host_addr + dst.len())` is in `PolicyHints::readonly_ranges`,
+    /// committed, readable, non-guard, and (under SMC) non-writable. Defaults
+    /// to `false` so synthetic/mock hosts never dereference fake addresses.
+    fn read_readonly(&self, host_addr: u64, dst: &mut [u8]) -> bool {
+        let _ = (host_addr, dst);
+        false
+    }
     /// Read a persistent `.armorcache` file named `name` (plain ASCII filename)
     /// into a byte buffer, refusing files larger than `max_bytes`. Returns
     /// `None` when disk caching is disabled, the file is absent, or I/O fails.
