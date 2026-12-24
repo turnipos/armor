@@ -336,6 +336,38 @@ pub const fn is_emulator_stack_fault(sp: u64, stack_limit: u64, stack_base: u64)
     stack_limit != 0 && stack_base > stack_limit && sp >= stack_limit && sp <= stack_base
 }
 
+/// True iff `code` is a guest memory/stack fault delivered inside translated
+/// code (or a persistent direct-EC stub) that must recover exact guest state
+/// through `fault_stub(pc)` (leaving simulation cleanly before raising).
+pub const fn is_translated_fault_code(code: u64) -> bool {
+    matches!(
+        code,
+        0xC000_0005 | STATUS_GUARD_PAGE_VIOLATION | STATUS_STACK_OVERFLOW
+    )
+}
+
+/// True iff `nt_raise_guest` may divert a pending suspend doorbell into
+/// `NtContinue(ctx, 0)` (re-executing the faulting instruction upon resume).
+///
+/// One-shot / post-trap exceptions (`STATUS_GUARD_PAGE_VIOLATION`, whose
+/// `PAGE_GUARD` bit was already cleared; `STATUS_STACK_OVERFLOW`, whose last
+/// guard page was already cleared; `STATUS_SINGLE_STEP`, where `TF` was already
+/// cleared and `RIP` points at the following instruction) and second-chance
+/// raises (`__fastfail`) cannot be retried without permanently losing the
+/// exception, so they must go directly to `NtRaiseException`.
+pub const fn is_doorbell_retryable_exception(code: u32, first_chance: bool) -> bool {
+    const STATUS_SINGLE_STEP: u32 = 0x8000_0004;
+    if !first_chance {
+        return false;
+    }
+    !matches!(
+        code,
+        x if x == STATUS_GUARD_PAGE_VIOLATION as u32
+            || x == STATUS_STACK_OVERFLOW as u32
+            || x == STATUS_SINGLE_STEP
+    )
+}
+
 /// Validate a Wine `setup_raise_exception` frame at `cand` built for an SMC
 /// write fault (or RAS guard-page fault when `allow_read_av` is true) in
 /// translated code `[lo, hi)`.
@@ -852,5 +884,34 @@ mod tests {
         let (stored_unmasked, fpsr_unmasked) = prepare_live_fpsr_entry(0x1f00 | 0x25);
         assert_eq!(stored_unmasked, 0x1f25);
         assert_eq!(fpsr_unmasked, 0);
+    }
+
+    #[test]
+    fn translated_fault_codes_and_doorbell_retryability() {
+        assert!(is_translated_fault_code(0xC000_0005));
+        assert!(is_translated_fault_code(STATUS_GUARD_PAGE_VIOLATION));
+        assert!(is_translated_fault_code(STATUS_STACK_OVERFLOW));
+        assert!(!is_translated_fault_code(STATUS_DATATYPE_MISALIGNMENT));
+        assert!(!is_translated_fault_code(0xC000_001D));
+
+        // Retryable first-chance exceptions may park via NtContinue on doorbell.
+        assert!(is_doorbell_retryable_exception(0xC000_0005, true)); // ACCESS_VIOLATION
+        assert!(is_doorbell_retryable_exception(0xC000_0094, true)); // INT_DIVIDE_BY_ZERO
+        assert!(is_doorbell_retryable_exception(0xC000_001D, true)); // ILLEGAL_INSTRUCTION
+        assert!(is_doorbell_retryable_exception(0x8000_0003, true)); // BREAKPOINT
+
+        // One-shot / post-trap / non-first-chance exceptions must never be
+        // converted to NtContinue, or the exception is permanently lost.
+        assert!(!is_doorbell_retryable_exception(
+            STATUS_GUARD_PAGE_VIOLATION as u32,
+            true
+        ));
+        assert!(!is_doorbell_retryable_exception(
+            STATUS_STACK_OVERFLOW as u32,
+            true
+        ));
+        assert!(!is_doorbell_retryable_exception(0x8000_0004, true)); // SINGLE_STEP
+        assert!(!is_doorbell_retryable_exception(0xC000_0409, false)); // __fastfail
+        assert!(!is_doorbell_retryable_exception(0xC000_0005, false));
     }
 }
