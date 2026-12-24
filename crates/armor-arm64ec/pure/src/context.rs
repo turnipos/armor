@@ -209,9 +209,7 @@ pub const fn fold_fpsr_to_mxcsr(mxcsr: u32, fpsr: u64) -> u32 {
 /// of `ec_fp_env(mxcsr).1`).
 #[inline(always)]
 pub const fn mxcsr_sticky_to_fpsr(mxcsr: u32) -> u64 {
-    ((mxcsr & 1) as u64)
-        | ((((mxcsr >> 1) & 1) as u64) << 7)
-        | ((((mxcsr >> 2) & 0xf) as u64) << 1)
+    ((mxcsr & 1) as u64) | ((((mxcsr >> 1) & 1) as u64) << 7) | ((((mxcsr >> 2) & 0xf) as u64) << 1)
 }
 
 /// Compute `(stored_mxcsr, want_fpsr)` when entering live-FPSR simulation mode.
