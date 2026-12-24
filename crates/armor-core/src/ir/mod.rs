@@ -552,6 +552,12 @@ pub enum FlagOp {
         esz: u8,
         signal: bool,
     },
+    /// Cold-only quiet `(U)COMISS/SD` cloned by `defer_join_flags` into a join
+    /// block solely for fault-recovery snapshots: `has_effect() == false`, never
+    /// emitted on the hot path, and lowered on demand as quiet `fcmp`.
+    FCmpCold {
+        esz: u8,
+    },
     /// PTEST/VPTEST: `a` and `b` are `V128` (`r` = `a`); `ZF = (a == 0)`,
     /// `CF = (b == 0)`, and `SF = OF = PF = AF = 0`.
     PTest,
@@ -1931,6 +1937,12 @@ impl fmt::Display for Func {
                         if signal { "comi" } else { "ucomi" },
                         8 << esz
                     )?,
+                    Op::Flags {
+                        op: FlagOp::FCmpCold { esz },
+                        a,
+                        b,
+                        ..
+                    } => write!(f, "flags.ucomi_cold.f{} {a}, {b}", 8 << esz)?,
                     Op::Flags { op, a, b, r } => {
                         write!(f, "flags.")?;
                         lower_name(op, f)?;

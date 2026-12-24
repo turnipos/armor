@@ -549,49 +549,55 @@ impl Alloc {
             }
             let to_start = self.block_starts[to_rb];
             let gpr_pool = self.gpr_pool();
-            for &(pv, src) in live_params.iter() {
-                let base: &[u8] = if self.vec[pv as usize] {
-                    &VPOOL
-                } else {
-                    gpr_pool
-                };
-                let avail = |p: PReg, tgt: &State, until: &[Option<usize>]| {
-                    base.contains(&p.0)
-                        && tgt.occ[p.0 as usize].is_none()
-                        && until[p.0 as usize].is_none_or(|u| u < to_start)
-                };
-                let src_p = match src {
-                    Reg::V(sv) => self.st.loc[sv as usize],
-                    Reg::P(_) => None,
-                };
-                let h = self.hint[pv as usize];
-                let chosen = if let Some(p) = src_p
-                    && avail(p, &target, &self.reserved_until)
-                    && (h.is_none() || h == Some(p))
-                {
-                    Some(p)
-                } else if let Some(hp) = h
-                    && avail(hp, &target, &self.reserved_until)
-                {
-                    Some(hp)
-                } else if let Some(p) = src_p
-                    && avail(p, &target, &self.reserved_until)
-                {
-                    Some(p)
-                } else {
-                    base.iter()
-                        .copied()
-                        .map(PReg)
-                        .find(|&p| avail(p, &target, &self.reserved_until))
-                };
-                if let Some(p) = chosen {
-                    target.loc[pv as usize] = Some(p);
-                    target.set_occ(p, pv);
-                    target.stored[pv as usize] = false;
-                } else {
-                    self.alloc_slot(pv)?;
-                    target.loc[pv as usize] = None;
-                    target.stored[pv as usize] = true;
+            // Assign hinted params first so unhinted params never steal a hinted home.
+            for want_hinted in [true, false] {
+                for &(pv, src) in live_params.iter() {
+                    let h = self.hint[pv as usize];
+                    if h.is_some() != want_hinted {
+                        continue;
+                    }
+                    let base: &[u8] = if self.vec[pv as usize] {
+                        &VPOOL
+                    } else {
+                        gpr_pool
+                    };
+                    let avail = |p: PReg, tgt: &State, until: &[Option<usize>]| {
+                        base.contains(&p.0)
+                            && tgt.occ[p.0 as usize].is_none()
+                            && until[p.0 as usize].is_none_or(|u| u < to_start)
+                    };
+                    let src_p = match src {
+                        Reg::V(sv) => self.st.loc[sv as usize],
+                        Reg::P(_) => None,
+                    };
+                    let chosen = if let Some(p) = src_p
+                        && avail(p, &target, &self.reserved_until)
+                        && (h.is_none() || h == Some(p))
+                    {
+                        Some(p)
+                    } else if let Some(hp) = h
+                        && avail(hp, &target, &self.reserved_until)
+                    {
+                        Some(hp)
+                    } else if let Some(p) = src_p
+                        && avail(p, &target, &self.reserved_until)
+                    {
+                        Some(p)
+                    } else {
+                        base.iter()
+                            .copied()
+                            .map(PReg)
+                            .find(|&p| avail(p, &target, &self.reserved_until))
+                    };
+                    if let Some(p) = chosen {
+                        target.loc[pv as usize] = Some(p);
+                        target.set_occ(p, pv);
+                        target.stored[pv as usize] = false;
+                    } else {
+                        self.alloc_slot(pv)?;
+                        target.loc[pv as usize] = None;
+                        target.stored[pv as usize] = true;
+                    }
                 }
             }
             // The other edges' sources not allocated yet (constants, values
@@ -1068,6 +1074,8 @@ pub(super) struct RaBufs {
     ra_preds: Vec<Vec<usize>>,
     loop_work: Vec<usize>,
     pin_home: Vec<Option<PReg>>,
+    hint_prio: Vec<u8>,
+    hot_hint_prio: Vec<u8>,
     dead: Vec<bool>,
     raw_uses: Vec<(u32, u32)>,
     live: Vec<u64>,
@@ -1252,6 +1260,8 @@ pub(super) fn allocate_loop(
     let mut last_use: Vec<u32> = empty(&mut a.last_use);
     let mut hint: Vec<Option<PReg>> = empty(&mut a.hint);
     let mut hot_hint: Vec<Option<PReg>> = empty(&mut a.hot_hint);
+    let mut hint_prio: Vec<u8> = empty(&mut bufs.hint_prio);
+    let mut hot_hint_prio: Vec<u8> = empty(&mut bufs.hot_hint_prio);
     let mut live_in: Vec<u64> = filled(&mut a.live_in, rows * words, 0u64);
     let mut live_out: Vec<u64> = filled(&mut a.live_out, rows * words, 0u64);
 
@@ -1264,6 +1274,7 @@ pub(super) fn allocate_loop(
     loop {
         let mut changed = false;
         let mut in_fault = 0u32;
+        let mut in_trap = 0u32;
         dead.clear();
         dead.resize(code.len(), false);
         raw_uses.clear();
@@ -1273,7 +1284,12 @@ pub(super) fn allocate_loop(
         hint.resize(n, None);
         hot_hint.clear();
         hot_hint.resize(n, None);
+        hint_prio.clear();
+        hint_prio.resize(n, 0);
+        hot_hint_prio.clear();
+        hot_hint_prio.resize(n, 0);
         for rb in (0..nrb).rev() {
+            let is_loop_rb = in_loop_ra[rb];
             live.clear();
             live.resize(words, 0u64);
             if is_multi {
@@ -1290,6 +1306,8 @@ pub(super) fn allocate_loop(
                 match &code[i] {
                     MInst::FaultEnd => in_fault += 1,
                     MInst::FaultBegin => in_fault = in_fault.saturating_sub(1),
+                    MInst::TrapEnd => in_trap += 1,
+                    MInst::TrapBegin => in_trap = in_trap.saturating_sub(1),
                     MInst::I(inst) => {
                         // Read and written (`usedefs`): stays live above.
                         let (us, kills, usedefs) = operands(inst);
@@ -1302,6 +1320,48 @@ pub(super) fn allocate_loop(
                         {
                             dead[i] = true;
                             continue;
+                        }
+                        // Propagate exit/backedge home hints backward through pure copies.
+                        let copy_pair = match *inst {
+                            Inst::VLogic {
+                                op: VLog::Orr,
+                                rd: Reg::V(d),
+                                rn: Reg::V(s),
+                                rm: Reg::V(s2),
+                            } if s == s2 => Some((d, s)),
+                            Inst::Alu {
+                                op: AluOp::Orr,
+                                sz: Sz::X,
+                                rd: Reg::V(d),
+                                rn: Reg::P(PReg::ZR),
+                                rm: Reg::V(s),
+                                amt: 0,
+                                ..
+                            }
+                            | Inst::AddImm {
+                                op: AddOp::Add,
+                                sz: Sz::X,
+                                rd: Reg::V(d),
+                                rn: Reg::V(s),
+                                imm12: 0,
+                                ..
+                            } => Some((d, s)),
+                            _ => None,
+                        };
+                        if let Some((d, s)) = copy_pair {
+                            let (di, si) = (d as usize, s as usize);
+                            if let Some(h) = hint[di]
+                                && hint_prio[di] > hint_prio[si]
+                            {
+                                hint[si] = Some(h);
+                                hint_prio[si] = hint_prio[di];
+                            }
+                            if let Some(h) = hot_hint[di]
+                                && hot_hint_prio[di] > hot_hint_prio[si]
+                            {
+                                hot_hint[si] = Some(h);
+                                hot_hint_prio[si] = hot_hint_prio[di];
+                            }
                         }
                         for &d in kills.iter() {
                             let di = d as usize;
@@ -1319,6 +1379,14 @@ pub(super) fn allocate_loop(
                     MInst::ParMove(start, len) => {
                         let moves =
                             &low.par_moves[*start as usize..*start as usize + *len as usize];
+                        // Strict priority: hot loop backedge (3) > hot exit (2) > cold fault/trap (1).
+                        let prio = if in_fault > 0 || in_trap > 0 {
+                            1u8
+                        } else if is_loop_rb {
+                            3u8
+                        } else {
+                            2u8
+                        };
                         for &(dst, src) in moves {
                             if let Reg::V(v) = src {
                                 let vi = v as usize;
@@ -1327,9 +1395,13 @@ pub(super) fn allocate_loop(
                                     last_use[vi] = i as u32;
                                 }
                                 raw_uses.push((v, i as u32));
-                                hint[vi].get_or_insert(dst);
-                                if in_fault == 0 {
-                                    hot_hint[vi].get_or_insert(dst);
+                                if prio > hint_prio[vi] {
+                                    hint[vi] = Some(dst);
+                                    hint_prio[vi] = prio;
+                                }
+                                if in_fault == 0 && prio > hot_hint_prio[vi] {
+                                    hot_hint[vi] = Some(dst);
+                                    hot_hint_prio[vi] = prio;
                                 }
                             }
                         }
@@ -1348,13 +1420,18 @@ pub(super) fn allocate_loop(
                                     last_use[vi] = i as u32;
                                 }
                                 raw_uses.push((v, i as u32));
-                                if let Some(h) = hint[pv as usize] {
-                                    hint[vi].get_or_insert(h);
+                                if let Some(h) = hint[pv as usize]
+                                    && hint_prio[pv as usize] > hint_prio[vi]
+                                {
+                                    hint[vi] = Some(h);
+                                    hint_prio[vi] = hint_prio[pv as usize];
                                 }
                                 if in_fault == 0
                                     && let Some(h) = hot_hint[pv as usize]
+                                    && hot_hint_prio[pv as usize] > hot_hint_prio[vi]
                                 {
-                                    hot_hint[vi].get_or_insert(h);
+                                    hot_hint[vi] = Some(h);
+                                    hot_hint_prio[vi] = hot_hint_prio[pv as usize];
                                 }
                             }
                         }
@@ -1383,6 +1460,8 @@ pub(super) fn allocate_loop(
         }
     }
     bufs.live = live;
+    bufs.hint_prio = hint_prio;
+    bufs.hot_hint_prio = hot_hint_prio;
 
     // Fallback hints for block params that didn't reach a ParMove exit directly:
     // if an incoming edge passes a pinned guest home (e.g. skip edge of `if`),

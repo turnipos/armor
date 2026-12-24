@@ -581,13 +581,28 @@ fn defer_join_flags(f: &mut Func, s: &mut Scratch) -> bool {
         }
     }
 
-    // Flags values anything but a snapshot reads. Not mask-aware: the
-    // backend's hot liveness isn't either, so a merge a hot `Cond` reads
-    // would make the rebuilt flags hot.
+    // Flags values anything but a snapshot or cold trap-only block reads.
+    // Respects `state.flags_live` so dead exit flags do not pin join flags hot.
+    fn is_cold_trap(f: &Func, bi: usize) -> bool {
+        bi > 0
+            && f.blocks[bi].insts.is_empty()
+            && f.blocks[bi].params.is_empty()
+            && matches!(
+                f.blocks[bi].term,
+                Some(Term::Exit {
+                    kind: ExitKind::Trap { .. },
+                    ..
+                })
+            )
+    }
     let mut hot = filled(&mut s.df_hot, n, false);
     for bi in (0..nb).rev() {
+        if is_cold_trap(f, bi) {
+            continue;
+        }
         let b = &f.blocks[bi];
         if let Some(Term::Exit { state, .. }) = &b.term
+            && state.flags_live.0 != 0
             && let Some(fl) = state.flags
         {
             hot[fl.0 as usize] = true;
@@ -658,12 +673,24 @@ fn defer_join_flags(f: &mut Func, s: &mut Scratch) -> bool {
         if !(2..=DEFER_PREDS).contains(&np) || f.blocks[j].params.len() > max_params {
             continue;
         }
-        // Every recovery stub that reads them rebuilds them: keep it to a few.
+        // Every recovery stub (or cold trap block) that reads them rebuilds them.
+        let trap_stubs = (1..nb)
+            .filter(|&bi| {
+                is_cold_trap(f, bi)
+                    && matches!(
+                        &f.blocks[bi].term,
+                        Some(Term::Exit { state, .. })
+                            if state.flags_live.0 != 0
+                                && state.flags.is_some_and(|fl| reads_flags(f, fl, p))
+                    )
+            })
+            .count();
         let stubs = f
             .snapshots
             .iter()
             .filter(|(_, st)| st.flags.is_some_and(|fl| reads_flags(f, fl, p)))
-            .count();
+            .count()
+            + trap_stubs;
         if stubs > DEFER_STUBS {
             continue;
         }
@@ -714,6 +741,12 @@ fn defer_join_flags(f: &mut Func, s: &mut Scratch) -> bool {
             for &pred in pj {
                 let a = if dominates(def(l), pred) {
                     l
+                } else if ty == Ty::V128 {
+                    let z0 = f.push(crate::ir::Block(0), Op::Const(0), Ty::I64);
+                    s.df_zeros.push(z0);
+                    let z = f.push(crate::ir::Block(0), Op::VFromInt(z0), Ty::V128);
+                    s.df_zeros.push(z);
+                    z
                 } else {
                     let z = f.push(crate::ir::Block(0), Op::Const(0), ty);
                     s.df_zeros.push(z);
@@ -826,7 +859,7 @@ fn edge_flag_cost(f: &Func, v: Value) -> u32 {
     }
     let pf = match kind(flag_src(f, v, Flag::Pf)) {
         Some(FlagOp::Mul) | None => 0,
-        Some(FlagOp::FCmp { .. }) => 5,
+        Some(FlagOp::FCmp { .. } | FlagOp::FCmpCold { .. }) => 5,
         Some(_) => 1,
     };
     let af = match kind(flag_src(f, v, Flag::Af)) {
@@ -892,13 +925,13 @@ fn pure_int(op: Op) -> bool {
 fn pure_flags(op: FlagOp, allow_fcmp: bool) -> bool {
     match op {
         FlagOp::Adc | FlagOp::Sbb => false,
-        FlagOp::FCmp { .. } => allow_fcmp,
+        FlagOp::FCmp { .. } | FlagOp::FCmpCold { .. } => allow_fcmp,
         _ => true,
     }
 }
 
 /// `v` can be rebuilt from values `avail` accepts and up to [`DEFER_LEAVES`]
-/// integer `leaves`; `seen` collects the nodes to clone.
+/// integer/V128 `leaves`; `seen` collects the nodes to clone.
 fn clonable(
     f: &Func,
     v: Value,
@@ -914,26 +947,15 @@ fn clonable(
     let op = f.op(v);
     let ok = match op {
         Op::Flags {
-            op: FlagOp::FCmp { .. } | FlagOp::PTest,
-            a,
-            b,
+            op: op_f @ (FlagOp::FCmp { .. } | FlagOp::FCmpCold { .. } | FlagOp::PTest),
             ..
-        } => {
-            pure_flags(
-                match op {
-                    Op::Flags { op, .. } => op,
-                    _ => unreachable!(),
-                },
-                allow_fcmp,
-            ) && avail(a)
-                && avail(b)
-        }
+        } => pure_flags(op_f, allow_fcmp),
         Op::Flags { op, .. } => pure_flags(op, allow_fcmp),
         Op::FlagsMerge { .. } | Op::FlagsSel { .. } => true,
         _ => ty.is_int() && pure_int(op) && op.args().all(|a| f.ty(a).is_int()),
     };
     if !ok {
-        if ty.is_int() && leaves.len() < DEFER_LEAVES {
+        if (ty.is_int() || ty == Ty::V128) && leaves.len() < DEFER_LEAVES {
             leaves.push(v);
             return true;
         }
@@ -972,6 +994,22 @@ fn rebuild(
         let k = args.iter().position(|&x| x == a).unwrap_or(0);
         new.get(k).copied().unwrap_or(a)
     });
+    // Cloned float compares are read ONLY by cold recovery stubs: emit `FCmpCold`
+    // (`has_effect() == false`, quiet `fcmp`) so the hot join block never runs `fcmp(e)`.
+    if let Op::Flags {
+        op: FlagOp::FCmp { esz, .. },
+        a,
+        b,
+        r,
+    } = op
+    {
+        op = Op::Flags {
+            op: FlagOp::FCmpCold { esz },
+            a,
+            b,
+            r,
+        };
+    }
     let c = f.make(op, ty);
     out.push(c);
     memo.push((v, c));
@@ -1542,6 +1580,17 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
                     if ka == Some(0) {
                         return Simp::Replace(b);
                     }
+                    // `(x - y) + y -> x` and `y + (x - y) -> x`.
+                    if let Op::Bin(BinOp::Sub, x, y) = f.insts[a.0 as usize].op
+                        && y == b
+                    {
+                        return Simp::Replace(x);
+                    }
+                    if let Op::Bin(BinOp::Sub, x, y) = f.insts[b.0 as usize].op
+                        && y == a
+                    {
+                        return Simp::Replace(x);
+                    }
                     if let Some(c2) = kb {
                         match f.insts[a.0 as usize].op {
                             Op::Bin(BinOp::Sub, x, c1) if konst(f, c1) == Some(c2) => {
@@ -1568,6 +1617,15 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
                     if a == b {
                         return Simp::SetOp(Op::Const(0));
                     }
+                    // `(x + y) - y -> x` and `(y + x) - y -> x`.
+                    if let Op::Bin(BinOp::Add, x, y) = f.insts[a.0 as usize].op {
+                        if y == b {
+                            return Simp::Replace(x);
+                        }
+                        if x == b {
+                            return Simp::Replace(y);
+                        }
+                    }
                     if let Some(c2) = kb {
                         match f.insts[a.0 as usize].op {
                             Op::Bin(BinOp::Add, x, c1) | Op::Bin(BinOp::Add, c1, x)
@@ -1591,8 +1649,26 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
                     if ka == Some(0) {
                         return Simp::Replace(b);
                     }
+                    // `(x - y) + y -> x` and `y + (x - y) -> x`.
+                    if let Op::Bin(BinOp::Sub, x, y) = f.insts[a.0 as usize].op
+                        && y == b
+                    {
+                        return Simp::Replace(x);
+                    }
+                    if let Op::Bin(BinOp::Sub, x, y) = f.insts[b.0 as usize].op
+                        && y == a
+                    {
+                        return Simp::Replace(x);
+                    }
                     if a == b {
                         return Simp::SetOp(Op::Const(0));
+                    }
+                    // `(x ^ c) ^ c -> x`.
+                    if let Some(c2) = kb
+                        && let Op::Bin(BinOp::Xor, x, c1) = f.insts[a.0 as usize].op
+                        && konst(f, c1) == Some(c2)
+                    {
+                        return Simp::Replace(x);
                     }
                 }
                 BinOp::Or => {
@@ -1605,6 +1681,18 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
                     if kb == Some(mask) || ka == Some(mask) {
                         return Simp::SetOp(Op::Const(mask));
                     }
+                    if let Some(m2) = kb
+                        && let Op::Bin(BinOp::Or, _, c1) = f.insts[a.0 as usize].op
+                        && let Some(m1) = konst(f, c1)
+                    {
+                        let comb = (m1 | m2) & mask;
+                        if comb == (m1 & mask) {
+                            return Simp::Replace(a);
+                        }
+                        if comb == mask {
+                            return Simp::SetOp(Op::Const(mask));
+                        }
+                    }
                 }
                 BinOp::And => {
                     if kb == Some(mask) || a == b {
@@ -1615,6 +1703,28 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
                     }
                     if kb == Some(0) || ka == Some(0) {
                         return Simp::SetOp(Op::Const(0));
+                    }
+                    if let Some(m2) = kb {
+                        match f.insts[a.0 as usize].op {
+                            Op::Bin(BinOp::And, _, c1) if let Some(m1) = konst(f, c1) => {
+                                let comb = (m1 & m2) & mask;
+                                if comb == (m1 & mask) {
+                                    return Simp::Replace(a);
+                                }
+                                if comb == 0 {
+                                    return Simp::SetOp(Op::Const(0));
+                                }
+                            }
+                            // `and (zext x), m` where `m` preserves all bits of `x`.
+                            Op::Cast(Cast::Zext, x)
+                                if f.insts[x.0 as usize].ty.is_int()
+                                    && (m2 & f.insts[x.0 as usize].ty.mask())
+                                        == f.insts[x.0 as usize].ty.mask() =>
+                            {
+                                return Simp::Replace(a);
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 BinOp::Mul => {
@@ -1692,6 +1802,12 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
                     Simp::Replace(x)
                 }
                 (Cast::Trunc, Op::Cast(Cast::Trunc, x)) => Simp::SetOp(Op::Cast(Cast::Trunc, x)),
+                // `trunc (and x, m)` where `m` keeps every low bit of `ty`.
+                (Cast::Trunc, Op::Bin(BinOp::And, x, m))
+                    if konst(f, m).is_some_and(|c| (c & ty.mask()) == ty.mask()) =>
+                {
+                    Simp::SetOp(Op::Cast(Cast::Trunc, x))
+                }
                 (Cast::Zext, Op::Cast(Cast::Zext, x)) => Simp::SetOp(Op::Cast(Cast::Zext, x)),
                 (Cast::Sext, Op::Cast(Cast::Sext, x)) => Simp::SetOp(Op::Cast(Cast::Sext, x)),
                 (Cast::Trunc, Op::Cast(inner @ (Cast::Zext | Cast::Sext), x)) => {
@@ -2641,30 +2757,67 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
         }
     }
 
-    // Track single-predecessor trace chains so GVN and forwarding tables persist
-    // across strictly dominating continuations AND diamond sibling arms.
+    // Track dominator tree so GVN (and readonly `mem` entries) persist across
+    // strictly dominating continuations, diamond arms, AND diamond merge blocks.
     let mut preds = filled(&mut s.preds, nb, 0u32);
     let mut unique_pred: Vec<Option<usize>> = filled(&mut s.unique_pred, nb, None);
+    let mut gvn_preds = core::mem::take(&mut s.df_preds);
+    if gvn_preds.len() < nb {
+        gvn_preds.resize_with(nb, Vec::new);
+    }
+    for row in &mut gvn_preds[..nb] {
+        row.clear();
+    }
     for (bi, b) in f.blocks.iter().enumerate() {
         if let Some(t) = &b.term {
-            for s in t.succs() {
-                let si = s.0 as usize;
+            for su in t.succs() {
+                let si = su.0 as usize;
                 if si < nb {
                     preds[si] += 1;
                     unique_pred[si] = Some(bi);
+                    if bi < si {
+                        gvn_preds[si].push(bi);
+                    }
                 }
+            }
+        }
+    }
+    let mut idom = filled(&mut s.df_idom, nb, usize::MAX);
+    if nb > 0 {
+        idom[0] = 0;
+        for bi in 1..nb {
+            let Some((&p0, rest)) = gvn_preds[bi].split_first() else {
+                continue;
+            };
+            if gvn_preds[bi].len() as u32 != preds[bi] || idom[p0] == usize::MAX {
+                continue;
+            }
+            let mut d = p0;
+            let mut ok = true;
+            for &p in rest {
+                if idom[p] == usize::MAX {
+                    ok = false;
+                    break;
+                }
+                let mut x = p;
+                while x != d {
+                    if x > d {
+                        x = idom[x];
+                    } else {
+                        d = idom[d];
+                    }
+                }
+            }
+            if ok {
+                idom[bi] = d;
             }
         }
     }
     let mut dom_children = filled(&mut s.dom_children, nb, 0u32);
     if nb > 1 {
-        for bi in 1..nb {
-            if preds[bi] == 1
-                && f.blocks[bi].params.is_empty()
-                && let Some(p) = unique_pred[bi]
-                && p < bi
-            {
-                dom_children[p] += 1;
+        for &d in &idom[1..nb] {
+            if d < nb {
+                dom_children[d] += 1;
             }
         }
     }
@@ -2693,30 +2846,38 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
             let single_dom = preds[bi] == 1 && f.blocks[bi].params.is_empty();
             let inherits =
                 single_dom && unique_pred[bi].is_some() && unique_pred[bi] == last_state_block;
+            let d = idom[bi];
             if !inherits {
-                if single_dom
-                    && let Some(p) = unique_pred[bi]
-                    && let Some(pos) = dom_snaps.iter().position(|e| e.0 == p)
+                if d < nb
+                    && let Some(pos) = dom_snaps.iter().position(|e| e.0 == d)
                 {
-                    dom_children[p] = dom_children[p].saturating_sub(1);
-                    if dom_children[p] == 0 {
+                    dom_children[d] = dom_children[d].saturating_sub(1);
+                    let se = if dom_children[d] == 0 {
                         let (_, sg, sm, se) = dom_snaps.swap_remove(pos);
                         let old_g = core::mem::replace(&mut gvn, sg);
                         let old_m = core::mem::replace(&mut mem, sm);
                         dom_snap_pool.push((old_g, old_m));
-                        epoch = se;
+                        se
                     } else {
                         let (_, ref sg, ref sm, se) = dom_snaps[pos];
                         gvn.copy_from(sg);
                         mem.copy_from(sm);
+                        se
+                    };
+                    if single_dom {
                         epoch = se;
+                    } else {
+                        // Diamond merge: keep pure GVN + readonly loads from `idom[bi]`,
+                        // dropping mutable memory entries that an arm may have overwritten.
+                        mem.retain(|_, e| e.readonly);
+                        epoch = epoch.max(se).wrapping_add(1);
                     }
                 } else {
                     gvn.clear();
                     mem.clear();
                 }
-            } else if let Some(p) = unique_pred[bi] {
-                dom_children[p] = dom_children[p].saturating_sub(1);
+            } else if d < nb {
+                dom_children[d] = dom_children[d].saturating_sub(1);
             }
         }
 
@@ -3007,6 +3168,8 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
     s.preds = preds;
     s.dom_children = dom_children;
     s.unique_pred = unique_pred;
+    s.df_preds = gvn_preds;
+    s.df_idom = idom;
     s.subst = subst;
     s.gvn = Some(gvn);
     s.mem = Some(mem);
@@ -3579,6 +3742,68 @@ mod tests {
             count_loads(&f_st),
             2,
             "PROOF_SINGLE_THREAD may fold redundant Load [x]"
+        );
+    }
+
+    #[test]
+    fn diamond_merge_inherits_idom_gvn_and_fcmp_defer_uses_cold_op() {
+        // 1. Dominator-tree GVN across a diamond merge deduplicates `gs:[0x30]`
+        //    computed in Block(0) and repeated in the merge block.
+        #[rustfmt::skip]
+        let diamond_tls = [
+            0x65, 0x48, 0x8b, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00, // mov rax, gs:[0x30]
+            0x85, 0xc9,                                           // test ecx, ecx
+            0x74, 0x03,                                           // je merge
+            0x48, 0xff, 0xc0,                                     // inc rax
+            // merge:
+            0x65, 0x48, 0x8b, 0x14, 0x25, 0x30, 0x00, 0x00, 0x00, // mov rdx, gs:[0x30]
+            0x48, 0x01, 0xd0,                                     // add rax, rdx
+            0xc3,                                                 // ret
+        ];
+        let mut f =
+            crate::frontend::build_cfg(&diamond_tls, 0x1000, 64, crate::frontend::Cfg::default())
+                .unwrap();
+        run_cfg(&mut f, &mut Scratch::default(), Cfg::default());
+        let gs_reads = f
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|&&v| matches!(f.op(v), Op::ReadHost(HostReg::GsBase)))
+            .count();
+        assert_eq!(gs_reads, 1, "diamond merge must reuse idom GsBase:\n{f}");
+
+        // 2. Join flags deferred from `ucomiss` clone as `FlagOp::FCmpCold` (`has_effect() == false`).
+        #[rustfmt::skip]
+        let fcmp_join = [
+            0x85, 0xc9,                   // test ecx, ecx
+            0x74, 0x05,                   // je else_arm
+            0x0f, 0x2e, 0xc1,             // ucomiss xmm0, xmm1
+            0xeb, 0x03,                   // jmp merge
+            // else_arm:
+            0x0f, 0x2e, 0xc2,             // ucomiss xmm0, xmm2
+            // merge: fault reads flags, then flags are overwritten before ret
+            0x8b, 0x03,                   // mov eax, [rbx]
+            0x31, 0xd2,                   // xor edx, edx
+            0xc3,                         // ret
+        ];
+        let mut f2 =
+            crate::frontend::build_cfg(&fcmp_join, 0x2000, 64, crate::frontend::Cfg::default())
+                .unwrap();
+        run_cfg(&mut f2, &mut Scratch::default(), Cfg::default());
+        let has_cold = f2.blocks.iter().skip(1).any(|b| {
+            b.insts.iter().any(|&v| {
+                matches!(
+                    f2.op(v),
+                    Op::Flags {
+                        op: FlagOp::FCmpCold { .. },
+                        ..
+                    }
+                )
+            })
+        });
+        assert!(
+            has_cold,
+            "deferred ucomiss in join must use FCmpCold:\n{f2}"
         );
     }
 }

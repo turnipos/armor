@@ -630,7 +630,7 @@ fn check_types(f: &Func, v: Value) -> Result<(), String> {
             same(b, ty)?;
         }
         Op::Flags {
-            op: FlagOp::FCmp { esz, .. },
+            op: FlagOp::FCmp { esz, .. } | FlagOp::FCmpCold { esz },
             a,
             b,
             r,

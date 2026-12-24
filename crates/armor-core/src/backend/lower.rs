@@ -2492,7 +2492,7 @@ impl<'a> Lower<'a> {
                     demand[x.0 as usize] = demand[x.0 as usize].max(esz_lane(esz));
                 }
                 Op::Flags {
-                    op: FlagOp::FCmp { esz, .. },
+                    op: FlagOp::FCmp { esz, .. } | FlagOp::FCmpCold { esz },
                     a,
                     b,
                     ..
@@ -3722,7 +3722,7 @@ impl<'a> Lower<'a> {
         let is_fcmp = matches!(
             self.f.op(eff_fl),
             Op::Flags {
-                op: FlagOp::FCmp { .. },
+                op: FlagOp::FCmp { .. } | FlagOp::FCmpCold { .. },
                 ..
             }
         );
@@ -5216,7 +5216,8 @@ impl<'a> Lower<'a> {
                 Fence::Store => Inst::Dmb(Barrier::IshSt),
                 Fence::Spin => Inst::Isb,
             }),
-            Op::Bin(..) | Op::Cast(..) | Op::Insert { .. } if self.fold[v.0 as usize] => {}
+            Op::Bin(..) | Op::Cast(..) | Op::Insert { .. }
+                if self.fold[v.0 as usize] || self.vreg[v.0 as usize].is_some() => {}
             Op::Bin(op, a, b) => self.bin(v, op, a, b, true)?,
             Op::Un(op, a) => self.lower_un(v, op, a, ty)?,
             Op::Crc32 { acc, src } => {
@@ -12338,7 +12339,7 @@ impl<'a> Lower<'a> {
             if matches!(
                 self.f.op(s),
                 Op::Flags {
-                    op: FlagOp::FCmp { .. },
+                    op: FlagOp::FCmp { .. } | FlagOp::FCmpCold { .. },
                     ..
                 }
             ) && self.nzcv != Some((s, Form::Sub))
