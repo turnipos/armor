@@ -1224,3 +1224,143 @@ fn fsgsbase_reads_writes_and_validates_canonical_addresses() {
     );
 }
 
+#[test]
+fn counted_chunk_countdown_preserves_exact_exit_flags_across_chunks() {
+    // Verify all 6 RFLAGS bits (CF=0x1, PF=0x4, AF=0x10, ZF=0x40, SF=0x80, OF=0x800)
+    // for countdown `CountedChunk` loops whose `ret` exit keeps flags live,
+    // across both single-chunk (`n <= 512`) and multi-chunk (`n > 512`) trips.
+    let run_loop = |code: &[u8], rcx: u64, rax: u64, rflags: u64| -> (u64, u64, u64) {
+        let _g = lock();
+        let mem = Mapping::new(MEM_BASE, 0x2000).unwrap();
+        let cache = Cache::new(
+            MacHost::new(),
+            Config {
+                arena_size: 2 << 20,
+                arenas: 2,
+                l2_log2: 10,
+                max_threads: 4,
+                opts: Options {
+                    in_region_loops: true,
+                    checked_loop: true,
+                    fuel_poll: false,
+                    policy: armor_core::policy::Policy::Proven,
+                    ..Options::default()
+                },
+                smc: false,
+                check_fuel: false,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        fault::install().unwrap();
+        let mut t = cache.attach().unwrap();
+        let stop_pc = CODE_BASE + 0x400;
+        // SAFETY: `mem` owns `[MEM_BASE, MEM_BASE + 0x2000)`.
+        unsafe {
+            ((MEM_BASE + 0x1800) as *mut u64).write(stop_pc);
+        }
+        t.state.gpr[RSP] = MEM_BASE + 0x1800;
+        t.state.gpr[RAX] = rax;
+        t.state.gpr[RCX] = rcx;
+        t.state.rip = CODE_BASE;
+        t.state.fuel = FUEL;
+        t.state.mxcsr = 0x1f80;
+        load_flags(&mut t.state, rflags);
+        let (jit_lo, jit_hi) = cache.code_range();
+        let _armed = fault::arm(fault::Ctx {
+            jit_lo,
+            jit_hi,
+            trap_glue: cache.glue().trap,
+            index: cache.index(),
+            mem_lo: mem.base,
+            mem_hi: mem.base + mem.len as u64,
+            smc: &cache,
+        });
+        let fetch = slice_fetch(CODE_BASE, code);
+        assert_eq!(cache.run(&mut t, &fetch, Some(stop_pc)), Stop::Done);
+        drop(_armed);
+        let out = (
+            t.state.gpr[RAX],
+            t.state.gpr[RCX],
+            store_flags(&t.state) & 0x8d5,
+        );
+        cache.detach(t);
+        out
+    };
+
+    const CF: u64 = 0x001;
+    const PF: u64 = 0x004;
+    const AF: u64 = 0x010;
+    const ZF: u64 = 0x040;
+
+    // 1. Split countdown (`dec ecx` preserves CF=0 from `test cl, 1`; ZF=1, PF=1, AF=0, SF=0, OF=0).
+    let split: &[u8] = &[
+        0x48, 0x01, 0xc8, 0xf6, 0xc1, 0x01, 0x74, 0x04, 0x48, 0x83, 0xc0, 0x00, 0xff, 0xc9, 0x75,
+        0xf0, 0xc3,
+    ];
+    for n in [1u64, 512, 513, 1200] {
+        let (rax, rcx, fl) = run_loop(split, n, 0, 0x202 | CF | AF);
+        assert_eq!(rax, n * (n + 1) / 2, "split sum n={n}");
+        assert_eq!(rcx, 0);
+        assert_eq!(fl, ZF | PF, "split exit flags n={n}: got {fl:#x}");
+    }
+
+    // 2. `sub rcx, 16; jne; ret`: 16 - 16 = 0 => CF=0, PF=1, AF=0, ZF=1, SF=0, OF=0.
+    let sub16: &[u8] = &[0x48, 0x83, 0xe9, 0x10, 0x75, 0xfa, 0xc3];
+    for n in [16u64, 16 * 512, 16 * 600] {
+        let (_, rcx, fl) = run_loop(sub16, n, 0, 0x202 | CF | AF);
+        assert_eq!(rcx, 0);
+        assert_eq!(fl, ZF | PF, "sub16 exit flags n={n}: got {fl:#x}");
+    }
+
+    // 3. `add ecx, -1; jne; ret`: 1 + (-1) = 0 => CF=1, PF=1, AF=1, ZF=1, SF=0, OF=0.
+    let add_m1: &[u8] = &[0x83, 0xc1, 0xff, 0x75, 0xfb, 0xc3];
+    for n in [1u64, 512, 600] {
+        let (_, rcx, fl) = run_loop(add_m1, n, 0, 0x202);
+        assert_eq!(rcx, 0);
+        assert_eq!(
+            fl,
+            CF | PF | AF | ZF,
+            "add -1 exit flags n={n}: got {fl:#x}"
+        );
+    }
+
+    // 4. `add ecx, -16; jne; ret`: 16 + (-16) = 0 => CF=1, PF=1, AF=0, ZF=1, SF=0, OF=0.
+    let add_m16: &[u8] = &[0x83, 0xc1, 0xf0, 0x75, 0xfb, 0xc3];
+    for n in [16u64, 16 * 512, 16 * 600] {
+        let (_, rcx, fl) = run_loop(add_m16, n, 0, 0x202 | AF);
+        assert_eq!(rcx, 0);
+        assert_eq!(fl, CF | PF | ZF, "add -16 exit flags n={n}: got {fl:#x}");
+    }
+
+    // 5. `add rax, rcx; dec ecx; jnz; ret` with nonzero upper RCX on iter 0 (`0x1_0000_0001`):
+    //    `add rax, rcx` adds full 64-bit `0x1_0000_0001` and sets CF=1 when `rax` wraps!
+    let loop1: &[u8] = &[0x48, 0x01, 0xc8, 0xff, 0xc9, 0x75, 0xf9, 0xc3];
+    let (rax, rcx, fl) = run_loop(loop1, 0x0000_0001_0000_0001, 0xffff_ffff_0000_0000, 0x202);
+    assert_eq!(rax, 1);
+    assert_eq!(rcx, 0);
+    assert_eq!(fl, CF | PF | ZF, "loop1 iter-0 carry must be preserved");
+
+    // 6. `add rax, 1; dec ecx; jnz; ret`: CF comes from `add rax, 1` while SF/ZF/PF/AF/OF
+    //    come from `dec ecx` (`0` at exit). Computing CF via `rmif_patch` clobbers NZCV
+    //    before `ensure_nzcv(fl_src)` — must preserve exact ZF=1, SF=0, OF=0, PF=1, AF=0
+    //    AND exact CF (both 0 and 1)!
+    let add1_dec: &[u8] = &[0x48, 0x83, 0xc0, 0x01, 0xff, 0xc9, 0x75, 0xf8, 0xc3];
+    for (n, rax0, want_cf) in [
+        (1u64, 0u64, 0u64),
+        (513, 0, 0),
+        (1, u64::MAX, CF),
+        (2, u64::MAX - 1, CF),
+        (513, u64::MAX - 512, CF),
+        (513, u64::MAX - 511, 0),
+    ] {
+        let (rax, rcx, fl) = run_loop(add1_dec, n, rax0, 0x202 | AF);
+        assert_eq!(rax, rax0.wrapping_add(n), "add1_dec sum n={n}");
+        assert_eq!(rcx, 0);
+        assert_eq!(
+            fl,
+            want_cf | PF | ZF,
+            "add1_dec exit flags n={n} rax0={rax0:#x}: got {fl:#x}"
+        );
+    }
+}

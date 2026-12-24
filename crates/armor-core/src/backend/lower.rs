@@ -355,6 +355,9 @@ pub(super) struct Lower<'a> {
     flag_demand: Vec<FlagSet>,
     /// The flags value NZCV holds, if any.
     pub nzcv: Option<(Value, Form)>,
+    /// Zero-result countdown-exit flags `(fl_src, form, af_nonzero)` scoped to `exit_bi`:
+    /// exact `NZCV = (0, 1, 1, 0)` (`subs xzr, xzr, xzr`) without reading overwritten `iv0`.
+    pub const_zero_flags: Option<(Value, Form, bool)>,
     /// Value NZCV currently holds `cmp v, #0` for, if any.
     pub cmp0: Option<Value>,
     /// Lazily saved `mrs rd, nzcv` per `Op::GetFlags` or `Op::Param(Ty::Flags)`.
@@ -598,6 +601,7 @@ impl<'a> Lower<'a> {
             hot_direct_flag: filled(&mut bufs.hot_direct_flag, n, false),
             flag_demand: filled(&mut bufs.flag_demand, n, FlagSet(0)),
             nzcv: None,
+            const_zero_flags: None,
             cmp0: None,
             saved_nzcv: filled(&mut bufs.saved_nzcv, n, None),
             flags_of: filled(&mut bufs.flags_of, n, None),
@@ -3513,6 +3517,7 @@ impl<'a> Lower<'a> {
         let mut max_loop_out = self.out.len();
         self.enter_region_x87();
         while bi < nb {
+            self.const_zero_flags = None;
             if bi > 0 {
                 if inline_cont {
                     self.out.push(MInst::Label(block_labels[bi]));
@@ -4029,7 +4034,7 @@ impl<'a> Lower<'a> {
     }
 
     #[inline]
-    fn mark_stored(&mut self, v: Value) {
+    pub(super) fn mark_stored(&mut self, v: Value) {
         let idx = v.0 as usize;
         if self.undo_active && !self.stored[idx] {
             self.undo_stored.push((v.0, false));

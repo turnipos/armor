@@ -179,6 +179,13 @@ impl Lower<'_> {
         {
             return Ok(form);
         }
+        if let Some((x, form, _)) = self.const_zero_flags
+            && x == f
+        {
+            self.alu_to(AluOp::Subs, Sz::X, ZR, ZR, ZR, Shift::Lsl, 0);
+            self.nzcv = Some((f, form));
+            return Ok(form);
+        }
         let form = match self.f.op(f) {
             Op::GetFlags | Op::Param(..) => {
                 let e = self.ensure_saved_nzcv(f)?;
@@ -596,6 +603,17 @@ impl Lower<'_> {
     }
 
     fn bit_of(&mut self, s: Value, flag: Flag) -> Result<Reg, Error> {
+        if let Some((x, form, af_nonzero)) = self.const_zero_flags
+            && x == s
+        {
+            let one = match flag {
+                Flag::Zf | Flag::Pf => true,
+                Flag::Sf | Flag::Of => false,
+                Flag::Cf => form == Form::Add,
+                Flag::Af => af_nonzero,
+            };
+            return Ok(if one { self.mov_const(1, Sz::W) } else { ZR });
+        }
         match self.f.op(s) {
             Op::FlagsSel { count, new, old } => {
                 let n = self.bit(new, flag)?;
@@ -1072,6 +1090,17 @@ impl Lower<'_> {
 
     /// AF byte: bit 4 is AF. Undefined AF (logic, shifts) keeps the old byte.
     fn store_af_src(&mut self, afs: Value) -> Result<(), Error> {
+        if let Some((x, _, af_nonzero)) = self.const_zero_flags
+            && x == afs
+        {
+            if af_nonzero {
+                let t = self.mov_const(0x10, Sz::W);
+                self.store_byte(t, state::AF);
+            } else {
+                self.store_byte(ZR, state::AF);
+            }
+            return Ok(());
+        }
         match self.f.op(afs) {
             Op::Flags {
                 op: op @ (FlagOp::Add | FlagOp::Sub | FlagOp::Adc | FlagOp::Sbb),
@@ -1322,6 +1351,11 @@ impl Lower<'_> {
     /// A register whose low byte has PF's parity for flags `f`.
     fn pf_byte(&mut self, f: Value) -> Result<Reg, Error> {
         let s = self.src(f, Flag::Pf);
+        if let Some((x, _, _)) = self.const_zero_flags
+            && x == s
+        {
+            return Ok(ZR);
+        }
         Ok(match self.f.op(s) {
             Op::GetFlags | Op::Param(..) => self.load_byte(state::PF),
             Op::Flags { op, r, .. }

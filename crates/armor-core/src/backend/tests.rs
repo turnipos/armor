@@ -4465,3 +4465,80 @@ fn static_ro_jump_table_lowers_x86_abs32_x64_abs64_and_rel32() {
     assert!(!c_bad.has_jump_table);
     assert!(!c_bad.ic_sites.is_empty());
 }
+
+#[test]
+fn wave6_counted_chunk_countdown_with_live_exit_flags() {
+    let Some(_) = super::a64::tests::llvm_mc() else {
+        return;
+    };
+    let opts = Options {
+        fuel_poll: false,
+        in_region_loops: true,
+        checked_loop: true,
+        policy: crate::policy::Policy::Proven,
+        ..Options::default()
+    };
+    let dis = |bytes: &[u8]| -> (String, usize) {
+        let c = crate::translate(bytes, PC, &opts).unwrap();
+        let words: Vec<u32> = c.code[..c.hot()]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&w| u32::from_le_bytes(w))
+            .collect();
+        (
+            super::a64::tests::disassemble(&words)
+                .unwrap_or_default()
+                .join("\n"),
+            c.code.len(),
+        )
+    };
+    // 1. Split countdown loop (`add rax, rcx; test cl, 1; jz 2f; add rax, 0; 2: dec ecx; jnz 1b; ret`):
+    //    `exit_bi` (`ret`) reads `dec ecx` flags + constant-0 `CF` from `test cl, 1`:
+    //    must lower as a 4-insn `CountedChunk` loop (zero `cbnz` `LoopDec`, zero hot `mov x0, x..`).
+    let split: &[u8] = &[
+        0x48, 0x01, 0xc8, 0xf6, 0xc1, 0x01, 0x74, 0x04, 0x48, 0x83, 0xc0, 0x00, 0xff, 0xc9, 0x75,
+        0xf0, 0xc3,
+    ];
+    let (asm_split, total_split) = dis(split);
+    assert!(
+        !asm_split.contains("cbnz w")
+            && asm_split.contains("sub w0, w0, #1")
+            && asm_split.contains("b.ne #-12"),
+        "split countdown must use 4-insn CountedChunk:\n{asm_split}"
+    );
+    assert!(
+        !asm_split.contains("eor w16, w9, w17") && !asm_split.contains("sub w11, w0, wzr"),
+        "Const(0) limit must elide redundant zero subtracts/eors:\n{asm_split}"
+    );
+    assert!(
+        total_split <= 140,
+        "split countdown must stay compact (got {total_split} bytes):\n{asm_split}"
+    );
+
+    // 2. `sub rcx, 16; jne loop; ret` (`FlagOp::Sub` overwrites all 6 flags -> `AF=0, CF=0`).
+    #[rustfmt::skip]
+    let sub16: &[u8] = &[
+        0x48, 0x83, 0xe9, 0x10, // sub rcx, 16
+        0x75, 0xfa,             // jne -6
+        0xc3,                   // ret
+    ];
+    let (asm_sub16, _) = dis(sub16);
+    assert!(
+        !asm_sub16.contains("cbnz w") && asm_sub16.contains("sub x0, x0, #16"),
+        "sub rcx, 16; jne; ret must use CountedChunk:\n{asm_sub16}"
+    );
+
+    // 3. `add ecx, -1; jne loop; ret` (`FlagOp::Add` with step=-1 -> `CF=1, AF=0x10`).
+    #[rustfmt::skip]
+    let add_m1: &[u8] = &[
+        0x83, 0xc1, 0xff, // add ecx, -1
+        0x75, 0xfb,       // jne -5
+        0xc3,             // ret
+    ];
+    let (asm_add_m1, _) = dis(add_m1);
+    assert!(
+        !asm_add_m1.contains("cbnz w") && asm_add_m1.contains("#16"),
+        "add ecx, -1; jne; ret must use CountedChunk with AF=0x10:\n{asm_add_m1}"
+    );
+}
