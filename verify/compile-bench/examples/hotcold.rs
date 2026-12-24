@@ -356,7 +356,7 @@ impl Sums {
         let fp = armor_runtime::cache::uses_fp_code(&c.code);
         self.fp_regions += u64::from(fp);
         let full = std::env::var("HOTCOLD_PROLOGUE").is_ok_and(|v| v == "40");
-        self.block_after += HEADER + armor_runtime::glue::prologue_len(fp || full) as u64;
+        self.block_after += HEADER + armor_runtime::glue::prologue_len_for(fp || full, true) as u64;
         self.code += c.code.len() as u64;
         self.hot += c.hot() as u64;
         self.relocs += c.relocs.len() as u64;

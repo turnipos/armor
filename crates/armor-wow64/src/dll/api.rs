@@ -427,12 +427,16 @@ pub extern "system" fn BTCpuNotifyUnmapViewOfSection(a: PVOID, after: i32, st: N
             return;
         }
         if after == 0 {
-            let len = sim::view_extent(addr);
-            host::vm_invalidate_range_or_all(addr, len);
+            let base = host::query_raw(addr)
+                .map(|m| m.allocation_base)
+                .filter(|&b| b != 0 && b <= addr)
+                .unwrap_or(addr);
+            let len = sim::view_extent(base);
+            host::vm_invalidate_range_or_all(base, len);
             sim::unregister_module_hints_at(addr);
-            sim::release(addr, len);
+            sim::release(base, len);
         } else if st >= 0 {
-            host::vm_invalidate_alloc(addr);
+            host::vm_invalidate_view(addr);
         }
         return;
     }

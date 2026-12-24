@@ -140,7 +140,7 @@ pub fn data_counts() -> [u64; 4] {
 /// cache line for `armor_route`, `armor_ec_fast_enter`, `armor_ec_ret_fast`,
 /// and `armor_ec_fast_exit`:
 /// - `flags`: bit 0 = trace active, bit 1 = barrier fence mode, bit 2 = `!afp`
-///   host (FPCR=0 matches SSE default), bit 3 = per-thread stats counters enabled.
+///   host (FPCR=0 matches SSE default).
 /// - `has_reused_ptr`: `&Cache.shared.has_reused`.
 /// - `pub_seq_ptr`: `&Cache.shared.pub_seq`.
 /// - `ec_bitmap_va_limit`: exact VA upper bound (`<= 1 << 47`) for `PEB->EcCodeBitMap`.
@@ -808,10 +808,8 @@ pub fn process_init(
     let (code_base, _) = cache.code_range();
     let _ = crate::syscall::protect(code_base, 4096, PAGE_EXECUTE_READ);
     let stats_on = k.stats || tracing;
-    let fast_flags = u32::from(tracing)
-        | (u32::from(fence_mode) << 1)
-        | (u32::from(no_afp) << 2)
-        | (u32::from(stats_on) << 3);
+    let fast_flags =
+        u32::from(tracing) | (u32::from(fence_mode) << 1) | (u32::from(no_afp) << 2);
     ARMOR_FAST.flags.store(fast_flags, Ordering::Release);
     ARMOR_FAST
         .has_reused_ptr

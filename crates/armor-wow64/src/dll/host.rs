@@ -212,9 +212,11 @@ pub fn vm_invalidate_range_or_all(addr: u64, len: u64) {
     }
 }
 
-/// Drop cached regions belonging to the allocation based at `addr` (`MEM_RELEASE`
-/// with `size == 0`). Falls back to [`vm_invalidate_all`] only if `addr` is not
-/// 64 KiB allocation-granularity aligned (interior address).
+/// Drop cached regions belonging to the allocation containing `addr`.
+/// For `MEM_RELEASE` (`addr` is exact allocation base) or `UnmapViewOfSection`
+/// (where `addr` may be an interior 64 KiB-aligned address), resolves the view's
+/// `alloc_base` from `VM_CACHE`; if `interior_possible` and no cached entry
+/// matched, clears the cache conservatively.
 pub fn vm_invalidate_alloc(addr: u64) {
     if addr >= mem::LIMIT_4G {
         return;
@@ -225,7 +227,20 @@ pub fn vm_invalidate_alloc(addr: u64) {
     }
     let mut c = VM_CACHE.lock_with(|| {});
     VM_GEN.fetch_add(1, Ordering::AcqRel);
-    c.remove_alloc(addr);
+    let _ = c.remove_alloc(addr);
+}
+
+/// Like [`vm_invalidate_alloc`], for `UnmapViewOfSection` where `addr` may be
+/// an interior 64 KiB-aligned address whose owning `alloc_base` is not cached.
+pub fn vm_invalidate_view(addr: u64) {
+    if addr >= mem::LIMIT_4G {
+        return;
+    }
+    let mut c = VM_CACHE.lock_with(|| {});
+    VM_GEN.fetch_add(1, Ordering::AcqRel);
+    if !c.remove_alloc(addr) {
+        c.clear();
+    }
 }
 
 fn vm_info(m: &MemoryBasicInformation) -> mem::VmInfo {

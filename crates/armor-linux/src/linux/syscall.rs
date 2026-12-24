@@ -2438,6 +2438,9 @@ impl Process {
                 let mut prog = sc::parse(&raw)?;
                 sc::check(&mut prog)?;
                 let chain = sc::attach(&ctx.seccomp, prog, flags & o::FLAG_LOG != 0)?;
+                // Disable fast syscalls BEFORE publishing `seccomp_gen` so sibling threads
+                // cannot race past `SLOW_MASK` on `SECCOMP_FILTER_FLAG_TSYNC`.
+                super::syscall_fast::disable_for_seccomp();
                 if flags & o::FLAG_TSYNC != 0 {
                     let mut s = self.seccomp_sync.lock().unwrap_or_else(|e| e.into_inner());
                     *s = (chain.clone(), sc::MODE_FILTER);
@@ -2445,6 +2448,8 @@ impl Process {
                         .seccomp_gen
                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
                         + 1;
+                    drop(s);
+                    armor_runtime::Host::process_barrier(&super::cache().host);
                 }
                 ctx.seccomp = chain;
                 ctx.seccomp_mode = sc::MODE_FILTER;
