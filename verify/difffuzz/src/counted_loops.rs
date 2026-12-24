@@ -1,7 +1,9 @@
 //! Targeted differential fuzzer for `CountedChunk` countdown loops with live
-//! exit flags (`fuel_poll = false`, all 16 latch shapes including two-step
-//! `sub/lea; add` sequences, >4096-iter multi-chunk crossings, early exits,
-//! and post-loop fault-state checks).
+//! exit flags (`fuel_poll = false`, latches 0–8 hitting `result_exit_flags`,
+//! latch 9 hitting `CountedChunk` via explicit `cmp 0`, and latches 10–15
+//! exercising `match_iv` fallback including `test` and two-step `sub/lea; add`
+//! sequences, plus >4096-iter multi-chunk crossings, early exits, and post-loop
+//! fault-state checks).
 
 use crate::Opts;
 use crate::generate::{assemble, branch};
