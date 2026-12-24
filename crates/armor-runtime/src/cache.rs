@@ -6674,7 +6674,10 @@ impl<H: Host> Cache<H> {
         // and pre-link intra-batch + cross-cluster direct exits before one
         // batched `flush_icache`.
         let mut g = self.lock_code(Some(st));
-        if self.epoch.load(Ordering::Acquire) != ep0 {
+        if self.epoch.load(Ordering::Acquire) != ep0
+            || (self.cfg.opts.immutable_teb
+                && self.teb_state.load(Ordering::Acquire) != TEB_IMMUTABLE)
+        {
             return (0, 0);
         }
         if let Some((seq0, check_lo, check_hi)) = check_inval
@@ -7993,7 +7996,7 @@ impl<H: Host> Cache<H> {
                 g.st_blocks = g.st_blocks.saturating_add(1);
                 self.stats.st_tso_compiles.fetch_add(1, Ordering::Relaxed);
             }
-            if used_teb_hint {
+            if used_teb_hint || (from_disk_hit && imm_teb) {
                 g.teb_blocks = g.teb_blocks.saturating_add(1);
             }
             if counted_chunk {
@@ -11122,6 +11125,14 @@ impl<H: Host> ForkGuard<'_, H> {
         self.cache.threads_hi.store(hi, Ordering::Relaxed);
         self.cache.each_thread_readers.store(0, Ordering::Relaxed);
         self.cache.flush_owner.store(false, Ordering::Relaxed);
+        for rec in self._pages.values_mut() {
+            rec.protect_pending = 0;
+            rec.generation += 1;
+        }
+        self.cache.cold.pending_protects.lock_with(|| {}).clear();
+        self.cache
+            .has_pending_protects
+            .store(false, Ordering::Relaxed);
     }
 }
 
@@ -11800,6 +11811,10 @@ mod tests {
         protect_entered: AtomicBool,
         protect_release: AtomicBool,
         xpwl: bool,
+        files: std::sync::Arc<std::sync::Mutex<BTreeMap<alloc::string::String, Vec<u8>>>>,
+        pause_read: AtomicBool,
+        read_entered: AtomicBool,
+        read_release: AtomicBool,
     }
     impl ClockHost {
         fn new() -> Self {
@@ -11812,6 +11827,10 @@ mod tests {
                 protect_entered: AtomicBool::new(false),
                 protect_release: AtomicBool::new(false),
                 xpwl: true,
+                files: Default::default(),
+                pause_read: AtomicBool::new(false),
+                read_entered: AtomicBool::new(false),
+                read_release: AtomicBool::new(false),
             }
         }
         fn no_xpwl() -> Self {
@@ -11829,6 +11848,23 @@ mod tests {
         }
     }
     impl crate::host::Host for ClockHost {
+        fn cache_read(&self, name: &str, _max: usize) -> Option<Vec<u8>> {
+            let r = self.files.lock().unwrap().get(name).cloned();
+            if self.pause_read.swap(false, Ordering::AcqRel) {
+                self.read_entered.store(true, Ordering::Release);
+                while !self.read_release.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            }
+            r
+        }
+        fn cache_write_atomic(&self, name: &str, data: &[u8]) -> bool {
+            self.files
+                .lock()
+                .unwrap()
+                .insert(name.into(), data.to_vec());
+            true
+        }
         fn has_xpwl(&self) -> bool {
             self.xpwl
         }
@@ -13619,6 +13655,181 @@ mod tests {
             "gs:[0x30] must not relax via PROOF_IMMUTABLE_TEB after WRGSBASE"
         );
         assert_eq!(c.stats.flushes.load(Ordering::Relaxed), 1);
+        c.detach(t);
+    }
+
+    const DISK_TEB_BASE: u64 = 0x1_8000_0000;
+    const DISK_TEB_PC1: u64 = DISK_TEB_BASE + 0x1000;
+    const DISK_TEB_PC2: u64 = 0x10_1000;
+
+    fn disk_teb_fetch(pc: u64, buf: &mut [u8]) -> usize {
+        let src: &[u8] = match pc {
+            DISK_TEB_PC1 => &[0x65, 0x48, 0x8b, 0x04, 0x25, 0x30, 0, 0, 0, 0xc3],
+            DISK_TEB_PC2 => &[0xf3, 0x48, 0x0f, 0xae, 0xd9],
+            _ => return 0,
+        };
+        let n = src.len().min(buf.len());
+        buf[..n].copy_from_slice(&src[..n]);
+        n
+    }
+
+    fn disk_teb_cache(
+        files: &std::sync::Arc<std::sync::Mutex<BTreeMap<alloc::string::String, Vec<u8>>>>,
+        verified: bool,
+    ) -> Cache<ClockHost> {
+        let mut cfg = Config {
+            arena_size: 256 << 10,
+            arenas: 2,
+            l2_log2: 8,
+            max_threads: 4,
+            smc: false,
+            check_fuel: false,
+            disk_cache: true,
+            ..Config::default()
+        };
+        cfg.opts.policy = armor_core::policy::Policy::Proven;
+        cfg.opts.immutable_teb = true;
+        let mut h = ClockHost::new();
+        h.files = std::sync::Arc::clone(files);
+        h.prots
+            .lock_with(|| {})
+            .insert(DISK_TEB_PC1, Prot::ReadExec);
+        let c = Cache::new(h, cfg).unwrap();
+        let text = alloc::vec![armor_core::policy::AddrRange::new(
+            DISK_TEB_PC1,
+            DISK_TEB_PC1 + 0x1000
+        )];
+        c.add_pe_hints(crate::hints::ModuleHints {
+            base: DISK_TEB_BASE,
+            end: DISK_TEB_BASE + 0x1_0000,
+            identity: crate::hints::PeIdentity {
+                image_base: DISK_TEB_BASE,
+                time_date_stamp: 1,
+                size_of_image: 0x1_0000,
+                checksum: 2,
+                header_hash: 3,
+            },
+            exec_ranges: if verified { Vec::new() } else { text.clone() },
+            code_ranges: text,
+            ..Default::default()
+        });
+        c
+    }
+
+    fn disk_teb_seed(
+        verified: bool,
+    ) -> std::sync::Arc<std::sync::Mutex<BTreeMap<alloc::string::String, Vec<u8>>>> {
+        let files = Default::default();
+        let c = disk_teb_cache(&files, verified);
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        assert!(
+            c.compile(st, DISK_TEB_PC1, MXCSR_ALL_MASKED, &disk_teb_fetch)
+                .is_ok()
+        );
+        assert_eq!(c.lock_code(None).teb_blocks, 1);
+        assert_eq!(c.save_disk_caches(), 1);
+        c.detach(t);
+        files
+    }
+
+    #[test]
+    fn verified_disk_teb_block_is_flushed_on_wrgsbase() {
+        let files = disk_teb_seed(true);
+        let c = disk_teb_cache(&files, true);
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        assert!(
+            c.compile(st, DISK_TEB_PC1, MXCSR_ALL_MASKED, &disk_teb_fetch)
+                .is_ok()
+        );
+        assert_eq!(c.stats.disk_verified.load(Ordering::Relaxed), 1);
+        assert!(
+            c.compile(st, DISK_TEB_PC2, MXCSR_ALL_MASKED, &disk_teb_fetch)
+                .is_ok()
+        );
+        assert_eq!(c.teb_state.load(Ordering::Acquire), TEB_DYNAMIC);
+        assert!(
+            c.lookup(DISK_TEB_PC1).is_none(),
+            "verified .armorcache TEB block must be flushed on first WRGSBASE"
+        );
+        c.detach(t);
+    }
+
+    #[test]
+    fn eager_disk_teb_block_is_flushed_on_wrgsbase() {
+        let files = disk_teb_seed(false);
+        let c = disk_teb_cache(&files, false);
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        assert!(
+            c.compile(st, DISK_TEB_PC1, MXCSR_ALL_MASKED, &disk_teb_fetch)
+                .is_ok()
+        );
+        assert_eq!(c.stats.disk_loaded.load(Ordering::Relaxed), 1);
+        assert!(
+            c.compile(st, DISK_TEB_PC2, MXCSR_ALL_MASKED, &disk_teb_fetch)
+                .is_ok()
+        );
+        assert!(c.lookup(DISK_TEB_PC1).is_none());
+        c.detach(t);
+    }
+
+    #[test]
+    fn inflight_disk_load_does_not_publish_after_teb_dynamic() {
+        let files = disk_teb_seed(false);
+        let c = std::sync::Arc::new(disk_teb_cache(&files, false));
+        c.host.pause_read.store(true, Ordering::Release);
+        let c1 = std::sync::Arc::clone(&c);
+        let th = std::thread::spawn(move || {
+            let mut t = c1.attach().unwrap();
+            let st: *mut CpuState = &mut *t.state;
+            assert!(
+                c1.compile(st, DISK_TEB_PC1, MXCSR_ALL_MASKED, &disk_teb_fetch)
+                    .is_ok()
+            );
+            c1.detach(t);
+        });
+        while !c.host.read_entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        assert!(
+            c.compile(st, DISK_TEB_PC2, MXCSR_ALL_MASKED, &disk_teb_fetch)
+                .is_ok()
+        );
+        assert_eq!(c.teb_state.load(Ordering::Acquire), TEB_DYNAMIC);
+        c.host.read_release.store(true, Ordering::Release);
+        th.join().unwrap();
+        assert_eq!(
+            c.stats.disk_loaded.load(Ordering::Relaxed),
+            0,
+            "in-flight .armorcache load must not publish after TEB_DYNAMIC"
+        );
+        c.detach(t);
+    }
+
+    #[test]
+    fn after_fork_child_clears_inherited_protect_pending() {
+        let c = clock_cache();
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        let p = 0x54_0000u64;
+        assert!(c.track_pages(st, p, p + 16).is_some());
+        // Another parent thread sits between begin_protect and end_protect (its mprotect).
+        c.begin_protect(p, p + 0x1000, false);
+        let g = c.quiesce_for_fork();
+        // SAFETY: models the child process where only `st` survives.
+        unsafe { g.after_fork_child(st) };
+        let rec = *c.pages.lock_with(|| {}).get(&p).unwrap();
+        assert!(!rec.busy);
+        assert_eq!(rec.protect_pending, 0);
+        assert!(!c.is_protect_pending(p));
+        assert!(
+            (0..1000).any(|_| c.track_pages(st, p, p + 16).is_some()),
+            "fork child must not stay wedged by inherited protect_pending"
+        );
         c.detach(t);
     }
 
