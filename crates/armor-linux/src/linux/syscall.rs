@@ -2222,6 +2222,7 @@ impl Process {
             unsafe { fork_guard.after_fork_child(st as *mut CpuState) };
             // Syscall User Dispatch isn't inherited across fork (prctl(2)).
             ctx.sud = crate::signal::Sud::default();
+            super::syscall_fast::reset_sud_after_fork();
             if c.flags & crate::abi::x86_64::CLONE_CLEAR_SIGHAND != 0 {
                 signals::clear_handlers(self);
             }
@@ -2474,6 +2475,7 @@ impl Process {
             _ => return Err(EINVAL),
         }
         ctx.seccomp_view();
+        super::syscall_fast::disable_for_seccomp();
         Ok(0)
     }
 
@@ -2611,7 +2613,12 @@ pub(super) fn prctl(ctx: &mut ThreadCtx, a: [u64; 6]) -> Result<u64, i64> {
         // Syscall User Dispatch runs in Armor (the run loop checks every
         // `syscall`): Wine/Proton use it to trap Windows programs' raw
         // syscalls. The host must never see it (it would trap Armor's own).
-        PR_SET_SYSCALL_USER_DISPATCH => ctx.sud.set(a[1], a[2], a[3], a[4]).map(|_| 0),
+        PR_SET_SYSCALL_USER_DISPATCH => {
+            let was = ctx.sud.on;
+            ctx.sud.set(a[1], a[2], a[3], a[4])?;
+            super::syscall_fast::sud_changed(was, ctx.sud.on);
+            Ok(0)
+        }
         PR_SET_MM | PR_GET_AUXV | PR_GET_MEM_MODEL | PR_SET_MEM_MODEL => Err(EINVAL),
         PR_GET_TID_ADDRESS => mem::write(a[1], &ctx.clear_child_tid.to_le_bytes()).map(|_| 0),
         // PR_SET_NAME, PR_GET_NAME, PR_SET_PDEATHSIG, PR_SET_TIMERSLACK,

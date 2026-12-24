@@ -30,6 +30,7 @@ pub mod ptrace;
 pub mod signals;
 pub mod syscall;
 pub mod syscall32;
+pub mod syscall_fast;
 pub mod vdso_fast;
 
 use crate::abi::x86_64 as x64;
@@ -140,6 +141,9 @@ fn run_thread(p: &'static Process, init: CpuState, ctx: ThreadCtx) -> i32 {
     // The thread's slot in the guest-ptrace register page; a traced new
     // image stops here before its first instruction (`PTRACE_EVENT_EXEC`).
     ctx.pt_slot = ptrace::attach(p.i386, &mut *t.state);
+    if !p.i386 {
+        t.state.glue_trap = syscall_fast::trap_stub_for(ctx.pt_slot);
+    }
     if ctx.main {
         ptrace::exec_stop(ctx.pt_slot, &mut t.state, p.i386, ctx.sel);
     }
@@ -387,6 +391,9 @@ fn run_thread(p: &'static Process, init: CpuState, ctx: ThreadCtx) -> i32 {
                 }
             }
             Out::Exit(code) => {
+                if c.sud.on {
+                    syscall_fast::sud_changed(true, false);
+                }
                 p.thread_exit(c);
                 ptrace::detach(c.pt_slot);
                 let main = c.main;
@@ -702,6 +709,7 @@ pub fn run(opts: &Options) -> i32 {
         st_tso: knobs.st_tso,
         ..Config::default()
     };
+    let host_trace = h.trace;
     let cache = match Cache::new(h, cfg) {
         Ok(c) => Box::leak(Box::new(c)),
         Err(e) => {
@@ -712,6 +720,7 @@ pub fn run(opts: &Options) -> i32 {
     let _ = CACHE.set(cache);
     fault::install(cache);
     vdso_fast::init(loaded.vdso, i386, opts.strace);
+    syscall_fast::init(cache, opts.strace, host_trace);
     for &(lo, hi) in &loaded.readonly {
         register_readonly_range(cache, lo, hi);
     }
@@ -797,6 +806,7 @@ pub fn run(opts: &Options) -> i32 {
                 ctx.seccomp = c;
                 ctx.seccomp_mode = crate::seccomp::MODE_FILTER;
                 ctx.seccomp_view();
+                syscall_fast::disable_for_seccomp();
             }
             None => {
                 // Never run the guest unfiltered.

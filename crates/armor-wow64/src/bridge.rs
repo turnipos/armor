@@ -144,6 +144,7 @@ pub fn unixcall_entry(st: &mut CpuState, read_u32: impl Fn(u32) -> u32) -> UnixC
 }
 
 /// Counters per thread (what the two tiers saved).
+#[repr(C)]
 #[derive(Debug, Default)]
 pub struct SyncStats {
     pub fast: AtomicU64,
@@ -161,15 +162,76 @@ pub struct FastToken {
     words: [u32; 9],
 }
 
+impl FastToken {
+    /// Reconstruct a token captured by the in-asm unixcall trampoline for the
+    /// Rust slow-return path.
+    pub const fn from_parts(set_gen: u64, sim_gen: u64, words: [u32; 9]) -> Self {
+        Self {
+            set_gen,
+            sim_gen,
+            words,
+        }
+    }
+
+    pub const fn words(&self) -> [u32; 9] {
+        self.words
+    }
+}
+
+/// Preconditions checked by the in-asm `armor_wow64_unixcall_fast` trampoline
+/// before committing to a direct unixcall without exiting `Cache::run`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FastUnixCheck {
+    pub poll: u64,
+    pub xpwl: u32,
+    pub x87_armed: u8,
+    pub eflags_sys: u32,
+    pub mxcsr: u32,
+    pub sampler_on: bool,
+    pub dispatch: usize,
+    pub esp: u64,
+}
+
+/// True iff all fast-path preconditions hold for the in-asm unixcall trampoline:
+/// no pending poll/doorbell/xpwl, not in lazy x87 FP mode, TF clear, all SSE
+/// exceptions masked, sampler off, valid dispatcher, and `[esp, esp + 20)` lies
+/// non-null within the 32-bit guest address space without wrapping 4 GiB.
+pub const fn unixcall_fast_eligible(c: &FastUnixCheck) -> bool {
+    const EFLAGS_TF: u32 = 1 << 8;
+    const MXCSR_ALL_MASKED: u32 = 0x1f80;
+    if c.poll != 0
+        || c.xpwl != 0
+        || c.x87_armed != 0
+        || (c.eflags_sys & EFLAGS_TF) != 0
+        || (c.mxcsr & MXCSR_ALL_MASKED) != MXCSR_ALL_MASKED
+        || c.sampler_on
+        || c.dispatch == 0
+    {
+        return false;
+    }
+    let esp32 = c.esp as u32;
+    if esp32 == 0 {
+        return false;
+    }
+    match c.esp.checked_add(20) {
+        Some(end) => (end >> 32) == 0,
+        None => false,
+    }
+}
+
 /// The CPU area's `WOW64_CONTEXT` vs the live `CpuState`, per thread.
 /// Atomics: another thread's `BTCpuGetContext`/`BTCpuSetContext` on a
-/// suspended thread touches them.
+/// suspended thread touches them. `#[repr(C)]` so the in-asm unixcall
+/// trampoline accesses `stale`, `set_gen`, `sim_gen`, and `stats.fast` at
+/// compile-time verified offsets.
+#[repr(C)]
 #[derive(Debug, Default)]
 pub struct AreaSync {
-    /// Whether this thread's CPU area carries a validated `WOW64_CONTEXT_XSTATE`.
-    avx: bool,
     /// The area holds only the fast subset of the live state.
     stale: AtomicBool,
+    /// Whether this thread's CPU area carries a validated `WOW64_CONTEXT_XSTATE`.
+    avx: bool,
+    _pad: [u8; 6],
     /// Bumped by every `BTCpuSetContext` aimed at this thread.
     set_gen: AtomicU64,
     /// Bumped on every `BTCpuSimulate` entry (nested callbacks).
@@ -178,6 +240,12 @@ pub struct AreaSync {
 }
 
 impl AreaSync {
+    pub const OFF_STALE: usize = core::mem::offset_of!(AreaSync, stale);
+    pub const OFF_SET_GEN: usize = core::mem::offset_of!(AreaSync, set_gen);
+    pub const OFF_SIM_GEN: usize = core::mem::offset_of!(AreaSync, sim_gen);
+    pub const OFF_STATS_FAST: usize =
+        core::mem::offset_of!(AreaSync, stats) + core::mem::offset_of!(SyncStats, fast);
+
     pub fn new(avx: bool) -> Self {
         Self {
             avx,
@@ -227,16 +295,15 @@ impl AreaSync {
     /// wrote into `ctx` (used when returning from a nested callback whose saved
     /// outer `WOW64_CONTEXT` only held those 9 fresh words).
     pub fn reload_fast_regs(&self, st: &mut CpuState, ctx: &Wow64Context) {
-        let w = fast_words(ctx);
-        st.rip = u64::from(w[0]);
-        st.gpr[gpr::EAX] = u64::from(w[1]);
-        st.gpr[gpr::ECX] = u64::from(w[2]);
-        st.gpr[gpr::EDX] = u64::from(w[3]);
-        st.gpr[gpr::EBX] = u64::from(w[4]);
-        st.gpr[gpr::ESP] = u64::from(w[5]);
-        st.gpr[gpr::EBP] = u64::from(w[6]);
-        st.gpr[gpr::ESI] = u64::from(w[7]);
-        st.gpr[gpr::EDI] = u64::from(w[8]);
+        st.rip = u64::from(ctx.eip);
+        st.gpr[gpr::EAX] = u64::from(ctx.eax);
+        st.gpr[gpr::ECX] = u64::from(ctx.ecx);
+        st.gpr[gpr::EDX] = u64::from(ctx.edx);
+        st.gpr[gpr::EBX] = u64::from(ctx.ebx);
+        st.gpr[gpr::ESP] = u64::from(ctx.esp);
+        st.gpr[gpr::EBP] = u64::from(ctx.ebp);
+        st.gpr[gpr::ESI] = u64::from(ctx.esi);
+        st.gpr[gpr::EDI] = u64::from(ctx.edi);
     }
 
     /// Back from a unix call. Reloads the whole state when the area was set
@@ -875,5 +942,164 @@ mod tests {
         assert_eq!(read(), 0);
         assert_eq!(settle_fpsr(), 0, "a clean FPSR is left alone");
         assert_eq!(read(), 0);
+    }
+
+    #[test]
+    fn reload_fast_regs_maps_every_gpr_accurately() {
+        let s = AreaSync::new(false);
+        let mut area = Wow64Context::zeroed();
+        area.eip = 0x7710_0001;
+        area.eax = 0x1111_0002;
+        area.ecx = 0x2222_0003;
+        area.edx = 0x3333_0004;
+        area.ebx = 0x4444_0005;
+        area.esp = 0x5555_0006;
+        area.ebp = 0x6666_0007;
+        area.esi = 0x7777_0008;
+        area.edi = 0x8888_0009;
+        let mut st = CpuState::default();
+        st.gpr[gpr::HOST_SP] = HOST_SP;
+        s.reload_fast_regs(&mut st, &area);
+        assert_eq!(st.rip, 0x7710_0001);
+        assert_eq!(st.gpr[gpr::EAX], 0x1111_0002);
+        assert_eq!(st.gpr[gpr::ECX], 0x2222_0003);
+        assert_eq!(st.gpr[gpr::EDX], 0x3333_0004);
+        assert_eq!(st.gpr[gpr::EBX], 0x4444_0005);
+        assert_eq!(st.esp(), 0x5555_0006);
+        assert_eq!(st.gpr[gpr::EBP], 0x6666_0007);
+        assert_eq!(st.gpr[gpr::ESI], 0x7777_0008);
+        assert_eq!(st.gpr[gpr::EDI], 0x8888_0009);
+        assert_eq!(st.gpr[gpr::HOST_SP], HOST_SP, "host SP untouched");
+    }
+
+    #[test]
+    fn fast_unixcall_asm_layout_contracts() {
+        use core::mem::offset_of;
+        // `AreaSync` offsets consumed by `armor_wow64_unixcall_fast`.
+        assert_eq!(AreaSync::OFF_STALE, 0);
+        assert_eq!(AreaSync::OFF_SET_GEN, 8);
+        assert_eq!(AreaSync::OFF_SIM_GEN, 16);
+        assert_eq!(AreaSync::OFF_STATS_FAST, 24);
+        // `Wow64Context` pairs stored with 4x `stp w` + 1x `str w`.
+        assert_eq!(offset_of!(Wow64Context, edi), 0x9c);
+        assert_eq!(offset_of!(Wow64Context, esi), 0xa0);
+        assert_eq!(offset_of!(Wow64Context, ebx), 0xa4);
+        assert_eq!(offset_of!(Wow64Context, edx), 0xa8);
+        assert_eq!(offset_of!(Wow64Context, ecx), 0xac);
+        assert_eq!(offset_of!(Wow64Context, eax), 0xb0);
+        assert_eq!(offset_of!(Wow64Context, ebp), 0xb4);
+        assert_eq!(offset_of!(Wow64Context, eip), 0xb8);
+        assert_eq!(offset_of!(Wow64Context, esp), 0xc4);
+        // `glue::enter` frame layout popped by `.Lslow_ret`.
+        assert_eq!(armor_runtime::glue::FRAME_BYTES, 176);
+    }
+
+    #[test]
+    fn fast_unixcall_eligibility_checks_every_slow_condition() {
+        let base = FastUnixCheck {
+            poll: 0,
+            xpwl: 0,
+            x87_armed: 0,
+            eflags_sys: 0,
+            mxcsr: 0x1f80,
+            sampler_on: false,
+            dispatch: 0x7fff_1000_0000,
+            esp: 0x0019_f000,
+        };
+        assert!(unixcall_fast_eligible(&base));
+        assert!(unixcall_fast_eligible(&FastUnixCheck {
+            esp: 0xffff_ffeb,
+            ..base
+        }));
+        assert!(!unixcall_fast_eligible(&FastUnixCheck { poll: 1, ..base }));
+        assert!(!unixcall_fast_eligible(&FastUnixCheck {
+            poll: armor_runtime::rt::FLUSH,
+            ..base
+        }));
+        assert!(!unixcall_fast_eligible(&FastUnixCheck { xpwl: 1, ..base }));
+        assert!(!unixcall_fast_eligible(&FastUnixCheck {
+            x87_armed: 1,
+            ..base
+        }));
+        assert!(!unixcall_fast_eligible(&FastUnixCheck {
+            eflags_sys: 1 << 8,
+            ..base
+        }));
+        assert!(!unixcall_fast_eligible(&FastUnixCheck {
+            mxcsr: 0x1f00,
+            ..base
+        }));
+        assert!(!unixcall_fast_eligible(&FastUnixCheck {
+            sampler_on: true,
+            ..base
+        }));
+        assert!(!unixcall_fast_eligible(&FastUnixCheck {
+            dispatch: 0,
+            ..base
+        }));
+        assert!(!unixcall_fast_eligible(&FastUnixCheck { esp: 0, ..base }));
+        assert!(!unixcall_fast_eligible(&FastUnixCheck {
+            esp: 0xffff_ffec, // + 20 wraps 4 GiB
+            ..base
+        }));
+        assert!(!unixcall_fast_eligible(&FastUnixCheck {
+            esp: 0x1_0019_f000, // upper 32 bits non-zero
+            ..base
+        }));
+    }
+
+    #[test]
+    fn fast_token_from_parts_matches_enter_fast_and_handles_nested_callback() {
+        let (outer, ox) = live();
+        let s = AreaSync::new(false);
+        let mut area = Wow64Context::zeroed();
+        let mut st = outer;
+        let mut x = ox;
+        // Replicate what `armor_wow64_unixcall_fast` writes before `blr`:
+        // fast-store 9 words, mark stale, capture (set_gen, sim_gen, words).
+        let tok_enter = s.enter_fast(&st, &mut area);
+        let tok_asm = FastToken::from_parts(0, 0, fast_words(&area));
+        assert_eq!(tok_asm, tok_enter);
+        assert!(s.is_stale());
+
+        // Clean return: no reload, area remains stale.
+        // SAFETY: `area` is a live local `Wow64Context` (`avx == false`).
+        assert!(!unsafe { s.leave_fast(tok_asm, &mut st, &mut x, &area) });
+        assert!(s.is_stale());
+
+        // Simulated concurrent `BTCpuGetContext` while inside fast unixcall:
+        // completes `*area` from `st` (exact XMM/x87/EFlags/segments).
+        // SAFETY: `area` is a live local `Wow64Context` (`avx == false`).
+        assert!(unsafe { s.complete(&st, &x, &mut area) });
+        assert!(!s.is_stale());
+        assert_eq!(area.extended_registers[fx::XMM0 + 48], 0xcd);
+
+        // Simulated nested `BTCpuSimulate` callback (bumps `sim_gen`, NOT `set_gen`):
+        // outer non-fast state is preserved by `SavedNonFast`, while Wine restores
+        // the 9 fast integer words into `*area`.
+        let tok2 = s.enter_fast(&st, &mut area);
+        let tok2_asm = FastToken::from_parts(0, 0, tok2.words());
+        s.note_sim_entry();
+        let mut clobbered = st;
+        clobbered.rip = 0xbad0_0000;
+        clobbered.gpr[gpr::EBX] = 0xbad1;
+        clobbered.gpr[gpr::ESP] = 0xbad2;
+        assert!(s.sim_gen_changed(&tok2_asm));
+        assert!(!s.set_gen_changed(&tok2_asm));
+        s.reload_fast_regs(&mut clobbered, &area);
+        assert_eq!(clobbered.rip, outer.rip);
+        assert_eq!(clobbered.gpr[gpr::EBX], outer.gpr[gpr::EBX]);
+        assert_eq!(clobbered.esp(), outer.esp());
+        assert_eq!(clobbered.gpr[gpr::ESI], outer.gpr[gpr::ESI]);
+        assert_eq!(clobbered.gpr[gpr::EDI], outer.gpr[gpr::EDI]);
+
+        // Simulated `BTCpuSetContext` during fast unixcall: bumps `set_gen` and
+        // forces full reload via `leave_fast`.
+        area.ebx = 0xface_b00c;
+        s.note_set();
+        assert!(s.set_gen_changed(&tok2_asm));
+        // SAFETY: `area` is a live local `Wow64Context` (`avx == false`).
+        assert!(unsafe { s.leave_fast(tok2_asm, &mut clobbered, &mut x, &area) });
+        assert_eq!(clobbered.gpr[gpr::EBX], 0xface_b00c);
     }
 }

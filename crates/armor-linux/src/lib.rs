@@ -19,6 +19,7 @@ pub mod ptrace;
 pub mod rootfs;
 pub mod seccomp;
 pub mod signal;
+pub mod syscall_fast;
 pub mod vdso;
 pub mod vma;
 
