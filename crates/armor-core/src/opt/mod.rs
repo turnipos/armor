@@ -1649,16 +1649,22 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
                     if ka == Some(0) {
                         return Simp::Replace(b);
                     }
-                    // `(x - y) + y -> x` and `y + (x - y) -> x`.
-                    if let Op::Bin(BinOp::Sub, x, y) = f.insts[a.0 as usize].op
-                        && y == b
-                    {
-                        return Simp::Replace(x);
+                    // `(x ^ y) ^ y -> x`, `(y ^ x) ^ y -> x`, and commuted forms.
+                    if let Op::Bin(BinOp::Xor, x, y) = f.insts[a.0 as usize].op {
+                        if y == b {
+                            return Simp::Replace(x);
+                        }
+                        if x == b {
+                            return Simp::Replace(y);
+                        }
                     }
-                    if let Op::Bin(BinOp::Sub, x, y) = f.insts[b.0 as usize].op
-                        && y == a
-                    {
-                        return Simp::Replace(x);
+                    if let Op::Bin(BinOp::Xor, x, y) = f.insts[b.0 as usize].op {
+                        if y == a {
+                            return Simp::Replace(x);
+                        }
+                        if x == a {
+                            return Simp::Replace(y);
+                        }
                     }
                     if a == b {
                         return Simp::SetOp(Op::Const(0));
@@ -2627,19 +2633,21 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
     // Compute hot liveness (excluding cold fault snapshots and cold trap side exits)
     // so cold-only `Op::Flags` never block constant folding / simplification of hot ops.
     let mut cold_trap = filled(cold_trap, nb, false);
-    for b in &f.blocks {
-        if let Some(Term::BrIf { then, .. }) = &b.term {
-            let td = &f.blocks[then.0 as usize];
-            if td.insts.is_empty()
-                && matches!(
-                    td.term,
-                    Some(Term::Exit {
-                        kind: ExitKind::Trap { .. },
-                        ..
-                    })
-                )
-            {
-                cold_trap[then.0 as usize] = true;
+    if nb > 1 {
+        for b in &f.blocks {
+            if let Some(Term::BrIf { then, .. }) = &b.term {
+                let td = &f.blocks[then.0 as usize];
+                if td.insts.is_empty()
+                    && matches!(
+                        td.term,
+                        Some(Term::Exit {
+                            kind: ExitKind::Trap { .. },
+                            ..
+                        })
+                    )
+                {
+                    cold_trap[then.0 as usize] = true;
+                }
             }
         }
     }
@@ -2759,31 +2767,37 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
 
     // Track dominator tree so GVN (and readonly `mem` entries) persist across
     // strictly dominating continuations, diamond arms, AND diamond merge blocks.
-    let mut preds = filled(&mut s.preds, nb, 0u32);
-    let mut unique_pred: Vec<Option<usize>> = filled(&mut s.unique_pred, nb, None);
+    let mut preds = empty(&mut s.preds);
+    let mut unique_pred: Vec<Option<usize>> = empty(&mut s.unique_pred);
     let mut gvn_preds = core::mem::take(&mut s.df_preds);
-    if gvn_preds.len() < nb {
-        gvn_preds.resize_with(nb, Vec::new);
-    }
-    for row in &mut gvn_preds[..nb] {
-        row.clear();
-    }
-    for (bi, b) in f.blocks.iter().enumerate() {
-        if let Some(t) = &b.term {
-            for su in t.succs() {
-                let si = su.0 as usize;
-                if si < nb {
-                    preds[si] += 1;
-                    unique_pred[si] = Some(bi);
-                    if bi < si {
-                        gvn_preds[si].push(bi);
+    let mut idom = empty(&mut s.df_idom);
+    let mut dom_children = empty(&mut s.dom_children);
+    let mut dom_snaps = core::mem::take(&mut s.dom_snaps);
+    let mut dom_snap_pool = core::mem::take(&mut s.dom_snap_pool);
+    if nb > 1 {
+        preds.resize(nb, 0u32);
+        unique_pred.resize(nb, None);
+        if gvn_preds.len() < nb {
+            gvn_preds.resize_with(nb, Vec::new);
+        }
+        for row in &mut gvn_preds[..nb] {
+            row.clear();
+        }
+        for (bi, b) in f.blocks.iter().enumerate() {
+            if let Some(t) = &b.term {
+                for su in t.succs() {
+                    let si = su.0 as usize;
+                    if si < nb {
+                        preds[si] += 1;
+                        unique_pred[si] = Some(bi);
+                        if bi < si {
+                            gvn_preds[si].push(bi);
+                        }
                     }
                 }
             }
         }
-    }
-    let mut idom = filled(&mut s.df_idom, nb, usize::MAX);
-    if nb > 0 {
+        idom.resize(nb, usize::MAX);
         idom[0] = 0;
         for bi in 1..nb {
             let Some((&p0, rest)) = gvn_preds[bi].split_first() else {
@@ -2812,19 +2826,15 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
                 idom[bi] = d;
             }
         }
-    }
-    let mut dom_children = filled(&mut s.dom_children, nb, 0u32);
-    if nb > 1 {
+        dom_children.resize(nb, 0u32);
         for &d in &idom[1..nb] {
             if d < nb {
                 dom_children[d] += 1;
             }
         }
-    }
-    let mut dom_snaps = core::mem::take(&mut s.dom_snaps);
-    let mut dom_snap_pool = core::mem::take(&mut s.dom_snap_pool);
-    for (_, sg, sm, _) in dom_snaps.drain(..) {
-        dom_snap_pool.push((sg, sm));
+        for (_, sg, sm, _) in dom_snaps.drain(..) {
+            dom_snap_pool.push((sg, sm));
+        }
     }
 
     let mut subst: Vec<Value> = identity(&mut s.subst, n);
@@ -3153,7 +3163,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
         if let Some(term) = &mut f.blocks[bi].term {
             map_term_uses(term, |a| subst[a.0 as usize]);
         }
-        if dom_children[bi] > 1 {
+        if nb > 1 && dom_children[bi] > 1 {
             let (mut sg, mut sm) = dom_snap_pool
                 .pop()
                 .unwrap_or_else(|| (FxMap::new(), VecMap::new()));
@@ -3845,5 +3855,54 @@ mod tests {
             has_cold,
             "deferred ucomiss in join must use FCmpCold:\n{f2}"
         );
+    }
+
+    #[test]
+    fn xor_simplification_cancels_xor_not_sub() {
+        // `(rax - rcx) ^ rcx` must NOT collapse to `rax`; flags overwritten before ret.
+        #[rustfmt::skip]
+        let sub_then_xor = [
+            0x48, 0x29, 0xc8, // sub rax, rcx
+            0x48, 0x31, 0xc8, // xor rax, rcx
+            0x31, 0xd2,       // xor edx, edx
+            0xc3,             // ret
+        ];
+        let mut f1 = crate::frontend::build_cfg(
+            &sub_then_xor,
+            0x1000,
+            64,
+            crate::frontend::Cfg::default(),
+        )
+        .unwrap();
+        run_cfg(&mut f1, &mut Scratch::default(), Cfg::default());
+        let has_xor = f1
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .any(|&v| matches!(f1.op(v), Op::Bin(BinOp::Xor, ..)));
+        assert!(has_xor, "(x - y) ^ y must not fold to x:\n{f1}");
+
+        // `(rax ^ rcx) ^ rcx` MUST collapse to `rax` when flags are dead.
+        #[rustfmt::skip]
+        let xor_then_xor = [
+            0x48, 0x31, 0xc8, // xor rax, rcx
+            0x48, 0x31, 0xc8, // xor rax, rcx
+            0x31, 0xd2,       // xor edx, edx
+            0xc3,             // ret
+        ];
+        let mut f2 = crate::frontend::build_cfg(
+            &xor_then_xor,
+            0x2000,
+            64,
+            crate::frontend::Cfg::default(),
+        )
+        .unwrap();
+        run_cfg(&mut f2, &mut Scratch::default(), Cfg::default());
+        let has_xor2 = f2
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .any(|&v| f2.ty(v) == Ty::I64 && matches!(f2.op(v), Op::Bin(BinOp::Xor, ..)));
+        assert!(!has_xor2, "(x ^ y) ^ y must fold to x:\n{f2}");
     }
 }
