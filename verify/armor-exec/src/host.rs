@@ -420,6 +420,15 @@ impl Host for MacHost {
             .map_or(0, |d| d.as_nanos() as u64)
     }
 
+    fn read_readonly(&self, host_addr: u64, dst: &mut [u8]) -> bool {
+        // SAFETY: `Cache::compile` verified via `MacHost::query` (`mach_vm_region`)
+        // that `[host_addr, host_addr + dst.len())` is mapped and readable.
+        unsafe {
+            core::ptr::copy_nonoverlapping(host_addr as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+        true
+    }
+
     fn log(&self, bytes: &[u8]) {
         eprint!("{}", String::from_utf8_lossy(bytes));
     }

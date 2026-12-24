@@ -12283,8 +12283,8 @@ fn adaptive_ic_monomorphic_delay_load_polymorphic_smc_and_diskcache() {
     assert!(call_ic.branch_offset >= 32);
     assert_eq!(
         u32::from_le_bytes(
-            c_call_ref.code[call_ic.branch_offset as usize - 32
-                ..call_ic.branch_offset as usize - 28]
+            c_call_ref.code
+                [call_ic.branch_offset as usize - 32..call_ic.branch_offset as usize - 28]
                 .try_into()
                 .unwrap()
         ),
@@ -12375,13 +12375,22 @@ fn adaptive_ic_monomorphic_delay_load_polymorphic_smc_and_diskcache() {
         let mut t = cache.attach().unwrap();
         let site_pc = if is_call { TEXT_BASE + 0x10 } else { TEXT_BASE };
         let ic = if is_call { call_ic } else { jmp_ic };
-        let tgt = |i: usize| if is_call { call_target(i) } else { jmp_target(i) };
+        let tgt = |i: usize| {
+            if is_call {
+                call_target(i)
+            } else {
+                jmp_target(i)
+            }
+        };
         let bonus = if is_call { 1000u64 } else { 0u64 };
 
         // Call 1 (T0): monomorphic patch to T0.
         assert_eq!(run_once(&cache, &mut t, &text, site_pc, tgt(0)), 1 + bonus);
         assert_eq!(cache.stats.ic_patched.load(Relaxed), 1);
-        let src_info = cache.index().region_at(cache.lookup(site_pc).unwrap()).unwrap();
+        let src_info = cache
+            .index()
+            .region_at(cache.lookup(site_pc).unwrap())
+            .unwrap();
         let lit_addr = src_info.addr_of(ic.literal_offset);
         let gate_addr = src_info.addr_of(ic.branch_offset - if is_call { 32 } else { 16 });
         let slow_site = src_info.addr_of(ic.slow_offset + 4);
@@ -12443,12 +12452,21 @@ fn adaptive_ic_monomorphic_delay_load_polymorphic_smc_and_diskcache() {
         let mut t = cache.attach().unwrap();
         let site_pc = if is_call { TEXT_BASE + 0x10 } else { TEXT_BASE };
         let ic = if is_call { call_ic } else { jmp_ic };
-        let tgt = |i: usize| if is_call { call_target(i) } else { jmp_target(i) };
+        let tgt = |i: usize| {
+            if is_call {
+                call_target(i)
+            } else {
+                jmp_target(i)
+            }
+        };
         let bonus = if is_call { 1000u64 } else { 0u64 };
 
         // Prime T0, then alternate 4 distinct targets (T1, T2, T3, T1) -> 4 poly misses -> bypass!
         assert_eq!(run_once(&cache, &mut t, &text, site_pc, tgt(0)), 1 + bonus);
-        let src_info = cache.index().region_at(cache.lookup(site_pc).unwrap()).unwrap();
+        let src_info = cache
+            .index()
+            .region_at(cache.lookup(site_pc).unwrap())
+            .unwrap();
         let lit_addr = src_info.addr_of(ic.literal_offset);
         let branch_addr = src_info.addr_of(ic.branch_offset);
         let slow_addr = src_info.addr_of(ic.slow_offset);
@@ -12475,7 +12493,11 @@ fn adaptive_ic_monomorphic_delay_load_polymorphic_smc_and_diskcache() {
                 assert_eq!(gate_w & 0xfc00_0000, 0x9400_0000, "Call gate stays BL");
                 assert_ne!(gate_w, 0x9400_0002, "Call gate patched away from bl +8");
             } else {
-                assert_eq!(gate_w & 0xfc00_0000, 0x1400_0000, "Jump gate patched NOP->B");
+                assert_eq!(
+                    gate_w & 0xfc00_0000,
+                    0x1400_0000,
+                    "Jump gate patched NOP->B"
+                );
             }
             assert_eq!(
                 *(slow_site as *const u32),
@@ -12544,10 +12566,7 @@ fn adaptive_ic_monomorphic_delay_load_polymorphic_smc_and_diskcache() {
         let c1 = make_cache(Some(dir.clone()));
         c1.add_pe_hints(hints.clone());
         let mut t1 = c1.attach().unwrap();
-        assert_eq!(
-            run_once(&c1, &mut t1, &text, TEXT_BASE, jmp_target(0)),
-            1
-        );
+        assert_eq!(run_once(&c1, &mut t1, &text, TEXT_BASE, jmp_target(0)), 1);
         assert_eq!(
             run_once(&c1, &mut t1, &text, TEXT_BASE + 0x10, call_target(0)),
             1001
@@ -12678,7 +12697,10 @@ fn static_ro_jump_table_exec_x86_x64_mprotect_and_diskcache() {
         // Protect `.rdata` page strictly read-only (`PROT_READ`).
         // SAFETY: `ro_host..ro_host+ps` is page-aligned inside `text_map`.
         unsafe {
-            assert_eq!(libc::mprotect(ro_host as *mut libc::c_void, ps, libc::PROT_READ), 0);
+            assert_eq!(
+                libc::mprotect(ro_host as *mut libc::c_void, ps, libc::PROT_READ),
+                0
+            );
         }
 
         let opts = Options {
@@ -12889,17 +12911,18 @@ fn static_ro_jump_table_exec_x86_x64_mprotect_and_diskcache() {
             }
             avail
         };
-        let run_sw = |cache: &Cache<MacHost>, t: &mut armor_runtime::Thread, entry: u64, idx: u64| {
-            t.state.gpr = [0; 16];
-            t.state.gpr[4] = sp0;
-            t.state.gpr[RCX] = idx;
-            t.state.rip = entry;
-            t.state.mxcsr = 0x1f80;
-            t.state.fuel = u64::MAX / 2;
-            load_flags(&mut t.state, 0x202);
-            assert_eq!(cache.run(t, &fetch, Some(end_pc)), Stop::Done);
-            (t.state.gpr[RAX], t.state.gpr[2]) // (RAX = target pc, RDX = handler result)
-        };
+        let run_sw =
+            |cache: &Cache<MacHost>, t: &mut armor_runtime::Thread, entry: u64, idx: u64| {
+                t.state.gpr = [0; 16];
+                t.state.gpr[4] = sp0;
+                t.state.gpr[RCX] = idx;
+                t.state.rip = entry;
+                t.state.mxcsr = 0x1f80;
+                t.state.fuel = u64::MAX / 2;
+                load_flags(&mut t.state, 0x202);
+                assert_eq!(cache.run(t, &fetch, Some(end_pc)), Stop::Done);
+                (t.state.gpr[RAX], t.state.gpr[2]) // (RAX = target pc, RDX = handler result)
+            };
 
         // Cold run + save `.armorcache` v9.
         let c1 = make_cache(Some(dir.clone()));
@@ -12958,8 +12981,14 @@ fn static_ro_jump_table_exec_x86_x64_mprotect_and_diskcache() {
         }
         assert!(c1.invalidate_readonly_hints(rdata_va, rdata_va + ps as u64) >= 1);
         assert!(c2.invalidate_readonly_hints(rdata_va, rdata_va + ps as u64) >= 1);
-        assert!(c1.stats.unlinks.load(Relaxed) >= 1, "live jump table unlinked on RW");
-        assert!(c2.stats.unlinks.load(Relaxed) >= 1, "disk-loaded jump table unlinked on RW");
+        assert!(
+            c1.stats.unlinks.load(Relaxed) >= 1,
+            "live jump table unlinked on RW"
+        );
+        assert!(
+            c2.stats.unlinks.load(Relaxed) >= 1,
+            "disk-loaded jump table unlinked on RW"
+        );
         assert_eq!(run_sw(&c1, &mut t1, abs_sw_va, 2), (case_pc(0), 100));
         assert_eq!(run_sw(&c2, &mut t2, abs_sw_va, 2), (case_pc(0), 100));
         c1.detach(t1);

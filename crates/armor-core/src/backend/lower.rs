@@ -1498,9 +1498,6 @@ impl<'a> Lower<'a> {
                 br_preds[t.0 as usize].push(bi);
             }
         }
-        for jt in &f.jump_tables {
-            self.br_if_only[jt.idx.0 as usize] = false;
-        }
         for (_, snap) in &f.snapshots {
             if let Some(fl) = snap.flags {
                 self.flag_demand[fl.0 as usize] = FlagSet::ALL;
@@ -2660,9 +2657,6 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        for jt in &f.jump_tables {
-            self.br_if_only[jt.idx.0 as usize] = false;
-        }
         for (_, snap) in &f.snapshots {
             for &v in snap.xmm.iter().chain(snap.ymm_hi.iter()).flatten() {
                 self.lane_demand[v.0 as usize] = LANE_FULL;
@@ -2775,9 +2769,6 @@ impl<'a> Lower<'a> {
             if let Some(Term::Exit { state, .. }) = &b.term {
                 check_state(state);
             }
-        }
-        for jt in &f.jump_tables {
-            self.br_if_only[jt.idx.0 as usize] = false;
         }
         for (_, snap) in &f.snapshots {
             check_state(snap);
@@ -3901,9 +3892,8 @@ impl<'a> Lower<'a> {
                         cur = inner;
                     }
                     Op::Bin(BinOp::Add, a, b) => {
-                        let touches = |u: Value| {
-                            u == v || matches!(self.f.op(u), Op::Cast(_, x) if x == v)
-                        };
+                        let touches =
+                            |u: Value| u == v || matches!(self.f.op(u), Op::Cast(_, x) if x == v);
                         let next = if touches(a) {
                             a
                         } else if touches(b) {
@@ -4898,8 +4888,7 @@ impl<'a> Lower<'a> {
         let ty = self.f.ty(v);
         let full = matches!(ty, Ty::I32 | Ty::I64);
         let op = self.f.op(v);
-        if !self.hot_live[v.0 as usize]
-            && (Self::is_deferrable_pure(op) || self.is_dead_jt_load(v))
+        if !self.hot_live[v.0 as usize] && (Self::is_deferrable_pure(op) || self.is_dead_jt_load(v))
         {
             return Ok(());
         }
@@ -12802,7 +12791,27 @@ impl<'a> Lower<'a> {
             let idx_val = self.f.jump_tables[jt_idx].idx;
             self.write_back(state, Some((SCRATCH0, idx_val)), None)?;
             if needs_cold_recon {
+                // `finish_loop_exit_cold` clobbers `x16`/`x17`; preserve the
+                // jump-table index in volatile `x14` across it (0 NZCV clobber).
+                self.alu_to(
+                    AluOp::Orr,
+                    Sz::X,
+                    Reg::P(PReg::x(14)),
+                    ZR,
+                    Reg::P(SCRATCH0),
+                    Shift::Lsl,
+                    0,
+                );
                 self.finish_loop_exit_cold(state);
+                self.alu_to(
+                    AluOp::Orr,
+                    Sz::X,
+                    Reg::P(SCRATCH0),
+                    ZR,
+                    Reg::P(PReg::x(14)),
+                    Shift::Lsl,
+                    0,
+                );
             }
             self.in_loop_cold_exit = saved_cold;
             return self.exit_tail_jump_table(jt_idx);
@@ -12819,7 +12828,31 @@ impl<'a> Lower<'a> {
         };
         self.write_back(state, target, ret)?;
         if needs_cold_recon {
-            self.finish_loop_exit_cold(state);
+            if let Some((treg, _)) = target {
+                // `finish_loop_exit_cold` clobbers `x16`/`x17`; preserve `target`
+                // in volatile `x14` (`ret` is in `x15`, untouched by cold recon).
+                self.alu_to(
+                    AluOp::Orr,
+                    Sz::X,
+                    Reg::P(PReg::x(14)),
+                    ZR,
+                    Reg::P(treg),
+                    Shift::Lsl,
+                    0,
+                );
+                self.finish_loop_exit_cold(state);
+                self.alu_to(
+                    AluOp::Orr,
+                    Sz::X,
+                    Reg::P(treg),
+                    ZR,
+                    Reg::P(PReg::x(14)),
+                    Shift::Lsl,
+                    0,
+                );
+            } else {
+                self.finish_loop_exit_cold(state);
+            }
         }
         self.in_loop_cold_exit = saved_cold;
         // Only fixed registers from here on: every guest value is in its home.
@@ -12899,15 +12932,7 @@ impl<'a> Lower<'a> {
             rd: lr,
             target: jtab,
         });
-        self.alu_to(
-            AluOp::Add,
-            Sz::X,
-            lr,
-            lr,
-            Reg::P(SCRATCH0),
-            Shift::Lsl,
-            2,
-        );
+        self.alu_to(AluOp::Add, Sz::X, lr, lr, Reg::P(SCRATCH0), Shift::Lsl, 2);
         self.emit(Inst::Br(lr));
 
         self.stubs.push(MInst::Label(jtab));

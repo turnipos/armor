@@ -612,11 +612,17 @@ fn compact_x86_patch_direct_ras_hit_miss_checked_and_diskcache() {
     );
     // Verify the compiled `callee` region's hot `Ret` was patched directly to `b glue.ret`
     // and caller's `CallDirect` `bl .Lras_push_stub` was patched directly to `bl glue.ras_push`.
-    let callee_reg = c1.index().region_at(c1.lookup(gbase + 26).unwrap()).unwrap();
+    let callee_reg = c1
+        .index()
+        .region_at(c1.lookup(gbase + 26).unwrap())
+        .unwrap();
     // SAFETY: `callee_reg.end - 4` is the last hot instruction in the live code cache.
     let ret_word = unsafe { *((callee_reg.end - 4) as *const u32) };
     let expected_b_ret = armor_runtime::glue::branch(callee_reg.end - 4, c1.glue().ret).unwrap();
-    assert_eq!(ret_word, expected_b_ret, "hot Ret must be patched to b glue.ret");
+    assert_eq!(
+        ret_word, expected_b_ret,
+        "hot Ret must be patched to b glue.ret"
+    );
     let caller_reg = c1.index().region_at(c1.lookup(gbase).unwrap()).unwrap();
     // Hot CallDirect tail is 12 B (`bl glue.ras_push; bl site; b cont`) at `end - 12..end`.
     // SAFETY: `caller_reg.end - 12` lies inside the live hot region.
@@ -641,13 +647,23 @@ fn compact_x86_patch_direct_ras_hit_miss_checked_and_diskcache() {
     t2.state.mxcsr = 0x1f80;
     assert_eq!(c2.run(&mut t2, &fetch, Some(gend)), Stop::Done);
     assert_eq!(t2.state.gpr[0] & 0xffff_ffff, 50 * 3 + 10 + 1);
-    assert_eq!(c2.stats.compiles.load(Relaxed), 0, "warm reload must hit .armorcache");
+    assert_eq!(
+        c2.stats.compiles.load(Relaxed),
+        0,
+        "warm reload must hit .armorcache"
+    );
     assert!(c2.stats.disk_loaded.load(Relaxed) >= 3);
-    let callee_reg2 = c2.index().region_at(c2.lookup(gbase + 26).unwrap()).unwrap();
+    let callee_reg2 = c2
+        .index()
+        .region_at(c2.lookup(gbase + 26).unwrap())
+        .unwrap();
     // SAFETY: `callee_reg2.end - 4` is the last hot instruction in the live code cache.
     let ret_word2 = unsafe { *((callee_reg2.end - 4) as *const u32) };
     let expected_b_ret2 = armor_runtime::glue::branch(callee_reg2.end - 4, c2.glue().ret).unwrap();
-    assert_eq!(ret_word2, expected_b_ret2, "warm-loaded hot Ret must be patched to b glue.ret");
+    assert_eq!(
+        ret_word2, expected_b_ret2,
+        "warm-loaded hot Ret must be patched to b glue.ret"
+    );
     let caller_reg2 = c2.index().region_at(c2.lookup(gbase).unwrap()).unwrap();
     // SAFETY: `caller_reg2.end - 12` lies inside the live hot region.
     let bl_push_word2 = unsafe { *((caller_reg2.end - 12) as *const u32) };

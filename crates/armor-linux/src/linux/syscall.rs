@@ -1791,7 +1791,9 @@ impl Process {
         let touches_code = old_exec_or_ro.0
             || prot & flags::mmap::PROT_EXEC != 0
             || cache.has_tracked_pages(lo, hi);
-        if prot & flags::mmap::PROT_WRITE != 0 && old_exec_or_ro.1 {
+        let breaks_ro =
+            (prot & flags::mmap::PROT_WRITE != 0) || (prot & flags::mmap::PROT_READ == 0);
+        if breaks_ro && old_exec_or_ro.1 {
             cache.invalidate_readonly_hints(lo, rx_hi);
         }
         super::vdso_fast::on_map_change(gstart.min(lo), rx_hi);
@@ -1835,6 +1837,8 @@ impl Process {
                 }
                 cache.invalidate_readonly_hints(lo, rx_hi);
                 cache.remove_pe_hints_range(lo, rx_hi);
+            } else if breaks_ro {
+                cache.invalidate_readonly_hints(lo, rx_hi);
             }
             for m in &to_rx {
                 let (s, e) = (m.start.max(addr), m.end.min(rx_hi));

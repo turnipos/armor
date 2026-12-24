@@ -3036,7 +3036,8 @@ mod tests {
         let mut v = [sentinel; 32];
         let mut chk = count;
         let mut guest_loads = 0usize;
-        let poll_at = at + st.bytes.len() as u64 - super::checked_stub_code_len(len, has_xpwl) as u64;
+        let poll_at =
+            at + st.bytes.len() as u64 - super::checked_stub_code_len(len, has_xpwl) as u64;
         let mut pc = if fwd {
             poll_at + super::checked_stub_fwd_offset(has_xpwl) as u64
         } else {
@@ -3271,7 +3272,8 @@ mod tests {
             for len in 1..=super::CHECK_MAX_BYTES {
                 let src: alloc::vec::Vec<u8> = (0..len).map(|i| (i * 37 + len) as u8).collect();
                 for at in [0x40_2000u64, 0x40_2004, 0x40_2008, 0x40_200c] {
-                    let st = super::checked_stub(at, guest, &src, slow, fp_entry, has_xpwl).unwrap();
+                    let st =
+                        super::checked_stub(at, guest, &src, slow, fp_entry, has_xpwl).unwrap();
                     assert_eq!(st.bytes.len(), super::checked_stub_len(at, len, has_xpwl));
                     assert!(st.bytes.len() <= super::checked_stub_max_len(len, has_xpwl));
                     let r_poll = |live: &[u8], fault_on, count, poll_w, xpwl_w| {
@@ -3304,7 +3306,11 @@ mod tests {
                     assert_eq!((how, chk), ("fp_entry", 4), "len {len}");
                     assert_eq!(n_loads, st.loads.len(), "len {len}: exact load count");
                     let (how1, _, chk1, _) = r_poll(&src, None, 1, 0, 0);
-                    assert_eq!((how1, chk1), ("fp_entry", 0), "len {len}: last budget entry");
+                    assert_eq!(
+                        (how1, chk1),
+                        ("fp_entry", 0),
+                        "len {len}: last budget entry"
+                    );
                     let (how0, _, chk0, loads0) = r_poll(&src, None, 0, 0, 0);
                     assert_eq!(
                         (how0, chk0, loads0),
@@ -3335,11 +3341,7 @@ mod tests {
                             "slow",
                             "len {len}: poll byte {i} changed"
                         );
-                        assert_eq!(
-                            r_fwd(&b, None).0,
-                            "slow",
-                            "len {len}: fwd byte {i} changed"
-                        );
+                        assert_eq!(r_fwd(&b, None).0, "slow", "len {len}: fwd byte {i} changed");
                     }
                     // Every single guest load must be registered in `st.loads`.
                     for load_idx in 0..st.loads.len() {

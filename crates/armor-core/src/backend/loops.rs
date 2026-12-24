@@ -4252,11 +4252,11 @@ impl Lower<'_> {
                         let narrow = self.narrow32[v.0 as usize];
                         let eff_zext = zext32 && !narrow;
                         let c_eff = if narrow { c as u32 as u64 } else { c };
-                        if let Some(&(_, _, _, _, _, r)) = hoisted_addrs.iter().find(
-                            |&&(ho, hg, hz, hn, hc, _)| {
+                        if let Some(&(_, _, _, _, _, r)) =
+                            hoisted_addrs.iter().find(|&&(ho, hg, hz, hn, hc, _)| {
                                 ho == op && hg == g && hz == eff_zext && hn == narrow && hc == c_eff
-                            },
-                        ) {
+                            })
+                        {
                             self.set_vreg(v, r, true);
                             info.hoist_vals.push(v);
                         }

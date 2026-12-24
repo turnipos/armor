@@ -2483,6 +2483,10 @@ pub(crate) struct ModuleDiskCache {
     /// `ProcessTerm` merges the file even with nothing new: a torn tail or
     /// [`MAX_SEGMENTS`] segments would block every mid-run append.
     pub compact: bool,
+    /// Set once any page inside this module became writable or non-readable
+    /// (`taint_writable_range`), preventing stale `used_ro_hint` / static
+    /// RO jump-table records from being staged or persisted.
+    pub ro_tainted: bool,
 }
 
 impl ModuleDiskCache {
@@ -2668,6 +2672,7 @@ impl DiskCacheTable {
                 file_len: None,
                 segments: 0,
                 compact: false,
+                ro_tainted: false,
             },
         );
     }
@@ -2735,6 +2740,7 @@ impl DiskCacheTable {
                 continue;
             }
             touched = true;
+            m.ro_tainted = true;
             subtract_range_arc(&mut m.exec_ranges, page_lo, page_hi);
             Self::drop_staged_in_module(
                 m,
@@ -2743,6 +2749,29 @@ impl DiskCacheTable {
                 lo,
                 hi,
             );
+            // Drop any staged `used_ro_hint` regions (e.g. `.text` jump tables
+            // reading a mutated `.rdata` page in the same module) and retire
+            // `lazy_exec` if it carried RO-hinted records.
+            let ro_drop: Vec<u32> = m
+                .pending
+                .iter()
+                .filter(|(_, r)| r.used_ro_hint)
+                .map(|(&rva, _)| rva)
+                .collect();
+            for rva in ro_drop {
+                if let Some(r) = m.pending.remove(&rva) {
+                    let b = r.serialized_size();
+                    m.pending_bytes = m.pending_bytes.saturating_sub(b);
+                    self.total_staged_bytes = self.total_staged_bytes.saturating_sub(b);
+                }
+            }
+            if m.lazy_exec
+                .as_ref()
+                .is_some_and(|le| le.ro_hints_gen.is_some())
+                && let Some(le) = m.lazy_exec.take()
+            {
+                self.retired_lazy.push(le.backing);
+            }
         }
         touched
     }
@@ -3136,6 +3165,17 @@ impl DiskCacheTable {
         {
             return None;
         }
+        if used_ro_hint && m.ro_tainted {
+            return None;
+        }
+        if c.has_jump_table
+            && !c
+                .ro_ranges
+                .iter()
+                .all(|r| r.start >= base && r.end <= m.end)
+        {
+            return None;
+        }
         if (!c.flag_dep_targets.is_empty() || c.has_jump_table)
             && !c
                 .exits
@@ -3202,12 +3242,22 @@ impl DiskCacheTable {
         {
             return;
         }
-        let total = self.total_staged_bytes;
-        let Some(m) = self
+        let Some((m_end, m_ro_tainted)) = self
             .modules
-            .get_mut(&base)
+            .get(&base)
             .filter(|m| m.identity == *identity)
+            .map(|m| (m.end, m.ro_tainted))
         else {
+            return;
+        };
+        if r.used_ro_hint
+            && (m_ro_tainted
+                || (cur_disk_seq != disk_seq && self.invalidated_since(disk_seq, base, m_end)))
+        {
+            return;
+        }
+        let total = self.total_staged_bytes;
+        let Some(m) = self.modules.get_mut(&base) else {
             return;
         };
         if r.used_ext_flags
@@ -3303,13 +3353,14 @@ impl DiskCacheTable {
         let Some((_, m)) = self.modules.range_mut(..=rip).next_back() else {
             return;
         };
+        let used_ro_hint = used_ro_hint || c.has_jump_table;
         let len = c.guest_len.max(1);
         if rip >= m.end {
             return;
         }
         // Match `load_claimed_module`'s `record_all_exits_ok` check so a staged
-        // `FLAG2_USED_EXT_FLAGS` record is never rejected & tombstoned on load.
-        if !c.flag_dep_targets.is_empty()
+        // `FLAG2_USED_EXT_FLAGS` or jump-table record is never rejected on load.
+        if (!c.flag_dep_targets.is_empty() || c.has_jump_table)
             && !c
                 .exits
                 .iter()

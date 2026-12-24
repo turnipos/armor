@@ -758,7 +758,7 @@ impl FexRunner {
         };
 
         // Release SMC write protection on CODE_BASE before unmapping/reusing.
-        self.cache64.invalidate(None, CODE_BASE, code_end + 16);
+        self.cache64.release_pages(CODE_BASE, code_end + 16);
 
         let outcome = check_stop_and_state(cfg, &t.state, stop, ranges);
         if take_used_mark_single() {
@@ -777,7 +777,7 @@ impl FexRunner {
 
     fn exec_32(&mut self, cfg: &TestConfig, code_len: usize, ranges: &[GuestRange]) -> RunOutcome {
         let code_end = CODE_BASE + code_len as u64;
-        self.cache32.invalidate(None, CODE_BASE, code_end + 16);
+        self.cache32.release_pages(CODE_BASE, code_end + 16);
 
         let Some(t) = self.thread32.as_mut() else {
             return RunOutcome::Fail {
@@ -828,7 +828,7 @@ impl FexRunner {
             }
         };
 
-        self.cache32.invalidate(None, CODE_BASE, code_end + 16);
+        self.cache32.release_pages(CODE_BASE, code_end + 16);
 
         let outcome = check_stop_and_state(cfg, &t.state, stop, ranges);
         if take_used_mark_single() {

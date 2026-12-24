@@ -508,6 +508,15 @@ impl Host for WineHost {
         true
     }
 
+    fn read_readonly(&self, host_addr: u64, dst: &mut [u8]) -> bool {
+        // SAFETY: caller verified `[host_addr, host_addr + dst.len())` lies inside
+        // a registered PE read-only range with committed readable pages.
+        unsafe {
+            core::ptr::copy_nonoverlapping(host_addr as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+        true
+    }
+
     fn is_native(&self, rip: u64) -> bool {
         crate::ec::is_ec_code(rip) || crate::syscall::redirect_ntdll_syscall(rip).is_some()
     }
