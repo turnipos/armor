@@ -2383,8 +2383,6 @@ pub(crate) struct LazyExec {
     /// `readonly_ranges` page in this module becomes writable/non-readable or
     /// the module unmaps (immune to unrelated DLL unloads and `.text`/`.data` protects).
     ro_tainted: Option<Arc<AtomicBool>>,
-    /// `disk_inval_seq` captured before indexing this module's file.
-    load_disk_seq: u64,
 }
 
 impl LazyExec {
@@ -2392,7 +2390,6 @@ impl LazyExec {
         backing: Arc<CacheBuf>,
         mut index: Vec<(u32, u32)>,
         ro_tainted: Option<Arc<AtomicBool>>,
-        load_disk_seq: u64,
     ) -> Option<Self> {
         if index.is_empty() {
             return None;
@@ -2404,7 +2401,6 @@ impl LazyExec {
             index,
             live,
             ro_tainted,
-            load_disk_seq,
         })
     }
 }
@@ -2427,7 +2423,7 @@ pub(crate) struct LazyExecCluster {
     pub target_rva: u32,
     pub target_off: u32,
     pub ro_tainted: Option<Arc<AtomicBool>>,
-    pub load_disk_seq: u64,
+    pub has_exec_flushed: bool,
     pub backing: Arc<CacheBuf>,
     pub exec_ranges: Arc<[AddrRange]>,
     pub neighbors: [(u32, u32); LAZY_EXEC_CLUSTER_MAX],
@@ -2498,6 +2494,12 @@ pub(crate) struct ModuleDiskCache {
     /// `used_ro_hint` / static RO jump-table records from being persisted or
     /// demand-published from `LazyExec`.
     pub ro_tainted: Arc<AtomicBool>,
+    /// Sorted, coalesced RVA ranges inside this module's `exec_ranges` that
+    /// were made writable (`taint_writable_range`) or flushed
+    /// (`remove_staged_range`). Replayed onto `LazyExec` at `finish_load_indexed`
+    /// and consulted for `used_ext_flags` exit targets so `LazyExec` is 100%
+    /// exact per module and immune to process-wide `inval_log` overflow.
+    pub exec_flushed: Vec<(u32, u32)>,
 }
 
 impl ModuleDiskCache {
@@ -2684,6 +2686,7 @@ impl DiskCacheTable {
                 segments: 0,
                 compact: false,
                 ro_tainted: Arc::new(AtomicBool::new(false)),
+                exec_flushed: Vec::new(),
             },
         );
     }
@@ -2741,8 +2744,10 @@ impl DiskCacheTable {
     /// from the module's immutable `exec_ranges` (called on `VirtualProtect(RW)`,
     /// SMC write fault, `NotifyMemoryDirty`, `NotifyReadFile`, or `mark_single`).
     /// Does NOT taint `ro_tainted` (RO data invalidation goes through
-    /// [`Self::taint_ro_range`] only when `readonly_ranges` actually changed).
-    /// True when the range touched a registered module.
+    /// [`Self::taint_ro_range`] only when `readonly_ranges` actually changed),
+    /// and ignores non-code pages (`.data`/`.bss`/IAT) so they neither disturb
+    /// adjacent `.text` entries nor flood `inval_log`.
+    /// True when the range touched executable/code pages of a registered module.
     pub fn taint_writable_range(&mut self, lo: u64, hi: u64) -> bool {
         if lo >= hi || self.modules.is_empty() {
             return false;
@@ -2754,14 +2759,26 @@ impl DiskCacheTable {
             if m.end <= page_lo || m.identity.image_base >= page_hi {
                 continue;
             }
+            let size = m.identity.size_of_image as u64;
+            let page_rva_lo = page_lo.saturating_sub(m.identity.image_base).min(size) as u32;
+            let page_rva_hi = page_hi.saturating_sub(m.identity.image_base).min(size) as u32;
+            let exec_changed = subtract_range_arc(&mut m.exec_ranges, page_lo, page_hi);
+            let in_code = ranges_overlap(&m.code_ranges, page_lo, page_hi);
+            let in_flushed = ranges_overlap_rva(&m.exec_flushed, page_rva_lo, page_rva_hi);
+            if !exec_changed && !in_code && !in_flushed {
+                continue;
+            }
             touched = true;
-            subtract_range_arc(&mut m.exec_ranges, page_lo, page_hi);
+            if exec_changed {
+                insert_merged_rva_range(&mut m.exec_flushed, page_rva_lo, page_rva_hi);
+            }
             Self::drop_staged_in_module(
                 m,
                 &mut self.total_staged_bytes,
                 &mut self.retired_lazy,
                 lo,
                 hi,
+                true,
             );
         }
         touched
@@ -2839,13 +2856,26 @@ impl DiskCacheTable {
             if m.end <= lo || m.identity.image_base >= hi {
                 continue;
             }
+            let size = m.identity.size_of_image as u64;
+            let rva_lo = lo.saturating_sub(m.identity.image_base).min(size) as u32;
+            let rva_hi = hi.saturating_sub(m.identity.image_base).min(size) as u32;
+            let in_exec = ranges_overlap(&m.exec_ranges, lo, hi);
+            let in_code = ranges_overlap(&m.code_ranges, lo, hi);
+            let in_flushed = ranges_overlap_rva(&m.exec_flushed, rva_lo, rva_hi);
+            if !in_exec && !in_code && !in_flushed {
+                continue;
+            }
             touched = true;
+            if in_exec {
+                insert_merged_rva_range(&mut m.exec_flushed, rva_lo, rva_hi);
+            }
             Self::drop_staged_in_module(
                 m,
                 &mut self.total_staged_bytes,
                 &mut self.retired_lazy,
                 lo,
                 hi,
+                true,
             );
         }
         touched
@@ -2857,6 +2887,7 @@ impl DiskCacheTable {
         retired_lazy: &mut Vec<Arc<CacheBuf>>,
         lo: u64,
         hi: u64,
+        drop_pending: bool,
     ) {
         let base = m.identity.image_base;
         let mut removed_bytes = 0usize;
@@ -2865,26 +2896,28 @@ impl DiskCacheTable {
         // most `MAX_GUEST` bytes): every SMC write, patch store, protect and
         // unaligned mark lands here under the disk lock, so a module with
         // tens of thousands of staged regions must not be walked whole.
-        let end = hi.saturating_sub(base);
-        let mut from = lo.saturating_sub(base).saturating_sub(MAX_GUEST);
-        while from < end && from <= u32::MAX as u64 {
-            let hit = m
-                .pending
-                .range(from as u32..)
-                .take_while(|&(&rva, _)| (rva as u64) < end)
-                .find(|&(&rva, r)| {
-                    let r_lo = base + rva as u64;
-                    r_lo + r.guest_len as u64 > lo && r_lo < hi
-                })
-                .map(|(&rva, _)| rva);
-            let Some(rva) = hit else {
-                break;
-            };
-            if let Some(r) = m.pending.remove(&rva) {
-                removed_bytes += r.serialized_size();
-                removed_any = true;
+        if drop_pending {
+            let end = hi.saturating_sub(base);
+            let mut from = lo.saturating_sub(base).saturating_sub(MAX_GUEST);
+            while from < end && from <= u32::MAX as u64 {
+                let hit = m
+                    .pending
+                    .range(from as u32..)
+                    .take_while(|&(&rva, _)| (rva as u64) < end)
+                    .find(|&(&rva, r)| {
+                        let r_lo = base + rva as u64;
+                        r_lo + r.guest_len as u64 > lo && r_lo < hi
+                    })
+                    .map(|(&rva, _)| rva);
+                let Some(rva) = hit else {
+                    break;
+                };
+                if let Some(r) = m.pending.remove(&rva) {
+                    removed_bytes += r.serialized_size();
+                    removed_any = true;
+                }
+                from = rva as u64 + 1;
             }
-            from = rva as u64 + 1;
         }
         let size = m.identity.size_of_image as u64;
         let rva_lo = lo.saturating_sub(base).min(size) as u32;
@@ -2898,10 +2931,10 @@ impl DiskCacheTable {
                 if hit {
                     owners.push(owner);
                 }
-                !hit
+                !hit || (!drop_pending && m.pending.contains_key(&owner))
             });
             for owner in owners {
-                if let Some(r) = m.pending.remove(&owner) {
+                if drop_pending && let Some(r) = m.pending.remove(&owner) {
                     removed_bytes += r.serialized_size();
                     removed_any = true;
                 }
@@ -3135,6 +3168,22 @@ impl DiskCacheTable {
         m.persisted_bytes += bytes;
         m.extra_span_index.extend(extra_spans);
         self.total_staged_bytes += bytes;
+        // Replay any executable-range invalidations that landed before or
+        // during `LoadState::Loading` onto the newly installed `lazy_exec`,
+        // `extra_span_index`, and `persisted_rvas` without touching `pending`.
+        if !m.exec_flushed.is_empty() {
+            let flushed = m.exec_flushed.clone();
+            for (fl_lo, fl_hi) in flushed {
+                Self::drop_staged_in_module(
+                    m,
+                    &mut self.total_staged_bytes,
+                    &mut self.retired_lazy,
+                    base + u64::from(fl_lo),
+                    base + u64::from(fl_hi),
+                    false,
+                );
+            }
+        }
         // Regions another thread compiled while this load ran are on disk already.
         if !m.pending.is_empty() {
             let mut dup_bytes = 0usize;
@@ -3872,7 +3921,12 @@ impl DiskCacheTable {
     /// target record, `Arc::clone(&backing)`, current `exec_ranges`, and up to
     /// [`LAZY_EXEC_CLUSTER_MAX`] live contiguous neighbors inside the 64 KiB
     /// guest window around `rip` (touching zero bytes of `backing`).
-    pub fn lookup_lazy_exec_cluster(&self, rip: u64, cur_disk_seq: u64) -> Option<LazyExecCluster> {
+    ///
+    /// Exact per-module invalidation is already reflected synchronously in
+    /// `le.index` tombstones (via `drop_staged_in_module` / `finish_load_indexed`),
+    /// `m.exec_ranges`, `m.ro_tainted`, and `m.exec_flushed`, so `LazyExec` is
+    /// completely immune to process-wide `inval_log` overflow from unrelated DLLs.
+    pub fn lookup_lazy_exec_cluster(&self, rip: u64) -> Option<LazyExecCluster> {
         let (&base, m) = self.modules.range(..=rip).next_back()?;
         if rip < base || rip >= m.end {
             return None;
@@ -3882,10 +3936,6 @@ impl DiskCacheTable {
         let idx = le.index.binary_search_by_key(&rva, |&(r, _)| r).ok()?;
         let target_off = le.index[idx].1;
         if target_off == LAZY_TOMBSTONE {
-            return None;
-        }
-        let check_inval = cur_disk_seq != le.load_disk_seq;
-        if check_inval && self.invalidated_since(le.load_disk_seq, rip, rip.saturating_add(1)) {
             return None;
         }
         let half = LAZY_EXEC_WINDOW / 2;
@@ -3903,14 +3953,7 @@ impl DiskCacheTable {
                 break;
             }
             fwd += 1;
-            if noff != LAZY_TOMBSTONE
-                && (!check_inval
-                    || !self.invalidated_since(
-                        le.load_disk_seq,
-                        base + u64::from(nrva),
-                        base + u64::from(nrva) + 1,
-                    ))
-            {
+            if noff != LAZY_TOMBSTONE {
                 neighbors[nlen] = (nrva, noff);
                 nlen += 1;
             }
@@ -3922,14 +3965,7 @@ impl DiskCacheTable {
             if nrva < win_lo {
                 break;
             }
-            if noff != LAZY_TOMBSTONE
-                && (!check_inval
-                    || !self.invalidated_since(
-                        le.load_disk_seq,
-                        base + u64::from(nrva),
-                        base + u64::from(nrva) + 1,
-                    ))
-            {
+            if noff != LAZY_TOMBSTONE {
                 neighbors[nlen] = (nrva, noff);
                 nlen += 1;
             }
@@ -3940,14 +3976,7 @@ impl DiskCacheTable {
                 break;
             }
             fwd += 1;
-            if noff != LAZY_TOMBSTONE
-                && (!check_inval
-                    || !self.invalidated_since(
-                        le.load_disk_seq,
-                        base + u64::from(nrva),
-                        base + u64::from(nrva) + 1,
-                    ))
-            {
+            if noff != LAZY_TOMBSTONE {
                 neighbors[nlen] = (nrva, noff);
                 nlen += 1;
             }
@@ -3959,7 +3988,7 @@ impl DiskCacheTable {
             target_rva: rva,
             target_off,
             ro_tainted: le.ro_tainted.as_ref().map(Arc::clone),
-            load_disk_seq: le.load_disk_seq,
+            has_exec_flushed: !m.exec_flushed.is_empty(),
             backing: Arc::clone(&le.backing),
             exec_ranges: Arc::clone(&m.exec_ranges),
             neighbors,
@@ -3977,7 +4006,6 @@ impl DiskCacheTable {
         identity: &PeIdentity,
         backing: &Arc<CacheBuf>,
         rvas: &[u32],
-        cur_disk_seq: u64,
         out: &mut [(u32, u32); 16],
     ) -> usize {
         let Some(m) = self.modules.get(&base).filter(|m| m.identity == *identity) else {
@@ -3990,7 +4018,6 @@ impl DiskCacheTable {
         else {
             return 0;
         };
-        let check_inval = cur_disk_seq != le.load_disk_seq;
         let mut len = 0usize;
         for &rva in rvas {
             if len == out.len() {
@@ -3998,20 +4025,35 @@ impl DiskCacheTable {
             }
             if let Ok(i) = le.index.binary_search_by_key(&rva, |&(r, _)| r) {
                 let off = le.index[i].1;
-                if off != LAZY_TOMBSTONE
-                    && (!check_inval
-                        || !self.invalidated_since(
-                            le.load_disk_seq,
-                            base + u64::from(rva),
-                            base + u64::from(rva) + 1,
-                        ))
-                {
+                if off != LAZY_TOMBSTONE {
                     out[len] = (rva, off);
                     len += 1;
                 }
             }
         }
         len
+    }
+
+    /// Whether `[target, target + MAX_GUEST)` overlaps any executable range in
+    /// `(base, identity)` that was flushed or made writable, or the module is
+    /// no longer registered under `(base, identity)`. Used to validate
+    /// `used_ext_flags` exit targets in [`LazyExec`] without process-wide
+    /// `inval_log` false positives.
+    pub fn target_exec_flushed(&self, base: u64, identity: &PeIdentity, target: u64) -> bool {
+        let Some(m) = self.modules.get(&base).filter(|m| m.identity == *identity) else {
+            return true;
+        };
+        if m.exec_flushed.is_empty() {
+            return false;
+        }
+        if target < base || target >= m.end {
+            return true;
+        }
+        let rva_lo = (target - base) as u32;
+        let rva_hi = rva_lo
+            .saturating_add(MAX_GUEST as u32)
+            .min(m.identity.size_of_image);
+        ranges_overlap_rva(&m.exec_flushed, rva_lo, rva_hi)
     }
 
     /// Tombstone published / skipped-RO / rejected records in `base`'s
@@ -4178,13 +4220,43 @@ impl DiskCacheTable {
     }
 }
 
-fn subtract_range_arc(ranges: &mut Arc<[AddrRange]>, lo: u64, hi: u64) {
+fn ranges_overlap(ranges: &[AddrRange], lo: u64, hi: u64) -> bool {
     if ranges.is_empty() || lo >= hi {
+        return false;
+    }
+    let first = ranges.partition_point(|r| r.end <= lo);
+    first < ranges.len() && ranges[first].start < hi
+}
+
+fn ranges_overlap_rva(ranges: &[(u32, u32)], lo: u32, hi: u32) -> bool {
+    if ranges.is_empty() || lo >= hi {
+        return false;
+    }
+    let first = ranges.partition_point(|&(_, end)| end <= lo);
+    first < ranges.len() && ranges[first].0 < hi
+}
+
+fn insert_merged_rva_range(ranges: &mut Vec<(u32, u32)>, mut lo: u32, mut hi: u32) {
+    if lo >= hi {
         return;
+    }
+    let start = ranges.partition_point(|&(_, end)| end < lo);
+    let mut end = start;
+    while end < ranges.len() && ranges[end].0 <= hi {
+        lo = lo.min(ranges[end].0);
+        hi = hi.max(ranges[end].1);
+        end += 1;
+    }
+    ranges.splice(start..end, core::iter::once((lo, hi)));
+}
+
+fn subtract_range_arc(ranges: &mut Arc<[AddrRange]>, lo: u64, hi: u64) -> bool {
+    if ranges.is_empty() || lo >= hi {
+        return false;
     }
     let first = ranges.partition_point(|r| r.end <= lo);
     if first >= ranges.len() || ranges[first].start >= hi {
-        return;
+        return false;
     }
     let mut out = Vec::with_capacity(ranges.len() + 1);
     out.extend_from_slice(&ranges[..first]);
@@ -4201,6 +4273,7 @@ fn subtract_range_arc(ranges: &mut Arc<[AddrRange]>, lo: u64, hi: u64) {
     }
     out.extend_from_slice(&ranges[i..]);
     *ranges = Arc::from(out);
+    true
 }
 
 #[cfg(test)]
@@ -6086,7 +6159,6 @@ mod tests {
             Arc::new(CacheBuf::from_vec(blob)),
             vec![(0x1000, HEADER_BYTES as u32)],
             Some(Arc::clone(&ro_flag)),
-            0,
         );
         tbl.finish_load_indexed(
             MOD_BASE,
@@ -6108,12 +6180,17 @@ mod tests {
         tbl.record_compiled(MOD_BASE + 0x4000, &c_ro, true, false, false, 100);
         assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 2);
 
-        // Code/IAT/data writable taint at 0x5000 must NOT set ro_tainted, must
+        // Non-code `.data`/IAT writable taint at 0x9000 must return false
+        // (no `inval_log` spam) and leave `ro_tainted`, pending, and LazyExec untouched.
+        assert!(!tbl.taint_writable_range(MOD_BASE + 0x9000, MOD_BASE + 0xa000));
+        assert!(!ro_flag.load(Ordering::Acquire));
+
+        // Code writable taint at 0x5000 must NOT set ro_tainted, must
         // NOT drop unrelated RO-hinted pending regions, and must NOT kill LazyExec.
         assert!(tbl.taint_writable_range(MOD_BASE + 0x5000, MOD_BASE + 0x6000));
         assert!(!ro_flag.load(Ordering::Acquire));
         assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 2);
-        assert!(tbl.lookup_lazy_exec_cluster(MOD_BASE + 0x1000, 0).is_some());
+        assert!(tbl.lookup_lazy_exec_cluster(MOD_BASE + 0x1000).is_some());
 
         // Actual readonly_ranges taint MUST flip ro_tainted, drop only the
         // used_ro_hint pending region, keep the non-RO pending region, and keep
@@ -6122,7 +6199,7 @@ mod tests {
         assert!(ro_flag.load(Ordering::Acquire));
         assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 1);
         let cl = tbl
-            .lookup_lazy_exec_cluster(MOD_BASE + 0x1000, 0)
+            .lookup_lazy_exec_cluster(MOD_BASE + 0x1000)
             .expect("non-RO LazyExec must survive taint_ro_range");
         assert!(cl.ro_tainted.unwrap().load(Ordering::Acquire));
 
@@ -6136,5 +6213,99 @@ mod tests {
         let c_plain2 = nop_compiled(MOD_BASE + 0x3100);
         tbl.record_compiled(MOD_BASE + 0x3100, &c_plain2, false, false, false, 100);
         assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 2);
+    }
+
+    #[test]
+    fn lazy_exec_survives_inval_log_overflow_and_replays_loading_flushes() {
+        let mut tbl = table_with_module();
+        let (_, _, Some((_, _, _, _, _))) = tbl.begin_load_for_pc(MOD_BASE + 0x1000).unwrap()
+        else {
+            panic!("load claim");
+        };
+        let key = sample_key(MOD_BASE);
+        let mk = |rva: u32| {
+            DiskRegion::from_compiled(
+                MOD_BASE,
+                0x10_000,
+                MOD_BASE + u64::from(rva),
+                &nop_compiled(MOD_BASE + u64::from(rva)),
+                false,
+                false,
+            )
+            .unwrap()
+        };
+        let blob = encode(&key, &[mk(0x1000), mk(0x2000), mk(0x3000)]).unwrap();
+        let backing = Arc::new(CacheBuf::from_vec(blob));
+        // Scan exact record offsets for index.
+        let idx = index_module(
+            CacheBuf::from_vec(backing.as_ref().to_vec()),
+            &key,
+            &exec_of(MOD_BASE),
+            &[],
+        )
+        .expect("index_module");
+        let le_idx: Vec<(u32, u32)> = idx
+            .exec_spans
+            .iter()
+            .map(|sp| (sp.rip_rva, sp.start))
+            .collect();
+        assert_eq!(le_idx.len(), 3);
+
+        // Simulate a FlushInstructionCache on 0x3000 DURING `LoadState::Loading`
+        // (before `finish_load_indexed` installs `LazyExec`).
+        assert!(tbl.remove_staged_range(MOD_BASE + 0x3000, MOD_BASE + 0x3010));
+        // Non-code `.data` flush returns false and does not taint `exec_flushed`.
+        assert!(!tbl.remove_staged_range(MOD_BASE + 0x9000, MOD_BASE + 0x9100));
+
+        let le = LazyExec::from_backing(Arc::clone(&backing), le_idx, None);
+        tbl.finish_load_indexed(
+            MOD_BASE,
+            vec![0x1000, 0x2000, 0x3000],
+            Vec::new(),
+            0,
+            None,
+            le,
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
+
+        // 0x3000 must have been tombstoned by the loading-window replay; 0x1000
+        // and 0x2000 remain live.
+        assert!(tbl.lookup_lazy_exec_cluster(MOD_BASE + 0x3000).is_none());
+        assert!(tbl.lookup_lazy_exec_cluster(MOD_BASE + 0x1000).is_some());
+        assert!(tbl.target_exec_flushed(MOD_BASE, &sample_id(MOD_BASE), MOD_BASE + 0x3000));
+        assert!(!tbl.target_exec_flushed(MOD_BASE, &sample_id(MOD_BASE), MOD_BASE + 0x1000));
+
+        // Overflow `inval_log` with unrelated DLL unloads whose bounding box
+        // spans `MOD_BASE`: `inval_floor` now covers `MOD_BASE`, yet `LazyExec`
+        // MUST continue hitting 100% of untouched records!
+        let lo_dll = MOD_BASE - 0x1000_0000;
+        let hi_dll = MOD_BASE + 0x1000_0000;
+        for seq in 1..=(INVAL_LOG as u64 * 3) {
+            let addr = if seq % 2 == 0 { hi_dll } else { lo_dll };
+            tbl.note_invalidation(seq, addr, addr + 0x1000);
+        }
+        assert!(tbl.invalidated_since(0, MOD_BASE + 0x1000, MOD_BASE + 0x1001));
+        let cl = tbl
+            .lookup_lazy_exec_cluster(MOD_BASE + 0x1000)
+            .expect("LazyExec must survive inval_log overflow");
+        assert!(cl.has_exec_flushed);
+        let mut out = [(0u32, 0u32); 16];
+        let n = tbl.lookup_lazy_exec_rvas(
+            MOD_BASE,
+            &sample_id(MOD_BASE),
+            &cl.backing,
+            &[0x2000, 0x3000],
+            &mut out,
+        );
+        assert_eq!(n, 1);
+        assert_eq!(out[0].0, 0x2000);
+
+        // Direct invalidation on 0x2000 tombstones 0x2000 immediately while
+        // keeping 0x1000 live.
+        assert!(tbl.remove_staged_range(MOD_BASE + 0x2000, MOD_BASE + 0x2004));
+        assert!(tbl.lookup_lazy_exec_cluster(MOD_BASE + 0x2000).is_none());
+        assert!(tbl.lookup_lazy_exec_cluster(MOD_BASE + 0x1000).is_some());
     }
 }

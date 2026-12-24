@@ -6153,8 +6153,7 @@ impl<H: Host> Cache<H> {
             } else {
                 None
             };
-            let lazy_exec =
-                LazyExec::from_backing(backing, lazy_exec_index, lazy_ro_tainted, load_disk_seq);
+            let lazy_exec = LazyExec::from_backing(backing, lazy_exec_index, lazy_ro_tainted);
             let has_le = lazy_exec.is_some();
             let retired = {
                 let mut d = self.cold.disk.lock_with(|| {});
@@ -6328,7 +6327,7 @@ impl<H: Host> Cache<H> {
             .cold
             .disk
             .lock_with(|| {})
-            .lookup_lazy_exec_cluster(rip, pre_seq)?;
+            .lookup_lazy_exec_cluster(rip)?;
         let base = cluster.base;
         let identity = cluster.identity;
         let backing = cluster.backing;
@@ -6366,7 +6365,6 @@ impl<H: Host> Cache<H> {
                 &identity,
                 &backing,
                 &missing_exits[..missing_len],
-                pre_seq,
                 &mut direct_hits,
             )
         } else {
@@ -6411,31 +6409,20 @@ impl<H: Host> Cache<H> {
             &mut rejected_spans,
         );
 
-        // If any invalidation occurred between initial file load and `pre_seq`,
-        // check each remaining span's exact Span 0, extra spans, and
-        // `used_ext_flags` exit targets per-record (avoids false aborts from
-        // unrelated invalidated pages sitting inside the cluster's bounding box).
-        if pre_seq != cluster.load_disk_seq && !spans.is_empty() {
+        // Span 0 and extra spans are already tombstoned synchronously in
+        // `LazyExec` by `drop_staged_in_module` / `finish_load_indexed`. Only
+        // `used_ext_flags` exit targets need a per-module `exec_flushed` check
+        // (skipped completely when this module has had zero code flushes).
+        if cluster.has_exec_flushed && spans.iter().any(RecordSpan::used_ext_flags) {
             let d = self.cold.disk.lock_with(|| {});
             spans.retain(|sp| {
-                let lo0 = base + u64::from(sp.rip_rva);
-                let hi0 = lo0 + u64::from(sp.guest_len);
-                let mut ok = !d.invalidated_since(cluster.load_disk_seq, lo0, hi0);
-                if ok {
-                    for &(erva, elen) in sp.extra_spans_slice() {
-                        let elo = base + u64::from(erva);
-                        if d.invalidated_since(cluster.load_disk_seq, elo, elo + u64::from(elen)) {
-                            ok = false;
-                            break;
-                        }
-                    }
+                if !sp.used_ext_flags() {
+                    return true;
                 }
-                if ok && sp.used_ext_flags() {
-                    ok = crate::diskcache::record_all_exits_ok(
-                        &backing[sp.start as usize..sp.end as usize],
-                        |t| !d.invalidated_since(cluster.load_disk_seq, t, t.saturating_add(1)),
-                    );
-                }
+                let ok = crate::diskcache::record_all_exits_ok(
+                    &backing[sp.start as usize..sp.end as usize],
+                    |t| !d.target_exec_flushed(base, &identity, t),
+                );
                 if !ok {
                     rejected_rvas.push(sp.rip_rva);
                     rejected_spans.push((sp.rip_rva, sp.rip_rva + u32::from(sp.guest_len)));
