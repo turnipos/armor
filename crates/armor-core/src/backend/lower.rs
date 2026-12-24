@@ -4154,7 +4154,7 @@ impl<'a> Lower<'a> {
 
     /// True when the entire region is pure x87 FP (at least one x87 FP op and
     /// zero SSE FP ops, `fldcw`, `fnclex`/`fninit`/`fnstsw`-before-x87,
-    /// `X87LeaveFp`, or `SetX87Assist`), eligible for runtime-managed lazy x87
+    /// `X87LeaveFp`, `SetX87Assist`, or an assist side exit), eligible for runtime-managed lazy x87
     /// FP mode (`Options::x87_fp_armed`). `Op::GetX87Ioc` (used by multi-block
     /// `x87_merge` and post-x87 `fnstsw`) reads `FPSR.IOC` directly in x87 mode.
     fn is_pure_x87(f: &Func) -> bool {
@@ -4173,6 +4173,18 @@ impl<'a> Lower<'a> {
                 if Self::needs_x87_fp(op) {
                     any = true;
                 }
+            }
+            if matches!(
+                b.term,
+                Some(Term::Exit {
+                    kind: ExitKind::Trap {
+                        kind: TrapKind::X87AssistOp(_),
+                        ..
+                    },
+                    ..
+                })
+            ) {
+                return false;
             }
         }
         any
@@ -14118,6 +14130,24 @@ impl<'a> Lower<'a> {
                     TrapKind::Breakpoint => Reason::Breakpoint,
                     TrapKind::SimdFp => Reason::SimdFp,
                     TrapKind::X87Assist => Reason::X87Assist,
+                    TrapKind::X87AssistOp(op) => {
+                        // The write-back is done: every guest value is home, `x16` is free.
+                        self.emit(Inst::MovWide {
+                            op: MovOp::Z,
+                            sz: Sz::W,
+                            rd: Reg::P(SCRATCH0),
+                            imm16: op,
+                            hw: 0,
+                        });
+                        self.emit(Inst::St {
+                            sz: MSz::H,
+                            rt: Reg::P(SCRATCH0),
+                            rn: Reg::P(STATE),
+                            off: state::X87_ASSIST_OP as i32,
+                            rel: false,
+                        });
+                        Reason::X87Assist
+                    }
                     TrapKind::Wow64Syscall => Reason::Wow64Syscall,
                     TrapKind::Wow64UnixCall => Reason::Wow64UnixCall,
                     TrapKind::Syscall => Reason::Syscall,

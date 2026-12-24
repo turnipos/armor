@@ -8,7 +8,8 @@
 //! for exact `I3` recovery inside cold fault stubs.
 //!
 //! Transcendentals, scaling, and binary80 loads (`fld m80fp`) exit via
-//! [`TrapKind::X87Assist`] to [`crate::x87::assist`].
+//! [`TrapKind::X87Assist`] to [`crate::x87::assist`]; `fprem` only outside its
+//! inline integer fast path ([`Tr::x87_fprem`]).
 //!
 //! Invariant I3: every guest memory operand (`Op::Load` / `Op::Store`) runs
 //! before any x87 state mutation (`x87_st`, `x87_fcw`, `x87_fsw`, `x87_ftw`).
@@ -1760,7 +1761,10 @@ impl Tr {
             M::F2xm1 => self.x87_assist(i, assist_op::F2XM1, None, None),
             M::Fyl2x => self.x87_assist(i, assist_op::FYL2X, None, None),
             M::Fyl2xp1 => self.x87_assist(i, assist_op::FYL2XP1, None, None),
-            M::Fprem => self.x87_assist(i, assist_op::FPREM, None, None),
+            M::Fprem => {
+                self.x87_fprem(i);
+                Flow::Next
+            }
             M::Fprem1 => self.x87_assist(i, assist_op::FPREM1, None, None),
             M::Fscale => self.x87_assist(i, assist_op::FSCALE, None, None),
             M::Fxtract => self.x87_assist(i, assist_op::FXTRACT, None, None),
@@ -1951,6 +1955,114 @@ impl Tr {
             pc: i.next_ip(),
         });
         Flow::End
+    }
+
+    /// `FPREM` inline for the common case, in integer arithmetic so it raises
+    /// no FP exception and doesn't depend on `FPCR`; `fmod` in the MSVC CRT and
+    /// glibc is a loop around it.
+    ///
+    /// With `x = ST(0)`, `y = ST(1)`, exponents `ex`, `ey` and 53-bit
+    /// significands `mx`, `my`, the fast path takes `53 <= ey <= 0x7f3` and
+    /// `d = ex - ey <= 11`. Then `y` is normal, `x` is finite (`ex <= 0x7fe`),
+    /// `mx << d` fits 64 bits, and a nonzero remainder has a normal result
+    /// (its exponent is at least `ey - 52`). `d < 0` means `|x| < |y|`, zeros
+    /// and subnormals included: the result is `x`, quotient 0. Everything else
+    /// (NaN, infinity, `y == 0`, tiny or huge `y`, larger quotients and the
+    /// partial reduction with `C2 = 1`) side-exits to [`crate::x87::assist`],
+    /// which computes the same function.
+    fn x87_fprem(&mut self, i: &Instruction) {
+        let i64 = Ty::I64;
+        // Both paths complete the instruction: `FIP` first.
+        self.x87_set_fip(i.ip());
+        let s0 = self.x87_slot(0);
+        let s1 = self.x87_slot(1);
+        let x = self.x87_get_slot(s0);
+        let y = self.x87_get_slot(s1);
+        let k0 = self.konst(i64, 0);
+        let k12 = self.konst(i64, 12);
+        let k52 = self.konst(i64, 52);
+        let k63 = self.konst(i64, 63);
+        let kexp = self.konst(i64, 0x7ff);
+        let ex = self.bin(BinOp::Lshr, x, k52);
+        let ex = self.bin(BinOp::And, ex, kexp);
+        let ey = self.bin(BinOp::Lshr, y, k52);
+        let ey = self.bin(BinOp::And, ey, kexp);
+        let d = self.bin(BinOp::Sub, ex, ey);
+
+        // Slow iff bit 63 of the union is set: `ey - 53 < 0`, bit 11 of
+        // `ey + 12` (`ey > 0x7f3`), or `d - 12 >= 0`.
+        let k53 = self.konst(i64, 53);
+        let lo = self.bin(BinOp::Sub, ey, k53);
+        let hi = self.bin(BinOp::Add, ey, k12);
+        let hi = self.bin(BinOp::Shl, hi, k52);
+        let fits = self.bin(BinOp::Sub, d, k12);
+        let big = self.push(Op::Un(UnOp::Not, fits), i64);
+        let bad = self.bin(BinOp::Or, lo, hi);
+        let bad = self.bin(BinOp::Or, bad, big);
+        let bad = self.bin(BinOp::Lshr, bad, k63);
+        let slow = self.push(Op::Icmp(IntCc::Ne, bad, k0), Ty::B1);
+        self.side_exit(
+            slow,
+            ExitKind::Trap {
+                kind: TrapKind::X87AssistOp(assist_op::FPREM),
+                pc: i.next_ip(),
+            },
+        );
+
+        // `q = (mx << d) / my`, `r = (mx << d) % my`. For `d < 0` both are
+        // unused; the shift count is masked and `my != 0`, so they are defined.
+        let kfrac = self.konst(i64, (1 << 52) - 1);
+        let kone = self.konst(i64, 1 << 52);
+        let mx = self.bin(BinOp::And, x, kfrac);
+        let mx = self.bin(BinOp::Or, mx, kone);
+        let my = self.bin(BinOp::And, y, kfrac);
+        let my = self.bin(BinOp::Or, my, kone);
+        let sh = self.bin(BinOp::And, d, k63);
+        let n = self.bin(BinOp::Shl, mx, sh);
+        let q = self.bin(BinOp::Udiv, n, my);
+        let p = self.bin(BinOp::Mul, q, my);
+        let r = self.bin(BinOp::Sub, n, p);
+
+        // Normalise: `r < 2^53`, so `clz(r) - 11` is in `[0, 53]`. The implicit
+        // bit of the shifted significand adds 1 to the exponent field.
+        let lz = self.push(Op::Un(UnOp::Clz, r), i64);
+        let k11 = self.konst(i64, 11);
+        let norm = self.bin(BinOp::Sub, lz, k11);
+        let sig = self.bin(BinOp::Shl, r, norm);
+        let k1 = self.konst(i64, 1);
+        let e = self.bin(BinOp::Sub, ey, norm);
+        let e = self.bin(BinOp::Sub, e, k1);
+        let e = self.bin(BinOp::Shl, e, k52);
+        let mag = self.bin(BinOp::Add, e, sig);
+        let exact = self.push(Op::Icmp(IntCc::Eq, r, k0), Ty::B1);
+        let mag = self.push(Op::Select(exact, k0, mag), i64);
+        let ksign = self.konst(i64, 1 << 63);
+        let sign = self.bin(BinOp::And, x, ksign);
+        let rem = self.bin(BinOp::Or, mag, sign);
+        let less = self.push(Op::Icmp(IntCc::Slt, d, k0), Ty::B1);
+        let rem = self.push(Op::Select(less, x, rem), i64);
+        let neg = self.bin(BinOp::Ashr, d, k63);
+        let keep = self.push(Op::Un(UnOp::Not, neg), i64);
+        let q = self.bin(BinOp::And, q, keep);
+
+        // C0 (bit 8), C3 (bit 14), C1 (bit 9) = quotient bits 2, 1, 0; C2 = 0.
+        let mut cc = k0;
+        for (bit, shift) in [(4, 6), (2, 13), (1, 9)] {
+            let m = self.konst(i64, bit);
+            let b = self.bin(BinOp::And, q, m);
+            let k = self.konst(i64, shift);
+            let b = self.bin(BinOp::Shl, b, k);
+            cc = if cc == k0 {
+                b
+            } else {
+                self.bin(BinOp::Or, cc, b)
+            };
+        }
+        self.x87_set_slot(s0, rem);
+        self.x87.fsw_clear_mask |= 0x4700;
+        self.x87.fsw_cc = Some(cc);
+        self.x87.fsw_cc_has_c1 = true;
+        self.x87.fsw_dirty = true;
     }
 
     /// Exact pure-integer `f64 -> (mantissa64, sign_exp16)` conversion in IR

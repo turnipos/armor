@@ -3049,6 +3049,53 @@ fn i386_x87_fip_tracks_alu_and_roundtrips_fsave_fxsave() {
     assert_eq!(x.get32(buf2 + 0xc), 0);
 }
 
+/// `FPREM` with pinned x87 homes (and with a dynamic `TOP`): inline path and
+/// assist side exit, with dirty slots below, pending condition codes and x87
+/// arithmetic on both sides in the same region.
+#[test]
+fn i386_x87_fprem_keeps_the_region_and_neighbour_slots() {
+    use armor_core::x87::fprem_f64;
+    let (_g, mut x) = x86();
+    let mem = MEM + 0x200;
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        0xd9, 0xe8,       // fld1
+        0xd8, 0xc0,       // fadd st, st(0)      (2.0, dirty)
+        0xdd, 0x03,       // fld qword [ebx]     (y)
+        0xdd, 0x43, 0x08, // fld qword [ebx+8]   (x)
+        0xd9, 0xe4,       // ftst                (condition codes FPREM replaces)
+        0xd9, 0xf8,       // fprem
+        0xdf, 0xe0,       // fnstsw ax
+        0xd9, 0xca,       // fxch st(2)
+        0xd8, 0xc0,       // fadd st, st(0)      (4.0)
+        0xdd, 0x5b, 0x18, // fstp qword [ebx+0x18]
+        0xdd, 0x5b, 0x20, // fstp qword [ebx+0x20] (y)
+        0xdd, 0x5b, 0x10, // fstp qword [ebx+0x10] (remainder)
+    ];
+    for (a, b) in super::tests::fprem_pairs() {
+        // `ftst` raises IE on a NaN; the reference below has no such flag.
+        if a.is_nan() || b.is_nan() {
+            continue;
+        }
+        x.put64(mem, b.to_bits());
+        x.put64(mem + 8, a.to_bits());
+        let (stop, st) = x.run(code, &|st| {
+            st.gpr[EBX] = u64::from(mem);
+        });
+        done(&stop);
+        let w = format!("fprem({a:e}, {b:e})");
+        let get = |o: u32| u64::from(x.get32(mem + o)) | u64::from(x.get32(mem + o + 4)) << 32;
+        let (rem, q, partial) = fprem_f64(a, b, false);
+        let cc = u64::from(q & 4) << 6 | u64::from(q & 2) << 13 | u64::from(q & 1) << 9;
+        let cc = if partial { 0x0400 } else { cc };
+        assert_eq!(get(0x10), rem.to_bits(), "{w}: remainder");
+        assert_eq!(st.gpr[EAX] & 0x7f00, cc | 5 << 11, "{w}: C0-C3 and TOP");
+        assert_eq!(f64::from_bits(get(0x18)), 4.0, "{w}: slot below");
+        assert_eq!(get(0x20), b.to_bits(), "{w}: ST(1)");
+        assert_eq!(st.x87_ftw, 0xffff, "{w}: tags");
+    }
+}
+
 /// `bug:x87-ie-flag` in 32-bit mode: memory `FSUB qword` on `+Inf - +Inf` and `DB_E2` (`FNCLEX`).
 #[test]
 fn i386_x87_ie_invalid_ops_and_memory_fsub() {

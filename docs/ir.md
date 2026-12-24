@@ -54,6 +54,7 @@ One frontend, one lowering; no separate template JIT.
 | `call_guest target` / `ret_guest` | host `bl`/`ret` with a guarded shadow return stack |
 | `syscall`, `unix_call`, `exit_native` | ARM64EC exit thunks; FPCR handled by policy (lazy dirty bit) |
 | `helper id, args` | out-of-line Rust helpers: cpuid, rdtsc, x87 slow path, rare ops |
+| `trap x87assist` | leaves for `armor_core::x87::assist` (transcendentals, `fscale`, `fld m80`), then dispatches the next region. `fprem` computes small quotients inline and reaches it only from a cold side exit (`X87AssistOp`) |
 | `trap kind` | precise fault with guest state restorable |
 
 **Observation points** (calls, trapping ops, back-edges, exits) write guest-visible state back. The fault side table maps host PC → guest PC + register locations, so SEH, `GetThreadContext` and suspend see exact x86 state.

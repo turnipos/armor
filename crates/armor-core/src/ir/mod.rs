@@ -584,6 +584,10 @@ pub enum TrapKind {
     /// Internal runtime assist for x87 transcendentals / binary80 loads
     /// (`crate::x87::assist`); `pc` is `next_ip`.
     X87Assist,
+    /// [`TrapKind::X87Assist`] from a side exit: the exit itself stores the
+    /// argument-free assist op (`crate::x87::assist_op`), so the instruction's
+    /// inline fast path keeps the region going and only the cold path traps.
+    X87AssistOp(u16),
     /// [`crate::Mode::X86`] WoW64 syscall bop (`int 0x2e`); `pc` is `next_ip`.
     Wow64Syscall,
     /// [`crate::Mode::X86`] Wine unix call (`int 0x2f`); `pc` is `next_ip`.
