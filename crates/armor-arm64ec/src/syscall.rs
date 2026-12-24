@@ -413,10 +413,14 @@ pub fn query(addr: u64) -> Option<(u64, u64, u32, u32)> {
 }
 
 /// Leave simulation on `guest_rsp` and raise `rec` with the native context
-/// `ctx` (first chance, spec §5.2). Switching SP before clearing `InSimulation`
-/// ensures a suspend during the syscall never sees the emulator stack; if a
-/// suspend rang the doorbell right before `InSimulation = 0`, park via
-/// `NtContinue(ctx)` instead so the raise re-runs on resume.
+/// `ctx` (spec §5.2). Switching SP before clearing `InSimulation` ensures a
+/// suspend during the syscall never sees the emulator stack; for retryable
+/// exceptions (`retry_on_doorbell`), if a suspend rang the doorbell right
+/// before `InSimulation = 0`, clear the doorbell and park via `NtContinue(ctx)`
+/// so the faulting instruction re-runs on resume. One-shot / post-trap
+/// exceptions (`PAGE_GUARD`, `STATUS_STACK_OVERFLOW`, `#DB`, `__fastfail`)
+/// pass `retry_on_doorbell = false` and invoke `NtRaiseException` directly so
+/// the exception is never lost.
 ///
 /// # Safety
 /// `rec` is an `EXCEPTION_RECORD`, `ctx` a complete `ARM64_NT_CONTEXT`,
@@ -427,6 +431,7 @@ pub unsafe fn nt_raise_guest(
     guest_rsp: u64,
     cpu_area: *mut u8,
     first_chance: u64,
+    retry_on_doorbell: bool,
 ) -> ! {
     // SAFETY: Wine's syscall ABI (x8 = id, x9 = return, args in x0..x2).
     // `__wine_syscall_dispatcher` saves SP to syscall_frame and switches to
@@ -436,9 +441,11 @@ pub unsafe fn nt_raise_guest(
             "mov sp, x10",
             "strb wzr, [x11]",
             "dmb ish",
+            "cbz x3, 1f",
             "ldr x12, [x11, #0x20]",
-            "ldr w12, [x12]",
-            "cbz w12, 1f",
+            "ldr w4, [x12]",
+            "cbz w4, 1f",
+            "str wzr, [x12]",
             "mov x0, x1",
             "mov x1, xzr",
             "mov x8, x15",
@@ -452,6 +459,7 @@ pub unsafe fn nt_raise_guest(
             in("x0") rec as u64,
             in("x1") ctx as u64,
             in("x2") first_chance,
+            in("x3") u64::from(retry_on_doorbell),
             in("x8") ID_RAISE.load(Ordering::Acquire),
             in("x10") guest_rsp,
             in("x11") cpu_area as u64,

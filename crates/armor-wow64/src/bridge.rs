@@ -386,9 +386,21 @@ impl AreaSync {
 }
 
 pub const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
+pub const STATUS_GUARD_PAGE_VIOLATION: u32 = 0x8000_0001;
+pub const STATUS_STACK_OVERFLOW: u32 = 0xC000_00FD;
 pub const STATUS_FLOAT_MULTIPLE_TRAPS: u32 = 0xC000_02B5;
 pub const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
 pub const STATUS_ASSERTION_FAILURE: u32 = 0xC000_0420;
+
+/// True iff `code` is a guest memory/stack fault delivered inside translated
+/// code that must recover exact guest state through `fault_stub(pc)` and leave
+/// simulation cleanly before raising the 32-bit guest exception.
+pub const fn is_translated_fault_code(code: u32) -> bool {
+    matches!(
+        code,
+        STATUS_ACCESS_VIOLATION | STATUS_GUARD_PAGE_VIOLATION | STATUS_STACK_OVERFLOW
+    )
+}
 
 /// `EXCEPTION_RECORD` (64-bit; `Wow64RaiseException(-1, rec)` converts it).
 #[repr(C)]
@@ -477,6 +489,9 @@ pub fn raise_for(
         // The x86 address: a guarded `[x + d]` that wrapped faulted at
         // `2³² + a` or `2⁶⁴ − k` (`armor_core::Options::wrap_guard`).
         Reason::Access => match fault {
+            Some(f) if f.code == STATUS_STACK_OVERFLOW => {
+                Raise::Record(ExceptionRecord::new(f.code, eip, &[]))
+            }
             Some(f) => Raise::Record(ExceptionRecord::new(
                 f.code,
                 eip,
@@ -611,6 +626,34 @@ mod tests {
             BRIDGE_CODE,
             [0xcd, 0x2e, 0xc3, 0xcc, 0xcd, 0x2f, 0xc3, 0xcc]
         );
+    }
+
+    #[test]
+    fn stack_overflow_fault_routes_to_zero_param_exception_record() {
+        assert!(is_translated_fault_code(STATUS_ACCESS_VIOLATION));
+        assert!(is_translated_fault_code(STATUS_GUARD_PAGE_VIOLATION));
+        assert!(is_translated_fault_code(STATUS_STACK_OVERFLOW));
+        assert!(!is_translated_fault_code(STATUS_ILLEGAL_INSTRUCTION));
+
+        let r = raise_for(
+            Reason::Access,
+            0x0040_1234,
+            Some(DataFault {
+                code: STATUS_STACK_OVERFLOW,
+                kind: ACCESS_WRITE,
+                addr: 0x0001_1ffc,
+            }),
+            None,
+        );
+        match r {
+            Raise::Record(rec) => {
+                assert_eq!(rec.code, STATUS_STACK_OVERFLOW);
+                assert_eq!(rec.address, 0x0040_1234);
+                assert_eq!(rec.nparams, 0);
+            }
+            other => panic!("expected Record, got {other:?}"),
+        }
+        assert_eq!(guest_status(&r), Some(STATUS_STACK_OVERFLOW));
     }
 
     const ESP: u32 = 0x0019_f000;

@@ -28,9 +28,9 @@ use armor_arm64ec_pure::context::{
     CTX_FLAGS, CTX_GPR, CTX_RIP, EXCEPTION_EXECUTE_FAULT, KiFrame, STATUS_DATATYPE_MISALIGNMENT,
     STATUS_EMULATION_SYSCALL, STATUS_GUARD_PAGE_VIOLATION, STATUS_STACK_OVERFLOW,
     WINE_EXC_FRAME_SIZE, WINE_EXC_REC_OFF, context_defaults, decode_simd_fp_exception,
-    fold_fpsr_to_mxcsr, is_ec_code_raw_bounded, is_emulator_stack_fault,
-    load_context as load_context_pure, pack_arm_context, prepare_live_fpsr_entry,
-    validate_outer_jit_av_frame,
+    fold_fpsr_to_mxcsr, is_doorbell_retryable_exception, is_ec_code_raw_bounded,
+    is_emulator_stack_fault, is_translated_fault_code, load_context as load_context_pure,
+    pack_arm_context, prepare_live_fpsr_entry, validate_outer_jit_av_frame,
 };
 use armor_arm64ec_pure::cpu::{feature_present_for, processor_feature_bits};
 use armor_arm64ec_pure::pdata::{
@@ -1032,6 +1032,7 @@ fn raise_record(st: &mut CpuState, code: u32, at: u64, params: &[u64]) -> ! {
     // caller cleared TF before `packed_context` so CONTEXT.EFlags clears it too.
     st.eflags_sys &= !armor_runtime::cache::EFLAGS_TF;
     let first_chance = u64::from(code != 0xC000_0409);
+    let retry_on_doorbell = is_doorbell_retryable_exception(code, first_chance != 0);
     // SAFETY: this thread's CPU area; direct syscall on the guest stack (I10, §5.2).
     unsafe {
         crate::syscall::nt_raise_guest(
@@ -1040,6 +1041,7 @@ fn raise_record(st: &mut CpuState, code: u32, at: u64, params: &[u64]) -> ! {
             st.gpr[4],
             a.cast(),
             first_chance,
+            retry_on_doorbell,
         )
     }
 }
@@ -1111,12 +1113,12 @@ fn raise_guest(st: &mut CpuState, reason: Reason, rip: u64) -> ! {
             if meta == 0 {
                 raise_fetch_fault(st, rip, rip)
             }
-            raise_record(
-                st,
-                (meta >> 32) as u32,
-                rip,
-                &[meta & 0xffff_ffff, st.rt[W_FAULT_ADDR]],
-            )
+            let code = (meta >> 32) as u32;
+            if code == STATUS_STACK_OVERFLOW as u32 {
+                raise_record(st, code, rip, &[])
+            } else {
+                raise_record(st, code, rip, &[meta & 0xffff_ffff, st.rt[W_FAULT_ADDR]])
+            }
         }
         Reason::Divide => raise_record(st, 0xC000_0094, rip, &[]),
         Reason::Overflow => raise_record(st, 0xC000_0095, rip, &[]),
@@ -3675,17 +3677,19 @@ unsafe extern "C" fn armor_reset_inner(rec: PVOID, x64: PVOID, arm: PVOID) -> NT
         unsafe { (*a).in_syscall_callback = prev };
     }
     if code == STATUS_STACK_OVERFLOW {
+        // The kernel cleared the last guard page; drop any cached PAGE_GUARD entry.
+        crate::syscall::vm_cache_invalidate(addr, 4096);
         // SAFETY: on the emulator stack; checks and recovers false stack overflows
         // triggered by Wine's exception frame on small fiber/thread stacks.
         unsafe { try_recover_smc_stack_overflow(a, rec as *const u8, arm, addr, pc, lo, hi) };
     }
     if !(lo..hi).contains(&pc) || cache().is_persistent_ec_stub(pc) {
         // Persistent direct-EC stub faulting at `+68` (`ldr lr, [x4], #8`) on an
-        // invalid/guard guest RSP while `InSimulation == 1`: reconstruct guest
-        // `CpuState` from the live ARM64EC homes (including folding `arm.Fpsr`
+        // invalid/guard/overflowed guest RSP while `InSimulation == 1`: reconstruct
+        // guest `CpuState` from the live ARM64EC homes (including folding `arm.Fpsr`
         // into `st.mxcsr`) and raise the exact guest fault at `guest_rip` instead
         // of returning to Wine with a `.pdata`-less PC.
-        if (code == 0xC000_0005 || code == STATUS_GUARD_PAGE_VIOLATION)
+        if is_translated_fault_code(code)
             && !a.is_null()
             && unsafe { (*a).in_simulation } != 0
             && let Some(guest_rip) = cache().persistent_ec_stub_guest_rip(pc)
@@ -3711,8 +3715,12 @@ unsafe extern "C" fn armor_reset_inner(rec: PVOID, x64: PVOID, arm: PVOID) -> NT
                     st.nzcv = cpsr & 0xf000_0000;
                     st.mxcsr = fold_fpsr_to_mxcsr(st.mxcsr, arm_fpsr);
                     st.rip = guest_rip;
-                    let info0 = ((rec as *const u8).add(0x20) as *const u64).read_unaligned();
-                    raise_record(st, code as u32, guest_rip, &[info0, addr]);
+                    if code == STATUS_STACK_OVERFLOW {
+                        raise_record(st, code as u32, guest_rip, &[]);
+                    } else {
+                        let info0 = ((rec as *const u8).add(0x20) as *const u64).read_unaligned();
+                        raise_record(st, code as u32, guest_rip, &[info0, addr]);
+                    }
                 }
             }
         }
@@ -3821,10 +3829,11 @@ unsafe extern "C" fn armor_reset_inner(rec: PVOID, x64: PVOID, arm: PVOID) -> NT
             Unaligned::NotOurs => {}
         }
     }
-    // Case 10: a guest access (or PAGE_GUARD data access) faulted. Its recovery
-    // stub writes the exact guest state and traps to the dispatcher, which
-    // raises the x64 exception (§5.2, §5.3).
-    if (code == 0xC000_0005 || code == STATUS_GUARD_PAGE_VIOLATION)
+    // Case 10: a guest access, PAGE_GUARD access, or real guest stack overflow
+    // faulted in translated code. Its recovery stub writes the exact guest state
+    // and traps to the dispatcher, which leaves simulation cleanly and raises
+    // the x64 exception (§5.2, §5.3).
+    if is_translated_fault_code(code)
         && let Some(stub) = cache().index().fault_stub(pc)
     {
         // SAFETY: Wine's record (information[0] = access kind) and this

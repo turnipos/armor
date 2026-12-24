@@ -1882,6 +1882,7 @@ pub fn reset_to_consistent_state(ptrs: *mut ExceptionPointers) -> NTSTATUS {
         code,
         bridge::STATUS_ACCESS_VIOLATION
             | STATUS_GUARD_PAGE_VIOLATION
+            | bridge::STATUS_STACK_OVERFLOW
             | STATUS_DATATYPE_MISALIGNMENT
     ) {
         host::vm_invalidate(addr, 1);
@@ -2010,10 +2011,11 @@ pub fn reset_to_consistent_state(ptrs: *mut ExceptionPointers) -> NTSTATUS {
             Unaligned::NotOurs => {}
         }
     }
-    // A guest data access faulted in translated code: its recovery stub
-    // writes exact guest state and exits to the dispatcher, which raises
+    // A guest data access, PAGE_GUARD access, or real guest stack overflow
+    // faulted in translated code: its recovery stub writes exact guest state
+    // and exits to the dispatcher, which leaves simulation cleanly and raises
     // the 32-bit exception (§5.2, §5.3).
-    if (code == bridge::STATUS_ACCESS_VIOLATION || code == STATUS_GUARD_PAGE_VIOLATION)
+    if bridge::is_translated_fault_code(code)
         && let Some(stub) = c.index().fault_stub(pc)
     {
         let td = this_thread();
