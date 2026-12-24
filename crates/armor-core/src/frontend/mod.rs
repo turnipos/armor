@@ -210,6 +210,11 @@ pub struct Scratch {
     /// Reusable scratch buffers for `compute_entry_flags_live` (0 allocs steady-state).
     entry_flag_demand: Vec<FlagSet>,
     entry_flag_preds: Vec<Vec<usize>>,
+    /// Reusable scratch buffers for `build_dag` (0 allocs steady-state).
+    dag_incoming: Vec<Vec<IncomingEdge>>,
+    dag_preds: Vec<(Block, BlockState)>,
+    dag_caches: Vec<x87::X87Cache>,
+    dag_edge_blocks: Vec<Block>,
 }
 
 impl core::fmt::Debug for Scratch {
@@ -1267,7 +1272,19 @@ fn build_dag(
     t.x87_loop = loops && !s.x87_cache_loops;
     t.internal_targets.extend_from_slice(starts);
 
-    let mut incoming: Vec<Vec<IncomingEdge>> = (0..starts.len()).map(|_| Vec::new()).collect();
+    let mut incoming = core::mem::take(&mut s.dag_incoming);
+    if incoming.len() < starts.len() {
+        incoming.resize_with(starts.len(), Vec::new);
+    }
+    for row in &mut incoming[..starts.len()] {
+        row.clear();
+    }
+    let mut preds = core::mem::take(&mut s.dag_preds);
+    preds.clear();
+    let mut caches = core::mem::take(&mut s.dag_caches);
+    caches.clear();
+    let mut edge_blocks = core::mem::take(&mut s.dag_edge_blocks);
+    edge_blocks.clear();
     let mut ins = Instruction::default();
     let mut cache_cur = 0usize;
     let mut n = 0usize;
@@ -1280,13 +1297,12 @@ fn build_dag(
     for (k, &(b_span, b_pc)) in starts.iter().enumerate() {
         t.cur_span = b_span;
         if k > 0 {
-            let edges = core::mem::take(&mut incoming[k]);
-            if edges.is_empty() {
+            if incoming[k].is_empty() {
                 // Unreachable because predecessors exited early (e.g. Unsupported/Call/Trap).
                 continue;
             }
-            if edges.len() == 1 {
-                let edge = edges.into_iter().next().unwrap();
+            if incoming[k].len() == 1 {
+                let edge = incoming[k].pop().unwrap();
                 let b_ir = t.f.new_block();
                 match edge.src {
                     EdgeSource::Br(from) => {
@@ -1310,9 +1326,9 @@ fn build_dag(
             } else {
                 // Merge block: split any critical BrIf edges BEFORE allocating
                 // `merge_ir` so every edge `u -> v` strictly keeps `u.0 < v.0`.
-                let mut preds: Vec<(Block, BlockState)> = Vec::with_capacity(edges.len());
-                let mut caches: Vec<x87::X87Cache> = Vec::with_capacity(edges.len());
-                for edge in edges {
+                preds.clear();
+                caches.clear();
+                for edge in incoming[k].drain(..) {
                     caches.push(edge.x87);
                     match edge.src {
                         EdgeSource::Br(from) => preds.push((from, edge.state)),
@@ -1405,9 +1421,10 @@ fn build_dag(
                     }
                     merged.flags = Some(p);
                 }
-                let edge_blocks: Vec<Block> = preds.iter().map(|&(b, _)| b).collect();
+                edge_blocks.clear();
+                edge_blocks.extend(preds.iter().map(|&(b, _)| b));
                 let x87 = t.x87_merge(merge_ir, &edge_blocks, &mut caches, &mut edge_args);
-                for ((from, _), args) in preds.into_iter().zip(edge_args) {
+                for ((from, _), args) in preds.drain(..).zip(edge_args) {
                     t.f.blocks[from.0 as usize].term = Some(Term::Br(merge_ir, args));
                 }
                 t.cur = merge_ir;
@@ -1625,6 +1642,16 @@ fn build_dag(
         cfg.avx,
         ctx.target_flags,
     );
+    for row in &mut incoming[..starts.len()] {
+        row.clear();
+    }
+    preds.clear();
+    caches.clear();
+    edge_blocks.clear();
+    s.dag_incoming = incoming;
+    s.dag_preds = preds;
+    s.dag_caches = caches;
+    s.dag_edge_blocks = edge_blocks;
     Ok(s.finish(t))
 }
 
