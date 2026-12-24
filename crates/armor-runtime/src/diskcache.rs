@@ -2313,7 +2313,7 @@ pub(crate) enum LoadState {
 pub(crate) type LoadClaim = (
     u64,
     LoadState,
-    Option<(PeIdentity, String, Vec<AddrRange>, Vec<AddrRange>)>,
+    Option<(PeIdentity, String, Arc<[AddrRange]>, Vec<AddrRange>)>,
 );
 
 /// Tombstone offset in [`Lazy::index`] for a record that failed verification.
@@ -2417,7 +2417,7 @@ pub(crate) struct LazyExecCluster {
     pub ro_hints_gen: Option<u64>,
     pub load_disk_seq: u64,
     pub backing: Arc<CacheBuf>,
-    pub exec_ranges: Vec<AddrRange>,
+    pub exec_ranges: Arc<[AddrRange]>,
     pub neighbors: [(u32, u32); LAZY_EXEC_CLUSTER_MAX],
     pub neighbors_len: usize,
     pub win_lo: u32,
@@ -2440,7 +2440,7 @@ pub(crate) struct StageTarget {
 pub(crate) struct ModuleDiskCache {
     pub identity: PeIdentity,
     pub end: u64,
-    pub exec_ranges: Vec<AddrRange>,
+    pub exec_ranges: Arc<[AddrRange]>,
     /// Every executable section, writable or not (static for the module's
     /// life): code outside `exec_ranges` here stages verified records.
     pub code_ranges: Vec<AddrRange>,
@@ -2505,7 +2505,7 @@ pub(crate) struct DiskSnapshot {
     pub base: u64,
     pub identity: PeIdentity,
     pub filename: String,
-    pub exec_ranges: Vec<AddrRange>,
+    pub exec_ranges: Arc<[AddrRange]>,
     /// Merge with the existing file (false only when it is known to be absent/invalid).
     pub read_existing: bool,
     pub invalidated: Vec<(u32, u32)>,
@@ -2646,7 +2646,7 @@ impl DiskCacheTable {
             ModuleDiskCache {
                 identity,
                 end,
-                exec_ranges,
+                exec_ranges: Arc::from(exec_ranges),
                 code_ranges,
                 lazy: None,
                 lazy_exec: None,
@@ -2733,7 +2733,7 @@ impl DiskCacheTable {
                 continue;
             }
             touched = true;
-            subtract_range(&mut m.exec_ranges, page_lo, page_hi);
+            subtract_range_arc(&mut m.exec_ranges, page_lo, page_hi);
             Self::drop_staged_in_module(
                 m,
                 &mut self.total_staged_bytes,
@@ -2969,7 +2969,7 @@ impl DiskCacheTable {
                     Some((
                         m.identity,
                         m.filename.clone(),
-                        m.exec_ranges.clone(),
+                        Arc::clone(&m.exec_ranges),
                         m.code_ranges.clone(),
                     )),
                 ))
@@ -3423,7 +3423,7 @@ impl DiskCacheTable {
             base,
             identity: m.identity,
             filename: m.filename.clone(),
-            exec_ranges: m.exec_ranges.clone(),
+            exec_ranges: Arc::clone(&m.exec_ranges),
             read_existing,
             invalidated: m.invalidated.clone(),
             pending,
@@ -3878,7 +3878,7 @@ impl DiskCacheTable {
             ro_hints_gen: le.ro_hints_gen,
             load_disk_seq: le.load_disk_seq,
             backing: Arc::clone(&le.backing),
-            exec_ranges: m.exec_ranges.clone(),
+            exec_ranges: Arc::clone(&m.exec_ranges),
             neighbors,
             neighbors_len: nlen,
             win_lo,
@@ -4095,7 +4095,7 @@ impl DiskCacheTable {
     }
 }
 
-fn subtract_range(ranges: &mut Vec<AddrRange>, lo: u64, hi: u64) {
+fn subtract_range_arc(ranges: &mut Arc<[AddrRange]>, lo: u64, hi: u64) {
     if ranges.is_empty() || lo >= hi {
         return;
     }
@@ -4117,7 +4117,7 @@ fn subtract_range(ranges: &mut Vec<AddrRange>, lo: u64, hi: u64) {
         i += 1;
     }
     out.extend_from_slice(&ranges[i..]);
-    *ranges = out;
+    *ranges = Arc::from(out);
 }
 
 #[cfg(test)]

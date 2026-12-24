@@ -97,7 +97,8 @@ pub struct ModuleHints {
     pub unwind_ranges: Option<Arc<[AddrRange]>>,
 }
 
-/// One loaded module's `.pdata` coverage in a [`HintSnapshot`].
+/// One loaded module's per-module code ranges (`.pdata` coverage and
+/// `/volatileMetadata`) in a [`HintSnapshot`].
 #[derive(Clone, Debug)]
 pub struct UnwindModule {
     pub base: u64,
@@ -106,17 +107,20 @@ pub struct UnwindModule {
     /// coverage); `None` for managed (.NET), i386, or unreadable `.pdata`
     /// modules (no claim: their code is not treated as unwindless).
     pub ranges: Option<Arc<[AddrRange]>>,
+    /// Per-module `/volatileMetadata` non-volatile code ranges (sorted, merged).
+    pub metadata_ranges: Arc<[AddrRange]>,
+    /// Per-module `/volatileMetadata` listed volatile PCs (sorted, 1-byte ranges).
+    pub volatile_ranges: Arc<[AddrRange]>,
 }
 
 /// Immutable merged hint snapshot shared lock-free with `Cache::compile` via `Arc`.
 #[derive(Debug, Default)]
 pub struct HintSnapshot {
     pub readonly_ranges: Vec<AddrRange>,
-    pub metadata_ranges: Vec<AddrRange>,
-    pub volatile_ranges: Vec<AddrRange>,
     pub frame_ranges: Vec<AddrRange>,
     pub frame_derived_ranges: Vec<AddrRange>,
-    /// Loaded modules sorted by `base` for `.pdata` coverage lookup.
+    /// Loaded modules sorted by `base` for O(log M) `.pdata` and
+    /// `/volatileMetadata` lookup without O(M²) snapshot flattening.
     pub unwind: Vec<UnwindModule>,
     /// True iff at least one native x64 PE module with `.pdata` tracking is
     /// registered (false for i386/WoW64, Linux, and bare test caches).
@@ -126,6 +130,30 @@ pub struct HintSnapshot {
 }
 
 impl HintSnapshot {
+    fn module_at(&self, rip: u64) -> Option<&UnwindModule> {
+        let i = self.unwind.partition_point(|m| m.base <= rip);
+        let m = self.unwind.get(i.checked_sub(1)?)?;
+        (rip < m.end).then_some(m)
+    }
+
+    /// Non-volatile `/volatileMetadata` ranges overlapping `[lo, hi)` for the
+    /// module containing `lo` (O(log M) module lookup + O(log R) range slice).
+    pub fn metadata_overlapping(&self, lo: u64, hi: u64) -> &[AddrRange] {
+        let Some(m) = self.module_at(lo) else {
+            return &[];
+        };
+        slice_overlapping(&m.metadata_ranges, lo, hi)
+    }
+
+    /// Listed volatile `/volatileMetadata` PCs overlapping `[lo, hi)` for the
+    /// module containing `lo` (O(log M) module lookup + O(log R) range slice).
+    pub fn volatile_overlapping(&self, lo: u64, hi: u64) -> &[AddrRange] {
+        let Some(m) = self.module_at(lo) else {
+            return &[];
+        };
+        slice_overlapping(&m.volatile_ranges, lo, hi)
+    }
+
     /// Code PCs in `[lo, hi)` not covered by any x64 `.pdata` entry
     /// (`PolicyHints::no_unwind_ranges`): both uncovered holes inside native
     /// x64 PE modules (DRM/packer VMs, raw asm) and anonymous RWX / JIT code
@@ -182,6 +210,8 @@ impl HintSnapshot {
 #[derive(Clone, Debug)]
 struct ModuleEntry {
     hints: ModuleHints,
+    metadata: Arc<[AddrRange]>,
+    volatile: Arc<[AddrRange]>,
     /// True once any compiled region may have relied on `PROOF_READONLY_PAGE`
     /// while this module was present (so making its `.rdata` writable requires
     /// a code-cache flush). False right after `NotifyMapViewOfSection`, so
@@ -220,7 +250,7 @@ impl PolicyHintTable {
         (
             self.modules.len(),
             self.snapshot.readonly_ranges.len(),
-            self.snapshot.metadata_ranges.len(),
+            self.modules.iter().map(|m| m.metadata.len()).sum(),
         )
     }
 
@@ -232,13 +262,21 @@ impl PolicyHintTable {
         normalize_ranges(&mut module.exec_ranges);
         normalize_ranges(&mut module.readonly_ranges);
         normalize_ranges(&mut module.metadata_ranges);
-        normalize_ranges(&mut module.volatile_ranges);
+        module.volatile_ranges.retain(|r| r.start < r.end);
+        module.volatile_ranges.sort_unstable_by_key(|r| (r.start, r.end));
+        module.volatile_ranges.dedup();
         normalize_ranges(&mut module.frame_ranges);
         normalize_ranges(&mut module.frame_derived_ranges);
+        let metadata: Arc<[AddrRange]> =
+            Arc::from(core::mem::take(&mut module.metadata_ranges));
+        let volatile: Arc<[AddrRange]> =
+            Arc::from(core::mem::take(&mut module.volatile_ranges));
         self.modules
             .retain(|m| m.hints.end <= module.base || m.hints.base >= module.end);
         self.modules.push(ModuleEntry {
             hints: module,
+            metadata,
+            volatile,
             ro_may_be_cached: false,
         });
         self.rebuild_snapshot();
@@ -332,12 +370,22 @@ impl PolicyHintTable {
             if m.hints.end <= page_lo || m.hints.base >= page_hi {
                 continue;
             }
-            changed |= subtract_interval(&mut m.hints.metadata_ranges, page_lo, page_hi);
-            let before = m.hints.volatile_ranges.len();
-            m.hints
-                .volatile_ranges
-                .retain(|r| r.end <= page_lo || r.start >= page_hi);
-            changed |= m.hints.volatile_ranges.len() != before;
+            if !slice_overlapping(&m.metadata, page_lo, page_hi).is_empty() {
+                let mut md = m.metadata.to_vec();
+                if subtract_interval(&mut md, page_lo, page_hi) {
+                    m.metadata = Arc::from(md);
+                    changed = true;
+                }
+            }
+            if !slice_overlapping(&m.volatile, page_lo, page_hi).is_empty() {
+                let mut vo = m.volatile.to_vec();
+                let before = vo.len();
+                vo.retain(|r| r.end <= page_lo || r.start >= page_hi);
+                if vo.len() != before {
+                    m.volatile = Arc::from(vo);
+                    changed = true;
+                }
+            }
         }
         if changed {
             self.rebuild_snapshot();
@@ -351,29 +399,15 @@ impl PolicyHintTable {
             .iter()
             .map(|m| m.hints.readonly_ranges.len())
             .sum();
-        let md_cap: usize = self
-            .modules
-            .iter()
-            .map(|m| m.hints.metadata_ranges.len())
-            .sum();
         let mut ro = Vec::with_capacity(ro_cap);
-        let mut md = Vec::with_capacity(md_cap);
-        let mut vo = Vec::new();
         let mut fr = Vec::new();
         let mut fd = Vec::new();
         for m in &self.modules {
             ro.extend_from_slice(&m.hints.readonly_ranges);
-            md.extend_from_slice(&m.hints.metadata_ranges);
-            vo.extend_from_slice(&m.hints.volatile_ranges);
             fr.extend_from_slice(&m.hints.frame_ranges);
             fd.extend_from_slice(&m.hints.frame_derived_ranges);
         }
         normalize_ranges(&mut ro);
-        normalize_ranges(&mut md);
-        // Not merged: adjacent listed PCs stay one byte each (only `start`
-        // matters to `find_range(.., pc, 1)`, merging would be harmless too).
-        vo.sort_unstable_by_key(|r| r.start);
-        vo.dedup();
         normalize_ranges(&mut fr);
         normalize_ranges(&mut fd);
         let mut has_unwind = false;
@@ -389,14 +423,14 @@ impl PolicyHintTable {
                     base: m.hints.base,
                     end: m.hints.end,
                     ranges,
+                    metadata_ranges: Arc::clone(&m.metadata),
+                    volatile_ranges: Arc::clone(&m.volatile),
                 }
             })
             .collect();
         unwind.sort_unstable_by_key(|m| m.base);
         self.snapshot = Arc::new(HintSnapshot {
             readonly_ranges: ro,
-            metadata_ranges: md,
-            volatile_ranges: vo,
             frame_ranges: fr,
             frame_derived_ranges: fd,
             unwind,
@@ -766,7 +800,12 @@ fn parse_unwind_ranges(
     if size > MAX_PDATA_BYTES || rva.checked_add(size)? > size_of_image {
         return None;
     }
-    let mut ranges = Vec::with_capacity((size / 12) as usize);
+    // Coalesce sorted PE32+ `.pdata` entries on the fly (avoids multi-MiB
+    // transient allocation and sorting on large binaries); fall back to full
+    // `normalize_ranges` only if an out-of-order entry is encountered.
+    let mut ranges: Vec<AddrRange> = Vec::new();
+    let mut sorted = true;
+    let mut prev_start = 0u64;
     let mut buf = [0u8; 12 * 128]; // Small: the DLLs have no `__chkstk`.
     let total = size - size % 12;
     let mut at = 0u64;
@@ -778,12 +817,31 @@ fn parse_unwind_ranges(
         for e in buf[..n].as_chunks::<12>().0 {
             let (begin, end) = (rd_u32(e, 0) as u64, rd_u32(e, 4) as u64);
             if begin < end && end <= size_of_image {
-                ranges.push(AddrRange::new(image_base + begin, image_base + end));
+                let r = AddrRange::new(image_base + begin, image_base + end);
+                if !sorted {
+                    ranges.push(r);
+                } else if let Some(last) = ranges.last_mut() {
+                    if r.start < prev_start {
+                        sorted = false;
+                        ranges.push(r);
+                    } else if r.start <= last.end {
+                        if r.end > last.end {
+                            last.end = r.end;
+                        }
+                    } else {
+                        ranges.push(r);
+                    }
+                } else {
+                    ranges.push(r);
+                }
+                prev_start = r.start;
             }
         }
         at += n as u64;
     }
-    normalize_ranges(&mut ranges);
+    if !sorted {
+        normalize_ranges(&mut ranges);
+    }
     Some(Arc::from(ranges))
 }
 
@@ -1096,9 +1154,17 @@ mod tests {
         );
         let mut table = PolicyHintTable::new();
         table.add_module(m);
-        assert_eq!(table.snapshot().volatile_ranges.len(), 3);
+        assert_eq!(
+            table.snapshot().volatile_overlapping(base, base + 0x5000).len(),
+            3
+        );
         table.remove_containing(base);
-        assert!(table.snapshot().volatile_ranges.is_empty());
+        assert!(
+            table
+                .snapshot()
+                .volatile_overlapping(base, base + 0x5000)
+                .is_empty()
+        );
     }
 
     /// `.pdata` coverage: entries merged, garbage dropped, and the snapshot
@@ -1242,8 +1308,8 @@ mod tests {
             (false, false)
         );
 
-        // Slicing metadata_ranges returns only intervals overlapping [rip, rip+n).
-        let sub = slice_overlapping(&snap.metadata_ranges, base + 0x1040, base + 0x1060);
+        // Slicing per-module metadata_ranges returns only intervals overlapping [rip, rip+n).
+        let sub = snap.metadata_overlapping(base + 0x1040, base + 0x1060);
         assert_eq!(
             sub,
             [
@@ -1251,7 +1317,7 @@ mod tests {
                 AddrRange::new(base + 0x1051, base + 0x1200),
             ]
         );
-        assert!(slice_overlapping(&snap.metadata_ranges, base + 0x3000, base + 0x3100).is_empty());
+        assert!(snap.metadata_overlapping(base + 0x3000, base + 0x3100).is_empty());
 
         // Unmap clears both readonly and metadata ranges.
         assert_eq!(
@@ -1270,23 +1336,82 @@ mod tests {
         let m = parse_pe_hints(base, reader_for(base, &img)).unwrap();
         let mut table = PolicyHintTable::new();
         table.add_module(m);
-        assert_eq!(table.snapshot().volatile_ranges.len(), 2);
+        assert_eq!(
+            table.snapshot().volatile_overlapping(base, base + 0x5000).len(),
+            2
+        );
         assert!(table.forget_code(base + 0x1060, base + 0x1068));
         let snap = table.snapshot();
         assert_eq!(
-            snap.metadata_ranges,
+            snap.metadata_overlapping(base, base + 0x5000),
             [
                 AddrRange::new(base + 0x2000, base + 0x2050),
                 AddrRange::new(base + 0x2051, base + 0x3000),
             ]
         );
         assert_eq!(
-            snap.volatile_ranges,
+            snap.volatile_overlapping(base, base + 0x5000),
             [AddrRange::new(base + 0x2050, base + 0x2051)]
         );
         // Outside every range: nothing changes.
         assert!(!table.forget_code(base + 0x4000, base + 0x4010));
         assert!(!table.forget_code(base + 0x1000, base + 0x1000));
+    }
+
+    #[test]
+    fn pdata_coalesces_sorted_and_handles_out_of_order_entries() {
+        let base = 0x1_6000_0000u64;
+        let opt = 0x80 + 24;
+        // Out-of-order entries with overlaps and nested sub-ranges.
+        let mut img = synthetic_pe64(base, false, &[], &[]);
+        put_u32(&mut img, opt + 112 + 3 * 8, 0x2600);
+        put_u32(&mut img, opt + 112 + 3 * 8 + 4, 5 * 12);
+        for (i, (b, e)) in [
+            (0x1400u32, 0x1500u32),
+            (0x1000, 0x1100),
+            (0x1050, 0x1080),
+            (0x10f0, 0x1200),
+            (0x1480, 0x1600),
+        ]
+        .iter()
+        .enumerate()
+        {
+            put_u32(&mut img, 0x2600 + i * 12, *b);
+            put_u32(&mut img, 0x2600 + i * 12 + 4, *e);
+        }
+        let m = parse_pe_hints(base, reader_for(base, &img)).expect("valid PE64");
+        assert_eq!(
+            m.unwind_ranges.as_deref(),
+            Some(
+                &[
+                    AddrRange::new(base + 0x1000, base + 0x1200),
+                    AddrRange::new(base + 0x1400, base + 0x1600),
+                ][..]
+            )
+        );
+
+        // Multi-module per-module Arc metadata/volatile lookup resolves in O(log M).
+        let base2 = 0x1_9000_0000u64;
+        let img1 = synthetic_pe64(base, true, &[(0x1000, 0x100)], &[0x1010]);
+        let img2 = synthetic_pe64(base2, true, &[(0x1000, 0x200)], &[0x1120]);
+        let m1 = parse_pe_hints(base, reader_for(base, &img1)).unwrap();
+        let m2 = parse_pe_hints(base2, reader_for(base2, &img2)).unwrap();
+        let mut table = PolicyHintTable::new();
+        table.add_module(m2);
+        table.add_module(m1);
+        let snap = table.snapshot();
+        assert_eq!(
+            snap.volatile_overlapping(base + 0x1000, base + 0x1100),
+            [AddrRange::new(base + 0x1010, base + 0x1011)]
+        );
+        assert_eq!(
+            snap.volatile_overlapping(base2 + 0x1000, base2 + 0x1200),
+            [AddrRange::new(base2 + 0x1120, base2 + 0x1121)]
+        );
+        assert!(
+            snap.metadata_overlapping(base + 0x5000, base + 0x6000)
+                .is_empty()
+        );
     }
 
     #[test]

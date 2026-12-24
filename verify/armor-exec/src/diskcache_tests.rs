@@ -2272,6 +2272,7 @@ fn lazy_exec_demand_cluster_warm_hits_smc_invalidation_and_clean_rename() {
     const STRIDE: usize = 16;
     const CALLEE_IDX: usize = 1_200; // 19.2 KiB after fn_0 (same 64 KiB window)
     const FAR_IDX: usize = 6_000; // 96 KiB after fn_0 (different 64 KiB window)
+    const CROSS_IDX: usize = 6_500; // another distant cluster jumping back into cluster 1 (`fn_1`)
     const SMC_IDX: usize = 4_000; // unpublished when invalidated
     const CLEAN_IDX: usize = 7_500; // clean page after SMC invalidation
 
@@ -2286,12 +2287,22 @@ fn lazy_exec_demand_cluster_warm_hits_smc_invalidation_and_clean_rename() {
     img[0x1001..0x1005].copy_from_slice(&rel.to_le_bytes());
     img[0x1005] = 0x90;
 
-    // fn_k (k >= 1): `mov eax, (k + 100); ret` (6 bytes).
+    // fn_k (k >= 1): `mov eax, (k + 100); ret` (6 bytes), except CROSS_IDX which
+    // tail-jumps back to `fn_1` (already live in cluster 1) to test DC-3 cross-cluster pre-linking.
     for k in 1..N {
         let off = 0x1000 + k * STRIDE;
-        img[off] = 0xb8;
-        img[off + 1..off + 5].copy_from_slice(&((k as u32) + 100).to_le_bytes());
-        img[off + 5] = 0xc3;
+        if k == CROSS_IDX {
+            let pc_cross = base + off as u64;
+            let pc_fn1 = base + 0x1000 + STRIDE as u64;
+            let rel_cross = (pc_fn1 as i64 - (pc_cross as i64 + 5)) as i32;
+            img[off] = 0xe9;
+            img[off + 1..off + 5].copy_from_slice(&rel_cross.to_le_bytes());
+            img[off + 5] = 0x90;
+        } else {
+            img[off] = 0xb8;
+            img[off + 1..off + 5].copy_from_slice(&((k as u32) + 100).to_le_bytes());
+            img[off + 5] = 0xc3;
+        }
     }
 
     let id = PeIdentity {
@@ -2381,6 +2392,11 @@ fn lazy_exec_demand_cluster_warm_hits_smc_invalidation_and_clean_rename() {
         stat(&c1.stats.links) >= 1,
         "intra-cluster direct edge fn_0 -> fn_callee must be pre-linked"
     );
+    assert!(
+        stat(&c1.stats.l2_grows) <= 1,
+        "LazyExec load must pre-size L2 in at most 1 grow (got {})",
+        stat(&c1.stats.l2_grows)
+    );
 
     // 2. Warm hits on contiguous neighbors already in cluster 1: 0 compiles, 0 new disk_loaded.
     for k in 1..=8 {
@@ -2389,14 +2405,30 @@ fn lazy_exec_demand_cluster_warm_hits_smc_invalidation_and_clean_rename() {
     assert_eq!(stat(&c1.stats.compiles), 0);
     assert_eq!(stat(&c1.stats.disk_loaded), loaded_after_1);
 
-    // 3. Miss in a distant 64 KiB window: demand-publishes cluster 2, still 0 compiles!
+    // 2b. Cross-cluster direct exit (`CROSS_IDX` -> `fn_1` already live in cluster 1):
+    //     DC-3 pre-links the cross-cluster branch inside `publish_cached_batch` before icache flush.
+    let links_before_cross = stat(&c1.stats.links);
+    assert_eq!(run_fn(&c1, &mut t1, &img, CROSS_IDX), 101);
+    assert_eq!(stat(&c1.stats.compiles), 0);
+    assert_eq!(
+        stat(&c1.stats.links),
+        links_before_cross + 1,
+        "cross-cluster edge CROSS_IDX -> fn_1 must pre-link once (zero runtime link fallback)"
+    );
+    assert!(
+        stat(&c1.stats.l2_grows) <= 1,
+        "subsequent clusters must not trigger extra L2 grows"
+    );
+
+    // 3. Miss in a distant 64 KiB window: demand-publishes cluster 3, still 0 compiles!
+    let loaded_before_far = stat(&c1.stats.disk_loaded);
     assert_eq!(run_fn(&c1, &mut t1, &img, FAR_IDX), (FAR_IDX as u64) + 100);
     assert_eq!(stat(&c1.stats.compiles), 0);
     assert_eq!(stat(&c1.stats.disk_files_loaded), 1);
     let loaded_after_2 = stat(&c1.stats.disk_loaded);
     assert!(
-        loaded_after_2 > loaded_after_1 && loaded_after_2 <= loaded_after_1 + 33,
-        "second cluster grew disk_loaded from {loaded_after_1} to {loaded_after_2}"
+        loaded_after_2 > loaded_before_far && loaded_after_2 <= loaded_before_far + 33,
+        "far cluster grew disk_loaded from {loaded_before_far} to {loaded_after_2}"
     );
 
     // 4. SMC invalidation on UNPUBLISHED LazyExec record `SMC_IDX`: mutate bytes,
