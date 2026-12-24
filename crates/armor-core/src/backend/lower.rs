@@ -7668,20 +7668,16 @@ impl<'a> Lower<'a> {
         }
         let x16 = Reg::P(SCRATCH0);
         let x17 = Reg::P(SCRATCH1);
+        if ord == Ordering::TsoSplit {
+            // Hoist one store-store barrier before the 8 masked byte stores.
+            self.emit(Inst::Dmb(Barrier::IshSt));
+        }
         for k in 0..8u8 {
             let skip = self.label();
-            self.emit(Inst::Bitfield {
-                op: BfOp::Ubfm,
-                sz: Sz::X,
-                rd: x16,
-                rn: r_mask,
-                immr: 8 * k + 7,
-                imms: 8 * k + 7,
-            });
-            self.emit(Inst::Cbz {
+            self.emit(Inst::Tbz {
                 nz: false,
-                sz: Sz::X,
-                rt: x16,
+                rt: r_mask,
+                bit: 8 * k + 7,
                 target: skip,
             });
             self.out.push(MInst::SkipBegin);
@@ -7701,17 +7697,7 @@ impl<'a> Lower<'a> {
             let fl = snap.map(|_| self.label());
             self.fault = fl;
             match ord {
-                Ordering::Plain => {
-                    self.emit_access(Inst::St {
-                        sz: MSz::B,
-                        rt: byte_reg,
-                        rn: r_addr,
-                        off: k as i32,
-                        rel: false,
-                    });
-                }
-                Ordering::TsoSplit => {
-                    self.emit(Inst::Dmb(Barrier::IshSt));
+                Ordering::Plain | Ordering::TsoSplit => {
                     self.emit_access(Inst::St {
                         sz: MSz::B,
                         rt: byte_reg,
@@ -8195,7 +8181,7 @@ impl<'a> Lower<'a> {
         let r_mask = self.val(mask)?;
         let nlanes = 16u8 >> esz;
         let lane_bytes = 1u16 << esz;
-        let (sz, sign_bit) = if esz == 2 { (Sz::W, 31) } else { (Sz::X, 63) };
+        let sign_bit = if esz == 2 { 31 } else { 63 };
         let x16 = Reg::P(SCRATCH0);
         let x17 = Reg::P(SCRATCH1);
         for k in 0..nlanes {
@@ -8206,18 +8192,10 @@ impl<'a> Lower<'a> {
                 rn: r_mask,
                 si: k,
             });
-            self.emit(Inst::Bitfield {
-                op: BfOp::Ubfm,
-                sz,
-                rd: x16,
-                rn: x16,
-                immr: sign_bit,
-                imms: sign_bit,
-            });
-            self.emit(Inst::Cbz {
+            self.emit(Inst::Tbz {
                 nz: false,
-                sz: Sz::W,
                 rt: x16,
+                bit: sign_bit,
                 target: skip,
             });
             self.out.push(MInst::SkipBegin);
@@ -8272,13 +8250,17 @@ impl<'a> Lower<'a> {
         let r_data = self.val(data)?;
         let nlanes = 16u8 >> esz;
         let lane_bytes = 1u16 << esz;
-        let (sz, m_sz, sign_bit) = match esz {
-            0 => (Sz::W, MSz::B, 7),
-            2 => (Sz::W, MSz::W, 31),
-            _ => (Sz::X, MSz::X, 63),
+        let (m_sz, sign_bit) = match esz {
+            0 => (MSz::B, 7),
+            2 => (MSz::W, 31),
+            _ => (MSz::X, 63),
         };
         let x16 = Reg::P(SCRATCH0);
         let x17 = Reg::P(SCRATCH1);
+        if ord == Ordering::TsoSplit {
+            // Hoist one store-store barrier before the lane-masked stores.
+            self.emit(Inst::Dmb(Barrier::IshSt));
+        }
         for k in 0..nlanes {
             let skip = self.label();
             self.emit(Inst::Umov {
@@ -8287,18 +8269,10 @@ impl<'a> Lower<'a> {
                 rn: r_mask,
                 si: k,
             });
-            self.emit(Inst::Bitfield {
-                op: BfOp::Ubfm,
-                sz,
-                rd: x16,
-                rn: x16,
-                immr: sign_bit,
-                imms: sign_bit,
-            });
-            self.emit(Inst::Cbz {
+            self.emit(Inst::Tbz {
                 nz: false,
-                sz: Sz::W,
                 rt: x16,
+                bit: sign_bit,
                 target: skip,
             });
             self.out.push(MInst::SkipBegin);
@@ -8312,23 +8286,13 @@ impl<'a> Lower<'a> {
             let fl = snap.map(|_| self.label());
             self.fault = fl;
             match ord {
-                Ordering::Plain => self.emit_access(Inst::St {
+                Ordering::Plain | Ordering::TsoSplit => self.emit_access(Inst::St {
                     sz: m_sz,
                     rt: x17,
                     rn: r_addr,
                     off,
                     rel: false,
                 }),
-                Ordering::TsoSplit => {
-                    self.emit(Inst::Dmb(Barrier::IshSt));
-                    self.emit_access(Inst::St {
-                        sz: m_sz,
-                        rt: x17,
-                        rn: r_addr,
-                        off,
-                        rel: false,
-                    });
-                }
                 _ if !self.feat.lrcpc2 => {
                     let dst = if off == 0 {
                         r_addr
@@ -13813,7 +13777,13 @@ impl<'a> Lower<'a> {
             rcx_shr(self, k64);
             cbz(self, false, x9, try16);
             if fence {
-                self.emit(Inst::Dmb(Barrier::Ish));
+                // `REP STOS` performs stores only: `dmb ishst` orders all prior stores
+                // ahead of the plain NEON stores (prior acquire loads already ordered).
+                self.emit(Inst::Dmb(if op == RepStringOp::Stos {
+                    Barrier::IshSt
+                } else {
+                    Barrier::Ish
+                }));
             }
             if op == RepStringOp::Stos {
                 self.emit(Inst::DupGpr {
@@ -13927,7 +13897,13 @@ impl<'a> Lower<'a> {
             rcx_shr(self, k16);
             cbz(self, false, x9, scalar_lbl);
             if fence {
-                self.emit(Inst::Dmb(Barrier::Ish));
+                // `REP STOS` performs stores only: `dmb ishst` orders all prior stores
+                // ahead of the plain NEON stores (prior acquire loads already ordered).
+                self.emit(Inst::Dmb(if op == RepStringOp::Stos {
+                    Barrier::IshSt
+                } else {
+                    Barrier::Ish
+                }));
             }
             if op == RepStringOp::Stos {
                 self.emit(Inst::DupGpr {
@@ -14884,7 +14860,8 @@ impl<'a> Lower<'a> {
             amt: 0,
         });
         if fence {
-            self.emit(Inst::Dmb(Barrier::Ish));
+            // `REPE CMPSB` / `REPNE SCASB` perform loads only: `dmb ishld` suffices.
+            self.emit(Inst::Dmb(Barrier::IshLd));
         }
         self.out.push(MInst::Label(bulk_loop));
         if is_cmps {
@@ -14967,7 +14944,7 @@ impl<'a> Lower<'a> {
             target: bulk_loop,
         });
         if fence {
-            self.emit(Inst::Dmb(Barrier::Ish));
+            self.emit(Inst::Dmb(Barrier::IshLd));
         }
         self.emit(Inst::Cbz {
             nz: false,
@@ -15108,7 +15085,7 @@ impl<'a> Lower<'a> {
         // 2d. Mismatch (or match for REPNE) inside the current 16B vector: finish in scalar loop.
         self.out.push(MInst::Label(bulk_mismatch));
         if fence {
-            self.emit(Inst::Dmb(Barrier::Ish));
+            self.emit(Inst::Dmb(Barrier::IshLd));
         }
         // Guarantee at least 16 scalar iterations so the mismatch in this 16B completes without yield.
         self.emit(Inst::AddImm {
@@ -15231,7 +15208,7 @@ impl<'a> Lower<'a> {
             self.sp_gap(AddOp::Add, UNWINDLESS_SP_GAP);
         }
         if fence {
-            self.emit(Inst::Dmb(Barrier::Ish));
+            self.emit(Inst::Dmb(Barrier::IshLd));
         }
         self.emit(Inst::Alu {
             op: AluOp::Eor,

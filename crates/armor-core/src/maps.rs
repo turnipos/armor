@@ -156,6 +156,10 @@ impl<K: Eq, V> VecMap<K, V> {
     pub fn clear(&mut self) {
         self.0.clear();
     }
+
+    pub fn iter(&self) -> core::slice::Iter<'_, (K, V)> {
+        self.0.iter()
+    }
 }
 
 impl<K: Eq + Copy, V: Copy> VecMap<K, V> {
