@@ -185,6 +185,13 @@ pub struct Config {
     /// Keep hardware FPSR live across translated-code entries/exits in masked
     /// mode and arm FPCR in-register via `glue.arm_fp` (Wine ARM64EC, §5b).
     pub live_fpsr: bool,
+    /// ARM64EC boundary mode: host never clears hardware `FPSR` between runs,
+    /// so internal `dispatch` turns may strip from `CpuState.mxcsr[5:0]` only
+    /// the bits already mirrored in hardware `FPSR` (keeping `0x1f80` fast paths
+    /// hot without dropping software `DE` or explicit `ldmxcsr` sticky bits).
+    /// Must stay `false` on hosts that clear `FPSR` between runs (`armor-linux`,
+    /// `armor-wow64`).
+    pub live_fpsr_ec: bool,
     /// Enforce guest fuel limits in `glue::exit`, `glue::ret`, and `dispatch`.
     /// On for oracle/tests/tracing; off on production Wine where fuel is infinite.
     pub check_fuel: bool,
@@ -250,6 +257,7 @@ impl Default for Config {
             opts: Options::default(),
             smc: true,
             live_fpsr: false,
+            live_fpsr_ec: false,
             check_fuel: true,
             disk_cache: false,
             pdata_hints: false,
@@ -5216,11 +5224,25 @@ impl<H: Host> Cache<H> {
             } else {
                 None
             };
-            // In ARM64EC live-FPSR mode, sticky exception bits live in hardware `FPSR`
-            // while masked; strip any bits `glue::save` folded back into `s.mxcsr[5:0]`
-            // during internal `dispatch` turns so fast EC exit paths keep seeing `0x1f80`.
-            if self.cfg.live_fpsr && (s.mxcsr & 0x1f80) == 0x1f80 {
-                s.mxcsr &= !0x3f;
+            // In ARM64EC live-FPSR mode, hardware `FPSR` stays live across EC
+            // boundaries and is never cleared by the host. Strip from `s.mxcsr[5:0]`
+            // ONLY the bits already mirrored in hardware `FPSR` (never software `DE`
+            // `0x02` or explicit `ldmxcsr` sticky bits, and never on Linux/WoW64
+            // hosts that clear `FPSR` between runs).
+            if self.cfg.live_fpsr_ec && (s.mxcsr & 0x1f80) == 0x1f80 && (s.mxcsr & 0x3d) != 0 {
+                #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
+                {
+                    let hw_fpsr: u64;
+                    // SAFETY: FPSR is readable at EL0.
+                    unsafe {
+                        core::arch::asm!(
+                            "mrs {}, fpsr",
+                            out(reg) hw_fpsr,
+                            options(nomem, nostack, preserves_flags)
+                        );
+                    }
+                    s.mxcsr &= !armor_core::backend::fpenv::fpsr_to_mxcsr(hw_fpsr);
+                }
             }
             // SAFETY: `entry` is a published region; the state holds the glue
             // addresses its exits use.
