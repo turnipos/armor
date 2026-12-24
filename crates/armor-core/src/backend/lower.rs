@@ -11065,8 +11065,15 @@ impl<'a> Lower<'a> {
             off = next;
         }
         // Try splitting a remaining single-use non-imm12 displacement up to ±16 MiB
-        // into `add/sub xT, xBase, #hi12, lsl #12` + `[xT, #lo]`.
-        if self.f.ty(base) == Ty::I64
+        // into `add/sub xT, xBase, #hi12, lsl #12` + `[xT, #lo]`, unless `base`
+        // was already hoisted into the loop preheader (`addr LICM`).
+        let hoisted_in_loop = self.in_loop_active
+            && self
+                .loop_info
+                .as_ref()
+                .is_some_and(|li| li.hoist_vals.contains(&base));
+        if !hoisted_in_loop
+            && self.f.ty(base) == Ty::I64
             && self.uses[base.0 as usize] == 1
             && !self.narrow32[base.0 as usize]
             && self.flags_of[base.0 as usize].is_none()

@@ -1350,10 +1350,12 @@ core::arch::global_asm!(
     "  add  x3,  x3,  #1",
     "  str  x3,  [x21, #{td_sync_stats_fast}]",
 
-    // Switch to Wine's native stack (`orig_host_sp - 96`) and save only the
-    // metadata + 4 caller-saved FastToken words (`w9/w8/w0/w1`); the 5 AAPCS64
-    // callee-saved words (`w19/w25/w26/w27/w29`) stay in registers across `blr`
-    // and are sunk into cold label `9:`.
+    // Switch to Wine's native stack (`orig_host_sp - 96`) and save metadata +
+    // caller-saved FastToken words (`w9/w8/w0/w1`) + guest EBP (`w29`, replaced
+    // with the saved native frame pointer `[orig_host_sp + 80]` across native
+    // calls so `RtlCaptureStackBackTrace` / SEH never dereferences 32-bit EBP).
+    // The other 4 AAPCS64 callee-saved words (`w19/w25/w26/w27`) stay in
+    // registers across `bl` and are sunk into cold label `9:`.
     "  sub  sp,  x24, #96",
     "  ldr  x3,  [x21, #{td_sync_set_gen}]",
     "  ldr  x4,  [x21, #{td_sync_sim_gen}]",
@@ -1361,8 +1363,10 @@ core::arch::global_asm!(
     "  stp  x3,  x4,  [sp, #0]",
     "  str  x5,  [sp, #16]",
     "  str  w9,       [sp, #24]",
+    "  str  w29,      [sp, #32]",
     "  str  w8,       [sp, #36]",
     "  stp  w0,  w1,  [sp, #40]",
+    "  ldr  x29,      [x24, #80]",
 
     // Leave runtime + Wine simulation; RCsc check late suspend doorbell.
     "  add  x3,  x28, #{w_in_sim}",
@@ -1377,7 +1381,8 @@ core::arch::global_asm!(
     "  mov  x0,  x13",
     "  mov  w1,  w14",
     "  mov  x2,  x15",
-    "  blr  x12",
+    "  bl   armor_wow64_unixcall_invoke",
+    "  ldr  w29, [sp, #32]",
 
     // Re-enter Wine + runtime simulation (Dekker pair + reused-arena ISB rule).
     "  mov  w3,  #1",
@@ -1494,13 +1499,13 @@ core::arch::global_asm!(
     "  b    4b",
 
     // Cold: nested callback, SetContext, rewritten area word, or pending W_POLL/W_XPWL.
-    // Materialize the 5 AAPCS64 callee-saved FastToken words (`w19/w29/w27/w25/w26`)
-    // into `[sp + 24..60]` before handing `&words` to Rust.
+    // Materialize the 4 remaining AAPCS64 callee-saved FastToken words (`w19/w27/w25/w26`;
+    // `w29` is already in `[sp, #32]`) and restore native FP before handing `&words` to Rust.
     "9:",
     "  str  w19,      [sp, #28]",
-    "  str  w29,      [sp, #32]",
     "  stp  w27, w25, [sp, #48]",
     "  str  w26,      [sp, #56]",
+    "  ldr  x29,      [x24, #80]",
     "  add  x4,  x28, #{w_in_sim}",
     "  stlr xzr, [x4]",
     "  mov  w1,  w0",
@@ -1542,6 +1547,25 @@ core::arch::global_asm!(
     "  mov  x17, #1",
     "  ldr  x30, [x28, #{glue_trap}]",
     "  br   x30",
+
+    // SEH-described native call frame around `__wine_unix_call_dispatcher` (`x12`)
+    // so Windows ARM64 SEH / `RtlVirtualUnwind` / `RtlCaptureStackBackTrace` see a
+    // valid `.pdata` frame chained to `orig_host_sp`'s saved `x29` (not 32-bit EBP).
+    ".balign 16",
+    ".seh_proc armor_wow64_unixcall_invoke",
+    "armor_wow64_unixcall_invoke:",
+    "  stp  x29, x30, [sp, #-16]!",
+    "  .seh_save_fplr_x 16",
+    "  mov  x29, sp",
+    "  .seh_set_fp",
+    "  .seh_endprologue",
+    "  blr  x12",
+    "  .seh_startepilogue",
+    "  ldp  x29, x30, [sp], #16",
+    "  .seh_save_fplr_x 16",
+    "  .seh_endepilogue",
+    "  ret",
+    ".seh_endproc",
 
     wow64_fast = sym WOW64_FAST,
     park_helper = sym armor_wow64_unixcall_park,

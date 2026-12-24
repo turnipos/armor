@@ -212,12 +212,13 @@ pub fn vm_invalidate_range_or_all(addr: u64, len: u64) {
     }
 }
 
-/// Drop cached regions belonging to the allocation containing `addr`.
-/// For `MEM_RELEASE` (`addr` is exact allocation base) or `UnmapViewOfSection`
-/// (where `addr` may be an interior 64 KiB-aligned address), resolves the view's
-/// `alloc_base` from `VM_CACHE`; if `interior_possible` and no cached entry
-/// matched, clears the cache conservatively.
+/// Drop cached regions belonging to the allocation containing `addr`
+/// (`MEM_RELEASE` where `addr` is exact allocation base).
 pub fn vm_invalidate_alloc(addr: u64) {
+    if addr == 0 {
+        vm_invalidate_all();
+        return;
+    }
     if addr >= mem::LIMIT_4G {
         return;
     }
@@ -230,9 +231,14 @@ pub fn vm_invalidate_alloc(addr: u64) {
     let _ = c.remove_alloc(addr);
 }
 
-/// Like [`vm_invalidate_alloc`], for `UnmapViewOfSection` where `addr` may be
-/// an interior 64 KiB-aligned address whose owning `alloc_base` is not cached.
+/// Like [`vm_invalidate_alloc`], for `UnmapViewOfSection` or `len == 0`
+/// `MEM_DECOMMIT`/`MEM_RELEASE` where `addr` may be an interior 64 KiB-aligned
+/// address whose owning `alloc_base` is not cached.
 pub fn vm_invalidate_view(addr: u64) {
+    if addr == 0 {
+        vm_invalidate_all();
+        return;
+    }
     if addr >= mem::LIMIT_4G {
         return;
     }

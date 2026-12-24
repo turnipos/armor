@@ -4139,8 +4139,10 @@ fn compact_x86_ras_call_direct_and_ret_shrink_hot_code() {
     use crate::state::{GLUE_RAS_PUSH, GLUE_RET};
     let ldr_x28 = |rt: u32, off: u32| 0xf940_0000u32 | ((off / 8) << 10) | (28 << 5) | rt;
     let words = |b: &[u8]| -> Vec<u32> {
-        b.chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect()
     };
     let opts = Options {
@@ -4207,8 +4209,10 @@ fn static_ro_jump_table_lowers_x86_abs32_x64_abs64_and_rel32() {
     use crate::{CompileCtx, Mode, Scratch, translate_probed_with};
 
     let words = |b: &[u8]| -> Vec<u32> {
-        b.chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect()
     };
     let assert_jt_tail = |c: &Compiled, expect_targets: &[u64]| {

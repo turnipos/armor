@@ -12403,6 +12403,7 @@ fn adaptive_ic_monomorphic_delay_load_polymorphic_smc_and_diskcache() {
         // Delay-load transition: T1 × 3 triggers unpatch (`lit == 0`); 4th T1 re-patches to T1!
         for k in 0..3 {
             assert_eq!(run_once(&cache, &mut t, &text, site_pc, tgt(1)), 2 + bonus);
+            // SAFETY: `lit_addr` is a live literal slot inside the code cache.
             let lit_now = unsafe { *(lit_addr as *const u64) };
             if k < 2 {
                 assert_eq!(lit_now, tgt(0), "still T0 on miss {}", k + 1);
@@ -12455,6 +12456,7 @@ fn adaptive_ic_monomorphic_delay_load_polymorphic_smc_and_diskcache() {
         let gate_addr = src_info.addr_of(ic.branch_offset - if is_call { 32 } else { 16 });
         let orig_branch = armor_runtime::glue::branch(branch_addr, slow_addr).unwrap();
         let b_l2_probe = armor_runtime::glue::branch(slow_site, cache.glue().l2_probe).unwrap();
+        // SAFETY: `slow_site` is a live branch instruction inside the code cache.
         let b_miss_stub_before = unsafe { *(slow_site as *const u32) };
         assert_ne!(b_miss_stub_before, b_l2_probe);
 

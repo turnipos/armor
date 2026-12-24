@@ -2894,12 +2894,15 @@ impl Lower<'_> {
             }
             for (bi, blk) in f.blocks.iter().enumerate() {
                 if in_loop[bi] {
-                    if let Some(Term::BrIf { then: t, .. }) = &blk.term
-                        && self.is_trap_exit(*t)
-                        && let Some(Term::Exit { state, .. }) = &f.block(*t).term
-                        && !check_st(state)
-                    {
-                        return None;
+                    if let Some(Term::BrIf { then, els, .. }) = &blk.term {
+                        for t in [*then, *els] {
+                            if self.is_trap_exit(t)
+                                && let Some(Term::Exit { state, .. }) = &f.block(t).term
+                                && !check_st(state)
+                            {
+                                return None;
+                            }
+                        }
                     }
                     if !is_backedge[bi]
                         && let Some(Term::Exit { state, .. }) = &blk.term
@@ -2941,16 +2944,19 @@ impl Lower<'_> {
                         }
                         ymm_needs_iv_init = true;
                     }
-                    if let Some(Term::BrIf { then: t, .. }) = &blk.term
-                        && !in_loop[t.0 as usize]
-                        && self.is_exit_only(*t)
-                        && let Some(Term::Exit { state, .. }) = &f.block(*t).term
-                        && has_unwritten_ymm_zero(state, ymm_zero_mask)
-                    {
-                        if !gpr_unmod(state, iv_gpr) {
-                            return None;
+                    if let Some(Term::BrIf { then, els, .. }) = &blk.term {
+                        for t in [*then, *els] {
+                            if !in_loop[t.0 as usize]
+                                && (self.is_exit_only(t) || self.is_trap_exit(t))
+                                && let Some(Term::Exit { state, .. }) = &f.block(t).term
+                                && has_unwritten_ymm_zero(state, ymm_zero_mask)
+                            {
+                                if !gpr_unmod(state, iv_gpr) {
+                                    return None;
+                                }
+                                ymm_needs_iv_init = true;
+                            }
                         }
-                        ymm_needs_iv_init = true;
                     }
                 } else if post_unwritten_ymm_zero != 0 {
                     if let Some(Term::Exit { state, .. }) = &blk.term
@@ -4252,6 +4258,7 @@ impl Lower<'_> {
                             },
                         ) {
                             self.set_vreg(v, r, true);
+                            info.hoist_vals.push(v);
                         }
                     }
                 }
