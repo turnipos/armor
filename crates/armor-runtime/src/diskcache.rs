@@ -1481,10 +1481,30 @@ pub(crate) struct IndexedModule {
     pub outside: Vec<(u32, u32)>,
 }
 
-/// Cursor-only strict validation of one record starting at `c.pos`, returning
-/// its compact [`RecordSpan`] with ZERO heap allocations. Enforces every
-/// alignment, bounds, monotonicity, and disjointness check of `decode_record`.
-fn validate_record_span(c: &mut Cursor<'_>, base: u64, img_size: u32) -> Option<RecordSpan> {
+/// Parsed and validated fixed 30-byte record header.
+struct RecordHeader {
+    rec_start: usize,
+    rip_rva: u32,
+    guest_len: u16,
+    guest_insts: u16,
+    flags: u8,
+    entry_flags_live: u8,
+    exits_len: usize,
+    ic_sites_len: usize,
+    pcs_len: usize,
+    faults_len: usize,
+    code_len: usize,
+    hot_len: u32,
+    relocs_len: usize,
+    extra_spans_len: usize,
+    flags2: u8,
+}
+
+/// Parse and strictly validate the fixed 30-byte `.armorcache` record header.
+/// Single source of truth shared by `validate_record_span`, `decode_record_into`,
+/// and `decode_record`.
+#[inline]
+fn parse_record_header(c: &mut Cursor<'_>, base: u64, img_size: u32) -> Option<RecordHeader> {
     let rec_start = c.pos;
     let rip_rva = c.u32()?;
     let guest_len = c.u16()?;
@@ -1530,22 +1550,75 @@ fn validate_record_span(c: &mut Cursor<'_>, base: u64, img_size: u32) -> Option<
         return None;
     }
     base.checked_add(rip_rva as u64)?;
-    c.take(code_len)?;
-    let code_u32 = code_len as u32;
+    Some(RecordHeader {
+        rec_start,
+        rip_rva,
+        guest_len,
+        guest_insts,
+        flags,
+        entry_flags_live,
+        exits_len,
+        ic_sites_len,
+        pcs_len,
+        faults_len,
+        code_len,
+        hot_len,
+        relocs_len,
+        extra_spans_len,
+        flags2,
+    })
+}
 
-    for _ in 0..exits_len {
+/// Zero-overhead monomorphized sink for [`walk_record_body`].
+trait RecordSink {
+    fn take_code(&mut self, bytes: &[u8]);
+    fn reserve_exits(&mut self, n: usize);
+    fn push_exit(&mut self, exit: ExitSite);
+    fn reserve_ic_sites(&mut self, n: usize);
+    fn push_ic_site(&mut self, site: IcSite);
+    fn reserve_pcs(&mut self, n: usize);
+    fn push_pc(&mut self, host_off: u32, guest_rva: u32);
+    fn reserve_faults(&mut self, n: usize);
+    fn push_fault(&mut self, at: u32, stub: u32);
+    fn reserve_relocs(&mut self, n: usize);
+    fn push_reloc(&mut self, at: u32);
+    fn take_verify(&mut self, hints: u64, bytes: &[u8]);
+}
+
+/// Single monomorphized record-body walker enforcing every alignment, bounds,
+/// monotonicity, and span-disjointness invariant once for validation, scratch
+/// decode into [`Compiled`], and owned decode into [`DiskRegion`].
+#[inline]
+fn walk_record_body<S: RecordSink>(
+    c: &mut Cursor<'_>,
+    hdr: &RecordHeader,
+    img_size: u32,
+    sink: &mut S,
+) -> Option<[(u32, u16); MAX_EXTRA_SPANS]> {
+    sink.take_code(c.take(hdr.code_len)?);
+    let code_u32 = hdr.code_len as u32;
+
+    sink.reserve_exits(hdr.exits_len);
+    for _ in 0..hdr.exits_len {
         let offset = c.u32()?;
-        let _target = c.u64()?;
+        let target = c.u64()?;
         if !offset.is_multiple_of(4) || offset.checked_add(4)? > code_u32 {
             return None;
         }
+        sink.push_exit(ExitSite { offset, target });
     }
-    for _ in 0..ic_sites_len {
+
+    sink.reserve_ic_sites(hdr.ic_sites_len);
+    for _ in 0..hdr.ic_sites_len {
         let literal_offset = c.u32()?;
         let branch_offset = c.u32()?;
         let slow_offset = c.u32()?;
-        if c.u8()? > 1
-            || !literal_offset.is_multiple_of(8)
+        let kind = match c.u8()? {
+            0 => IcKind::Jump,
+            1 => IcKind::Call,
+            _ => return None,
+        };
+        if !literal_offset.is_multiple_of(8)
             || literal_offset.checked_add(8)? > code_u32
             || !branch_offset.is_multiple_of(4)
             || branch_offset.checked_add(4)? > code_u32
@@ -1554,47 +1627,59 @@ fn validate_record_span(c: &mut Cursor<'_>, base: u64, img_size: u32) -> Option<
         {
             return None;
         }
+        sink.push_ic_site(IcSite {
+            literal_offset,
+            branch_offset,
+            slow_offset,
+            kind,
+        });
     }
+
     // Peek `extra_spans` (after pcs/faults/relocs) so `pcs` validates every span in one pass.
     let mut extra_spans = [(0u32, 0u16); MAX_EXTRA_SPANS];
-    if extra_spans_len > 0 {
+    if hdr.extra_spans_len > 0 {
         let extra_off = c
             .pos
-            .checked_add(pcs_len * 8)?
-            .checked_add(faults_len * 8)?
-            .checked_add(relocs_len * 4)?;
+            .checked_add(hdr.pcs_len * 8)?
+            .checked_add(hdr.faults_len * 8)?
+            .checked_add(hdr.relocs_len * 4)?;
         let mut ec = Cursor {
             buf: c.buf,
             pos: extra_off,
         };
-        for slot in &mut extra_spans[..extra_spans_len] {
+        for slot in &mut extra_spans[..hdr.extra_spans_len] {
             *slot = (ec.u32()?, ec.u16()?);
         }
         if !spans_disjoint_and_valid(
-            rip_rva,
-            guest_len,
-            &extra_spans[..extra_spans_len],
+            hdr.rip_rva,
+            hdr.guest_len,
+            &extra_spans[..hdr.extra_spans_len],
             img_size,
         ) {
             return None;
         }
     }
-    let extra_sl = &extra_spans[..extra_spans_len];
+    let extra_sl = &extra_spans[..hdr.extra_spans_len];
+
+    sink.reserve_pcs(hdr.pcs_len);
     let mut prev_off = 0u32;
-    for i in 0..pcs_len {
+    for i in 0..hdr.pcs_len {
         let host_off = c.u32()?;
         let guest_rva = c.u32()?;
         if (i > 0 && host_off < prev_off)
             || !host_off.is_multiple_of(4)
             || host_off > code_u32
-            || !rva_in_spans(guest_rva, rip_rva, guest_len, extra_sl)
+            || !rva_in_spans(guest_rva, hdr.rip_rva, hdr.guest_len, extra_sl)
         {
             return None;
         }
         prev_off = host_off;
+        sink.push_pc(host_off, guest_rva);
     }
+
+    sink.reserve_faults(hdr.faults_len);
     let mut prev_fault = 0u32;
-    for i in 0..faults_len {
+    for i in 0..hdr.faults_len {
         let at = c.u32()?;
         let stub = c.u32()?;
         if (i > 0 && at <= prev_fault)
@@ -1606,28 +1691,193 @@ fn validate_record_span(c: &mut Cursor<'_>, base: u64, img_size: u32) -> Option<
             return None;
         }
         prev_fault = at;
+        sink.push_fault(at, stub);
     }
+
+    sink.reserve_relocs(hdr.relocs_len);
     let mut prev_reloc = 0u32;
-    for i in 0..relocs_len {
+    for i in 0..hdr.relocs_len {
         let at = c.u32()?;
         if (i > 0 && at <= prev_reloc) || !at.is_multiple_of(4) || at.checked_add(4)? > code_u32 {
             return None;
         }
         prev_reloc = at;
+        sink.push_reloc(at);
     }
-    c.take(extra_spans_len * 6)?;
-    if verified {
-        let _hints = c.u64()?;
-        c.take(guest_len as usize)?;
+
+    c.take(hdr.extra_spans_len * 6)?;
+    if (hdr.flags & FLAG_VERIFIED) != 0 {
+        let hints = c.u64()?;
+        let bytes = c.take(hdr.guest_len as usize)?;
+        sink.take_verify(hints, bytes);
     }
-    let start = u32::try_from(rec_start).ok()?;
+    Some(extra_spans)
+}
+
+struct ValidateOnly;
+
+impl RecordSink for ValidateOnly {
+    #[inline(always)]
+    fn take_code(&mut self, _bytes: &[u8]) {}
+    #[inline(always)]
+    fn reserve_exits(&mut self, _n: usize) {}
+    #[inline(always)]
+    fn push_exit(&mut self, _exit: ExitSite) {}
+    #[inline(always)]
+    fn reserve_ic_sites(&mut self, _n: usize) {}
+    #[inline(always)]
+    fn push_ic_site(&mut self, _site: IcSite) {}
+    #[inline(always)]
+    fn reserve_pcs(&mut self, _n: usize) {}
+    #[inline(always)]
+    fn push_pc(&mut self, _host_off: u32, _guest_rva: u32) {}
+    #[inline(always)]
+    fn reserve_faults(&mut self, _n: usize) {}
+    #[inline(always)]
+    fn push_fault(&mut self, _at: u32, _stub: u32) {}
+    #[inline(always)]
+    fn reserve_relocs(&mut self, _n: usize) {}
+    #[inline(always)]
+    fn push_reloc(&mut self, _at: u32) {}
+    #[inline(always)]
+    fn take_verify(&mut self, _hints: u64, _bytes: &[u8]) {}
+}
+
+struct IntoCompiled<'a> {
+    base: u64,
+    scratch: &'a mut DecodeScratch,
+}
+
+impl RecordSink for IntoCompiled<'_> {
+    #[inline(always)]
+    fn take_code(&mut self, bytes: &[u8]) {
+        self.scratch.code.extend_from_slice(bytes);
+    }
+    #[inline(always)]
+    fn reserve_exits(&mut self, n: usize) {
+        self.scratch.exits.reserve(n);
+    }
+    #[inline(always)]
+    fn push_exit(&mut self, exit: ExitSite) {
+        self.scratch.exits.push(exit);
+    }
+    #[inline(always)]
+    fn reserve_ic_sites(&mut self, n: usize) {
+        self.scratch.ic_sites.reserve(n);
+    }
+    #[inline(always)]
+    fn push_ic_site(&mut self, site: IcSite) {
+        self.scratch.ic_sites.push(site);
+    }
+    #[inline(always)]
+    fn reserve_pcs(&mut self, n: usize) {
+        self.scratch.pcs.reserve(n);
+    }
+    #[inline(always)]
+    fn push_pc(&mut self, host_off: u32, guest_rva: u32) {
+        self.scratch
+            .pcs
+            .push((host_off, self.base + u64::from(guest_rva)));
+    }
+    #[inline(always)]
+    fn reserve_faults(&mut self, n: usize) {
+        self.scratch.faults.reserve(n);
+    }
+    #[inline(always)]
+    fn push_fault(&mut self, at: u32, stub: u32) {
+        self.scratch.faults.push((at, stub));
+    }
+    #[inline(always)]
+    fn reserve_relocs(&mut self, n: usize) {
+        self.scratch.relocs.reserve(n);
+    }
+    #[inline(always)]
+    fn push_reloc(&mut self, at: u32) {
+        self.scratch.relocs.push(at);
+    }
+    #[inline(always)]
+    fn take_verify(&mut self, _hints: u64, _bytes: &[u8]) {}
+}
+
+#[derive(Default)]
+struct IntoDiskRegion {
+    code: Vec<u8>,
+    exits: Vec<ExitSite>,
+    ic_sites: Vec<IcSite>,
+    pcs: Vec<(u32, u32)>,
+    faults: Vec<(u32, u32)>,
+    relocs: Vec<u32>,
+    verify: Option<Verify>,
+}
+
+impl RecordSink for IntoDiskRegion {
+    #[inline(always)]
+    fn take_code(&mut self, bytes: &[u8]) {
+        self.code = bytes.to_vec();
+    }
+    #[inline(always)]
+    fn reserve_exits(&mut self, n: usize) {
+        self.exits.reserve(n);
+    }
+    #[inline(always)]
+    fn push_exit(&mut self, exit: ExitSite) {
+        self.exits.push(exit);
+    }
+    #[inline(always)]
+    fn reserve_ic_sites(&mut self, n: usize) {
+        self.ic_sites.reserve(n);
+    }
+    #[inline(always)]
+    fn push_ic_site(&mut self, site: IcSite) {
+        self.ic_sites.push(site);
+    }
+    #[inline(always)]
+    fn reserve_pcs(&mut self, n: usize) {
+        self.pcs.reserve(n);
+    }
+    #[inline(always)]
+    fn push_pc(&mut self, host_off: u32, guest_rva: u32) {
+        self.pcs.push((host_off, guest_rva));
+    }
+    #[inline(always)]
+    fn reserve_faults(&mut self, n: usize) {
+        self.faults.reserve(n);
+    }
+    #[inline(always)]
+    fn push_fault(&mut self, at: u32, stub: u32) {
+        self.faults.push((at, stub));
+    }
+    #[inline(always)]
+    fn reserve_relocs(&mut self, n: usize) {
+        self.relocs.reserve(n);
+    }
+    #[inline(always)]
+    fn push_reloc(&mut self, at: u32) {
+        self.relocs.push(at);
+    }
+    #[inline(always)]
+    fn take_verify(&mut self, hints: u64, bytes: &[u8]) {
+        self.verify = Some(Verify {
+            hints,
+            bytes: bytes.to_vec(),
+        });
+    }
+}
+
+/// Cursor-only strict validation of one record starting at `c.pos`, returning
+/// its compact [`RecordSpan`] with ZERO heap allocations. Enforces every
+/// alignment, bounds, monotonicity, and disjointness check of `decode_record`.
+fn validate_record_span(c: &mut Cursor<'_>, base: u64, img_size: u32) -> Option<RecordSpan> {
+    let hdr = parse_record_header(c, base, img_size)?;
+    let extra_spans = walk_record_body(c, &hdr, img_size, &mut ValidateOnly)?;
+    let start = u32::try_from(hdr.rec_start).ok()?;
     let end = u32::try_from(c.pos).ok()?;
     Some(RecordSpan {
-        rip_rva,
-        guest_len,
-        flags,
-        flags2,
-        extra_spans_len: extra_spans_len as u8,
+        rip_rva: hdr.rip_rva,
+        guest_len: hdr.guest_len,
+        flags: hdr.flags,
+        flags2: hdr.flags2,
+        extra_spans_len: hdr.extra_spans_len as u8,
         extra_spans,
         start,
         end,
@@ -1938,180 +2188,39 @@ pub(crate) fn decode_record_into(
         buf: rec_bytes,
         pos: 0,
     };
-    let rip_rva = c.u32()?;
-    let guest_len = c.u16()?;
-    let guest_insts = c.u16()?;
-    let flags = c.u8()?;
-    let entry_flags_live = c.u8()?;
-    let exits_len = c.u16()? as usize;
-    let ic_sites_len = c.u16()? as usize;
-    let pcs_len = c.u16()? as usize;
-    let faults_len = c.u16()? as usize;
-    let code_len = c.u32()? as usize;
-    let hot_len = c.u32()?;
-    let relocs_len = c.u16()? as usize;
-    let extra_spans_len = c.u8()? as usize;
-    let flags2 = c.u8()?;
-
-    #[allow(clippy::bad_bit_mask)]
-    let unknown_flags = (flags & !FLAGS_KNOWN) != 0;
-    let verified = (flags & FLAG_VERIFIED) != 0;
-    if guest_len == 0
-        || guest_len as u64 > MAX_GUEST
-        || guest_insts == 0
-        || unknown_flags
-        || (entry_flags_live & !0x3f) != 0
-        || extra_spans_len > MAX_EXTRA_SPANS
-        || (flags2 & !FLAGS2_KNOWN) != 0
-        || (verified && (extra_spans_len != 0 || (flags2 & FLAG2_USED_EXT_FLAGS) != 0))
-        || rip_rva.checked_add(guest_len as u32)? > img_size
-        || code_len < 4
-        || !code_len.is_multiple_of(4)
-        || code_len > MAX_REGION_CODE_BYTES
-        || exits_len > MAX_EXITS_PER_REGION
-        || ic_sites_len > MAX_IC_SITES_PER_REGION
-        || pcs_len == 0
-        || pcs_len > MAX_PCS_PER_REGION
-        || faults_len > MAX_FAULTS_PER_REGION
-        || !hot_len.is_multiple_of(4)
-        || hot_len as usize >= code_len
-        || relocs_len > MAX_RELOCS_PER_REGION
-        || (hot_len == 0 && relocs_len != 0)
-        || (verified && flags & FLAG_USED_RO_HINT != 0)
-    {
-        return None;
-    }
-    base.checked_add(rip_rva as u64)?;
-    scratch.code.extend_from_slice(c.take(code_len)?);
-    let code_u32 = code_len as u32;
-
-    scratch.exits.reserve(exits_len);
-    for _ in 0..exits_len {
-        let offset = c.u32()?;
-        let target = c.u64()?;
-        if !offset.is_multiple_of(4) || offset.checked_add(4)? > code_u32 {
-            return None;
-        }
-        scratch.exits.push(ExitSite { offset, target });
-    }
-    scratch.ic_sites.reserve(ic_sites_len);
-    for _ in 0..ic_sites_len {
-        let literal_offset = c.u32()?;
-        let branch_offset = c.u32()?;
-        let slow_offset = c.u32()?;
-        let kind = match c.u8()? {
-            0 => IcKind::Jump,
-            1 => IcKind::Call,
-            _ => return None,
-        };
-        if !literal_offset.is_multiple_of(8)
-            || literal_offset.checked_add(8)? > code_u32
-            || !branch_offset.is_multiple_of(4)
-            || branch_offset.checked_add(4)? > code_u32
-            || !slow_offset.is_multiple_of(4)
-            || slow_offset.checked_add(8)? > code_u32
-        {
-            return None;
-        }
-        scratch.ic_sites.push(IcSite {
-            literal_offset,
-            branch_offset,
-            slow_offset,
-            kind,
-        });
-    }
-    let mut extra_rvas = [(0u32, 0u16); MAX_EXTRA_SPANS];
-    if extra_spans_len > 0 {
-        let extra_off = c
-            .pos
-            .checked_add(pcs_len * 8)?
-            .checked_add(faults_len * 8)?
-            .checked_add(relocs_len * 4)?;
-        let mut ec = Cursor {
-            buf: c.buf,
-            pos: extra_off,
-        };
-        for slot in &mut extra_rvas[..extra_spans_len] {
-            *slot = (ec.u32()?, ec.u16()?);
-        }
-        if !spans_disjoint_and_valid(rip_rva, guest_len, &extra_rvas[..extra_spans_len], img_size) {
-            return None;
-        }
-    }
-    let extra_sl = &extra_rvas[..extra_spans_len];
-    scratch.pcs.reserve(pcs_len);
-    let mut prev_off = 0u32;
-    for i in 0..pcs_len {
-        let host_off = c.u32()?;
-        let guest_rva = c.u32()?;
-        if (i > 0 && host_off < prev_off)
-            || !host_off.is_multiple_of(4)
-            || host_off > code_u32
-            || !rva_in_spans(guest_rva, rip_rva, guest_len, extra_sl)
-        {
-            return None;
-        }
-        prev_off = host_off;
-        scratch.pcs.push((host_off, base + u64::from(guest_rva)));
-    }
-    scratch.faults.reserve(faults_len);
-    let mut prev_fault = 0u32;
-    for i in 0..faults_len {
-        let at = c.u32()?;
-        let stub = c.u32()?;
-        if (i > 0 && at <= prev_fault)
-            || !at.is_multiple_of(4)
-            || at.checked_add(4)? > code_u32
-            || !stub.is_multiple_of(4)
-            || stub.checked_add(4)? > code_u32
-        {
-            return None;
-        }
-        prev_fault = at;
-        scratch.faults.push((at, stub));
-    }
-    scratch.relocs.reserve(relocs_len);
-    for i in 0..relocs_len {
-        let at = c.u32()?;
-        if (i > 0 && at <= scratch.relocs[i - 1])
-            || !at.is_multiple_of(4)
-            || at.checked_add(4)? > code_u32
-        {
-            return None;
-        }
-        scratch.relocs.push(at);
-    }
-    c.take(extra_spans_len * 6)?;
+    let hdr = parse_record_header(&mut c, base, img_size)?;
+    let extra_rvas = walk_record_body(&mut c, &hdr, img_size, &mut IntoCompiled { base, scratch })?;
     let mut extra_spans = ExtraSpans::default();
-    for &(erva, elen) in extra_sl {
+    for &(erva, elen) in &extra_rvas[..hdr.extra_spans_len] {
         extra_spans.push(base + u64::from(erva), elen);
     }
     let compiled = Compiled {
         code: core::mem::take(&mut scratch.code),
-        hot_len,
+        hot_len: hdr.hot_len,
         relocs: core::mem::take(&mut scratch.relocs),
         exits: core::mem::take(&mut scratch.exits),
         ic_sites: core::mem::take(&mut scratch.ic_sites),
         pcs: core::mem::take(&mut scratch.pcs),
-        guest_len: u64::from(guest_len),
-        guest_insts: usize::from(guest_insts),
+        guest_len: u64::from(hdr.guest_len),
+        guest_insts: usize::from(hdr.guest_insts),
         spills: 0,
         relaxed: Vec::new(),
         ro_ranges: Vec::new(),
         faults: core::mem::take(&mut scratch.faults),
-        sets_mxcsr: (flags & FLAG_SETS_MXCSR) != 0,
-        pure_x87: (flags & FLAG_PURE_X87) != 0,
-        x87_sync: (flags & FLAG_X87_SYNC) != 0,
-        skip_l1_poll: (flags & FLAG_SKIP_L1_POLL) != 0,
-        entry_flags_live,
+        sets_mxcsr: (hdr.flags & FLAG_SETS_MXCSR) != 0,
+        pure_x87: (hdr.flags & FLAG_PURE_X87) != 0,
+        x87_sync: (hdr.flags & FLAG_X87_SYNC) != 0,
+        skip_l1_poll: (hdr.flags & FLAG_SKIP_L1_POLL) != 0,
+        entry_flags_live: hdr.entry_flags_live,
         flag_dep_targets: Vec::new(),
         extra_spans,
     };
     let rf = RecordFlags {
-        used_ro_hint: (flags & FLAG_USED_RO_HINT) != 0,
-        compiled_loop: (flags & FLAG_COMPILED_LOOP) != 0,
-        used_ext_flags: (flags2 & FLAG2_USED_EXT_FLAGS) != 0,
-        uses_fp: ((flags2 & FLAG2_HAS_USES_FP) != 0).then_some((flags2 & FLAG2_USES_FP) != 0),
+        used_ro_hint: (hdr.flags & FLAG_USED_RO_HINT) != 0,
+        compiled_loop: (hdr.flags & FLAG_COMPILED_LOOP) != 0,
+        used_ext_flags: (hdr.flags2 & FLAG2_USED_EXT_FLAGS) != 0,
+        uses_fp: ((hdr.flags2 & FLAG2_HAS_USES_FP) != 0)
+            .then_some((hdr.flags2 & FLAG2_USES_FP) != 0),
     };
     Some((compiled, rf))
 }
@@ -2162,193 +2271,34 @@ pub(crate) fn verify_and_decode_record(
 /// Decode and validate the record at `c` of a module loaded at `base` with
 /// `img_size` bytes.
 fn decode_record(c: &mut Cursor<'_>, base: u64, img_size: u32) -> Option<DiskRegion> {
-    let rip_rva = c.u32()?;
-    let guest_len = c.u16()?;
-    let guest_insts = c.u16()?;
-    let flags = c.u8()?;
-    let entry_flags_live = c.u8()?;
-    let exits_len = c.u16()? as usize;
-    let ic_sites_len = c.u16()? as usize;
-    let pcs_len = c.u16()? as usize;
-    let faults_len = c.u16()? as usize;
-    let code_len = c.u32()? as usize;
-    let hot_len = c.u32()?;
-    let relocs_len = c.u16()? as usize;
-    let extra_spans_len = c.u8()? as usize;
-    let flags2 = c.u8()?;
-
-    #[allow(clippy::bad_bit_mask)]
-    let unknown_flags = (flags & !FLAGS_KNOWN) != 0;
-    let verified = (flags & FLAG_VERIFIED) != 0;
-    if guest_len == 0
-        || guest_len as u64 > MAX_GUEST
-        || guest_insts == 0
-        || unknown_flags
-        || (entry_flags_live & !0x3f) != 0
-        || extra_spans_len > MAX_EXTRA_SPANS
-        || (flags2 & !FLAGS2_KNOWN) != 0
-        || (verified && (extra_spans_len != 0 || (flags2 & FLAG2_USED_EXT_FLAGS) != 0))
-        || rip_rva.checked_add(guest_len as u32)? > img_size
-        || code_len < 4
-        || !code_len.is_multiple_of(4)
-        || code_len > MAX_REGION_CODE_BYTES
-        || exits_len > MAX_EXITS_PER_REGION
-        || ic_sites_len > MAX_IC_SITES_PER_REGION
-        || pcs_len == 0
-        || pcs_len > MAX_PCS_PER_REGION
-        || faults_len > MAX_FAULTS_PER_REGION
-        || !hot_len.is_multiple_of(4)
-        || hot_len as usize >= code_len
-        || relocs_len > MAX_RELOCS_PER_REGION
-        || (hot_len == 0 && relocs_len != 0)
-        || (verified && flags & FLAG_USED_RO_HINT != 0)
-    {
-        return None;
-    }
-    base.checked_add(rip_rva as u64)?;
-    let code = c.take(code_len)?.to_vec();
-    let code_u32 = code_len as u32;
-
-    let mut exits = Vec::with_capacity(exits_len);
-    for _ in 0..exits_len {
-        let offset = c.u32()?;
-        let target = c.u64()?;
-        if !offset.is_multiple_of(4) || offset.checked_add(4)? > code_u32 {
-            return None;
-        }
-        exits.push(ExitSite { offset, target });
-    }
-
-    let mut ic_sites = Vec::with_capacity(ic_sites_len);
-    for _ in 0..ic_sites_len {
-        let literal_offset = c.u32()?;
-        let branch_offset = c.u32()?;
-        let slow_offset = c.u32()?;
-        let kind = match c.u8()? {
-            0 => IcKind::Jump,
-            1 => IcKind::Call,
-            _ => return None,
-        };
-        if !literal_offset.is_multiple_of(8)
-            || literal_offset.checked_add(8)? > code_u32
-            || !branch_offset.is_multiple_of(4)
-            || branch_offset.checked_add(4)? > code_u32
-            || !slow_offset.is_multiple_of(4)
-            || slow_offset.checked_add(8)? > code_u32
-        {
-            return None;
-        }
-        ic_sites.push(IcSite {
-            literal_offset,
-            branch_offset,
-            slow_offset,
-            kind,
-        });
-    }
-
-    let mut extra_spans = [(0u32, 0u16); MAX_EXTRA_SPANS];
-    if extra_spans_len > 0 {
-        let extra_off = c
-            .pos
-            .checked_add(pcs_len * 8)?
-            .checked_add(faults_len * 8)?
-            .checked_add(relocs_len * 4)?;
-        let mut ec = Cursor {
-            buf: c.buf,
-            pos: extra_off,
-        };
-        for slot in &mut extra_spans[..extra_spans_len] {
-            *slot = (ec.u32()?, ec.u16()?);
-        }
-        if !spans_disjoint_and_valid(
-            rip_rva,
-            guest_len,
-            &extra_spans[..extra_spans_len],
-            img_size,
-        ) {
-            return None;
-        }
-    }
-    let extra_sl = &extra_spans[..extra_spans_len];
-
-    let mut pcs = Vec::with_capacity(pcs_len);
-    let mut prev_off = 0u32;
-    for i in 0..pcs_len {
-        let host_off = c.u32()?;
-        let guest_rva = c.u32()?;
-        if (i > 0 && host_off < prev_off)
-            || !host_off.is_multiple_of(4)
-            || host_off > code_u32
-            || !rva_in_spans(guest_rva, rip_rva, guest_len, extra_sl)
-        {
-            return None;
-        }
-        prev_off = host_off;
-        pcs.push((host_off, guest_rva));
-    }
-
-    let mut faults = Vec::with_capacity(faults_len);
-    let mut prev_fault = 0u32;
-    for i in 0..faults_len {
-        let at = c.u32()?;
-        let stub = c.u32()?;
-        if (i > 0 && at <= prev_fault)
-            || !at.is_multiple_of(4)
-            || at.checked_add(4)? > code_u32
-            || !stub.is_multiple_of(4)
-            || stub.checked_add(4)? > code_u32
-        {
-            return None;
-        }
-        prev_fault = at;
-        faults.push((at, stub));
-    }
-
-    let mut relocs = Vec::with_capacity(relocs_len);
-    for i in 0..relocs_len {
-        let at = c.u32()?;
-        if (i > 0 && at <= relocs[i - 1]) || !at.is_multiple_of(4) || at.checked_add(4)? > code_u32
-        {
-            return None;
-        }
-        relocs.push(at);
-    }
-
-    c.take(extra_spans_len * 6)?;
-
-    let verify = if verified {
-        let hints = c.u64()?;
-        Some(Verify {
-            hints,
-            bytes: c.take(guest_len as usize)?.to_vec(),
-        })
-    } else {
-        None
-    };
+    let hdr = parse_record_header(c, base, img_size)?;
+    let mut dst = IntoDiskRegion::default();
+    let extra_spans = walk_record_body(c, &hdr, img_size, &mut dst)?;
     Some(DiskRegion {
-        rip_rva,
-        guest_len,
-        guest_insts,
-        sets_mxcsr: (flags & FLAG_SETS_MXCSR) != 0,
-        pure_x87: (flags & FLAG_PURE_X87) != 0,
-        x87_sync: (flags & FLAG_X87_SYNC) != 0,
-        skip_l1_poll: (flags & FLAG_SKIP_L1_POLL) != 0,
-        used_ro_hint: (flags & FLAG_USED_RO_HINT) != 0,
-        compiled_loop: (flags & FLAG_COMPILED_LOOP) != 0,
-        split: (flags & FLAG_SPLIT) != 0,
-        code,
-        exits,
-        ic_sites,
-        pcs,
-        faults,
-        hot_len,
-        relocs,
-        verify,
-        entry_flags_live,
+        rip_rva: hdr.rip_rva,
+        guest_len: hdr.guest_len,
+        guest_insts: hdr.guest_insts,
+        sets_mxcsr: (hdr.flags & FLAG_SETS_MXCSR) != 0,
+        pure_x87: (hdr.flags & FLAG_PURE_X87) != 0,
+        x87_sync: (hdr.flags & FLAG_X87_SYNC) != 0,
+        skip_l1_poll: (hdr.flags & FLAG_SKIP_L1_POLL) != 0,
+        used_ro_hint: (hdr.flags & FLAG_USED_RO_HINT) != 0,
+        compiled_loop: (hdr.flags & FLAG_COMPILED_LOOP) != 0,
+        split: (hdr.flags & FLAG_SPLIT) != 0,
+        code: dst.code,
+        exits: dst.exits,
+        ic_sites: dst.ic_sites,
+        pcs: dst.pcs,
+        faults: dst.faults,
+        hot_len: hdr.hot_len,
+        relocs: dst.relocs,
+        verify: dst.verify,
+        entry_flags_live: hdr.entry_flags_live,
         extra_spans,
-        extra_spans_len: extra_spans_len as u8,
-        used_ext_flags: (flags2 & FLAG2_USED_EXT_FLAGS) != 0,
-        uses_fp: ((flags2 & FLAG2_HAS_USES_FP) != 0).then_some((flags2 & FLAG2_USES_FP) != 0),
+        extra_spans_len: hdr.extra_spans_len as u8,
+        used_ext_flags: (hdr.flags2 & FLAG2_USED_EXT_FLAGS) != 0,
+        uses_fp: ((hdr.flags2 & FLAG2_HAS_USES_FP) != 0)
+            .then_some((hdr.flags2 & FLAG2_USES_FP) != 0),
     })
 }
 

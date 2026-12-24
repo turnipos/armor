@@ -1292,7 +1292,7 @@ pub unsafe extern "system" fn NotifyUnmapViewOfSection(a: PVOID, after: i32, st:
     let f = hit(F::NotifyUnmapViewOfSection);
     maybe_dump();
     if ARMOR.load(Relaxed) {
-        syscall::vm_cache_invalidate_alloc(a as u64);
+        syscall::vm_cache_invalidate_view(a as u64);
         if !a.is_null() {
             if after == 0 {
                 // Measure the view before Wine unmaps it (no Armor lock held), PE or not: JIT and shared-memory
