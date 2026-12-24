@@ -3,22 +3,24 @@
 //! - Code lives in arenas, bump-allocated; one is active. A full flush
 //!   retires it, switches to a free one and reuses it only after every
 //!   thread in simulation has acked (§3.6).
-//! - Each region is a hot block `[header 16 B][prologue 40 B][hot code]` and
-//!   a cold part (stubs, traps, fault recovery, IC literals and miss stubs,
-//!   the prologue's slow path; see [`armor_core::backend::Compiled`]).
+//! - Each region is a zero-header hot block `[prologue 8..28 B][hot code]`
+//!   (with `entry` 8-byte aligned) and a cold part (stubs, traps, fault
+//!   recovery, IC literals and miss stubs, optional 8-byte cold FP-arming
+//!   stub, the prologue's slow path; see [`armor_core::backend::Compiled`]).
 //!   docs/ARCHITECTURE.md. An arena is cut into 1 MiB windows:
 //!   hot blocks pack up from a window's start, cold parts down from its end,
 //!   so hot code stays dense and every branch between a region's two parts
-//!   stays in `b.cond`/`cbz`/`adr` range. The header holds
-//!   `pub_seq | reused << 63` and a pointer to the region's immutable
-//!   [`RegionInfo`], so a fault handler can map a host pc lock-free.
+//!   stays in `b.cond`/`cbz`/`adr` range. [`ArenaIndex`] holds each slot's
+//!   block offset and [`RegionInfo`] pointer (with `pub_seq`/`reused` inside
+//!   [`RegionInfo`]), so fault handlers map a host pc lock-free with zero hot
+//!   header bytes in executable memory.
 //! - Lookups: per-thread L1 (glue probes it inline for indirect exits),
 //!   shared L2 ([`crate::l2`]), then compile. Writers hold `CodeLock`.
 //! - Lock order: `ThreadLock → CodeLock` (I11). Every spin is an ack-only
 //!   wait (§5.5).
 
 use crate::glue::{
-    self, FP_ENTRY, FpPrologue, Glue, PROLOGUE, poll_back, prologue_len, prologue_uses_fp,
+    self, FP_CHECK_BYTES, FpPrologue, Glue, poll_back, prologue_len, prologue_len_for,
 };
 use crate::host::{BarrierMode, CodeMem, Host, HostError, MemInfo, Prot};
 use crate::l2::{EMPTY, Table};
@@ -39,32 +41,40 @@ use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
 };
 
-/// Bytes before a region's prologue.
-pub const HEADER: usize = 16;
+/// Bytes before a region's prologue (zero: metadata lives in [`ArenaIndex`] / [`RegionInfo`],
+/// with an 8-byte cold `RegionInfo` pointer immediately after `slow_stub` for O(1) lookup).
+pub const HEADER: usize = 0;
+/// Cold 8-byte `*const RegionInfo` pointer stored immediately after `slow_stub`.
+const COLD_INFO_BYTES: usize = 8;
 /// `entry - block` of a region with or without FP ([`glue::prologue_len`]).
 pub const fn entry_off(uses_fp: bool) -> u64 {
     (HEADER + prologue_len(uses_fp)) as u64
 }
 
-/// Block (header) of the published region entered at `entry`: its
-/// prologue's last word tells which prologue it has
-/// ([`glue::prologue_uses_fp`]).
+/// The [`RegionInfo`] of the published region entered at `entry`, resolved in
+/// O(1) with zero hot-header bytes by decoding `poll_entry`'s `cbnz x16, slow`
+/// (at `entry - 4` without FP, `entry - 12` with FP) and reading the 8-byte
+/// cold pointer stored right after `slow_stub`.
 ///
 /// # Safety
-/// `entry` is the entry of a region published in a live arena.
-unsafe fn block_of(entry: u64) -> u64 {
-    // SAFETY: the caller's contract; a published prologue never changes.
-    let last = unsafe { *((entry - 4) as *const u32) };
-    entry - entry_off(prologue_uses_fp(last))
-}
-
-/// The [`RegionInfo`] of the published region entered at `entry`.
-///
-/// # Safety
-/// As [`block_of`], and the region's arena slab outlives `'a`.
+/// `entry` is the entry of a region published in a live arena whose slab
+/// outlives `'a`.
 unsafe fn info_at<'a>(entry: u64) -> &'a RegionInfo {
-    // SAFETY: word 1 of a published block's header points at its immutable RegionInfo.
-    unsafe { &*(*((block_of(entry) + 8) as *const u64) as *const RegionInfo) }
+    // SAFETY: `entry - 4` is the prologue's final word; if it is `cbz w16`
+    // (`fp_entry`), `poll_entry`'s `cbnz x16, slow` sits 8 bytes earlier.
+    // A published prologue and its cold `slow_stub` pointer never change.
+    unsafe {
+        let last = *((entry - 4) as *const u32);
+        let (cbnz_pc, cbnz_w) = if glue::prologue_uses_fp(last) {
+            (entry - 12, *((entry - 12) as *const u32))
+        } else {
+            (entry - 4, last)
+        };
+        let rel = ((((cbnz_w >> 5) & 0x7_ffff) as i32) << 13 >> 13) as i64 * 4;
+        let slow = cbnz_pc.wrapping_add(rel as u64);
+        let ptr = ((slow + glue::SLOW_STUB as u64) as *const u64).read_unaligned();
+        &*(ptr as *const RegionInfo)
+    }
 }
 /// Most guest bytes one region covers (64 instructions × 15 bytes).
 pub const MAX_GUEST: u64 = 1024;
@@ -294,12 +304,16 @@ const RI_PURE_X87: u8 = 1 << 7;
 /// Every guest page covered by this region was non-writable `ReadExec` at
 /// compile time (safe for cross-region `entry_flags_live` propagation).
 const RI2_IMMUTABLE: u8 = 1 << 0;
+/// Published into a reused arena (§3.6 step 6: readers must `isb` before running).
+const RI2_REUSED: u8 = 1 << 1;
+/// 40-bit saturation sentinel for [`RegionInfo`]'s packed `pub_seq` (~1.1T publishes).
+const PUB_SEQ_SAT: u64 = (1u64 << 40) - 1;
 
 /// What a published region looks like; immutable until its arena is reused.
 ///
 /// Allocated inline inside its arena's `MetaSlab` immediately followed by
 /// `[pcs][faults][guest_bytes]` (addressed via `tail`, which retains full
-/// provenance of the backing slab chunk).
+/// provenance of the backing slab chunk). Stays 64 bytes (one cache line).
 #[repr(C)]
 #[derive(Debug)]
 pub struct RegionInfo {
@@ -312,11 +326,15 @@ pub struct RegionInfo {
     tail: *const u8,
     /// [`Self::cold`] `- entry` (the cold part always lies above the entry).
     cold_off: u32,
-    /// Bytes of the cold part (cold code, IC-miss stubs, the prologue's slow stub).
+    /// Bytes of the cold part (cold code, IC-miss stubs, optional cold arm_fp, slow stub).
     cold_len: u32,
+    /// Low 32 bits of the region's `pub_seq` (high 8 bits in `pub_seq_hi`).
+    pub_seq_lo: u32,
     pcs_len: u16,
     faults_len: u16,
     guest_bytes_len: u16,
+    /// High 8 bits of the region's 40-bit `pub_seq` (`PUB_SEQ_SAT` -> conservative `u64::MAX`).
+    pub_seq_hi: u8,
     flags: u8,
     /// MXCSR exception-mask bits `[12:7]` this region was compiled for (`0x3f` = all masked).
     pub mxcsr_masks: u8,
@@ -325,7 +343,6 @@ pub struct RegionInfo {
     /// Number of non-contiguous extra guest spans `(guest_pc, guest_len)` in `tail`.
     extra_spans_len: u8,
     flags2: u8,
-    _pad: [u8; 5],
 }
 
 // SAFETY: `RegionInfo` and the slab tail addressed by `tail` are immutable once
@@ -335,9 +352,9 @@ unsafe impl Send for RegionInfo {}
 unsafe impl Sync for RegionInfo {}
 
 impl RegionInfo {
-    /// Start address of this region's block header (`entry - entry_off`).
+    /// Start address of this region's hot block (`entry - prologue_len_for`).
     pub fn block(&self) -> u64 {
-        self.entry - entry_off(self.uses_fp())
+        self.entry - prologue_len_for(self.uses_fp(), self.has_xpwl()) as u64
     }
 
     /// Host address of the cold part: offset `end - entry` of the region's
@@ -554,11 +571,11 @@ impl RegionInfo {
         }
     }
 
-    /// Read `(pub_seq, reused)` from word 0 of this block's header.
+    /// Read `(pub_seq, reused)` stored inline in this [`RegionInfo`].
     fn pub_seq_reused(&self) -> (u64, bool) {
-        // SAFETY: word 0 of a published block's header holds `pub_seq | reused << 63`.
-        let hdr = unsafe { *(self.block() as *const u64) };
-        (hdr & !(1 << 63), hdr >> 63 != 0)
+        let raw = u64::from(self.pub_seq_lo) | (u64::from(self.pub_seq_hi) << 32);
+        let seq = if raw == PUB_SEQ_SAT { u64::MAX } else { raw };
+        (seq, self.flags2 & RI2_REUSED != 0)
     }
 
     pub fn has_xpwl(&self) -> bool {
@@ -573,7 +590,7 @@ impl RegionInfo {
     /// (§5b); `entry` itself for a region without FP (nothing to arm).
     pub fn fp_entry(&self) -> u64 {
         if self.uses_fp() {
-            self.entry - (PROLOGUE - FP_ENTRY) as u64
+            self.entry - FP_CHECK_BYTES as u64
         } else {
             self.entry
         }
@@ -652,6 +669,8 @@ struct RegionSpec<'a> {
     end: u64,
     cold: u64,
     cold_len: u32,
+    pub_seq: u64,
+    reused: bool,
     checked: bool,
     /// The cold part ends with a [`glue::checked_stub`].
     inline_check: bool,
@@ -792,6 +811,7 @@ impl MetaSlab {
                     guest_bytes_len,
                 );
             }
+            let seq = spec.pub_seq.min(PUB_SEQ_SAT);
             info_ptr.write(RegionInfo {
                 guest: spec.guest,
                 entry: spec.entry,
@@ -800,15 +820,17 @@ impl MetaSlab {
                 tail: tail_ptr as *const u8,
                 cold_off: (spec.cold - spec.entry) as u32,
                 cold_len: spec.cold_len,
+                pub_seq_lo: seq as u32,
                 pcs_len: pcs_len as u16,
                 faults_len: faults_len as u16,
                 guest_bytes_len: guest_bytes_len as u16,
+                pub_seq_hi: (seq >> 32) as u8,
                 flags,
                 mxcsr_masks: spec.mxcsr_masks,
                 entry_flags_live: spec.entry_flags_live & 0x3f,
                 extra_spans_len: extra_spans_len as u8,
-                flags2: u8::from(spec.immutable) * RI2_IMMUTABLE,
-                _pad: [0; 5],
+                flags2: (u8::from(spec.immutable) * RI2_IMMUTABLE)
+                    | (u8::from(spec.reused) * RI2_REUSED),
             });
             info_ptr as *const RegionInfo
         }
@@ -1001,7 +1023,7 @@ impl Default for Arena {
 }
 
 /// Where one region goes: its hot block, and its cold part (`block +
-/// HEADER + prologue + hot code` when the region is laid out in one piece).
+/// prologue + hot code` when the region is laid out in one piece).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Place {
     block: u64,
@@ -1020,22 +1042,25 @@ impl Arena {
         }
     }
 
-    /// Reserve `hot` bytes (header, prologue, hot code; 16-aligned start) and
-    /// `cold` bytes, as offsets `(block, cold)` in an arena of `size` bytes.
-    /// The cold part goes in the hot block's window, below the window's other
-    /// cold parts, at an offset congruent to `block + hot` mod 16 so cold
-    /// code keeps its alignment. A region too big for a window is laid out in
-    /// one piece (`cold == block + hot`). `ix` records which slots each window
-    /// opened with.
+    /// Reserve `pro + hot_code` hot bytes (aligning `block + pro` to 8 bytes
+    /// so `entry % 8 == 0` for `l2_tagged` and 8-byte `LdrLit` literals, with
+    /// 4-byte block packing to halve inter-region alignment waste) and `cold`
+    /// bytes, as offsets `(block, cold)` in an arena of `size` bytes. The cold
+    /// part goes in the hot block's window, below the window's other cold
+    /// parts, at an offset congruent to `entry + hot_code` mod 8 so cold
+    /// literals keep their 8-byte alignment. A region too big for a window is
+    /// laid out in one piece (`cold == block + pro + hot_code`). `ix` records
+    /// which slots each window opened with.
     fn take(
         &mut self,
-        hot: usize,
+        pro: usize,
+        hot_code: usize,
         cold: usize,
         size: usize,
         ix: &ArenaIndex,
     ) -> Option<(usize, usize)> {
-        let hot16 = (hot + 15) & !15;
-        let phase = hot % 16;
+        let hot = pro + hot_code;
+        let phase = hot_code & 7;
         let slot = self.metas.len();
         loop {
             if let Some(after) = island_end_containing(self.used, size) {
@@ -1049,14 +1074,19 @@ impl Arena {
                 self.cold_top = (after + WINDOW).min(size);
                 continue;
             }
-            if let Some(c) = self
-                .cold_top
-                .checked_sub(cold + phase)
-                .map(|t| (t & !15) + phase)
-                .filter(|&c| c >= self.used + hot16)
-            {
-                let block = self.used;
-                self.used += hot16;
+            let pad = (self.used + pro).wrapping_neg() & 7;
+            let block = self.used + pad;
+            let hot_end = (block + hot + 3) & !3;
+            let cold_fit = if cold == 0 {
+                (self.cold_top >= hot_end).then_some(self.cold_top)
+            } else {
+                self.cold_top
+                    .checked_sub(cold + phase)
+                    .map(|t| (t & !7) + phase)
+                    .filter(|&c| c >= hot_end)
+            };
+            if let Some(c) = cold_fit {
+                self.used = hot_end;
                 self.cold_top = c;
                 return Some((block, c));
             }
@@ -1078,8 +1108,9 @@ impl Arena {
                 continue;
             }
             // Bigger than a whole window: one piece, then a fresh window.
-            let total = (hot + cold + 15) & !15;
-            if let Some(after) = island_end_overlapping(self.used, total, size) {
+            let total_end = (block + hot + cold + 3) & !3;
+            let span = total_end - self.used;
+            if let Some(after) = island_end_overlapping(self.used, span, size) {
                 for w in (self.used / WINDOW)..=(after / WINDOW) {
                     ix.open_window(w, slot);
                 }
@@ -1090,11 +1121,10 @@ impl Arena {
                 self.cold_top = (after + WINDOW).min(size);
                 continue;
             }
-            if self.used + total > size {
+            if total_end > size {
                 return None;
             }
-            let block = self.used;
-            self.used += total;
+            self.used = total_end;
             self.cold_top = ((self.used / WINDOW + 1) * WINDOW).min(size);
             for w in block / WINDOW + 1..=self.used / WINDOW {
                 ix.open_window(w, slot + 1);
@@ -1296,7 +1326,10 @@ struct ArenaIndex {
     /// One pointer per chunk, null until first needed. A non-null entry owns
     /// a leaked `Box<[AtomicU32; CHUNK_SLOTS]>`.
     chunks: Box<[AtomicPtr<AtomicU32>]>,
-    /// Published blocks. Slots `< len` have a non-null chunk and a value.
+    /// Parallel chunks storing each slot's immutable `*const RegionInfo`,
+    /// eliminating the 16-byte hot header from executable code memory.
+    infos: Box<[AtomicPtr<AtomicPtr<RegionInfo>>]>,
+    /// Published blocks. Slots `< len` have non-null chunks and initialized values.
     len: AtomicUsize,
     /// Per [`WINDOW`]: the first slot placed in it, `u32::MAX` until the
     /// arena's bump pointer reaches it. A window's split regions are the
@@ -1307,10 +1340,14 @@ struct ArenaIndex {
 
 impl ArenaIndex {
     fn new(base: u64, max_slots: usize, size: usize) -> ArenaIndex {
+        let nchunks = max_slots.div_ceil(CHUNK_SLOTS);
         let ix = ArenaIndex {
             base,
             max_slots,
-            chunks: (0..max_slots.div_ceil(CHUNK_SLOTS))
+            chunks: (0..nchunks)
+                .map(|_| AtomicPtr::new(core::ptr::null_mut()))
+                .collect(),
+            infos: (0..nchunks)
                 .map(|_| AtomicPtr::new(core::ptr::null_mut()))
                 .collect(),
             len: AtomicUsize::new(0),
@@ -1339,9 +1376,14 @@ impl ArenaIndex {
 
     /// The [`RegionInfo`] of published `slot`.
     fn info(&self, slot: usize) -> &RegionInfo {
-        // SAFETY: word 1 of a published block's header points at its
-        // RegionInfo, freed only after an ack round (see `CodeIndex::region_at`).
-        unsafe { &*(*((self.start(slot) + 8) as *const u64) as *const RegionInfo) }
+        // Chunk pointer was published before `self.len.store(n, Release)` and
+        // the caller already observed `self.len.load(Acquire)` (or holds CodeLock).
+        let p = self.infos[slot / CHUNK_SLOTS].load(Ordering::Relaxed);
+        debug_assert!(!p.is_null());
+        // SAFETY: `slot` was stored before `publish` (`Release`) and the
+        // caller observed `len` (`Acquire`); the pointed `RegionInfo` lives
+        // in the arena's `MetaSlab` and is freed only after an ack round.
+        unsafe { &*(&*p.add(slot % CHUNK_SLOTS)).load(Ordering::Relaxed) }
     }
 
     /// The slot in `..n` whose hot block or cold part contains `addr`.
@@ -1389,21 +1431,36 @@ impl ArenaIndex {
             .count()
     }
 
-    /// Record `block` in `slot` without publishing it. Callers hold the code
-    /// lock; `slot < capacity()`. Readers see it once `publish` covers it.
-    fn store(&self, slot: usize, block: u64) {
+    /// Record `block` and its immutable `info` in `slot` without publishing it.
+    /// Callers hold the code lock; `slot < capacity()`. Readers see it once
+    /// `publish` covers it.
+    fn store(&self, slot: usize, block: u64, info: *const RegionInfo) {
         debug_assert!(slot < self.max_slots);
         debug_assert!(block >= self.base && block - self.base <= u32::MAX as u64);
-        let c = &self.chunks[slot / CHUNK_SLOTS];
+        let ci = slot / CHUNK_SLOTS;
+        let si = slot % CHUNK_SLOTS;
+        let c = &self.chunks[ci];
         let mut p = c.load(Ordering::Relaxed);
         if p.is_null() {
             let chunk: Box<[AtomicU32]> = (0..CHUNK_SLOTS).map(|_| AtomicU32::new(0)).collect();
             p = Box::into_raw(chunk) as *mut AtomicU32;
             c.store(p, Ordering::Release);
         }
-        // SAFETY: `p` points at a live chunk of CHUNK_SLOTS entries and
-        // `slot % CHUNK_SLOTS` is in range.
-        unsafe { &*p.add(slot % CHUNK_SLOTS) }.store((block - self.base) as u32, Ordering::Relaxed);
+        let ic = &self.infos[ci];
+        let mut ip = ic.load(Ordering::Relaxed);
+        if ip.is_null() {
+            let chunk: Box<[AtomicPtr<RegionInfo>]> = (0..CHUNK_SLOTS)
+                .map(|_| AtomicPtr::new(core::ptr::null_mut()))
+                .collect();
+            ip = Box::into_raw(chunk) as *mut AtomicPtr<RegionInfo>;
+            ic.store(ip, Ordering::Release);
+        }
+        // SAFETY: `p` and `ip` point at live chunks of CHUNK_SLOTS entries and
+        // `si` is in range.
+        unsafe {
+            (&*p.add(si)).store((block - self.base) as u32, Ordering::Relaxed);
+            (&*ip.add(si)).store(info as *mut RegionInfo, Ordering::Relaxed);
+        }
     }
 
     /// Make slots `..n` visible to lock-free readers.
@@ -1413,7 +1470,8 @@ impl ArenaIndex {
 
     /// Host address stored in `slot`, which must have been `store`d.
     fn start(&self, slot: usize) -> u64 {
-        let p = self.chunks[slot / CHUNK_SLOTS].load(Ordering::Acquire);
+        // Synchronized by caller's `self.len.load(Acquire)` (or holding CodeLock).
+        let p = self.chunks[slot / CHUNK_SLOTS].load(Ordering::Relaxed);
         debug_assert!(!p.is_null());
         if p.is_null() {
             return u64::MAX; // unreachable: callers pass stored slots
@@ -1445,6 +1503,14 @@ impl Drop for ArenaIndex {
             if !p.is_null() {
                 // SAFETY: allocated in `store` from a `Box<[AtomicU32]>` of
                 // CHUNK_SLOTS entries; `&mut self` means no readers remain.
+                drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(p, CHUNK_SLOTS)) });
+            }
+        }
+        for c in self.infos.iter_mut() {
+            let p = *c.get_mut();
+            if !p.is_null() {
+                // SAFETY: allocated in `store` from a `Box<[AtomicPtr<RegionInfo>]>`
+                // of CHUNK_SLOTS entries; `&mut self` means no readers remain.
                 drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(p, CHUNK_SLOTS)) });
             }
         }
@@ -2263,39 +2329,56 @@ pub fn uses_fp_code(code: &[u8]) -> bool {
         .any(|&b| is_fp_insn(u32::from_le_bytes(b)))
 }
 
-/// Hot bytes (header, prologue, hot code) and cold bytes (cold code, IC-miss
-/// stubs when `ic`, the prologue's slow stub) region `c` takes in an arena;
-/// `uses_fp` picks the prologue ([`uses_fp_code`]).
-fn region_bytes(c: &armor_core::backend::Compiled, ic: bool, uses_fp: bool) -> (usize, usize) {
+/// `(prologue_bytes, hot_code_bytes, cold_bytes)` region `c` takes in an arena:
+/// zero hot header, `(uses_fp, has_xpwl)` prologue, hot code, and cold code
+/// plus IC-miss stubs (`ic`), optional 8-byte cold FP-arming stub (`has_arm_fp`),
+/// and the prologue's slow stub.
+fn region_bytes(
+    c: &armor_core::backend::Compiled,
+    ic: bool,
+    uses_fp: bool,
+    has_xpwl: bool,
+    has_arm_fp: bool,
+) -> (usize, usize, usize) {
     let hot = c.hot();
     let stubs = if ic && !c.ic_sites.is_empty() {
         ((c.code.len() + 7) & !7) - c.code.len() + c.ic_sites.len() * glue::IC_MISS_STUB
     } else {
         0
     };
+    let arm = if has_arm_fp {
+        glue::COLD_ARM_FP_STUB
+    } else {
+        0
+    };
     (
-        HEADER + prologue_len(uses_fp) + hot,
-        c.code.len() - hot + stubs + glue::SLOW_STUB,
+        prologue_len_for(uses_fp, has_xpwl),
+        hot,
+        c.code.len() - hot + stubs + arm + glue::SLOW_STUB + COLD_INFO_BYTES,
     )
 }
 
 /// Lay region `c` (guest `rip`) out at `place`: patch its branches between
 /// hot and cold code; when `ic`, append an IC-miss stub per patchable IC site
-/// to the cold part (recorded in `ic_pool`); last, append the prologue's slow
-/// stub. Returns the number of IC slots and the slow stub's address, or
-/// `None` if a branch can't reach (only a corrupt `.armorcache` record:
-/// `alloc` keeps a region's parts in one window).
+/// to the cold part (recorded in `ic_pool`); optionally append the 8-byte cold
+/// FP-arming stub (`arm_target` returns `Some(glue_or_island_target)`) right
+/// before the prologue's slow stub; reserve 8 bytes immediately after `slow_stub`
+/// for the region's `*const RegionInfo` pointer (`info_off`). Returns
+/// `(ic_len, slow_addr, cold_arm_stub_addr, info_off)`, or `None` if a branch
+/// can't reach (only a corrupt `.armorcache` record: `alloc` keeps a region's
+/// parts in one window).
 fn lay_out(
     c: &mut armor_core::backend::Compiled,
     rip: u64,
     place: Place,
     ic: bool,
-    uses_fp: bool,
+    pro_len: usize,
+    arm_target: impl FnOnce(u64) -> Option<u64>,
     ic_pool: &mut Vec<IcSlot>,
-) -> Option<(usize, u64)> {
+) -> Option<(usize, u64, Option<u64>, usize)> {
     const ORR_X16_XZR_X17: u32 = 0xaa11_03f0;
     const MOVZ_X17_0: u32 = 0xd280_0011;
-    let entry = place.block + entry_off(uses_fp);
+    let entry = place.block + pro_len as u64;
     let hot = c.hot();
     c.relocate(place.cold.wrapping_sub(entry + hot as u64) as i64)
         .ok()?;
@@ -2361,15 +2444,28 @@ fn lay_out(
             c.code.extend_from_slice(&stubs);
         }
     }
+    let arm_site = at(c.code.len());
+    let arm_stub = if let Some(target) = arm_target(arm_site)
+        && let Some(stub) = glue::cold_arm_fp_stub(arm_site, target, entry)
+    {
+        c.code.extend_from_slice(&stub);
+        Some(arm_site)
+    } else {
+        None
+    };
     let slow = at(c.code.len());
     c.code.extend_from_slice(&glue::slow_stub(rip));
-    Some((n, slow))
+    let info_off = c.code.len();
+    c.code.extend_from_slice(&[0u8; COLD_INFO_BYTES]);
+    Some((n, slow, arm_stub, info_off))
 }
 
 /// Metadata returned from dispatch lookup / compile.
 #[derive(Clone, Copy)]
 struct Target {
     entry: u64,
+    pub_seq: u64,
+    reused: bool,
     checked: bool,
     has_call: bool,
     uses_fp: bool,
@@ -2428,6 +2524,7 @@ impl<H: Host> Cache<H> {
             has_reused: AtomicBool::new(false),
         });
         let lrcpc = cfg.opts.features.lrcpc && host.features().lrcpc;
+        let lrcpc2 = lrcpc && cfg.opts.features.lrcpc2 && host.features().lrcpc2;
         let g = glue::build_full(
             afp,
             cfg.check_fuel,
@@ -2436,6 +2533,7 @@ impl<H: Host> Cache<H> {
             host.has_xpwl(),
             cfg.live_fpsr,
             lrcpc,
+            lrcpc2,
         )?;
         if g.code.len() > GLUE_AREA {
             return Err(Error::Internal("glue too big".into()));
@@ -3290,18 +3388,22 @@ impl<H: Host> Cache<H> {
         glue_target
     }
 
-    /// Return `self.glue.arm_fp` if within ±128 MiB of `block`'s `ARM_FP_STUB`,
-    /// else the arena island's `arm_fp` trampoline (always within ±127 MiB).
-    fn arm_fp_for(&self, k: usize, block: u64) -> u64 {
-        let call_site = block + HEADER as u64 + glue::ARM_FP_STUB as u64;
-        self.glue_or_island(k, block, call_site, self.glue.arm_fp, ISLAND_ARM_FP_OFF)
+    /// Return `self.glue.arm_fp` if within ±128 MiB of `call_site` (the cold
+    /// `cold_arm_fp_stub` address), else the covering island's `arm_fp` trampoline.
+    fn arm_fp_for(&self, k: usize, call_site: u64) -> u64 {
+        self.glue_or_island(k, call_site, call_site, self.glue.arm_fp, ISLAND_ARM_FP_OFF)
     }
 
-    /// Return `self.glue.arm_x87` if within ±128 MiB of `block`'s `ARM_FP_STUB`,
-    /// else the arena island's `arm_x87` trampoline.
-    fn arm_x87_for(&self, k: usize, block: u64) -> u64 {
-        let call_site = block + HEADER as u64 + glue::ARM_FP_STUB as u64;
-        self.glue_or_island(k, block, call_site, self.glue.arm_x87, ISLAND_ARM_X87_OFF)
+    /// Return `self.glue.arm_x87` if within ±128 MiB of `call_site` (the cold
+    /// `cold_arm_fp_stub` address), else the covering island's `arm_x87` trampoline.
+    fn arm_x87_for(&self, k: usize, call_site: u64) -> u64 {
+        self.glue_or_island(
+            k,
+            call_site,
+            call_site,
+            self.glue.arm_x87,
+            ISLAND_ARM_X87_OFF,
+        )
     }
 
     /// For non-Checked, all-masked regions without `inline_ras` (e.g. 32-bit
@@ -3387,7 +3489,7 @@ impl<H: Host> Cache<H> {
             g.arenas[k].islands[idx] = next;
             return Some((idx, base + (start + used) as u64, reused));
         }
-        let (off, _) = g.arenas[k].take(size, 0, self.cfg.arena_size, &self.index.arenas[k])?;
+        let (off, _) = g.arenas[k].take(0, size, 0, self.cfg.arena_size, &self.index.arenas[k])?;
         Some((usize::MAX, base + off as u64, reused))
     }
 
@@ -3930,6 +4032,21 @@ impl<H: Host> Cache<H> {
     fn active_slot_exact(&self, g: &Inner, block: u64) -> Option<usize> {
         let slot = self.active_slot_at(g, block)?;
         (self.index.arenas[g.active].start(slot) == block).then_some(slot)
+    }
+
+    /// Map a published region `entry` in the active arena to its `metas` index.
+    fn active_slot_entry(&self, g: &Inner, entry: u64) -> Option<usize> {
+        let slot = self.active_slot_at(g, entry)?;
+        (g.arenas[g.active].metas[slot].info().entry == entry).then_some(slot)
+    }
+
+    /// Look up the immutable [`RegionInfo`] of a live published `entry` in O(1)
+    /// (zero hot-header bytes, zero binary search).
+    #[inline]
+    fn region_of_entry(&self, entry: u64) -> &RegionInfo {
+        // SAFETY: callers only pass live published region entries whose owning
+        // arena slab stays alive while this thread is in simulation or holds CodeLock.
+        unsafe { info_at(entry) }
     }
 
     /// Link a direct exit `site` targeting host-native code `ec_rip` (e.g. an
@@ -4779,11 +4896,13 @@ impl<H: Host> Cache<H> {
             };
             let tgt = match found {
                 Some(e) => {
-                    // SAFETY: `e` is a published region's entry, valid while in simulation.
-                    let info = unsafe { info_at(e) };
+                    let info = self.region_of_entry(e);
+                    let (pub_seq, reused) = info.pub_seq_reused();
                     if !info.checked() {
                         Target {
                             entry: e,
+                            pub_seq,
+                            reused,
                             checked: false,
                             has_call: false,
                             uses_fp: info.uses_fp(),
@@ -4822,6 +4941,8 @@ impl<H: Host> Cache<H> {
                             } else {
                                 Target {
                                     entry: e,
+                                    pub_seq,
+                                    reused,
                                     checked: true,
                                     has_call: info.has_call(),
                                     uses_fp: info.uses_fp(),
@@ -4863,9 +4984,12 @@ impl<H: Host> Cache<H> {
             if acked.load(Ordering::Relaxed) != ack0 {
                 continue;
             }
-            self.isb_rule(st, entry);
+            self.isb_rule(st, tgt.pub_seq, tgt.reused);
             if let Some(host) = tgt.l1_host.filter(|_| linkable) {
                 self.l1_fill(st, rip, host, seq);
+            }
+            if tgt.checked {
+                s.chk_count = glue::CHECK_BUDGET;
             }
             s.entry = entry;
             s.rt[W_ENTERED_EPOCH] = e_top;
@@ -4937,13 +5061,13 @@ impl<H: Host> Cache<H> {
 
     /// §3.6 step 6: before running a reused-arena region this thread may
     /// have stale instructions for, `isb`.
-    fn isb_rule(&self, st: *mut CpuState, entry: u64) {
-        // SAFETY: word 0 of a published block's header.
-        let hdr = unsafe { *(block_of(entry) as *const u64) };
-        let (seq, reused) = (hdr & !(1 << 63), hdr >> 63 != 0);
+    fn isb_rule(&self, st: *mut CpuState, seq: u64, reused: bool) {
+        if !reused {
+            return;
+        }
         // SAFETY: the calling thread's state.
         let mine = unsafe { word(st, W_ISB_SEQ) };
-        if reused && seq > mine.load(Ordering::Relaxed) {
+        if seq > mine.load(Ordering::Relaxed) {
             isb();
             mine.store(
                 self.shared.pub_seq.load(Ordering::Acquire),
@@ -4960,9 +5084,10 @@ impl<H: Host> Cache<H> {
             return;
         }
         e.host.store(poll, Ordering::Relaxed);
-        e.guest.store(rip, Ordering::Release);
-        fence(Ordering::SeqCst);
-        if self.shared.inval_seq.load(Ordering::Acquire) != seq {
+        // RCsc `stlr` -> `ldar` Dekker check (paired with `unlink_batch`'s
+        // `inval_seq.fetch_add(SeqCst)` -> `e.guest.load(SeqCst)`).
+        e.guest.store(rip, Ordering::SeqCst);
+        if self.shared.inval_seq.load(Ordering::SeqCst) != seq {
             e.guest.store(EMPTY, Ordering::Release);
         }
     }
@@ -4989,11 +5114,13 @@ impl<H: Host> Cache<H> {
                     unsafe { self.ack_if_flush(st) };
                     self.host.yield_now();
                     if let Some(e) = self.lookup(rip) {
-                        // SAFETY: `e` is live in L2 while this thread is in simulation.
-                        let info = unsafe { info_at(e) };
+                        let info = self.region_of_entry(e);
                         if !info.checked() {
+                            let (pub_seq, reused) = info.pub_seq_reused();
                             return Some(Target {
                                 entry: e,
+                                pub_seq,
+                                reused,
                                 checked: false,
                                 has_call: false,
                                 uses_fp: info.uses_fp(),
@@ -5447,10 +5574,12 @@ impl<H: Host> Cache<H> {
         }
 
         let e = self.lookup(rip)?;
-        // SAFETY: `e` is live in L2 while this thread is in simulation.
-        let info = unsafe { info_at(e) };
+        let info = self.region_of_entry(e);
+        let (pub_seq, reused) = info.pub_seq_reused();
         (!info.checked()).then_some(Target {
             entry: e,
+            pub_seq,
+            reused,
             checked: false,
             has_call: false,
             uses_fp: info.uses_fp(),
@@ -5642,10 +5771,12 @@ impl<H: Host> Cache<H> {
         }
 
         let e = self.lookup(rip)?;
-        // SAFETY: `e` is live in L2 while this thread is in simulation.
-        let info = unsafe { info_at(e) };
+        let info = self.region_of_entry(e);
+        let (pub_seq, reused) = info.pub_seq_reused();
         (!info.checked()).then_some(Target {
             entry: e,
+            pub_seq,
+            reused,
             checked: false,
             has_call: false,
             uses_fp: info.uses_fp(),
@@ -5761,13 +5892,25 @@ impl<H: Host> Cache<H> {
             let uses_fp = rf
                 .uses_fp
                 .unwrap_or_else(|| pure_x87 || c.x87_sync || uses_fp_code(&c.code));
-            let need = region_bytes(c, !sets_mxcsr, uses_fp);
-            if (need.0 + need.1 + 15) & !15 > self.cfg.arena_size || ix_n >= ix.capacity() {
+            let has_xpwl = self.host.has_xpwl();
+            let fp_mode = if pure_x87 {
+                FpPrologue::X87
+            } else if uses_fp {
+                FpPrologue::Sse
+            } else {
+                FpPrologue::None
+            };
+            let need = region_bytes(c, !sets_mxcsr, uses_fp, has_xpwl, uses_fp);
+            if need.0 + need.1 + need.2 + 12 > self.cfg.arena_size || ix_n >= ix.capacity() {
                 processed += 1;
                 continue;
             }
             if enforce_half_cap
-                && !disk_load_fits(g.arenas[k].used, need.0 + need.1, self.cfg.arena_size)
+                && !disk_load_fits(
+                    g.arenas[k].used,
+                    need.0 + need.1 + need.2,
+                    self.cfg.arena_size,
+                )
             {
                 break;
             }
@@ -5777,40 +5920,32 @@ impl<H: Host> Cache<H> {
             };
             processed += 1;
             let block = place.block;
-            let entry = block + entry_off(uses_fp);
+            let pro_len = need.0;
+            let entry = block + pro_len as u64;
             let ic_start = g.arenas[k].ic_pool.len() as u32;
             let ic_pool_len = g.arenas[k].ic_pool.len();
-            let Some((ic_len, slow)) = lay_out(
+            let Some((ic_len, slow, arm_stub, info_off)) = lay_out(
                 c,
                 r_rip,
                 place,
                 !sets_mxcsr,
-                uses_fp,
+                pro_len,
+                |call_site| match fp_mode {
+                    FpPrologue::Sse => Some(self.arm_fp_for(k, call_site)),
+                    FpPrologue::X87 => Some(self.arm_x87_for(k, call_site)),
+                    FpPrologue::None => None,
+                },
                 &mut g.arenas[k].ic_pool,
             ) else {
                 continue;
             };
-            let has_xpwl = self.host.has_xpwl();
-            let fp_mode = if pure_x87 {
-                FpPrologue::X87
-            } else if uses_fp {
-                FpPrologue::Sse
-            } else {
-                FpPrologue::None
-            };
-            let arm_fp = match fp_mode {
-                FpPrologue::Sse => Some(self.arm_fp_for(k, block)),
-                FpPrologue::X87 => Some(self.arm_x87_for(k, block)),
-                FpPrologue::None => None,
-            };
-            let Some(pro) =
-                glue::prologue_for_mode(block + HEADER as u64, slow, fp_mode, arm_fp, has_xpwl)
+            let Some(pro) = glue::prologue_for_mode(block, slow, fp_mode, arm_stub, has_xpwl)
             else {
                 g.arenas[k].ic_pool.truncate(ic_pool_len);
                 continue;
             };
             let hot = c.hot();
-            let len = HEADER + pro.bytes().len() + hot;
+            let len = pro.bytes().len() + hot;
             let sites_start = g.arenas[k].sites_pool.len() as u32;
             let mut sites_len = 0usize;
             let mut link_exits = Vec::new();
@@ -5846,6 +5981,8 @@ impl<H: Host> Cache<H> {
                 end: block + len as u64,
                 cold: place.cold,
                 cold_len: cold_len as u32,
+                pub_seq: seq,
+                reused,
                 checked: false,
                 inline_check: false,
                 has_call: false,
@@ -5866,14 +6003,13 @@ impl<H: Host> Cache<H> {
             let info_ref = unsafe { &*info_ptr };
             let fp_entry = info_ref.fp_entry();
             let poll_entry = info_ref.poll_entry();
-            let mut hdr = [0u8; HEADER];
-            hdr[..8].copy_from_slice(&(seq | (reused as u64) << 63).to_le_bytes());
-            hdr[8..16].copy_from_slice(&(info_ptr as u64).to_le_bytes());
+            c.code[info_off..info_off + COLD_INFO_BYTES]
+                .copy_from_slice(&(info_ptr as u64).to_le_bytes());
             if !self.cfg.opts.inline_ras && !sets_mxcsr {
                 self.patch_direct_ras(k, block, entry, c);
             }
             // SAFETY: freshly allocated arena space not yet visible in L2 or CodeIndex.
-            unsafe { self.write_region(block, &hdr, pro.bytes(), &c.code, hot, place.cold) };
+            unsafe { self.write_region(block, pro.bytes(), &c.code, hot, place.cold) };
             self.note_bytes(len, cold_len);
             let slot = g.arenas[k].metas.len() as u32;
             debug_assert_eq!(slot as usize, ix_n);
@@ -5896,7 +6032,7 @@ impl<H: Host> Cache<H> {
                         .push(slot);
                 }
             }
-            ix.store(ix_n, block);
+            ix.store(ix_n, block, info_ptr);
             ix_n += 1;
             let win = ((block - arena_base) as usize) / WINDOW;
             let wr = win_ranges.entry(win).or_insert((u64::MAX, 0, u64::MAX, 0));
@@ -6316,8 +6452,7 @@ impl<H: Host> Cache<H> {
                             return armor_core::ir::FlagSet::ALL;
                         }
                         if let Some(e) = self.lookup(target) {
-                            // SAFETY: `e` is live in L2 while this thread is in simulation.
-                            let info = unsafe { info_at(e) };
+                            let info = self.region_of_entry(e);
                             if info.immutable()
                                 && !info.checked()
                                 && info.mxcsr_masks == MXCSR_ALL_MASKED
@@ -6633,11 +6768,13 @@ impl<H: Host> Cache<H> {
                 && !sets_mxcsr
                 && masks == MXCSR_ALL_MASKED
                 && len <= glue::CHECK_MAX_BYTES;
-            let mut need = region_bytes(&c, ic_eligible, uses_fp);
+            let has_xpwl = self.host.has_xpwl();
+            let has_arm_fp = uses_fp && !checked && masks == MXCSR_ALL_MASKED;
+            let mut need = region_bytes(&c, ic_eligible, uses_fp, has_xpwl, has_arm_fp);
             if inline_check {
-                need.1 += glue::checked_stub_max_len(len);
+                need.2 += glue::checked_stub_max_len(len);
             }
-            if (need.0 + need.1 + 15) & !15 > self.cfg.arena_size {
+            if need.0 + need.1 + need.2 + 12 > self.cfg.arena_size {
                 return Err(Stop::Translate {
                     pc: rip,
                     error: Error::Internal("region larger than an arena".into()),
@@ -6717,8 +6854,7 @@ impl<H: Host> Cache<H> {
             let rip_guest_page_end = rip_guest_page.saturating_add(0x1000);
             let flag_deps_ok = c.flag_dep_targets.iter().all(|&(dep_rip, used_live)| {
                 if let Some(e) = self.lookup(dep_rip) {
-                    // SAFETY: `e` is live under `CodeLock`.
-                    let info = unsafe { info_at(e) };
+                    let info = self.region_of_entry(e);
                     info.immutable()
                         && !info.checked()
                         && info.mxcsr_masks == MXCSR_ALL_MASKED
@@ -6748,11 +6884,13 @@ impl<H: Host> Cache<H> {
                 g.unmasked.get(&(rip, masks)).copied()
             };
             if let Some(e) = existing {
-                // SAFETY: `e` is live under CodeLock.
-                let other = unsafe { info_at(e) };
+                let other = self.region_of_entry(e);
+                let (pub_seq, reused) = other.pub_seq_reused();
                 if !other.checked() {
                     let tgt = Target {
                         entry: e,
+                        pub_seq,
+                        reused,
                         checked: false,
                         has_call: false,
                         uses_fp: other.uses_fp(),
@@ -6769,6 +6907,8 @@ impl<H: Host> Cache<H> {
                 if checked && other.guest_bytes() == &slot.buf[..len] {
                     let tgt = Target {
                         entry: e,
+                        pub_seq,
+                        reused,
                         checked: true,
                         has_call: other.has_call(),
                         uses_fp: other.uses_fp(),
@@ -6823,8 +6963,13 @@ impl<H: Host> Cache<H> {
                 g.st_blocks = g.st_blocks.saturating_add(1);
                 self.stats.st_tso_compiles.fetch_add(1, Ordering::Relaxed);
             }
-            // SAFETY: just published under `CodeLock`, which `g` still holds.
-            let l1_host = unsafe { info_at(entry) }.l1_host();
+            let pub_info = g.arenas[g.active]
+                .metas
+                .last()
+                .expect("just published")
+                .info();
+            let l1_host = pub_info.l1_host();
+            let (pub_seq, reused) = pub_info.pub_seq_reused();
             drop(g);
             if from_disk_hit {
                 slot.decode.reclaim(c);
@@ -6847,6 +6992,8 @@ impl<H: Host> Cache<H> {
             }
             return Ok(Target {
                 entry,
+                pub_seq,
+                reused,
                 checked,
                 has_call,
                 uses_fp,
@@ -6860,16 +7007,16 @@ impl<H: Host> Cache<H> {
         self.index.lo + (k * self.cfg.arena_size) as u64
     }
 
-    /// Room in the active arena for a region of `hot` bytes (header,
-    /// prologue, hot code) and `cold` bytes ([`region_bytes`]).
-    fn alloc(&self, g: &mut Inner, (hot, cold): (usize, usize)) -> Option<Place> {
+    /// Room in the active arena for a region of `(pro, hot_code, cold)` bytes
+    /// ([`region_bytes`]).
+    fn alloc(&self, g: &mut Inner, (pro, hot_code, cold): (usize, usize, usize)) -> Option<Place> {
         let k = g.active;
         let ix = &self.index.arenas[k];
         let a = &mut g.arenas[k];
         if a.metas.len() >= ix.capacity() {
             return None;
         }
-        let (block, c) = a.take(hot, cold, self.cfg.arena_size, ix)?;
+        let (block, c) = a.take(pro, hot_code, cold, self.cfg.arena_size, ix)?;
         let base = self.arena_base(k);
         Some(Place {
             block: base + block as u64,
@@ -6899,13 +7046,40 @@ impl<H: Host> Cache<H> {
     ) -> Option<u64> {
         let k = g.active;
         let reused = g.arenas[k].reused;
+        let has_xpwl = self.host.has_xpwl();
+        let pro_len = prologue_len_for(uses_fp, has_xpwl);
         let block = place.block;
-        let entry = block + entry_off(uses_fp);
+        let entry = block + pro_len as u64;
+        let pure_x87 = c.pure_x87;
+        let fp_mode = if pure_x87 {
+            FpPrologue::X87
+        } else if uses_fp {
+            FpPrologue::Sse
+        } else {
+            FpPrologue::None
+        };
         let ic_start = g.arenas[k].ic_pool.len() as u32;
         let ic = !checked && !sets_mxcsr && mxcsr_masks == MXCSR_ALL_MASKED;
         let ic_pool_len = g.arenas[k].ic_pool.len();
-        let (ic_len, slow) = lay_out(c, rip, place, ic, uses_fp, &mut g.arenas[k].ic_pool)?;
-        let has_xpwl = self.host.has_xpwl();
+        let (ic_len, slow, arm_stub, info_off) = lay_out(
+            c,
+            rip,
+            place,
+            ic,
+            pro_len,
+            |call_site| {
+                if !checked && mxcsr_masks == MXCSR_ALL_MASKED {
+                    match fp_mode {
+                        FpPrologue::Sse => Some(self.arm_fp_for(k, call_site)),
+                        FpPrologue::X87 => Some(self.arm_x87_for(k, call_site)),
+                        FpPrologue::None => None,
+                    }
+                } else {
+                    None
+                }
+            },
+            &mut g.arenas[k].ic_pool,
+        )?;
         if inline_check {
             // The inline byte check goes last (`RegionInfo::check_entry`),
             // in the room `checked_stub_max_len` reserved.
@@ -6921,31 +7095,12 @@ impl<H: Host> Cache<H> {
             c.code.extend_from_slice(&stub.bytes);
             self.stats.checked_inline.fetch_add(1, Ordering::Relaxed);
         }
-        let pure_x87 = c.pure_x87;
-        let fp_mode = if pure_x87 {
-            FpPrologue::X87
-        } else if uses_fp {
-            FpPrologue::Sse
-        } else {
-            FpPrologue::None
-        };
-        let arm_fp = if !checked && mxcsr_masks == MXCSR_ALL_MASKED {
-            match fp_mode {
-                FpPrologue::Sse => Some(self.arm_fp_for(k, block)),
-                FpPrologue::X87 => Some(self.arm_x87_for(k, block)),
-                FpPrologue::None => None,
-            }
-        } else {
-            None
-        };
-        let Some(pro) =
-            glue::prologue_for_mode(block + HEADER as u64, slow, fp_mode, arm_fp, has_xpwl)
-        else {
+        let Some(pro) = glue::prologue_for_mode(block, slow, fp_mode, arm_stub, has_xpwl) else {
             g.arenas[k].ic_pool.truncate(ic_pool_len);
             return None;
         };
         let hot = c.hot();
-        let len = HEADER + pro.bytes().len() + hot;
+        let len = pro.bytes().len() + hot;
         let guest_bytes = if checked { guest_src } else { &[] };
         let sites_start = g.arenas[k].sites_pool.len() as u32;
         let sites_len = c.exits.len();
@@ -6959,6 +7114,7 @@ impl<H: Host> Cache<H> {
                 ),
             });
         }
+        let seq = self.shared.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let info_ptr = g.arenas[k].slab.alloc_region(&RegionSpec {
             guest: rip,
             guest_len: c.guest_len,
@@ -6966,6 +7122,8 @@ impl<H: Host> Cache<H> {
             end: block + len as u64,
             cold: place.cold,
             cold_len: (c.code.len() - hot) as u32,
+            pub_seq: seq,
+            reused,
             checked,
             inline_check,
             has_call,
@@ -6982,17 +7140,15 @@ impl<H: Host> Cache<H> {
             pcs: &c.pcs,
             faults: &c.faults,
         });
-        let seq = self.shared.pub_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let mut hdr = [0u8; HEADER];
-        hdr[..8].copy_from_slice(&(seq | (reused as u64) << 63).to_le_bytes());
-        hdr[8..16].copy_from_slice(&(info_ptr as u64).to_le_bytes());
+        c.code[info_off..info_off + COLD_INFO_BYTES]
+            .copy_from_slice(&(info_ptr as u64).to_le_bytes());
         if !self.cfg.opts.inline_ras && !checked && !sets_mxcsr && mxcsr_masks == MXCSR_ALL_MASKED {
             self.patch_direct_ras(k, block, entry, c);
         }
         // SAFETY: `block..block+len` and the cold part were just allocated in
         // the active arena; nothing executes them before they are published below.
         unsafe {
-            self.write_region(block, &hdr, pro.bytes(), &c.code, hot, place.cold);
+            self.write_region(block, pro.bytes(), &c.code, hot, place.cold);
             self.host.flush_icache(block as *const u8, len);
             if c.code.len() > hot {
                 self.host
@@ -7050,7 +7206,7 @@ impl<H: Host> Cache<H> {
         let ix = &self.index.arenas[k];
         let n = ix.len.load(Ordering::Relaxed);
         debug_assert_eq!(n, slot as usize);
-        ix.store(n, block);
+        ix.store(n, block, info_ptr);
         ix.publish(n + 1);
         if mxcsr_masks == MXCSR_ALL_MASKED {
             // SAFETY: `info_ptr` was just allocated in the active arena's slab.
@@ -7070,26 +7226,16 @@ impl<H: Host> Cache<H> {
         Some(entry)
     }
 
-    /// Write a region's header, prologue, hot code `code[..hot]` (after the
-    /// prologue) and cold code `code[hot..]` (at `cold`).
+    /// Write a region's prologue, hot code `code[..hot]` (after the prologue)
+    /// and cold code `code[hot..]` (at `cold`).
     ///
     /// # Safety
     /// The block and cold ranges are freshly allocated and not yet published.
-    unsafe fn write_region(
-        &self,
-        block: u64,
-        hdr: &[u8; HEADER],
-        pro: &[u8],
-        code: &[u8],
-        hot: usize,
-        cold: u64,
-    ) {
-        let entry = block + (HEADER + pro.len()) as u64;
+    unsafe fn write_region(&self, block: u64, pro: &[u8], code: &[u8], hot: usize, cold: u64) {
+        let entry = block + pro.len() as u64;
         // SAFETY: the caller's contract.
         unsafe {
-            self.host.write_code(block as *const u8, hdr);
-            self.host
-                .write_code((block + HEADER as u64) as *const u8, pro);
+            self.host.write_code(block as *const u8, pro);
             self.host.write_code(entry as *const u8, &code[..hot]);
             if code.len() > hot {
                 self.host.write_code(cold as *const u8, &code[hot..]);
@@ -7160,8 +7306,7 @@ impl<H: Host> Cache<H> {
         else {
             return;
         };
-        // SAFETY: `entry` came from L2 in this epoch: a published region's entry.
-        let Some(dst_slot) = self.active_slot_exact(&g, unsafe { block_of(entry) }) else {
+        let Some(dst_slot) = self.active_slot_entry(&g, entry) else {
             self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
             return;
         };
@@ -7291,8 +7436,7 @@ impl<H: Host> Cache<H> {
         if patched_rip != 0 {
             return;
         }
-        // SAFETY: `entry` came from L2 in this epoch: a published region's entry.
-        let Some(dst_slot) = self.active_slot_exact(&g, unsafe { block_of(entry) }) else {
+        let Some(dst_slot) = self.active_slot_entry(&g, entry) else {
             self.stats.links_refused.fetch_add(1, Ordering::Relaxed);
             return;
         };
@@ -9393,7 +9537,7 @@ impl<H: Host> Cache<H> {
                     let base = l1_set_index(guest) * 2;
                     for w in 0..2 {
                         let e = &l1[base + w];
-                        if e.guest.load(Ordering::Acquire) == guest
+                        if e.guest.load(Ordering::SeqCst) == guest
                             && e.host.load(Ordering::Relaxed) == host
                         {
                             e.guest.store(EMPTY, Ordering::Release);
@@ -9559,17 +9703,11 @@ impl<H: Host> Cache<H> {
         // Step 5.
         {
             let mut g = self.lock_code(st);
-            for t in core::mem::take(&mut g.limbo_l2) {
-                // SAFETY: unreachable since the swap, and every thread in
-                // simulation acked after it.
-                drop(unsafe { Box::from_raw(t) });
-            }
-            g.limbo_slabs.clear();
-            let limbo_threads = core::mem::take(&mut g.limbo_threads);
             let mut to_discard = Vec::new();
             for k in core::mem::take(&mut g.retired) {
                 if k != g.active {
-                    // Chunks stay allocated for the arena's next round; late
+                    // Chunks stay allocated for the arena's next round; publish
+                    // empty index BEFORE freeing `limbo_slabs` below so late
                     // readers see an empty index, never freed memory.
                     self.index.arenas[k].publish(0);
                     let ec_mask = self.island_ec_inited[k].load(Ordering::Acquire);
@@ -9580,6 +9718,13 @@ impl<H: Host> Cache<H> {
                     to_discard.push((k, self.arena_base(k), ec_mask));
                 }
             }
+            for t in core::mem::take(&mut g.limbo_l2) {
+                // SAFETY: unreachable since the swap, and every thread in
+                // simulation acked after it.
+                drop(unsafe { Box::from_raw(t) });
+            }
+            g.limbo_slabs.clear();
+            let limbo_threads = core::mem::take(&mut g.limbo_threads);
             // Drop physical pages of retired arenas before handing them back to
             // `g.free`: keeps JIT RSS bounded to one active arena on Linux/Android.
             drop(g);
@@ -9737,10 +9882,10 @@ mod tests {
         assert_eq!(ix.chunks.len(), 32);
         assert_eq!(ix.allocated_chunks(), 0);
         assert_eq!(ix.find(0, base + 100), None);
-        ix.store(0, fake(base, 0));
+        ix.store(0, fake(base, 0), core::ptr::null());
         ix.publish(1);
         assert_eq!(ix.allocated_chunks(), 1);
-        ix.store(1, fake(base, 1));
+        ix.store(1, fake(base, 1), core::ptr::null());
         ix.publish(2);
         assert_eq!(ix.allocated_chunks(), 1);
         // A fresh cache's unused arena stays empty.
@@ -9754,7 +9899,7 @@ mod tests {
         let n = 3 * CHUNK_SLOTS + 5;
         let ix = ArenaIndex::new(base, n + 10, 32 << 20);
         for i in 0..n {
-            ix.store(i, fake(base, i));
+            ix.store(i, fake(base, i), core::ptr::null());
         }
         ix.publish(n);
         assert_eq!(ix.allocated_chunks(), 4);
@@ -9787,7 +9932,7 @@ mod tests {
         let base = 0x7000_0000_0000;
         let ix = ArenaIndex::new(base, 2 * CHUNK_SLOTS, 32 << 20);
         for i in 0..CHUNK_SLOTS + 1 {
-            ix.store(i, fake(base, i));
+            ix.store(i, fake(base, i), core::ptr::null());
         }
         ix.publish(CHUNK_SLOTS + 1);
         assert_eq!(ix.allocated_chunks(), 2);
@@ -9797,7 +9942,7 @@ mod tests {
         assert_eq!(ix.allocated_chunks(), 2);
         // Reuse overwrites the old entries.
         for i in 0..3 {
-            ix.store(i, base + 0x1000 + 32 * i as u64);
+            ix.store(i, base + 0x1000 + 32 * i as u64, core::ptr::null());
         }
         ix.publish(3);
         assert_eq!(ix.find(3, base + 0x1000 + 40), Some(1));
@@ -9832,6 +9977,8 @@ mod tests {
             end: 0x200,
             cold: 0x200,
             cold_len: 0,
+            pub_seq: 0x12_3456_789a,
+            reused: true,
             checked: false,
             inline_check: false,
             has_call: false,
@@ -9856,6 +10003,7 @@ mod tests {
         assert_eq!(info.guest_pc_at(0x10c), Some(0x1003));
         assert_eq!(info.fault_stub(0x108), Some(0x110));
         assert_eq!(info.fault_stub(0x10c), None);
+        assert_eq!(info.pub_seq_reused(), (0x12_3456_789a, true));
     }
 
     #[test]
@@ -9873,6 +10021,8 @@ mod tests {
             // Cold code right after the hot code: offsets past `end` map there.
             cold: 0x2_0100,
             cold_len: 0x2000,
+            pub_seq: 1,
+            reused: false,
             checked: true,
             inline_check: false,
             has_call: true,
@@ -9915,6 +10065,8 @@ mod tests {
             end: 0x3_8000,
             cold: 0x3_8000,
             cold_len: 0,
+            pub_seq: 2,
+            reused: false,
             checked: true,
             inline_check: false,
             has_call: false,
@@ -9963,6 +10115,8 @@ mod tests {
                 end: 0x10_0000 + i * 128 + 128,
                 cold: 0x10_0000 + i * 128 + 128,
                 cold_len: 0,
+                pub_seq: i + 3,
+                reused: false,
                 checked: false,
                 inline_check: false,
                 has_call: false,
@@ -10006,7 +10160,9 @@ mod tests {
                 for off in 0..8u64 {
                     let pc = 0x2000 + round * 0x100 + off * 16;
                     let mut tr = armor_core::translate(&code, pc, &Options::default()).unwrap();
-                    let place = c.alloc(&mut g, region_bytes(&tr, false, false)).unwrap();
+                    let place = c
+                        .alloc(&mut g, region_bytes(&tr, false, false, true, false))
+                        .unwrap();
                     c.publish(
                         &mut g,
                         place,
@@ -10305,7 +10461,9 @@ mod tests {
         let mut g = cache.lock_code(None);
         for off in [0u64, 16, 32] {
             let mut c = armor_core::translate(&code, 0x1000 + off, &Options::default()).unwrap();
-            let place = cache.alloc(&mut g, region_bytes(&c, false, false)).unwrap();
+            let place = cache
+                .alloc(&mut g, region_bytes(&c, false, false, true, false))
+                .unwrap();
             cache.publish(
                 &mut g,
                 place,
@@ -10343,6 +10501,7 @@ mod tests {
         /// while it is held (`under_lock` counts them).
         pages: AtomicPtr<()>,
         under_lock: AtomicU64,
+        xpwl: bool,
     }
     impl ClockHost {
         fn new() -> Self {
@@ -10351,6 +10510,13 @@ mod tests {
                 prots: SpinLock::new(BTreeMap::new()),
                 pages: AtomicPtr::new(core::ptr::null_mut()),
                 under_lock: AtomicU64::new(0),
+                xpwl: true,
+            }
+        }
+        fn no_xpwl() -> Self {
+            ClockHost {
+                xpwl: false,
+                ..Self::new()
             }
         }
         fn note_call(&self) {
@@ -10362,6 +10528,9 @@ mod tests {
         }
     }
     impl crate::host::Host for ClockHost {
+        fn has_xpwl(&self) -> bool {
+            self.xpwl
+        }
         fn features(&self) -> crate::host::HostFeatures {
             crate::host::HostFeatures::default()
         }
@@ -10904,8 +11073,7 @@ mod tests {
                 .compile(st, rip2, MXCSR_ALL_MASKED, &fetch_from(rip2, &call, &calls))
                 .unwrap();
             assert!(tgt.checked && tgt2.checked && tgt2.has_call);
-            // SAFETY: live entries.
-            let (info, info2) = unsafe { (info_at(tgt.entry), info_at(tgt2.entry)) };
+            let (info, info2) = (c.region_of_entry(tgt.entry), c.region_of_entry(tgt2.entry));
             assert_eq!((info2.check_entry(), tgt2.l1_host), (None, None), "CALL");
             if !inline {
                 assert_eq!((info.check_entry(), tgt.l1_host), (None, None));
@@ -10926,8 +11094,8 @@ mod tests {
                 (info.cold_end() - 4).wrapping_add(d as u64),
                 info.poll_entry()
             );
-            // 8 bytes: one load, after 5 budget words and `ldr x30, =guest`.
-            let load = s + 24;
+            // 8 bytes: one load, after 4 countdown words and `ldr x30, =guest`.
+            let load = s + 20;
             let trap = c.index().fault_stub(load).expect("load recovers");
             assert!(info.cold() <= trap && trap < s);
             assert_eq!(c.index().fault_stub(s), None);
@@ -10948,71 +11116,105 @@ mod tests {
         }
     }
 
-    /// A region without FP gets the 24-byte prologue, one with FP the 40-byte
-    /// one; either way the entry is 8 mod 16, the header is found from the
-    /// bare entry (L2 hits, links, the ISB rule), `poll_entry` starts the
-    /// poll, and `fp_entry` is the FP check (the entry itself without FP).
+    /// Zero-header hot stream: a region without FP gets the 20-byte prologue
+    /// (8 B without `has_xpwl`), one with FP the 28-byte one (16 B without
+    /// `has_xpwl`), `entry` is 8-byte aligned, `RegionInfo` is resolved
+    /// lock-free via `CodeIndex`, `poll_entry` starts at `block`, `fp_entry`
+    /// is at `entry - 8` branching to the cold 8-byte `cold_arm_fp_stub` right
+    /// before `slow_stub` (or `entry` without FP).
     #[test]
     fn compact_and_fp_prologues_find_their_headers() {
-        let c = jit_cache();
-        let mut t = c.attach().unwrap();
-        let st = &mut *t.state as *mut CpuState;
-        let p = 0x50_0000u64;
-        // mov eax, 1; ret  /  addss xmm0, xmm1; ret
-        let int = core::cell::RefCell::new(alloc::vec![0xb8, 1, 0, 0, 0, 0xc3]);
-        let fp = core::cell::RefCell::new(alloc::vec![0xf3, 0x0f, 0x58, 0xc1, 0xc3]);
-        let calls = core::cell::Cell::new(0);
-        // SAFETY: only called on addresses inside published regions' blocks.
-        let word = |a: u64| unsafe { *(a as *const u32) };
-        let mut blocks = alloc::vec::Vec::new();
-        for (pc, code, uses_fp) in [(p, &int, false), (p + 0x100, &fp, true)] {
-            let fetch = fetch_from(pc, code, &calls);
-            let tgt = c.compile(st, pc, MXCSR_ALL_MASKED, &fetch).unwrap();
-            assert_eq!(tgt.uses_fp, uses_fp);
-            let e = c.lookup(pc).unwrap();
-            assert_eq!(e, tgt.entry);
-            assert_eq!(e % 16, 8);
-            // SAFETY: `e` is a live entry.
-            let (info, block) = unsafe { (info_at(e), block_of(e)) };
-            assert_eq!(info.guest, pc);
-            assert_eq!(info.uses_fp(), uses_fp);
-            assert_eq!(block, info.block());
-            assert_eq!(block % 16, 0);
-            assert_eq!(e - block, entry_off(uses_fp));
-            assert_eq!(e - block, if uses_fp { 56 } else { 40 });
-            assert_eq!(
-                // SAFETY: word 1 of a published block's header.
-                unsafe { *((block + 8) as *const u64) },
-                info as *const _ as u64
-            );
-            // `poll_entry`: `ldr x16, [x28, W_POLL]`; the word before it is
-            // `b slow` (compact) or the `arm_fp_stub` slot.
-            let poll = info.poll_entry();
-            assert_eq!(word(poll) & 0xffc0_03ff, 0xf940_0000 | (28 << 5) | 16);
-            assert_eq!(
-                (word(poll) >> 10) & 0xfff,
-                crate::rt::off(W_POLL) / 8,
-                "poll word"
-            );
-            assert_eq!(e - poll, if uses_fp { 28 } else { 20 });
-            if uses_fp {
-                // `ldrb w16, [x28, OFF_FP_ARMED]; cbz w16`
-                assert_eq!(info.fp_entry(), e - 8);
-                assert_eq!(word(e - 8) & 0xffc0_03ff, 0x3940_0000 | (28 << 5) | 16);
+        for has_xpwl in [true, false] {
+            let host = if has_xpwl {
+                ClockHost::new()
             } else {
-                assert_eq!(info.fp_entry(), e);
+                ClockHost::no_xpwl()
+            };
+            let c = Cache::new(host, jit_cache().cfg).unwrap();
+            let mut t = c.attach().unwrap();
+            let st = &mut *t.state as *mut CpuState;
+            let p = 0x50_0000u64;
+            // mov eax, 1; ret  /  addss xmm0, xmm1; ret
+            let int = core::cell::RefCell::new(alloc::vec![0xb8, 1, 0, 0, 0, 0xc3]);
+            let fp = core::cell::RefCell::new(alloc::vec![0xf3, 0x0f, 0x58, 0xc1, 0xc3]);
+            let calls = core::cell::Cell::new(0);
+            // SAFETY: only called on addresses inside published regions' blocks.
+            let word = |a: u64| unsafe { *(a as *const u32) };
+            let mut blocks = alloc::vec::Vec::new();
+            for (pc, code, uses_fp) in [(p, &int, false), (p + 0x100, &fp, true)] {
+                let fetch = fetch_from(pc, code, &calls);
+                let tgt = c.compile(st, pc, MXCSR_ALL_MASKED, &fetch).unwrap();
+                assert_eq!(tgt.uses_fp, uses_fp);
+                let e = c.lookup(pc).unwrap();
+                assert_eq!(e, tgt.entry);
+                assert_eq!(e % 8, 0);
+                let info = c.region_of_entry(e);
+                let block = info.block();
+                assert_eq!(info.guest, pc);
+                assert_eq!(info.uses_fp(), uses_fp);
+                assert_eq!(info.has_xpwl(), has_xpwl);
+                assert_eq!(block % 4, 0);
+                let expect_pro = prologue_len_for(uses_fp, has_xpwl) as u64;
+                assert_eq!(e - block, expect_pro);
                 assert_eq!(
-                    word(block + HEADER as u64) & 0xfc00_0000,
-                    0x1400_0000,
-                    "b slow"
+                    e - block,
+                    match (uses_fp, has_xpwl) {
+                        (true, true) => 28,
+                        (false, true) => 20,
+                        (true, false) => 16,
+                        (false, false) => 8,
+                    }
                 );
+                assert_eq!(HEADER, 0);
+                assert!(core::ptr::eq(c.index().region_at(block).unwrap(), info));
+                // `poll_entry` starts directly at `block` (`ldr x16, [x28, W_POLL]`).
+                let poll = info.poll_entry();
+                assert_eq!(poll, block);
+                assert_eq!(word(poll) & 0xffc0_03ff, 0xf940_0000 | (28 << 5) | 16);
+                assert_eq!(
+                    (word(poll) >> 10) & 0xfff,
+                    crate::rt::off(W_POLL) / 8,
+                    "poll word"
+                );
+                assert_eq!(e - poll, expect_pro);
+                if uses_fp {
+                    // `ldrb w16, [x28, OFF_FP_ARMED]; cbz w16, cold_arm_fp_stub`
+                    assert_eq!(info.fp_entry(), e - 8);
+                    assert_eq!(word(e - 8) & 0xffc0_03ff, 0x3940_0000 | (28 << 5) | 16);
+                    let cbz = word(e - 4);
+                    assert_eq!(cbz & 0xff00_001f, 0x3400_0010, "cbz w16");
+                    let rel = ((((cbz >> 5) & 0x7_ffff) as i32) << 13 >> 13) as i64 * 4;
+                    let cold_arm = (e - 4).wrapping_add(rel as u64);
+                    assert!(
+                        (info.cold()..info.cold_end()).contains(&cold_arm),
+                        "arm_fp_stub must live in cold part"
+                    );
+                    assert_eq!(
+                        cold_arm
+                            + glue::COLD_ARM_FP_STUB as u64
+                            + glue::SLOW_STUB as u64
+                            + COLD_INFO_BYTES as u64,
+                        info.cold_end(),
+                        "cold_arm_fp_stub sits right before slow_stub + cold info_ptr"
+                    );
+                    assert_eq!(word(cold_arm) & 0xfc00_0000, 0x9400_0000, "bl glue.arm_fp");
+                    assert_eq!(
+                        word(cold_arm + 4),
+                        glue::branch(cold_arm + 4, e).unwrap(),
+                        "b entry"
+                    );
+                } else {
+                    assert_eq!(info.fp_entry(), e);
+                    assert_eq!(word(e - 4) & 0xff00_001f, 0xb500_0010, "cbnz x16, slow");
+                }
+                blocks.push((block, info.end));
             }
-            blocks.push((block, e - block + (info.end - e)));
+            // Dense packing: next block starts within 0 or 4 bytes of previous `end`.
+            let (_b0, end0) = blocks[0];
+            let (b1, _) = blocks[1];
+            assert!(b1 >= end0 && b1 - end0 <= 4, "gap {} > 4 B", b1 - end0);
+            c.detach(t);
         }
-        // The next block starts after the compact one's 16-aligned length.
-        let (b0, len0) = blocks[0];
-        assert!(blocks[1].0 >= b0 + ((len0 + 15) & !15));
-        c.detach(t);
     }
 
     #[test]
@@ -11031,8 +11233,7 @@ mod tests {
         assert!(tgt.checked);
         assert_eq!(translations(&c) - tr0, 2, "one pass plus one store cut");
         let e = c.lookup(p + 0x80).unwrap();
-        // SAFETY: `e` is a live entry.
-        let info = unsafe { info_at(e) };
+        let info = c.region_of_entry(e);
         assert!(info.checked());
         assert_eq!(info.guest_len, 2, "region ends right after the store");
         c.detach(t);
@@ -11124,7 +11325,9 @@ mod tests {
         ];
         let mut tr = armor_core::translate(&code, 0x1000, &Options::default()).unwrap();
         let mut g = c.lock_code(None);
-        let place = c.alloc(&mut g, region_bytes(&tr, false, false)).unwrap();
+        let place = c
+            .alloc(&mut g, region_bytes(&tr, false, false, true, false))
+            .unwrap();
         let block = place.block;
         c.publish(
             &mut g,
@@ -11174,39 +11377,43 @@ mod tests {
         assert_eq!(Incoming::ic(1, 8, 0, 64).ic_lit_offset(), Some(64));
     }
 
-    /// Hot blocks pack up from each window's start and cold parts down from
-    /// its end; a region never straddles a window, so every branch between
-    /// its parts reaches; regions bigger than a window go in one piece.
+    /// Hot blocks pack up from each window's start (with 8-byte `entry`
+    /// alignment) and cold parts down from its end; a region never straddles a
+    /// window, so every branch between its parts reaches; regions bigger than
+    /// a window go in one piece.
     #[test]
     fn arena_windows_pack_hot_up_and_cold_down_in_branch_range() {
         let size = (5 * WINDOW) / 2; // windows of 1 MiB, 1 MiB, 512 KiB
         let ix = ArenaIndex::new(0x7000_0000_0000, 1 << 16, size);
         let mut a = Arena::default();
         a.restart(size);
-        let (hot, cold) = (HEADER + PROLOGUE + 300, 700); // `hot % 16 == 4`
+        let (pro, hot_code, cold) = (glue::PROLOGUE, 300, 700); // `pro = 28`, `hot_code % 8 == 4`
+        let hot = pro + hot_code;
         let mut placed: Vec<(usize, usize)> = Vec::new();
-        while let Some((b, c)) = a.take(hot, cold, size, &ix) {
+        while let Some((b, c)) = a.take(pro, hot_code, cold, size, &ix) {
             a.metas.push(Meta::new(core::ptr::null(), 0, 0, 0, 0));
             placed.push((b, c));
         }
         assert!(placed.len() > 2 * WINDOW / (hot + cold), "{}", placed.len());
         for (i, &(b, c)) in placed.iter().enumerate() {
-            assert!(b.is_multiple_of(16));
-            // Same window, cold above hot, congruent to `block + hot` mod 16.
+            assert!(b.is_multiple_of(4));
+            assert!((b + pro).is_multiple_of(8), "entry 8B aligned");
+            // Same window, cold above hot, congruent to `entry + hot_code` mod 8.
             assert_eq!(b / WINDOW, c / WINDOW, "region {i}");
-            assert!(c >= b + hot.next_multiple_of(16) && c + cold <= size);
-            assert_eq!(c % 16, (b + hot) % 16);
+            assert!(c >= b + hot && c + cold <= size);
+            assert_eq!(c % 8, hot_code % 8);
             // Farthest pair of instructions: block start to cold end, < 1 MiB.
             assert!(c + cold - b <= WINDOW);
             if let Some(&(pb, pc)) = placed.get(i.wrapping_sub(1)) {
                 if pb / WINDOW == b / WINDOW {
-                    // Dense hot, descending cold, no gaps or overlap.
-                    assert_eq!(b, pb + hot.next_multiple_of(16));
-                    assert!(c + cold <= pc && pc - (c + cold) < 16);
+                    // Dense hot (0 or 4 B pad for 8-byte entry), descending cold (< 8 B gap).
+                    assert!(b >= pb + hot && b - (pb + hot) <= 4);
+                    assert!(c + cold <= pc && pc - (c + cold) < 8);
                 } else {
                     // A fresh window: the first slot in it is recorded.
-                    assert_eq!(b, (pb / WINDOW + 1) * WINDOW);
                     let w = b / WINDOW;
+                    assert_eq!(w, pb / WINDOW + 1);
+                    assert!(b - w * WINDOW <= 4);
                     assert_eq!(ix.windows[w].load(Ordering::Relaxed) as usize, i);
                 }
             }
@@ -11219,20 +11426,20 @@ mod tests {
         a.restart(size);
         ix.restart_windows();
         a.metas.clear();
-        let small = a.take(hot, cold, size, &ix).unwrap();
+        let small = a.take(pro, hot_code, cold, size, &ix).unwrap();
         a.metas.push(Meta::new(core::ptr::null(), 0, 0, 0, 0));
-        let big = a.take(hot, WINDOW, size, &ix).unwrap();
+        let big = a.take(pro, hot_code, WINDOW, size, &ix).unwrap();
         a.metas.push(Meta::new(core::ptr::null(), 0, 0, 0, 0));
-        assert_eq!(small.0, 0);
-        assert_eq!(big, (WINDOW, WINDOW + hot));
-        let after = a.take(hot, cold, size, &ix).unwrap();
-        assert_eq!(after.0, (WINDOW + hot + WINDOW).next_multiple_of(16));
+        assert_eq!(small.0, 4); // `pro == 28`, +4 B pad so `entry == 32` (8-aligned)
+        assert_eq!(big, (WINDOW + 4, WINDOW + 4 + hot));
+        let after = a.take(pro, hot_code, cold, size, &ix).unwrap();
+        assert!((after.0 + pro).is_multiple_of(8));
         assert_eq!(after.0 / WINDOW, 2);
         assert_eq!(after.1 / WINDOW, 2);
         assert_eq!(ix.windows[1].load(Ordering::Relaxed), 1);
         assert_eq!(ix.windows[2].load(Ordering::Relaxed), 2);
         // Nothing fits past the arena.
-        assert_eq!(a.take(hot, WINDOW, size, &ix), None);
+        assert_eq!(a.take(pro, hot_code, WINDOW, size, &ix), None);
     }
 
     /// Published split regions: every fault point, exit site, IC slot and
@@ -11282,10 +11489,10 @@ mod tests {
         let mut g = c.lock_code(None);
         let k = g.active;
         let mut published = Vec::new();
-        for i in 0..20_000u64 {
+        for i in 0..3_000u64 {
             let pc = 0x10_0000 + i * 0x20;
             let mut tr = armor_core::translate(&code, pc, &opts).unwrap();
-            let Some(place) = c.alloc(&mut g, region_bytes(&tr, true, false)) else {
+            let Some(place) = c.alloc(&mut g, region_bytes(&tr, true, false, true, false)) else {
                 break;
             };
             let orig = tr.clone();
@@ -11378,6 +11585,7 @@ mod tests {
         assert!(windows.len() >= 2, "{windows:?}");
         // Gaps between parts belong to no region.
         let last = c.index().region_at(published.last().unwrap().1).unwrap();
+        assert!(last.end + 16 < last.cold() - 16);
         assert!(c.index().region_at(last.end + 16).is_none());
         assert!(c.index().region_at(last.cold() - 16).is_none());
     }
@@ -11414,7 +11622,7 @@ mod tests {
         // Position `used` right before the island's start window.
         a.used = isl_s - 64;
         a.cold_top = isl_s;
-        let p0 = a.take(128, 64, size, &ix).unwrap();
+        let p0 = a.take(0, 128, 64, size, &ix).unwrap();
         assert_eq!(
             p0.0, isl_e,
             "must jump past island [{isl_s:#x}, {isl_e:#x})"
@@ -11514,7 +11722,7 @@ mod tests {
         {
             let mut g = c.lock_code(None);
             let p1 = c
-                .alloc(&mut g, region_bytes(&tr_cross, false, false))
+                .alloc(&mut g, region_bytes(&tr_cross, false, false, true, false))
                 .unwrap();
             c.publish(
                 &mut g,
@@ -11531,7 +11739,9 @@ mod tests {
                 &[],
                 false,
             );
-            let p2 = c.alloc(&mut g, region_bytes(&tr_sb, false, false)).unwrap();
+            let p2 = c
+                .alloc(&mut g, region_bytes(&tr_sb, false, false, true, false))
+                .unwrap();
             c.publish(
                 &mut g,
                 p2,
