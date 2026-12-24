@@ -12599,3 +12599,369 @@ fn adaptive_ic_monomorphic_delay_load_polymorphic_smc_and_diskcache() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn static_ro_jump_table_exec_x86_x64_mprotect_and_diskcache() {
+    use armor_core::policy::{AddrRange, Policy};
+    use armor_core::{Mode, Options};
+    use armor_runtime::hints::{ModuleHints, PeIdentity};
+    use armor_runtime::{Cache, Config, Stop};
+    use core::sync::atomic::Ordering::Relaxed;
+    use host::{MacHost, Mapping};
+
+    fault::install().expect("install fault handler");
+    let host = MacHost::new();
+    let ps = host.page_size();
+    let dir = std::env::temp_dir().join(format!(
+        "armor_b1a_jtab_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // --- Part 1: x86-32 abs32 switch (`cmp dl, 7; ja default; movzx edx, dl; jmp [tab + edx*4]`) ---
+    {
+        let guest_base: u64 = 0x8c_0000_0000;
+        let mod_base: u64 = 0x0040_0000;
+        let text_va: u64 = mod_base + 0x1000;
+        let rdata_va: u64 = mod_base + ps as u64;
+        let mut text_map = Mapping::new(guest_base + mod_base, ps * 2).unwrap();
+        let ro_host = guest_base + rdata_va;
+        let end_pc: u64 = text_va + 0x400;
+        let default_pc: u64 = text_va + 0x300;
+        let case_pc = |i: usize| text_va + 0x100 + (i as u64) * 0x10;
+
+        // Place switch at `text_va`:
+        //   cmp dl, 7; ja default_pc; movzx edx, dl; jmp dword ptr [rdata_va + edx*4]
+        let mut sw = Vec::new();
+        sw.extend_from_slice(&[0x80, 0xfa, 0x07]); // cmp dl, 7
+        let rel_def = (default_pc as i64 - (text_va as i64 + 3 + 6)) as i32;
+        sw.extend_from_slice(&[0x0f, 0x87]); // ja rel32
+        sw.extend_from_slice(&rel_def.to_le_bytes());
+        sw.extend_from_slice(&[0x0f, 0xb6, 0xd2]); // movzx edx, dl
+        sw.extend_from_slice(&[0xff, 0x24, 0x95]); // jmp dword ptr [disp32 + edx*4]
+        sw.extend_from_slice(&(rdata_va as u32).to_le_bytes());
+        text_map.bytes_mut()[0x1000..0x1000 + sw.len()].copy_from_slice(&sw);
+
+        // 8 case handlers: `mov eax, (i+1)*11; jmp end_pc`
+        for i in 0..8usize {
+            let off = 0x1000 + 0x100 + i * 0x10;
+            let pc = case_pc(i);
+            let mut h = Vec::new();
+            h.push(0xb8);
+            h.extend_from_slice(&(((i as u32) + 1) * 11).to_le_bytes());
+            let rel_end = (end_pc as i64 - (pc as i64 + 5 + 5)) as i32;
+            h.push(0xe9);
+            h.extend_from_slice(&rel_end.to_le_bytes());
+            text_map.bytes_mut()[off..off + h.len()].copy_from_slice(&h);
+            // Table entry at `rdata_va + i*4`
+            let toff = ps + i * 4;
+            text_map.bytes_mut()[toff..toff + 4].copy_from_slice(&(pc as u32).to_le_bytes());
+        }
+        // Default handler at `default_pc`: `mov eax, 0x999; jmp end_pc`
+        {
+            let off = 0x1000 + 0x300;
+            let mut h = Vec::new();
+            h.push(0xb8);
+            h.extend_from_slice(&0x999u32.to_le_bytes());
+            let rel_end = (end_pc as i64 - (default_pc as i64 + 10)) as i32;
+            h.push(0xe9);
+            h.extend_from_slice(&rel_end.to_le_bytes());
+            text_map.bytes_mut()[off..off + h.len()].copy_from_slice(&h);
+        }
+        // Protect `.rdata` page strictly read-only (`PROT_READ`).
+        // SAFETY: `ro_host..ro_host+ps` is page-aligned inside `text_map`.
+        unsafe {
+            assert_eq!(libc::mprotect(ro_host as *mut libc::c_void, ps, libc::PROT_READ), 0);
+        }
+
+        let opts = Options {
+            mode: Mode::X86,
+            guest_base,
+            policy: Policy::Proven,
+            features: host.features().to_core(),
+            indirect_ic: true,
+            inline_l1_indirect: true,
+            inline_ras: false,
+            fuel_poll: false,
+            ..Options::default()
+        };
+        let cfg = Config {
+            arena_size: 2 << 20,
+            arenas: 2,
+            l2_log2: 10,
+            max_threads: 4,
+            opts,
+            smc: true,
+            check_fuel: false,
+            ..Config::default()
+        };
+        let cache = Cache::new(MacHost::new(), cfg).unwrap();
+        cache.add_pe_hints(ModuleHints {
+            base: mod_base,
+            end: mod_base + (ps * 2) as u64,
+            readonly_ranges: vec![AddrRange::new(rdata_va, rdata_va + ps as u64)],
+            exec_ranges: vec![AddrRange::new(text_va, text_va + 0x400)],
+            ..Default::default()
+        });
+        let mut t = cache.attach().unwrap();
+        let mut stack_map = Mapping::new(guest_base + 0x0010_0000, ps).unwrap();
+        let _ = stack_map.bytes_mut()[0];
+        let fetch = |pc: u64, dst: &mut [u8]| -> usize {
+            if pc < text_va || pc >= end_pc {
+                return 0;
+            }
+            let off = (pc - mod_base) as usize;
+            let avail = ((end_pc - pc) as usize).min(dst.len());
+            // SAFETY: `text_map` covers `[mod_base, mod_base + ps)`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (guest_base + mod_base + off as u64) as *const u8,
+                    dst.as_mut_ptr(),
+                    avail,
+                );
+            }
+            avail
+        };
+        for round in 0..2 {
+            for idx in 0..=9u64 {
+                t.state.gpr = [0; 16];
+                t.state.gpr[armor_core::state::X86_ESP] = 0x0010_0800;
+                t.state.gpr[2] = idx; // EDX
+                t.state.rip = text_va;
+                t.state.mxcsr = 0x1f80;
+                t.state.fuel = u64::MAX / 2;
+                load_flags(&mut t.state, 0x202);
+                assert_eq!(
+                    cache.run(&mut t, &fetch, Some(end_pc)),
+                    Stop::Done,
+                    "x86-32 switch round={round} idx={idx}"
+                );
+                let expect = if idx < 8 { (idx + 1) * 11 } else { 0x999 };
+                assert_eq!(t.state.gpr[RAX], expect);
+            }
+        }
+        assert_eq!(
+            cache.stats.ic_patched.load(Relaxed),
+            0,
+            "x86-32 static jump table must bypass IC completely"
+        );
+        assert!(
+            cache.stats.links.load(Relaxed) >= 8,
+            "all 8 x86-32 jump-table cases must link directly (got {})",
+            cache.stats.links.load(Relaxed)
+        );
+        cache.detach(t);
+    }
+
+    // --- Part 2, 3, 4: x64 abs64 (`mov rax, [tab+idx*8]; jmp rax`) + rel32 + mprotect(RW) + `.armorcache` v9 ---
+    {
+        let mod_base: u64 = 0x8d_0000_0000;
+        let text_va: u64 = mod_base + 0x1000;
+        let abs_sw_va: u64 = text_va;
+        let rel_sw_va: u64 = text_va + 0x40;
+        let end_pc: u64 = text_va + 0x500;
+        let rdata_va: u64 = mod_base + ps as u64;
+        let tab64_va: u64 = rdata_va;
+        let tab_rel_va: u64 = rdata_va + 0x100;
+        let case_pc = |i: usize| text_va + 0x100 + (i as u64) * 0x20;
+        let mut img = Mapping::new(mod_base, ps * 2).unwrap();
+
+        // abs64 switch at `abs_sw_va`:
+        //   lea rbx, [rip + tab64_va]; and ecx, 3; mov rax, [rbx + rcx*8]; jmp rax
+        {
+            let mut sw = Vec::new();
+            let disp = (tab64_va as i64 - (abs_sw_va as i64 + 7)) as i32;
+            sw.extend_from_slice(&[0x48, 0x8d, 0x1d]);
+            sw.extend_from_slice(&disp.to_le_bytes());
+            sw.extend_from_slice(&[0x83, 0xe1, 0x03]); // and ecx, 3
+            sw.extend_from_slice(&[0x48, 0x8b, 0x04, 0xcb]); // mov rax, [rbx + rcx*8]
+            sw.extend_from_slice(&[0xff, 0xe0]); // jmp rax
+            img.bytes_mut()[0x1000..0x1000 + sw.len()].copy_from_slice(&sw);
+        }
+        // rel32 switch at `rel_sw_va`:
+        //   lea rbx, [rip + tab_rel_va]; and ecx, 3; movsxd rax, [rbx + rcx*4]; add rax, rbx; jmp rax
+        {
+            let mut sw = Vec::new();
+            let disp = (tab_rel_va as i64 - (rel_sw_va as i64 + 7)) as i32;
+            sw.extend_from_slice(&[0x48, 0x8d, 0x1d]);
+            sw.extend_from_slice(&disp.to_le_bytes());
+            sw.extend_from_slice(&[0x83, 0xe1, 0x03]); // and ecx, 3
+            sw.extend_from_slice(&[0x48, 0x63, 0x04, 0x8b]); // movsxd rax, dword ptr [rbx + rcx*4]
+            sw.extend_from_slice(&[0x48, 0x01, 0xd8]); // add rax, rbx
+            sw.extend_from_slice(&[0xff, 0xe0]); // jmp rax
+            img.bytes_mut()[0x1040..0x1040 + sw.len()].copy_from_slice(&sw);
+        }
+        // 4 case handlers: `mov rdx, (i+1)*100; jmp end_pc` (preserves architectural `RAX`!)
+        for i in 0..4usize {
+            let pc = case_pc(i);
+            let off = (pc - mod_base) as usize;
+            let mut h = Vec::new();
+            h.push(0xba); // mov edx, imm32
+            h.extend_from_slice(&(((i as u32) + 1) * 100).to_le_bytes());
+            let rel_end = (end_pc as i64 - (pc as i64 + 10)) as i32;
+            h.push(0xe9);
+            h.extend_from_slice(&rel_end.to_le_bytes());
+            img.bytes_mut()[off..off + h.len()].copy_from_slice(&h);
+
+            // abs64 entry
+            let aoff = ps + i * 8;
+            img.bytes_mut()[aoff..aoff + 8].copy_from_slice(&pc.to_le_bytes());
+            // rel32 entry (relative to `tab_rel_va`)
+            let roff = ps + 0x100 + i * 4;
+            let rel = (pc as i64 - tab_rel_va as i64) as i32;
+            img.bytes_mut()[roff..roff + 4].copy_from_slice(&rel.to_le_bytes());
+        }
+        // Protect `.text` RX (`PROT_READ | PROT_EXEC`) and `.rdata` R (`PROT_READ`).
+        // SAFETY: `mod_base..mod_base+2*ps` is page-aligned inside `img`.
+        unsafe {
+            assert_eq!(
+                libc::mprotect(
+                    mod_base as *mut libc::c_void,
+                    ps,
+                    libc::PROT_READ | libc::PROT_EXEC
+                ),
+                0
+            );
+            assert_eq!(
+                libc::mprotect(rdata_va as *mut libc::c_void, ps, libc::PROT_READ),
+                0
+            );
+        }
+
+        let make_hints = || ModuleHints {
+            base: mod_base,
+            end: mod_base + (ps * 2) as u64,
+            readonly_ranges: vec![AddrRange::new(rdata_va, rdata_va + ps as u64)],
+            exec_ranges: vec![AddrRange::new(text_va, end_pc)],
+            identity: PeIdentity {
+                time_date_stamp: 0x5555_6666,
+                size_of_image: (ps * 2) as u32,
+                checksum: 0x7777_8888,
+                image_base: mod_base,
+                header_hash: 0x9999_aaaa_bbbb_cccc,
+            },
+            ..Default::default()
+        };
+        let make_cache = |disk_dir: Option<std::path::PathBuf>| {
+            let opts = Options {
+                policy: Policy::Proven,
+                features: host.features().to_core(),
+                indirect_ic: true,
+                inline_l1_indirect: true,
+                inline_ras: true,
+                fuel_poll: false,
+                ..Options::default()
+            };
+            let cfg = Config {
+                arena_size: 2 << 20,
+                arenas: 2,
+                l2_log2: 10,
+                max_threads: 4,
+                opts,
+                smc: true,
+                check_fuel: false,
+                disk_cache: disk_dir.is_some(),
+                ..Config::default()
+            };
+            let h = match disk_dir {
+                Some(d) => MacHost::with_cache_dir(d),
+                None => MacHost::new(),
+            };
+            Cache::new(h, cfg).unwrap()
+        };
+        let mut stack = vec![0u8; 0x4000];
+        let sp0 = stack.as_mut_ptr() as u64 + 0x3800;
+        let fetch = |pc: u64, dst: &mut [u8]| -> usize {
+            if pc < text_va || pc >= end_pc {
+                return 0;
+            }
+            let avail = ((end_pc - pc) as usize).min(dst.len());
+            // SAFETY: `img` covers `[mod_base, mod_base + ps)`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(pc as *const u8, dst.as_mut_ptr(), avail);
+            }
+            avail
+        };
+        let run_sw = |cache: &Cache<MacHost>, t: &mut armor_runtime::Thread, entry: u64, idx: u64| {
+            t.state.gpr = [0; 16];
+            t.state.gpr[4] = sp0;
+            t.state.gpr[RCX] = idx;
+            t.state.rip = entry;
+            t.state.mxcsr = 0x1f80;
+            t.state.fuel = u64::MAX / 2;
+            load_flags(&mut t.state, 0x202);
+            assert_eq!(cache.run(t, &fetch, Some(end_pc)), Stop::Done);
+            (t.state.gpr[RAX], t.state.gpr[2]) // (RAX = target pc, RDX = handler result)
+        };
+
+        // Cold run + save `.armorcache` v9.
+        let c1 = make_cache(Some(dir.clone()));
+        c1.add_pe_hints(make_hints());
+        let mut t1 = c1.attach().unwrap();
+        for sw in [abs_sw_va, rel_sw_va] {
+            for round in 0..2 {
+                for i in 0..4usize {
+                    let (rax, rdx) = run_sw(&c1, &mut t1, sw, i as u64);
+                    assert_eq!(
+                        rax,
+                        case_pc(i),
+                        "architectural RAX must hold exact target pc (sw={sw:#x} round={round} i={i})"
+                    );
+                    assert_eq!(rdx, ((i as u64) + 1) * 100);
+                }
+            }
+        }
+        assert_eq!(c1.stats.ic_patched.load(Relaxed), 0);
+        assert!(c1.stats.links.load(Relaxed) >= 8);
+        assert!(c1.save_disk_caches() >= 6);
+
+        // Warm reload from `.armorcache` v9: 0 compiles, exact execution & pre-linked cases!
+        let c2 = make_cache(Some(dir.clone()));
+        c2.add_pe_hints(make_hints());
+        let mut t2 = c2.attach().unwrap();
+        for sw in [abs_sw_va, rel_sw_va] {
+            for i in 0..4usize {
+                let (rax, rdx) = run_sw(&c2, &mut t2, sw, i as u64);
+                assert_eq!(rax, case_pc(i));
+                assert_eq!(rdx, ((i as u64) + 1) * 100);
+            }
+        }
+        assert_eq!(
+            c2.stats.compiles.load(Relaxed),
+            0,
+            "warm `.armorcache` jump-table reload must incur 0 compiles"
+        );
+        assert!(c2.stats.disk_loaded.load(Relaxed) >= 6);
+        assert_eq!(c2.stats.ic_patched.load(Relaxed), 0);
+
+        // NotifyMemoryProtect(RW) invalidates both live (`c1`) and disk-loaded (`c2`) jump tables!
+        // SAFETY: `rdata_va..rdata_va+ps` is page-aligned inside `img`.
+        unsafe {
+            assert_eq!(
+                libc::mprotect(
+                    rdata_va as *mut libc::c_void,
+                    ps,
+                    libc::PROT_READ | libc::PROT_WRITE
+                ),
+                0
+            );
+            // Mutate abs64 entry[2] to point to case 0 (`case_pc(0)`).
+            let entry2 = (tab64_va + 16) as *mut u64;
+            *entry2 = case_pc(0);
+        }
+        assert!(c1.invalidate_readonly_hints(rdata_va, rdata_va + ps as u64) >= 1);
+        assert!(c2.invalidate_readonly_hints(rdata_va, rdata_va + ps as u64) >= 1);
+        assert!(c1.stats.unlinks.load(Relaxed) >= 1, "live jump table unlinked on RW");
+        assert!(c2.stats.unlinks.load(Relaxed) >= 1, "disk-loaded jump table unlinked on RW");
+        assert_eq!(run_sw(&c1, &mut t1, abs_sw_va, 2), (case_pc(0), 100));
+        assert_eq!(run_sw(&c2, &mut t2, abs_sw_va, 2), (case_pc(0), 100));
+        c1.detach(t1);
+        c2.detach(t2);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

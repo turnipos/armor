@@ -1115,6 +1115,15 @@ impl<'a> Lower<'a> {
         let f = self.f;
         let n = f.insts.len();
 
+        // Account for static RO jump-table index uses before folding analyses
+        // so `jt.idx` is never folded away into a dead shift/add chain.
+        for jt in &f.jump_tables {
+            self.uses[jt.idx.0 as usize] += 1;
+        }
+        if !f.jump_tables.is_empty() {
+            self.has_stub_exits = true;
+        }
+
         // Identify cold side-exit trap blocks (`BrIf` whose `then` is a trap exit).
         let mut ab = self.ab.take().unwrap_or_default();
         let mut cold_trap_block = filled(&mut ab.cold_trap_block, f.blocks.len(), false);
@@ -1218,14 +1227,21 @@ impl<'a> Lower<'a> {
         let mut work: Vec<(u32, u32)> = empty(&mut ab.work);
         for (bi, b) in f.blocks.iter().enumerate() {
             for &v in &b.insts {
-                if f.op(v).has_effect() {
+                if f.op(v).has_effect() && !self.is_dead_jt_load(v) {
                     work.push((v.0, bi as u32));
                 }
             }
             if !cold_trap_block[bi]
                 && let Some(t) = &b.term
             {
-                t.for_each_use(|a| work.push((a.0, bi as u32)));
+                if let Some(jt) = f.jump_tables.iter().find(|jt| jt.block.0 as usize == bi)
+                    && let Term::Exit { state, .. } = t
+                {
+                    work.push((jt.idx.0, bi as u32));
+                    state.for_each(|a| work.push((a.0, bi as u32)));
+                } else {
+                    t.for_each_use(|a| work.push((a.0, bi as u32)));
+                }
             }
             work.extend(b.params.iter().map(|p| (p.0, bi as u32)));
         }
@@ -1257,7 +1273,14 @@ impl<'a> Lower<'a> {
             if !cold_trap_block[bi]
                 && let Some(t) = &b.term
             {
-                t.for_each_use(|a| self.hot_uses[a.0 as usize] += 1);
+                if let Some(jt) = f.jump_tables.iter().find(|jt| jt.block.0 as usize == bi)
+                    && let Term::Exit { state, .. } = t
+                {
+                    self.hot_uses[jt.idx.0 as usize] += 1;
+                    state.for_each(|a| self.hot_uses[a.0 as usize] += 1);
+                } else {
+                    t.for_each_use(|a| self.hot_uses[a.0 as usize] += 1);
+                }
             }
         }
 
@@ -1474,6 +1497,9 @@ impl<'a> Lower<'a> {
             if let Some(Term::Br(t, _)) = &b.term {
                 br_preds[t.0 as usize].push(bi);
             }
+        }
+        for jt in &f.jump_tables {
+            self.br_if_only[jt.idx.0 as usize] = false;
         }
         for (_, snap) in &f.snapshots {
             if let Some(fl) = snap.flags {
@@ -2062,6 +2088,9 @@ impl<'a> Lower<'a> {
                 Some(Term::BrIf { .. }) | None => {}
             }
         }
+        for jt in &f.jump_tables {
+            self.br_if_only[jt.idx.0 as usize] = false;
+        }
         for (_, snap) in &f.snapshots {
             for v in snap
                 .gpr
@@ -2631,6 +2660,9 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        for jt in &f.jump_tables {
+            self.br_if_only[jt.idx.0 as usize] = false;
+        }
         for (_, snap) in &f.snapshots {
             for &v in snap.xmm.iter().chain(snap.ymm_hi.iter()).flatten() {
                 self.lane_demand[v.0 as usize] = LANE_FULL;
@@ -2743,6 +2775,9 @@ impl<'a> Lower<'a> {
             if let Some(Term::Exit { state, .. }) = &b.term {
                 check_state(state);
             }
+        }
+        for jt in &f.jump_tables {
+            self.br_if_only[jt.idx.0 as usize] = false;
         }
         for (_, snap) in &f.snapshots {
             check_state(snap);
@@ -3823,9 +3858,72 @@ impl<'a> Lower<'a> {
     pub(super) fn terminate(&mut self, b: Block) -> Result<(), Error> {
         let f = self.f;
         match &f.block(b).term {
-            Some(Term::Exit { kind, state }) => self.exit(*kind, state, f.x87_exit(b)),
+            Some(Term::Exit { kind, state }) => self.exit(b, *kind, state, f.x87_exit(b)),
             _ => Err(Error::Internal(format!("{b} is not an exit"))),
         }
+    }
+
+    /// True if `v` is a `PROOF_READONLY_PAGE` jump-table load whose sole user
+    /// chain feeds `ExitKind::Indirect(target)` (zero other uses in code,
+    /// architectural `ExitState`, or fault/x87 snapshots), so its load can be
+    /// skipped entirely when the switch lowers to a direct jump table.
+    fn is_dead_jt_load(&self, v: Value) -> bool {
+        if self.f.jump_tables.is_empty() {
+            return false;
+        }
+        self.f.jump_tables.iter().any(|jt| {
+            if jt.load != v {
+                return false;
+            }
+            let Some(Term::Exit {
+                kind: ExitKind::Indirect(target),
+                ..
+            }) = self.f.block(jt.block).term
+            else {
+                return false;
+            };
+            if self.uses[target.0 as usize] != 1 {
+                return false;
+            }
+            if target == v {
+                return true;
+            }
+            let mut cur = target;
+            for _ in 0..4 {
+                match self.f.op(cur) {
+                    Op::Cast(_, inner) => {
+                        if self.uses[inner.0 as usize] != 1 {
+                            return false;
+                        }
+                        if inner == v {
+                            return true;
+                        }
+                        cur = inner;
+                    }
+                    Op::Bin(BinOp::Add, a, b) => {
+                        let touches = |u: Value| {
+                            u == v || matches!(self.f.op(u), Op::Cast(_, x) if x == v)
+                        };
+                        let next = if touches(a) {
+                            a
+                        } else if touches(b) {
+                            b
+                        } else {
+                            return false;
+                        };
+                        if self.uses[next.0 as usize] != 1 {
+                            return false;
+                        }
+                        if next == v {
+                            return true;
+                        }
+                        cur = next;
+                    }
+                    _ => return false,
+                }
+            }
+            false
+        })
     }
 
     // ---- small helpers ----
@@ -4800,7 +4898,9 @@ impl<'a> Lower<'a> {
         let ty = self.f.ty(v);
         let full = matches!(ty, Ty::I32 | Ty::I64);
         let op = self.f.op(v);
-        if !self.hot_live[v.0 as usize] && Self::is_deferrable_pure(op) {
+        if !self.hot_live[v.0 as usize]
+            && (Self::is_deferrable_pure(op) || self.is_dead_jt_load(v))
+        {
             return Ok(());
         }
         if Self::leaves_x87_fp(op) {
@@ -12669,6 +12769,7 @@ impl<'a> Lower<'a> {
 
     fn exit(
         &mut self,
+        b: Block,
         kind: ExitKind,
         state: &ExitState,
         x87: Option<&X87Snapshot>,
@@ -12689,6 +12790,16 @@ impl<'a> Lower<'a> {
         if self.in_loop_active && !needs_cold_recon {
             self.flush_loop_fuel();
         }
+        let jt_idx = self.f.jump_tables.iter().position(|jt| jt.block == b);
+        if let Some(jt_idx) = jt_idx {
+            let idx_val = self.f.jump_tables[jt_idx].idx;
+            self.write_back(state, Some((SCRATCH0, idx_val)), None)?;
+            if needs_cold_recon {
+                self.finish_loop_exit_cold(state);
+            }
+            self.in_loop_cold_exit = saved_cold;
+            return self.exit_tail_jump_table(jt_idx);
+        }
         let ic_reg = if self.indirect_ic { SCRATCH1 } else { SCRATCH0 };
         let (target, ret) = match kind {
             ExitKind::Indirect(t) => (Some((ic_reg, t)), None),
@@ -12706,6 +12817,104 @@ impl<'a> Lower<'a> {
         self.in_loop_cold_exit = saved_cold;
         // Only fixed registers from here on: every guest value is in its home.
         self.exit_tail(kind)
+    }
+
+    /// Lower a static RO jump-table exit (`B1a`):
+    /// - Hot (12 B): `adr lr, .Ljtab_cold; add lr, lr, x16, lsl #2; br lr`
+    ///   (plus a `fuel_poll` check on `x17` only if `fuel_poll` is enabled and
+    ///   any case targets `<= f.pc`).
+    /// - Cold (4 B/case): `.Ljtab_cold: b .Lstub_0; b .Lstub_1; ...` where each
+    ///   slot is a standard `ExitSite` linked directly by `cache.rs::link()`.
+    fn exit_tail_jump_table(&mut self, jt_idx: usize) -> Result<(), Error> {
+        let idx_val = self.f.jump_tables[jt_idx].idx;
+        let bits = self.f.ty(idx_val).bits();
+        if bits < 64 {
+            self.emit(Inst::Bitfield {
+                op: BfOp::Ubfm,
+                sz: Sz::X,
+                rd: Reg::P(SCRATCH0),
+                rn: Reg::P(SCRATCH0),
+                immr: 0,
+                imms: bits as u8 - 1,
+            });
+        }
+        let has_backedge = self.fuel_poll
+            && self.f.jump_tables[jt_idx]
+                .targets
+                .iter()
+                .any(|&g| g <= self.f.pc);
+        if has_backedge {
+            let timeout = self.label();
+            let x17 = Reg::P(SCRATCH1);
+            let st = Reg::P(STATE);
+            self.emit(Inst::Ld {
+                sz: MSz::X,
+                rt: x17,
+                rn: st,
+                off: state::FUEL as i32,
+                acq: false,
+            });
+            self.emit(Inst::Cbz {
+                nz: false,
+                sz: Sz::X,
+                rt: x17,
+                target: timeout,
+            });
+            self.emit(Inst::AddImm {
+                op: AddOp::Sub,
+                sz: Sz::X,
+                rd: x17,
+                rn: x17,
+                imm12: 1,
+                lsl12: false,
+            });
+            self.emit(Inst::St {
+                sz: MSz::X,
+                rt: x17,
+                rn: st,
+                off: state::FUEL as i32,
+                rel: false,
+            });
+            self.stubs.push(MInst::Label(timeout));
+            Self::emit_shared_trap(
+                &mut self.stubs,
+                &mut self.trap_glue_label,
+                &mut self.trap_reason_labels,
+                &mut self.trap_reason_len,
+                &mut self.labels,
+                self.f.pc,
+                Reason::Timeout,
+            );
+        }
+        let jtab = self.label();
+        let lr = Reg::P(PReg::LR);
+        self.emit(Inst::Adr {
+            rd: lr,
+            target: jtab,
+        });
+        self.alu_to(
+            AluOp::Add,
+            Sz::X,
+            lr,
+            lr,
+            Reg::P(SCRATCH0),
+            Shift::Lsl,
+            2,
+        );
+        self.emit(Inst::Br(lr));
+
+        self.stubs.push(MInst::Label(jtab));
+        let n = self.f.jump_tables[jt_idx].targets.len();
+        for i in 0..n {
+            let target = self.f.jump_tables[jt_idx].targets[i];
+            let site = self.label();
+            let stub = self.label();
+            self.stubs.push(MInst::Label(site));
+            self.stubs.push(MInst::I(Inst::B(stub)));
+            self.exits.push((site, target));
+            self.direct_stubs.push((stub, site, target, false));
+        }
+        Ok(())
     }
 
     /// The register of an i386 call's return address when its 32-bit twin

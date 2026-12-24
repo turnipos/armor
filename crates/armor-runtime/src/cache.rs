@@ -7388,10 +7388,75 @@ impl<H: Host> Cache<H> {
                         }
                         got
                     };
+                    let allow_ro_jtab = opts.policy == armor_core::policy::Policy::Proven
+                        && !pre_checked
+                        && masks == MXCSR_ALL_MASKED
+                        && !policy_hints.readonly_ranges.is_empty();
+                    let read_ro_cb = |guest_addr: u64, dst: &mut [u8]| -> bool {
+                        if dst.is_empty() {
+                            return true;
+                        }
+                        let byte_len = dst.len() as u64;
+                        let Some(guest_end) = guest_addr.checked_add(byte_len) else {
+                            return false;
+                        };
+                        let idx = policy_hints
+                            .readonly_ranges
+                            .partition_point(|r| r.start <= guest_addr);
+                        if idx == 0
+                            || !policy_hints.readonly_ranges[idx - 1]
+                                .contains_span(guest_addr, byte_len)
+                        {
+                            return false;
+                        }
+                        let host_base = if opts.mode == armor_core::Mode::X86 {
+                            opts.guest_base
+                        } else {
+                            0
+                        };
+                        let Some(host_start) = guest_addr.checked_add(host_base) else {
+                            return false;
+                        };
+                        let Some(host_end) = guest_end.checked_add(host_base) else {
+                            return false;
+                        };
+                        let mut cur = host_start;
+                        while cur < host_end {
+                            let Some(m) = self.host.query(cur) else {
+                                return false;
+                            };
+                            if !m.committed || matches!(m.prot, Prot::None) {
+                                return false;
+                            }
+                            if self.cfg.smc && writable(m.prot) {
+                                return false;
+                            }
+                            let Some(m_end) = m.base.checked_add(m.len) else {
+                                return false;
+                            };
+                            if m_end <= cur {
+                                return false;
+                            }
+                            cur = m_end.min(host_end);
+                        }
+                        // SAFETY: `self.host.query` verified every page covering
+                        // `[host_start, host_end)` is committed, readable, non-guard,
+                        // and (under SMC) read-only.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                host_start as *const u8,
+                                dst.as_mut_ptr(),
+                                dst.len(),
+                            );
+                        }
+                        true
+                    };
                     let ctx = armor_core::CompileCtx {
                         target_flags: &target_flags_cb,
                         fetch_span: allow_superblocks
                             .then_some(&fetch_span_cb as &dyn Fn(u64, &mut [u8]) -> usize),
+                        read_ro: allow_ro_jtab
+                            .then_some(&read_ro_cb as &dyn Fn(u64, &mut [u8]) -> bool),
                     };
                     let c = armor_core::translate_probed_with(
                         &mut s.scratch,
@@ -7440,7 +7505,8 @@ impl<H: Host> Cache<H> {
                         || opts.inline_l1_indirect
                         || opts.inline_ras
                         || !c.extra_spans.is_empty()
-                        || !c.flag_dep_targets.is_empty();
+                        || !c.flag_dep_targets.is_empty()
+                        || c.has_jump_table;
                     opts.in_region_loops = loops;
                     opts.checked_loop = loops;
                     opts.indirect_ic = false;
@@ -7570,12 +7636,13 @@ impl<H: Host> Cache<H> {
                     error: Error::Internal("region larger than an arena".into()),
                 });
             }
-            let used_ro_hint = c.relaxed.iter().any(|r| {
-                r.why
-                    == armor_core::policy::Provenance::Proof(
-                        armor_core::policy::PROOF_READONLY_PAGE,
-                    )
-            });
+            let used_ro_hint = !c.ro_ranges.is_empty()
+                || c.relaxed.iter().any(|r| {
+                    r.why
+                        == armor_core::policy::Provenance::Proof(
+                            armor_core::policy::PROOF_READONLY_PAGE,
+                        )
+                });
             if let Some(snap) = &hint_snap
                 && !snap.ro_used.load(Ordering::Relaxed)
                 && used_ro_hint

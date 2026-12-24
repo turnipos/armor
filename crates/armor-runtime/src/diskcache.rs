@@ -612,6 +612,7 @@ impl DiskRegion {
             entry_flags_live: self.entry_flags_live & 0x3f,
             flag_dep_targets: Vec::new(),
             extra_spans,
+            has_jump_table: false,
         }
     }
 }
@@ -2214,6 +2215,7 @@ pub(crate) fn decode_record_into(
         entry_flags_live: hdr.entry_flags_live,
         flag_dep_targets: Vec::new(),
         extra_spans,
+        has_jump_table: false,
     };
     let rf = RecordFlags {
         used_ro_hint: (hdr.flags & FLAG_USED_RO_HINT) != 0,
@@ -3123,6 +3125,10 @@ impl DiskCacheTable {
                 || c.extra_spans.as_slice().iter().any(|&(epc, elen)| {
                     self.invalidated_since(disk_seq, epc, epc.saturating_add(u64::from(elen)))
                 })
+                || (c.has_jump_table
+                    && c.ro_ranges
+                        .iter()
+                        .any(|r| self.invalidated_since(disk_seq, r.start, r.end)))
                 || (!c.flag_dep_targets.is_empty()
                     && c.exits.iter().any(|x| {
                         self.invalidated_since(disk_seq, x.target, x.target.saturating_add(1))
@@ -3130,7 +3136,7 @@ impl DiskCacheTable {
         {
             return None;
         }
-        if !c.flag_dep_targets.is_empty()
+        if (!c.flag_dep_targets.is_empty() || c.has_jump_table)
             && !c
                 .exits
                 .iter()
@@ -4214,6 +4220,7 @@ mod tests {
             spills: 0,
             relaxed: Vec::new(),
             ro_ranges: Vec::new(),
+            has_jump_table: false,
             faults: vec![(0, 12)],
             sets_mxcsr: false,
             pure_x87: false,
@@ -4705,6 +4712,7 @@ mod tests {
             entry_flags_live: 0x3f,
             flag_dep_targets: Vec::new(),
             extra_spans: ExtraSpans::default(),
+            has_jump_table: false,
             relaxed: Vec::new(),
             ro_ranges: Vec::new(),
             spills: 0,
@@ -4789,6 +4797,7 @@ mod tests {
             entry_flags_live: 0x3f,
             flag_dep_targets: Vec::new(),
             extra_spans: ExtraSpans::default(),
+            has_jump_table: false,
             relaxed: Vec::new(),
             ro_ranges: Vec::new(),
             spills: 0,

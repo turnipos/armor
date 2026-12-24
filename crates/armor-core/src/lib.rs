@@ -431,19 +431,28 @@ pub enum Stage {
     Emit,
 }
 
+/// Callback reading read-only guest bytes `[guest_addr, +dst.len())` into `dst`.
+pub type ReadRoFn<'a> = &'a dyn Fn(u64, &mut [u8]) -> bool;
+
 /// Extra runtime context for [`translate_probed_with`]: cross-region
-/// `entry_flags_live` lookup and non-contiguous superblock span fetching.
+/// `entry_flags_live` lookup, non-contiguous superblock span fetching, and
+/// read-only guest memory reads for static jump tables.
 pub struct CompileCtx<'a> {
     /// External cross-region `entry_flags_live` callback (`target_pc -> FlagSet`).
     pub target_flags: &'a dyn Fn(u64) -> ir::FlagSet,
     /// Optional non-contiguous extra-span fetcher for unconditional direct `JMP`s.
     pub fetch_span: Option<frontend::FetchSpanFn<'a>>,
+    /// Optional reader for guest bytes proven read-only via `PolicyHints::readonly_ranges`
+    /// (`guest_addr` before `Options::guest_base`, returns `true` iff `[guest_addr, +len)`
+    /// is mapped, readable, non-guard, and copied into `dst`).
+    pub read_ro: Option<ReadRoFn<'a>>,
 }
 
 impl core::fmt::Debug for CompileCtx<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CompileCtx")
             .field("has_fetch_span", &self.fetch_span.is_some())
+            .field("has_read_ro", &self.read_ro.is_some())
             .finish()
     }
 }
@@ -453,6 +462,7 @@ impl Default for CompileCtx<'static> {
         CompileCtx {
             target_flags: &|_| ir::FlagSet::ALL,
             fetch_span: None,
+            read_ro: None,
         }
     }
 }
@@ -609,23 +619,37 @@ pub fn translate_probed_with(
             },
         );
         check(&f)?;
+        let ro_len_before_jt = f.ro_ranges.len();
+        if opts.policy == policy::Policy::Proven && ctx.read_ro.is_some() {
+            policy::detect_jump_tables(&mut f, hints, ctx.read_ro, &mut s.0.policy);
+        }
         probe(Stage::Opt);
-        match backend::compile_probed(
+        let compile_opts = backend::CompileOpts {
+            fuel_poll: opts.fuel_poll,
+            in_region_loops: opts.in_region_loops,
+            checked_loop: opts.checked_loop,
+            indirect_ic: opts.indirect_ic,
+            inline_l1: opts.inline_l1_indirect && opts.mxcsr_masks == MXCSR_ALL_MASKED,
+            inline_ras: opts.inline_ras && opts.mxcsr_masks == MXCSR_ALL_MASKED,
+            wrap_guard: opts.wrap_guard && opts.mode == Mode::X86,
+            x87_fp_armed: opts.x87_fp_armed && opts.mxcsr_masks == MXCSR_ALL_MASKED,
+        };
+        let compiled = match backend::compile_probed(
             &f,
             &opts.features,
-            backend::CompileOpts {
-                fuel_poll: opts.fuel_poll,
-                in_region_loops: opts.in_region_loops,
-                checked_loop: opts.checked_loop,
-                indirect_ic: opts.indirect_ic,
-                inline_l1: opts.inline_l1_indirect && opts.mxcsr_masks == MXCSR_ALL_MASKED,
-                inline_ras: opts.inline_ras && opts.mxcsr_masks == MXCSR_ALL_MASKED,
-                wrap_guard: opts.wrap_guard && opts.mode == Mode::X86,
-                x87_fp_armed: opts.x87_fp_armed && opts.mxcsr_masks == MXCSR_ALL_MASKED,
-            },
+            compile_opts,
             probe,
             &mut s.0.backend,
         ) {
+            Err(Error::Backend(_)) if !f.jump_tables.is_empty() => {
+                // Fall back cleanly to IC if e.g. `adr lr, .Ljtab_cold` exceeded ±1 MiB.
+                f.jump_tables.clear();
+                f.ro_ranges.truncate(ro_len_before_jt);
+                backend::compile_probed(&f, &opts.features, compile_opts, probe, &mut s.0.backend)
+            }
+            r => r,
+        };
+        match compiled {
             Ok(_) | Err(Error::RegAlloc | Error::Backend(_) | Error::Unsupported { .. })
                 if extended.is_some() && !s.0.backend.looped =>
             {

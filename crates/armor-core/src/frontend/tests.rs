@@ -1743,6 +1743,7 @@ fn superblock_chains_forward_and_backward_jmps_with_guardrails() {
     let ctx = crate::CompileCtx {
         target_flags: &|_| FlagSet::ALL,
         fetch_span: Some(&fetch),
+        read_ro: None,
     };
     let opts_no_fuel = crate::Options {
         fuel_poll: false,
@@ -1819,6 +1820,7 @@ fn superblock_hot_bytes_cap_falls_back_to_span0() {
     let ctx = crate::CompileCtx {
         target_flags: &|_| FlagSet::ALL,
         fetch_span: Some(&fetch),
+        read_ro: None,
     };
     let opts = crate::Options {
         fuel_poll: false,
