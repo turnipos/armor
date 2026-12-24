@@ -64,6 +64,7 @@ use armor_core::backend::{Compiled, ExitSite, IcKind, IcSite};
 use armor_core::ir::{ExtraSpans, MAX_EXTRA_SPAN_BYTES, MAX_EXTRA_SPANS, MAX_SUPERBLOCK_DIST};
 use armor_core::policy::{AddrRange, Policy};
 use armor_core::state;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// 8-byte file magic (`ARMORCC\0`).
 pub const MAGIC: [u8; 8] = *b"ARMORCC\0";
@@ -2311,11 +2312,17 @@ pub(crate) enum LoadState {
     Loaded,
 }
 
-/// The module's `(identity, file name, exec_ranges, code_ranges)`.
+/// The module's `(identity, file name, exec_ranges, code_ranges, ro_tainted)`.
 pub(crate) type LoadClaim = (
     u64,
     LoadState,
-    Option<(PeIdentity, String, Arc<[AddrRange]>, Vec<AddrRange>)>,
+    Option<(
+        PeIdentity,
+        String,
+        Arc<[AddrRange]>,
+        Vec<AddrRange>,
+        Arc<AtomicBool>,
+    )>,
 );
 
 /// Tombstone offset in [`Lazy::index`] for a record that failed verification.
@@ -2371,8 +2378,11 @@ pub(crate) struct LazyExec {
     index: Vec<(u32, u32)>,
     /// Remaining live entries in `index`.
     live: usize,
-    /// `hints_gen` captured at load if any record used `FLAG_USED_RO_HINT`.
-    ro_hints_gen: Option<u64>,
+    /// Per-module RO taint flag shared with `ModuleDiskCache.ro_tainted` if any
+    /// record used `FLAG_USED_RO_HINT`; flipped only when an actual
+    /// `readonly_ranges` page in this module becomes writable/non-readable or
+    /// the module unmaps (immune to unrelated DLL unloads and `.text`/`.data` protects).
+    ro_tainted: Option<Arc<AtomicBool>>,
     /// `disk_inval_seq` captured before indexing this module's file.
     load_disk_seq: u64,
 }
@@ -2381,7 +2391,7 @@ impl LazyExec {
     pub fn from_backing(
         backing: Arc<CacheBuf>,
         mut index: Vec<(u32, u32)>,
-        ro_hints_gen: Option<u64>,
+        ro_tainted: Option<Arc<AtomicBool>>,
         load_disk_seq: u64,
     ) -> Option<Self> {
         if index.is_empty() {
@@ -2393,7 +2403,7 @@ impl LazyExec {
             backing,
             index,
             live,
-            ro_hints_gen,
+            ro_tainted,
             load_disk_seq,
         })
     }
@@ -2416,7 +2426,7 @@ pub(crate) struct LazyExecCluster {
     pub img_size: u32,
     pub target_rva: u32,
     pub target_off: u32,
-    pub ro_hints_gen: Option<u64>,
+    pub ro_tainted: Option<Arc<AtomicBool>>,
     pub load_disk_seq: u64,
     pub backing: Arc<CacheBuf>,
     pub exec_ranges: Arc<[AddrRange]>,
@@ -2483,10 +2493,11 @@ pub(crate) struct ModuleDiskCache {
     /// `ProcessTerm` merges the file even with nothing new: a torn tail or
     /// [`MAX_SEGMENTS`] segments would block every mid-run append.
     pub compact: bool,
-    /// Set once any page inside this module became writable or non-readable
-    /// (`taint_writable_range`), preventing stale `used_ro_hint` / static
-    /// RO jump-table records from being staged or persisted.
-    pub ro_tainted: bool,
+    /// Set when any `readonly_ranges` page inside this module was invalidated
+    /// (`taint_ro_range`) or the module was removed, preventing stale
+    /// `used_ro_hint` / static RO jump-table records from being persisted or
+    /// demand-published from `LazyExec`.
+    pub ro_tainted: Arc<AtomicBool>,
 }
 
 impl ModuleDiskCache {
@@ -2672,7 +2683,7 @@ impl DiskCacheTable {
                 file_len: None,
                 segments: 0,
                 compact: false,
-                ro_tainted: false,
+                ro_tainted: Arc::new(AtomicBool::new(false)),
             },
         );
     }
@@ -2687,6 +2698,7 @@ impl DiskCacheTable {
             && let Some(mut m) = self.modules.remove(&base)
         {
             let end = m.end;
+            m.ro_tainted.store(true, Ordering::Release);
             self.total_staged_bytes = self.total_staged_bytes.saturating_sub(m.bytes());
             if let Some(lazy) = m.lazy.take() {
                 self.retired_lazy.push(lazy.backing);
@@ -2712,6 +2724,7 @@ impl DiskCacheTable {
         let any = !victims.is_empty();
         for b in victims {
             if let Some(mut m) = self.modules.remove(&b) {
+                m.ro_tainted.store(true, Ordering::Release);
                 self.total_staged_bytes = self.total_staged_bytes.saturating_sub(m.bytes());
                 if let Some(lazy) = m.lazy.take() {
                     self.retired_lazy.push(lazy.backing);
@@ -2724,9 +2737,11 @@ impl DiskCacheTable {
         any
     }
 
-    /// Drop any staged regions overlapping `[lo, hi)` and remove those pages
+    /// Drop any staged regions overlapping `[lo, hi)` and remove those code pages
     /// from the module's immutable `exec_ranges` (called on `VirtualProtect(RW)`,
     /// SMC write fault, `NotifyMemoryDirty`, `NotifyReadFile`, or `mark_single`).
+    /// Does NOT taint `ro_tainted` (RO data invalidation goes through
+    /// [`Self::taint_ro_range`] only when `readonly_ranges` actually changed).
     /// True when the range touched a registered module.
     pub fn taint_writable_range(&mut self, lo: u64, hi: u64) -> bool {
         if lo >= hi || self.modules.is_empty() {
@@ -2740,7 +2755,6 @@ impl DiskCacheTable {
                 continue;
             }
             touched = true;
-            m.ro_tainted = true;
             subtract_range_arc(&mut m.exec_ranges, page_lo, page_hi);
             Self::drop_staged_in_module(
                 m,
@@ -2749,9 +2763,27 @@ impl DiskCacheTable {
                 lo,
                 hi,
             );
-            // Drop any staged `used_ro_hint` regions (e.g. `.text` jump tables
-            // reading a mutated `.rdata` page in the same module) and retire
-            // `lazy_exec` if it carried RO-hinted records.
+        }
+        touched
+    }
+
+    /// Mark modules overlapping `[lo, hi)` as RO-tainted after an actual
+    /// `readonly_ranges` entry was removed/split: drops pending `used_ro_hint`
+    /// regions and flips `m.ro_tainted` so `LazyExec` skips only `used_ro_hint`
+    /// records while keeping all non-RO cached records live.
+    pub fn taint_ro_range(&mut self, lo: u64, hi: u64) -> bool {
+        if lo >= hi || self.modules.is_empty() {
+            return false;
+        }
+        let page_lo = lo & !0xfff;
+        let page_hi = hi.saturating_add(0xfff) & !0xfff;
+        let mut touched = false;
+        for m in self.modules.values_mut() {
+            if m.end <= page_lo || m.identity.image_base >= page_hi {
+                continue;
+            }
+            touched = true;
+            m.ro_tainted.store(true, Ordering::Release);
             let ro_drop: Vec<u32> = m
                 .pending
                 .iter()
@@ -2764,13 +2796,6 @@ impl DiskCacheTable {
                     m.pending_bytes = m.pending_bytes.saturating_sub(b);
                     self.total_staged_bytes = self.total_staged_bytes.saturating_sub(b);
                 }
-            }
-            if m.lazy_exec
-                .as_ref()
-                .is_some_and(|le| le.ro_hints_gen.is_some())
-                && let Some(le) = m.lazy_exec.take()
-            {
-                self.retired_lazy.push(le.backing);
             }
         }
         touched
@@ -3002,6 +3027,7 @@ impl DiskCacheTable {
                         m.filename.clone(),
                         Arc::clone(&m.exec_ranges),
                         m.code_ranges.clone(),
+                        Arc::clone(&m.ro_tainted),
                     )),
                 ))
             }
@@ -3165,14 +3191,12 @@ impl DiskCacheTable {
         {
             return None;
         }
-        if used_ro_hint && m.ro_tainted {
-            return None;
-        }
-        if c.has_jump_table
-            && !c
-                .ro_ranges
-                .iter()
-                .all(|r| r.start >= base && r.end <= m.end)
+        if used_ro_hint
+            && (m.ro_tainted.load(Ordering::Acquire)
+                || !c
+                    .ro_ranges
+                    .iter()
+                    .all(|r| r.start >= base && r.end <= m.end))
         {
             return None;
         }
@@ -3242,24 +3266,17 @@ impl DiskCacheTable {
         {
             return;
         }
-        let Some((m_end, m_ro_tainted)) = self
+        let total = self.total_staged_bytes;
+        let Some(m) = self
             .modules
-            .get(&base)
+            .get_mut(&base)
             .filter(|m| m.identity == *identity)
-            .map(|m| (m.end, m.ro_tainted))
         else {
             return;
         };
-        if r.used_ro_hint
-            && (m_ro_tainted
-                || (cur_disk_seq != disk_seq && self.invalidated_since(disk_seq, base, m_end)))
-        {
+        if r.used_ro_hint && m.ro_tainted.load(Ordering::Acquire) {
             return;
         }
-        let total = self.total_staged_bytes;
-        let Some(m) = self.modules.get_mut(&base) else {
-            return;
-        };
         if r.used_ext_flags
             && !r
                 .exits
@@ -3356,6 +3373,15 @@ impl DiskCacheTable {
         let used_ro_hint = used_ro_hint || c.has_jump_table;
         let len = c.guest_len.max(1);
         if rip >= m.end {
+            return;
+        }
+        if used_ro_hint
+            && (m.ro_tainted.load(Ordering::Acquire)
+                || !c
+                    .ro_ranges
+                    .iter()
+                    .all(|r| r.start >= m.identity.image_base && r.end <= m.end))
+        {
             return;
         }
         // Match `load_claimed_module`'s `record_all_exits_ok` check so a staged
@@ -3932,7 +3958,7 @@ impl DiskCacheTable {
             img_size: m.identity.size_of_image,
             target_rva: rva,
             target_off,
-            ro_hints_gen: le.ro_hints_gen,
+            ro_tainted: le.ro_tainted.as_ref().map(Arc::clone),
             load_disk_seq: le.load_disk_seq,
             backing: Arc::clone(&le.backing),
             exec_ranges: Arc::clone(&m.exec_ranges),
@@ -4719,7 +4745,7 @@ mod tests {
             )],
         );
         let claim = tbl.begin_load_for_pc(id.image_base + 0x1000);
-        let (_, _, Some((_, fname, _, _))) = claim.expect("registered") else {
+        let (_, _, Some((_, fname, _, _, _))) = claim.expect("registered") else {
             panic!("load claim");
         };
         assert_eq!(fname, cache_filename(&id, key.config()));
@@ -6041,5 +6067,74 @@ mod tests {
         assert_eq!(snaps.len(), 1);
         assert_eq!(snaps[0].append_at, Some(file_len));
         assert_eq!(snaps[0].pending.len(), 2);
+    }
+
+    #[test]
+    fn code_taint_preserves_ro_cache_while_ro_taint_drops_only_ro_records() {
+        let mut tbl = table_with_module();
+        let (_, _, Some((_, _, _, _, ro_flag))) = tbl.begin_load_for_pc(MOD_BASE + 0x1000).unwrap()
+        else {
+            panic!("load claim");
+        };
+        let key = sample_key(MOD_BASE);
+        let r_plain = sample_region(MOD_BASE);
+        let mut r_ro = sample_region(MOD_BASE);
+        r_ro.rip_rva = 0x2000;
+        r_ro.used_ro_hint = true;
+        let blob = encode(&key, &[r_plain, r_ro]).unwrap();
+        let le = LazyExec::from_backing(
+            Arc::new(CacheBuf::from_vec(blob)),
+            vec![(0x1000, HEADER_BYTES as u32)],
+            Some(Arc::clone(&ro_flag)),
+            0,
+        );
+        tbl.finish_load_indexed(
+            MOD_BASE,
+            vec![0x1000, 0x2000],
+            Vec::new(),
+            0,
+            None,
+            le,
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
+        // Stage one non-RO and one RO-hinted region at distinct pages.
+        let c_plain = nop_compiled(MOD_BASE + 0x3000);
+        let mut c_ro = nop_compiled(MOD_BASE + 0x4000);
+        c_ro.ro_ranges
+            .push(AddrRange::new(MOD_BASE + 0x9000, MOD_BASE + 0xa000));
+        tbl.record_compiled(MOD_BASE + 0x3000, &c_plain, false, false, false, 100);
+        tbl.record_compiled(MOD_BASE + 0x4000, &c_ro, true, false, false, 100);
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 2);
+
+        // Code/IAT/data writable taint at 0x5000 must NOT set ro_tainted, must
+        // NOT drop unrelated RO-hinted pending regions, and must NOT kill LazyExec.
+        assert!(tbl.taint_writable_range(MOD_BASE + 0x5000, MOD_BASE + 0x6000));
+        assert!(!ro_flag.load(Ordering::Acquire));
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 2);
+        assert!(tbl.lookup_lazy_exec_cluster(MOD_BASE + 0x1000, 0).is_some());
+
+        // Actual readonly_ranges taint MUST flip ro_tainted, drop only the
+        // used_ro_hint pending region, keep the non-RO pending region, and keep
+        // LazyExec alive with ro_tainted=true for non-RO warm hits.
+        assert!(tbl.taint_ro_range(MOD_BASE + 0x9000, MOD_BASE + 0xa000));
+        assert!(ro_flag.load(Ordering::Acquire));
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 1);
+        let cl = tbl
+            .lookup_lazy_exec_cluster(MOD_BASE + 0x1000, 0)
+            .expect("non-RO LazyExec must survive taint_ro_range");
+        assert!(cl.ro_tainted.unwrap().load(Ordering::Acquire));
+
+        // Subsequent used_ro_hint staging is rejected; non-RO staging still works.
+        let mut c_ro2 = nop_compiled(MOD_BASE + 0x4100);
+        c_ro2
+            .ro_ranges
+            .push(AddrRange::new(MOD_BASE + 0xa000, MOD_BASE + 0xb000));
+        tbl.record_compiled(MOD_BASE + 0x4100, &c_ro2, true, false, false, 100);
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 1);
+        let c_plain2 = nop_compiled(MOD_BASE + 0x3100);
+        tbl.record_compiled(MOD_BASE + 0x3100, &c_plain2, false, false, false, 100);
+        assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 2);
     }
 }
