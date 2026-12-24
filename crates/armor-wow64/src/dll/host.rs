@@ -525,16 +525,27 @@ fn nt_yield() {
     unsafe { NtYieldExecution() };
 }
 
+static THP_ENABLED: AtomicU8 = AtomicU8::new(0);
+
 /// Linux `madvise(MADV_HUGEPAGE)` on the 2 MiB-aligned middle of `[addr, addr + len)`, raw like
 /// `membarrier`: transparent huge pages under the code arenas cut iTLB misses; a no-op where THP is
-/// off. Advice only. `ARMOR_THP=0` skips it. Returns the syscall's result (0: advised).
+/// off. Advice only. `ARMOR_THP=0` skips it (cached once). Returns the syscall's result (0: advised).
 fn hugepage_advise(addr: u64, len: usize) -> i64 {
     const HUGE: u64 = 2 << 20;
     const MADVISE: u64 = 233;
     const MADV_HUGEPAGE: u64 = 14;
-    let mut v = [0u16; 64];
-    if matches!(env(super::rt::w!("ARMOR_THP"), &mut v), Some(n) if v[..n].iter().copied().eq("0".encode_utf16()))
-    {
+    let mut state = THP_ENABLED.load(Ordering::Relaxed);
+    if state == 0 {
+        let mut v = [0u16; 64];
+        state = if matches!(env(super::rt::w!("ARMOR_THP"), &mut v), Some(n) if v[..n].iter().copied().eq("0".encode_utf16()))
+        {
+            2
+        } else {
+            1
+        };
+        THP_ENABLED.store(state, Ordering::Relaxed);
+    }
+    if state == 2 {
         return -1;
     }
     let lo = addr.saturating_add(HUGE - 1) & !(HUGE - 1);
@@ -614,12 +625,51 @@ impl Host for Wow64Host {
             mem::PAGE_EXECUTE_READWRITE,
         )
         .map_err(|e| HostError(e as i64))? as *mut u8;
-        hugepage_advise(p as u64, len);
         Ok(CodeMem {
             exec: p,
             write: p,
             len,
         })
+    }
+
+    fn advise_huge_code(&self, exec: *const u8, len: usize) {
+        let _ = hugepage_advise(exec as u64, len);
+    }
+
+    fn advise_cold_cache(&self, ptr: *const u8, len: usize) {
+        const MADVISE: u64 = 233;
+        const MADV_DONTNEED: u64 = 4;
+        const MADV_PAGEOUT: u64 = 21;
+        if ptr.is_null() || len == 0 {
+            return;
+        }
+        let r: i64;
+        // SAFETY: advice-only Linux syscall on a read-only `.armorcache` file
+        // mapping owned by this process; pages stay mapped and fault back on demand.
+        unsafe {
+            core::arch::asm!(
+                "svc #0",
+                in("x8") MADVISE,
+                inlateout("x0") ptr as u64 => r,
+                in("x1") len as u64,
+                in("x2") MADV_PAGEOUT,
+                options(nostack),
+            );
+        }
+        if r == -22 {
+            let _fb: i64;
+            // SAFETY: fallback on kernels without MADV_PAGEOUT; advice-only on clean file view.
+            unsafe {
+                core::arch::asm!(
+                    "svc #0",
+                    in("x8") MADVISE,
+                    inlateout("x0") ptr as u64 => _fb,
+                    in("x1") len as u64,
+                    in("x2") MADV_DONTNEED,
+                    options(nostack),
+                );
+            }
+        }
     }
 
     unsafe fn discard_code(&self, exec: *const u8, len: usize) {

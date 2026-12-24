@@ -24,8 +24,8 @@ use crate::host::{BarrierMode, CodeMem, Host, HostError, MemInfo, Prot};
 use crate::l2::{EMPTY, Table};
 use crate::rt::{
     DEV_TIMEOUT, DOORBELL, FLUSH, FP_ARMED_BIT, FP_ARMED_LIVE, FP_ARMED_X87, INEXACT_BIT, ISB_REQ,
-    RAS_RESET, W_ACK_EPOCH, W_ENTERED_EPOCH, W_GLUE_CALL, W_GLUE_POLL, W_GLUE_RAS_PUSH, W_GLUE_RET,
-    W_IN_SIM, W_INEXACT, W_ISB_SEQ, W_POLL, W_RAS_EPOCH, W_XPWL, ZERO_XPWL, isb, word,
+    L2_QUIESCE, RAS_RESET, W_ACK_EPOCH, W_ENTERED_EPOCH, W_GLUE_CALL, W_GLUE_POLL, W_GLUE_RAS_PUSH,
+    W_GLUE_RET, W_IN_SIM, W_INEXACT, W_ISB_SEQ, W_POLL, W_RAS_EPOCH, W_XPWL, ZERO_XPWL, isb, word,
 };
 use crate::sync::{Guard, SpinLock};
 use crate::thread::{L1Entry, Thread, l1_of, l1_set_index, pop_ras_if, reset_ras};
@@ -1334,6 +1334,9 @@ struct Inner {
     /// `(island_idx, target_host, dst_guest)` -> `(veneer_addr, pub_seq)`.
     mxcsr_veneers: BTreeMap<(usize, u64, u64), (u64, u64)>,
     limbo_l2: Vec<*mut Table>,
+    /// Retired L2 tables already signaled with [`L2_QUIESCE`] awaiting
+    /// non-flushing quiesce verification.
+    limbo_l2_pending: Vec<*mut Table>,
     limbo_slabs: Vec<MetaSlab>,
     limbo_threads: Vec<Thread>,
     /// Number of `PROOF_SINGLE_THREAD` blocks published in the active arena.
@@ -2062,6 +2065,13 @@ pub struct Cache<H: Host> {
     ro_invalidating: AtomicU32,
     /// Timestamp (`host.now_ns()`) of the last quiescent `.armorcache` checkpoint.
     disk_checkpoint_ns: AtomicU64,
+    /// Per-arena high-water end address already advised with `MADV_HUGEPAGE`
+    /// (lazy 2 MiB bands once an arena crosses 2 MiB; reset on arena discard).
+    arena_thp_end: Vec<AtomicUsize>,
+    /// Non-zero when `limbo_l2` or `limbo_l2_pending` holds retired L2 tables.
+    has_limbo_l2: AtomicBool,
+    /// Single-owner non-blocking guard for non-flushing `limbo_l2` reclamation.
+    l2_reclaim_owner: AtomicBool,
     /// Bumped under the `disk` lock whenever an invalidation touches a
     /// registered module. A compile reads it before fetching guest bytes and
     /// stages its region only if it is unchanged at `record_compiled` (same
@@ -2079,11 +2089,11 @@ pub struct Cache<H: Host> {
     pub stats: Stats,
 }
 
-const MAX_SCRATCH_POOL: usize = 4;
+const MAX_SCRATCH_POOL: usize = 2;
 /// Cap recycled per-record decode scratches kept on each `DecodeBatch` so
-/// 33-record `LazyExec` clusters run with zero heap churn while 256-record
-/// eager chunks do not hoard excessive idle buffers.
-const MAX_BATCH_SCRATCHES: usize = 64;
+/// 33-record `LazyExec` clusters run with minimal heap churn while capping
+/// idle per-slot RAM (`<= 16 * 8 KiB = 128 KiB` code buffers).
+const MAX_BATCH_SCRATCHES: usize = 16;
 
 #[allow(clippy::large_enum_variant)]
 enum BatchItem {
@@ -2150,10 +2160,31 @@ impl DecodeBatch {
                 self.scratches.push(sc);
             }
         }
-        self.win_ranges.clear();
-        self.entries.clear();
-        self.targets.clear();
-        self.pending_exits.clear();
+        // Drop high-water eager-batch capacity (> 64) while keeping 33-entry
+        // `LazyExec` cluster capacity warm.
+        if self.items.capacity() > 64 {
+            self.items = Vec::new();
+        }
+        if self.win_ranges.capacity() > 64 {
+            self.win_ranges = Vec::new();
+        } else {
+            self.win_ranges.clear();
+        }
+        if self.entries.capacity() > 64 {
+            self.entries = Vec::new();
+        } else {
+            self.entries.clear();
+        }
+        if self.targets.capacity() > 64 {
+            self.targets = Vec::new();
+        } else {
+            self.targets.clear();
+        }
+        if self.pending_exits.capacity() > 128 {
+            self.pending_exits = Vec::new();
+        } else {
+            self.pending_exits.clear();
+        }
     }
 }
 
@@ -2870,6 +2901,7 @@ impl<H: Host> Cache<H> {
             branch_veneers: BTreeMap::new(),
             mxcsr_veneers: BTreeMap::new(),
             limbo_l2: Vec::new(),
+            limbo_l2_pending: Vec::new(),
             limbo_slabs: Vec::new(),
             limbo_threads: Vec::new(),
             st_blocks: 0,
@@ -2943,6 +2975,9 @@ impl<H: Host> Cache<H> {
             hints_gen: AtomicU64::new(0),
             ro_invalidating: AtomicU32::new(0),
             disk_checkpoint_ns: AtomicU64::new(0),
+            arena_thp_end: (0..cfg.arenas).map(|_| AtomicUsize::new(0)).collect(),
+            has_limbo_l2: AtomicBool::new(false),
+            l2_reclaim_owner: AtomicBool::new(false),
             disk_inval_seq: AtomicU64::new(0),
             cold,
             scratch_pool: CachePadded(SpinLock::new(Vec::new())),
@@ -3308,7 +3343,9 @@ impl<H: Host> Cache<H> {
         st: Option<*mut CpuState>,
         snapshots: Vec<crate::diskcache::DiskSnapshot>,
     ) -> usize {
-        use crate::diskcache::{CacheKey, MAX_MODULE_CACHE_BYTES, encode_segment, merge_encode};
+        use crate::diskcache::{
+            CacheKey, MAX_MODULE_CACHE_BYTES, encode_segment_packed, merge_encode_packed,
+        };
         let mut total_saved = 0usize;
         let host_features = self.host.features();
         for snap in snapshots {
@@ -3322,7 +3359,7 @@ impl<H: Host> Cache<H> {
             // Mid-run checkpoint: one new segment on the end of the file, if it
             // is still the file this process last read or wrote.
             if let Some(at) = snap.append_at {
-                let Some((seg, n)) = encode_segment(
+                let Some((seg, n)) = encode_segment_packed(
                     &key,
                     &snap.exec_ranges,
                     &snap.pending,
@@ -3380,7 +3417,7 @@ impl<H: Host> Cache<H> {
             } else {
                 None
             };
-            let merged = merge_encode(
+            let merged = merge_encode_packed(
                 &key,
                 existing.as_deref(),
                 &snap.exec_ranges,
@@ -3388,6 +3425,9 @@ impl<H: Host> Cache<H> {
                 &snap.pending,
                 &snap.unaligned,
             );
+            if let Some(ex) = existing.as_ref() {
+                self.advise_cold_buf(ex);
+            }
             drop(existing);
             // Nothing survived and no file can exist: skip the empty write.
             let empty = merged.rvas.is_empty() && merged.unaligned.is_empty();
@@ -3447,7 +3487,8 @@ impl<H: Host> Cache<H> {
         const CHECKPOINT_INTERVAL_NS: u64 = 5_000_000_000;
         const QUIET_NS: u64 = 3_000_000_000;
         const MAX_MODULES_PER_TICK: usize = 8;
-        if !self.cfg.disk_cache && !self.cfg.stats_log {
+        if !self.cfg.disk_cache && !self.cfg.stats_log && !self.has_limbo_l2.load(Ordering::Relaxed)
+        {
             return;
         }
         let now = self.host.now_ns();
@@ -3472,10 +3513,13 @@ impl<H: Host> Cache<H> {
             return;
         }
         self.log_stats();
+        if self.has_limbo_l2.load(Ordering::Acquire) {
+            self.try_reclaim_limbo_l2(Some(st));
+        }
         if !self.cfg.disk_cache {
             return;
         }
-        let retired = {
+        let (retired, cold_backings) = {
             let mut d = self.cold.disk.lock_with(|| {});
             if self.has_verified.load(Ordering::Acquire) {
                 d.release_idle_lazy(now, LAZY_IDLE_NS);
@@ -3486,12 +3530,18 @@ impl<H: Host> Cache<H> {
             if !d.has_lazy_exec() {
                 self.has_lazy_exec.store(false, Ordering::Release);
             }
-            if d.has_retired_lazy() {
+            let cold = d.take_cold_advise_backings(now);
+            let ret = if d.has_retired_lazy() {
                 d.take_retired_lazy()
             } else {
                 Vec::new()
-            }
+            };
+            (ret, cold)
         };
+        for b in &cold_backings {
+            self.advise_cold_buf(b);
+        }
+        drop(cold_backings);
         if !retired.is_empty() {
             self.drain_retired_bufs(retired, false);
         }
@@ -3513,6 +3563,127 @@ impl<H: Host> Cache<H> {
             self.stats.disk_ckpts.fetch_add(1, Ordering::Relaxed);
             self.stats.disk_ckpt_ns.fetch_add(dt, Ordering::Relaxed);
             self.stats.disk_ckpt_max_ns.fetch_max(dt, Ordering::Relaxed);
+        }
+    }
+
+    /// Advise the OS to page out a mapped `.armorcache` file view so its clean
+    /// file-cache pages do not stay duplicated alongside translated JIT arenas.
+    #[inline]
+    fn advise_cold_buf(&self, buf: &crate::CacheBuf) {
+        if buf.is_mapped() && !buf.is_empty() {
+            self.host.advise_cold_cache(buf.as_ptr(), buf.len());
+        }
+    }
+
+    /// Lazily advise `MADV_HUGEPAGE` on 2 MiB-aligned code-arena bands once
+    /// arena `k` crosses 2 MiB (tiny `< 2 MiB` helper processes never fault
+    /// 2 MiB THPs). Runs lock-free outside `CodeLock`.
+    fn maybe_advise_huge_code(&self, k: usize, used_end: usize) {
+        const HUGE: usize = 2 << 20;
+        if used_end < HUGE {
+            return;
+        }
+        let Some(slot) = self.arena_thp_end.get(k) else {
+            return;
+        };
+        let base = self.arena_base(k) as usize;
+        let first_aligned = (base + HUGE - 1) & !(HUGE - 1);
+        let arena_end = (base + self.cfg.arena_size) & !(HUGE - 1);
+        let want = (base + used_end + HUGE - 1) & !(HUGE - 1);
+        let target = want.min(arena_end);
+        if target <= first_aligned {
+            return;
+        }
+        let prev = slot.load(Ordering::Relaxed);
+        let start = if prev < first_aligned {
+            first_aligned
+        } else {
+            prev
+        };
+        if target <= start {
+            return;
+        }
+        if slot
+            .compare_exchange(prev, target, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.host
+                .advise_huge_code(start as *const u8, target - start);
+        }
+    }
+
+    /// Two-phase non-blocking reclamation of retired L2 tables (`limbo_l2`)
+    /// without flushing JIT code, L1, or RAS.
+    fn try_reclaim_limbo_l2(&self, st: Option<*mut CpuState>) {
+        if self
+            .l2_reclaim_owner
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let mut to_drop: Vec<*mut Table> = Vec::new();
+        let mut need_phase1 = false;
+        let mut has_pending = false;
+        {
+            let mut g = self.lock_code(st);
+            if !g.limbo_l2_pending.is_empty() {
+                has_pending = true;
+            } else if !g.limbo_l2.is_empty() {
+                g.limbo_l2_pending = core::mem::take(&mut g.limbo_l2);
+                need_phase1 = true;
+                has_pending = true;
+            } else {
+                self.has_limbo_l2.store(false, Ordering::Release);
+            }
+        }
+        if need_phase1 {
+            match self.barrier {
+                BarrierMode::Membarrier => self.host.process_barrier(),
+                BarrierMode::Fence => fence(Ordering::SeqCst),
+            }
+            let mut signaled = 0usize;
+            // SAFETY: registered states stay valid while `each_thread` runs.
+            self.each_thread(|p| unsafe {
+                if Some(p) != st && word(p, W_IN_SIM).load(Ordering::Acquire) != 0 {
+                    word(p, W_POLL).fetch_or(L2_QUIESCE, Ordering::AcqRel);
+                    signaled += 1;
+                }
+            });
+            if signaled == 0 {
+                let mut g = self.lock_code(st);
+                to_drop = core::mem::take(&mut g.limbo_l2_pending);
+                if g.limbo_l2.is_empty() {
+                    self.has_limbo_l2.store(false, Ordering::Release);
+                }
+                has_pending = false;
+            }
+        }
+        if has_pending && !need_phase1 {
+            let mut busy = false;
+            // SAFETY: registered states stay valid while `each_thread` runs.
+            self.each_thread(|p| unsafe {
+                if Some(p) != st
+                    && word(p, W_IN_SIM).load(Ordering::Acquire) != 0
+                    && (word(p, W_POLL).load(Ordering::Acquire) & L2_QUIESCE) != 0
+                {
+                    busy = true;
+                }
+            });
+            if !busy {
+                let mut g = self.lock_code(st);
+                to_drop = core::mem::take(&mut g.limbo_l2_pending);
+                if g.limbo_l2.is_empty() {
+                    self.has_limbo_l2.store(false, Ordering::Release);
+                }
+            }
+        }
+        self.l2_reclaim_owner.store(false, Ordering::Release);
+        for t in to_drop {
+            // SAFETY: swapped out before the Dekker barrier and every thread
+            // that was in simulation has either reached a poll boundary or left
+            // simulation, so no reader holds `&Table`.
+            drop(unsafe { Box::from_raw(t) });
         }
     }
 
@@ -5196,7 +5367,11 @@ impl<H: Host> Cache<H> {
     pub unsafe fn ack_if_flush(&self, st: *mut CpuState) -> bool {
         // SAFETY: `st` is the calling thread's registered state.
         let poll = unsafe { word(st, W_POLL) };
-        if poll.load(Ordering::Acquire) & FLUSH == 0 {
+        let bits = poll.load(Ordering::Acquire);
+        if bits & L2_QUIESCE != 0 {
+            poll.fetch_and(!L2_QUIESCE, Ordering::AcqRel);
+        }
+        if bits & FLUSH == 0 {
             return false;
         }
         poll.fetch_and(!FLUSH, Ordering::AcqRel);
@@ -5240,6 +5415,9 @@ impl<H: Host> Cache<H> {
         if p & FLUSH != 0 {
             // SAFETY: as above.
             unsafe { self.ack_if_flush(st) };
+        }
+        if p & L2_QUIESCE != 0 {
+            poll.fetch_and(!L2_QUIESCE, Ordering::AcqRel);
         }
         if p & ISB_REQ != 0 {
             poll.fetch_and(!ISB_REQ, Ordering::AcqRel);
@@ -5345,8 +5523,15 @@ impl<H: Host> Cache<H> {
     }
 
     fn leave_sim(&self, st: *mut CpuState) {
-        // SAFETY: as above.
-        unsafe { word(st, W_IN_SIM).store(0, Ordering::Release) };
+        // SAFETY: the calling thread's registered state; leaving simulation
+        // proves no `&Table` reference is live on this thread.
+        unsafe {
+            let poll = word(st, W_POLL);
+            if poll.load(Ordering::Relaxed) & L2_QUIESCE != 0 {
+                poll.fetch_and(!L2_QUIESCE, Ordering::AcqRel);
+            }
+            word(st, W_IN_SIM).store(0, Ordering::Release);
+        }
     }
 
     // ---- lookups ----
@@ -6231,6 +6416,10 @@ impl<H: Host> Cache<H> {
             drop(exec_spans);
             drop(verified_spans);
             let backing = Arc::new(buf);
+            // `index_module` just read 100% of the `.armorcache` file for CRC
+            // and span validation; page out the cold file view immediately so
+            // only demand-published clusters stay resident in page-cache RAM.
+            self.advise_cold_buf(&backing);
             let lazy = if any_verified {
                 Lazy::from_backing(Arc::clone(&backing), lazy_index)
             } else {
@@ -6258,16 +6447,17 @@ impl<H: Host> Cache<H> {
                 self.has_verified.store(true, Ordering::Release);
             }
             if has_le {
-                // Pre-size L2 ONCE for the installed `LazyExec` working set so
-                // warming hundreds of thousands of blocks does not trigger
-                // repeated sequential L2 doublings into `limbo_l2`.
-                let pre_size = lazy_exec_count.min(1 << 19);
+                // Pre-size L2 up to 32K slots (1 MiB) for the initial `LazyExec`
+                // working set instead of 16 MiB upfront; if the game warms more
+                // blocks, L2 grows on demand and `try_reclaim_limbo_l2` frees old tables.
+                let pre_size = lazy_exec_count.min(32_768);
                 {
                     let mut g = self.lock_code(Some(st));
                     if let Some(bigger) = self.l2().grown_for(pre_size) {
                         let bigger = Box::into_raw(Box::new(bigger));
                         let old = self.shared.l2.swap(bigger, Ordering::AcqRel);
                         g.limbo_l2.push(old);
+                        self.has_limbo_l2.store(true, Ordering::Release);
                         self.stats.l2_grows.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -6351,6 +6541,9 @@ impl<H: Host> Cache<H> {
             loaded_bytes += sp.byte_len();
             lazy_index.push((sp.rip_rva, sp.start));
         }
+        // Page out the read-only file mapping immediately after eager decode
+        // so its clean file-cache pages do not duplicate the JIT code arena.
+        self.advise_cold_buf(&buf);
         // Keep the zero-copy `CacheBuf` in `Lazy` iff verified records exist;
         // otherwise `buf` drops right here (zero lingering file views!).
         let lazy = if any_verified {
@@ -6410,7 +6603,7 @@ impl<H: Host> Cache<H> {
             .cold
             .disk
             .lock_with(|| {})
-            .lookup_lazy_exec_cluster(rip)?;
+            .lookup_lazy_exec_cluster(rip, self.host.now_ns())?;
         let base = cluster.base;
         let identity = cluster.identity;
         let backing = cluster.backing;
@@ -7085,6 +7278,7 @@ impl<H: Host> Cache<H> {
                 let bigger = Box::into_raw(Box::new(bigger));
                 let old = self.shared.l2.swap(bigger, Ordering::AcqRel);
                 g.limbo_l2.push(old);
+                self.has_limbo_l2.store(true, Ordering::Release);
                 self.stats.l2_grows.fetch_add(1, Ordering::Relaxed);
             }
             for &(r_rip, tagged_entry) in &batch.entries {
@@ -7094,6 +7288,7 @@ impl<H: Host> Cache<H> {
                     unsafe { (*bigger).insert(r_rip, tagged_entry) };
                     let old = self.shared.l2.swap(bigger, Ordering::AcqRel);
                     g.limbo_l2.push(old);
+                    self.has_limbo_l2.store(true, Ordering::Release);
                     self.stats.l2_grows.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -7111,8 +7306,13 @@ impl<H: Host> Cache<H> {
                     .fetch_add(prelinked_count, Ordering::Relaxed);
             }
         }
+        let thp_k = g.active;
+        let thp_used = g.arenas[thp_k].used;
         // Release `CodeLock` before reclaiming/dropping decoded buffers.
         drop(g);
+        if loaded_count > 0 {
+            self.maybe_advise_huge_code(thp_k, thp_used);
+        }
         drop(guard);
         (processed, loaded_count)
     }
@@ -7853,26 +8053,26 @@ impl<H: Host> Cache<H> {
                     cur_seq,
                 );
                 target.and_then(|st_tgt| {
-                    let mut r = crate::diskcache::DiskRegion::from_compiled(
+                    let verify = if st_tgt.needs_verify {
+                        let bytes = &slot.buf[..len];
+                        if bytes.len() as u64 != c.guest_len {
+                            return None;
+                        }
+                        Some((fingerprint(&policy_hints, c.guest_len), bytes))
+                    } else {
+                        None
+                    };
+                    let r = crate::diskcache::PackedRecord::from_compiled(
                         st_tgt.base,
                         st_tgt.identity.size_of_image,
                         rip,
                         &c,
                         used_ro_hint,
                         compiled_loop,
+                        !split.is_empty(),
+                        Some(uses_fp),
+                        verify,
                     )?;
-                    r.split = !split.is_empty();
-                    r.uses_fp = Some(uses_fp);
-                    if st_tgt.needs_verify {
-                        let bytes = &slot.buf[..len];
-                        if bytes.len() as u64 != c.guest_len {
-                            return None;
-                        }
-                        r.verify = Some(crate::diskcache::Verify {
-                            hints: fingerprint(&policy_hints, c.guest_len),
-                            bytes: bytes.to_vec(),
-                        });
-                    }
                     Some((st_tgt.base, st_tgt.identity, r))
                 })
             } else {
@@ -8014,15 +8214,18 @@ impl<H: Host> Cache<H> {
                 .info();
             let l1_host = pub_info.l1_host();
             let (pub_seq, reused) = pub_info.pub_seq_reused();
+            let thp_k = g.active;
+            let thp_used = g.arenas[thp_k].used;
             drop(g);
+            self.maybe_advise_huge_code(thp_k, thp_used);
             if from_disk_hit {
                 slot.decode.reclaim(c);
                 self.stats.disk_verified.fetch_add(1, Ordering::Relaxed);
             } else if let Some((base, id, r)) = staged
-                && (!r.used_ro_hint || self.hints_gen.load(Ordering::Acquire) == hints_gen)
+                && (!r.used_ro_hint() || self.hints_gen.load(Ordering::Acquire) == hints_gen)
             {
                 let cur_seq = self.disk_inval_seq.load(Ordering::Acquire);
-                self.cold.disk.lock_with(|| {}).insert_staged_region(
+                self.cold.disk.lock_with(|| {}).insert_staged_packed(
                     base,
                     &id,
                     r,
@@ -8266,6 +8469,7 @@ impl<H: Host> Cache<H> {
                 unsafe { (*bigger).insert(rip, tagged) };
                 let old = self.shared.l2.swap(bigger, Ordering::AcqRel);
                 g.limbo_l2.push(old);
+                self.has_limbo_l2.store(true, Ordering::Release);
                 self.stats.l2_grows.fetch_add(1, Ordering::Relaxed);
             }
         } else {
@@ -11010,11 +11214,15 @@ impl<H: Host> Cache<H> {
                     to_discard.push((k, self.arena_base(k), ec_mask));
                 }
             }
-            for t in core::mem::take(&mut g.limbo_l2) {
+            for t in core::mem::take(&mut g.limbo_l2)
+                .into_iter()
+                .chain(core::mem::take(&mut g.limbo_l2_pending))
+            {
                 // SAFETY: unreachable since the swap, and every thread in
                 // simulation acked after it.
                 drop(unsafe { Box::from_raw(t) });
             }
+            self.has_limbo_l2.store(false, Ordering::Release);
             g.limbo_slabs.clear();
             let limbo_threads = core::mem::take(&mut g.limbo_threads);
             // Drop physical pages of retired arenas before handing them back to
@@ -11024,7 +11232,10 @@ impl<H: Host> Cache<H> {
                 // SAFETY: all threads acked past the flush epoch; `lt` is unreferenced.
                 unsafe { lt.free_ras(&self.host) };
             }
-            for &(_, base, ec_mask) in &to_discard {
+            for &(k, base, ec_mask) in &to_discard {
+                if let Some(slot) = self.arena_thp_end.get(k) {
+                    slot.store(0, Ordering::Release);
+                }
                 if ec_mask == 0 {
                     // SAFETY: all threads acked past the flush epoch; arena `k` is not
                     // yet in `g.free` so no thread can execute or allocate from it.
@@ -11139,7 +11350,7 @@ impl<H: Host> ForkGuard<'_, H> {
 impl<H: Host> Drop for Cache<H> {
     fn drop(&mut self) {
         let mut g = self.code.lock_with(|| {});
-        for &t in &g.limbo_l2 {
+        for &t in g.limbo_l2.iter().chain(g.limbo_l2_pending.iter()) {
             // SAFETY: owned tables, no readers left (the cache is going away).
             drop(unsafe { Box::from_raw(t) });
         }
@@ -13843,5 +14054,74 @@ mod tests {
             "Cache<ClockHost> grew to {} bytes (> 1792 B __chkstk budget)",
             core::mem::size_of::<Cache<ClockHost>>(),
         );
+    }
+
+    #[test]
+    fn limbo_l2_reclaims_without_flushing_code_or_l1() {
+        let c = clock_cache();
+        let mut t1 = c.attach().unwrap();
+        let mut t2 = c.attach().unwrap();
+        let st1: *mut CpuState = &mut *t1.state;
+        let st2: *mut CpuState = &mut *t2.state;
+        let epoch0 = c.epoch();
+
+        // Force an L2 swap into `limbo_l2` without flushing.
+        {
+            let mut g = c.lock_code(Some(st1));
+            let bigger = Box::into_raw(Box::new(c.l2().grown()));
+            let old = c.shared.l2.swap(bigger, Ordering::AcqRel);
+            g.limbo_l2.push(old);
+            c.has_limbo_l2.store(true, Ordering::Release);
+            assert_eq!(g.limbo_l2.len(), 1);
+        }
+
+        // Case 1: t2 is out of simulation (W_IN_SIM == 0) -> immediate single-call reclaim!
+        c.try_reclaim_limbo_l2(Some(st1));
+        {
+            let g = c.lock_code(Some(st1));
+            assert!(g.limbo_l2.is_empty() && g.limbo_l2_pending.is_empty());
+        }
+        assert_eq!(c.epoch(), epoch0, "must not bump flush epoch");
+        assert_eq!(c.stats.flushes.load(Ordering::Relaxed), 0);
+
+        // Case 2: t2 IS in simulation (W_IN_SIM == 1) -> phase 1 sets L2_QUIESCE,
+        // keeps table alive while busy, then phase 2 frees it once t2 polls.
+        c.enter_sim(st2);
+        {
+            let mut g = c.lock_code(Some(st1));
+            let bigger = Box::into_raw(Box::new(c.l2().grown()));
+            let old = c.shared.l2.swap(bigger, Ordering::AcqRel);
+            g.limbo_l2.push(old);
+            c.has_limbo_l2.store(true, Ordering::Release);
+        }
+        c.try_reclaim_limbo_l2(Some(st1));
+        {
+            let g = c.lock_code(Some(st1));
+            assert!(g.limbo_l2.is_empty());
+            assert_eq!(g.limbo_l2_pending.len(), 1, "must wait for active t2");
+        }
+        // SAFETY: `st2` is a live registered thread state.
+        let poll1 = unsafe { word(st2, W_POLL).load(Ordering::Acquire) };
+        assert_ne!(poll1 & L2_QUIESCE, 0);
+        // Second call while t2 still hasn't polled keeps table alive.
+        c.try_reclaim_limbo_l2(Some(st1));
+        assert_eq!(c.lock_code(Some(st1)).limbo_l2_pending.len(), 1);
+        // t2 reaches a guest poll boundary (clears L2_QUIESCE, does NOT clear L1/RAS).
+        assert!(c.serve_poll(st2).is_none());
+        // SAFETY: `st2` cleared L2_QUIESCE in `serve_poll`.
+        let poll2 = unsafe { word(st2, W_POLL).load(Ordering::Acquire) };
+        assert_eq!(poll2 & L2_QUIESCE, 0);
+        // Phase 2 now reclaims cleanly with 0 flushes.
+        c.try_reclaim_limbo_l2(Some(st1));
+        {
+            let g = c.lock_code(Some(st1));
+            assert!(g.limbo_l2.is_empty() && g.limbo_l2_pending.is_empty());
+        }
+        assert!(!c.has_limbo_l2.load(Ordering::Acquire));
+        assert_eq!(c.epoch(), epoch0);
+        assert_eq!(c.stats.flushes.load(Ordering::Relaxed), 0);
+        c.leave_sim(st2);
+        c.detach(t2);
+        c.detach(t1);
     }
 }

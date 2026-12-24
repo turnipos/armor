@@ -142,6 +142,10 @@ pub struct MacHost {
     pub doorbells: AtomicU64,
     /// Fence mode is the only mode on macOS (no membarrier).
     pub process_barriers: AtomicU64,
+    /// Number of `advise_cold_cache` calls observed (for cache RSS tests).
+    pub cold_cache_advises: AtomicU64,
+    /// Number of `advise_huge_code` calls observed (for lazy THP tests).
+    pub huge_code_advises: AtomicU64,
     pub on_doorbell: Option<DoorbellHook>,
     pub xpwl: Option<Arc<AtomicU32>>,
     pub on_drain: Option<DrainHook>,
@@ -528,6 +532,18 @@ impl Host for MacHost {
     fn is_native(&self, rip: u64) -> bool {
         self.native_range
             .is_some_and(|(lo, hi)| rip >= lo && rip < hi)
+    }
+
+    fn advise_huge_code(&self, _exec: *const u8, _len: usize) {
+        self.huge_code_advises.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn advise_cold_cache(&self, ptr: *const u8, len: usize) {
+        self.cold_cache_advises.fetch_add(1, Ordering::Relaxed);
+        if !ptr.is_null() && len != 0 {
+            // SAFETY: advice-only on a read-only file mapping owned by this process.
+            unsafe { libc::madvise(ptr.cast_mut().cast(), len, libc::MADV_DONTNEED) };
+        }
     }
 
     fn cache_append(&self, name: &str, expected_len: usize, data: &[u8]) -> bool {

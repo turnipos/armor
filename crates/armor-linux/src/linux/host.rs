@@ -420,21 +420,39 @@ impl Host for LinuxHost {
             return Err(HostError(errno()));
         }
         armor_runtime::sync::set_yield_hook(std::thread::yield_now);
-        // Transparent huge pages under the code arenas (2 MiB-aligned middle;
-        // advice only, a no-op where THP is off).
-        const HUGE: usize = 2 << 20;
-        let lo = (p as usize).next_multiple_of(HUGE);
-        let hi = (p as usize + len) & !(HUGE - 1);
-        if hi > lo && std::env::var_os("ARMOR_THP").is_none_or(|v| v != "0") {
-            // SAFETY: advice on memory we just mapped.
-            unsafe { libc::madvise(lo as *mut libc::c_void, hi - lo, libc::MADV_HUGEPAGE) };
-        }
         invalidate_host_maps();
         Ok(CodeMem {
             exec: p.cast(),
             write: p.cast(),
             len,
         })
+    }
+
+    fn advise_huge_code(&self, exec: *const u8, len: usize) {
+        static THP_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*THP_ON.get_or_init(|| std::env::var_os("ARMOR_THP").is_none_or(|v| v != "0")) {
+            return;
+        }
+        const HUGE: usize = 2 << 20;
+        let lo = (exec as usize).next_multiple_of(HUGE);
+        let hi = (exec as usize + len) & !(HUGE - 1);
+        if hi > lo {
+            // SAFETY: advice-only on our code arena mapping.
+            unsafe { libc::madvise(lo as *mut libc::c_void, hi - lo, libc::MADV_HUGEPAGE) };
+        }
+    }
+
+    fn advise_cold_cache(&self, ptr: *const u8, len: usize) {
+        const MADV_PAGEOUT: libc::c_int = 21;
+        if ptr.is_null() || len == 0 {
+            return;
+        }
+        // SAFETY: advice-only on a read-only file mapping owned by this process.
+        let r = unsafe { libc::madvise(ptr.cast_mut().cast(), len, MADV_PAGEOUT) };
+        if r != 0 && errno() == libc::EINVAL as i64 {
+            // SAFETY: fallback on kernels without MADV_PAGEOUT.
+            unsafe { libc::madvise(ptr.cast_mut().cast(), len, libc::MADV_DONTNEED) };
+        }
     }
 
     unsafe fn write_code(&self, exec: *const u8, bytes: &[u8]) {
