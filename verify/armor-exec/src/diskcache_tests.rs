@@ -2240,3 +2240,436 @@ fn superblock_never_chains_into_unwindless_or_volatile_span() {
     }
     drop(map);
 }
+
+/// Wave 3 `LazyExec` end-to-end test (> 8,192 immutable exec records):
+/// 1. Encodes 8,500 real translated functions (`> LAZY_EXEC_THRESHOLD = 8_192`)
+///    into a v9 `.armorcache` file, including a direct-call edge (`fn_0 -> fn_1200`,
+///    19.2 KiB away inside the same 64 KiB window).
+/// 2. First warm miss loads the file lazily (`disk_files_loaded == 1`, `compiles == 0`)
+///    and demand-publishes only a tight cluster (`<= 33` records, NOT all 8,500!),
+///    pulling the in-window direct callee into the cluster and pre-linking it.
+/// 3. Warm hits inside the cluster hit L2 directly (`compiles == 0`, `disk_loaded` flat).
+/// 4. Missing in a distant 64 KiB window demand-publishes a second tight cluster
+///    (`compiles == 0`, `disk_files_loaded` still `1`).
+/// 5. SMC invalidation on an unpublished `LazyExec` record tombstones it so executing
+///    the mutated guest bytes compiles fresh (`compiles == 1`, returns new value),
+///    while an untouched page still demand-publishes from `LazyExec` with 0 compiles.
+/// 6. `ProcessTerm` (`save_disk_caches`) drains all `Arc<CacheBuf>` views and cleanly
+///    renames the updated `.armorcache`; a third warm run loads the updated record with
+///    0 compiles, and a clean warm exit writes 0 bytes.
+#[test]
+fn lazy_exec_demand_cluster_warm_hits_smc_invalidation_and_clean_rename() {
+    use armor_core::policy::AddrRange;
+    use armor_runtime::diskcache::{
+        CacheKey, DEFAULT_BUILD_TAG, DiskRegion, LAZY_EXEC_THRESHOLD, encode,
+    };
+    use armor_runtime::hints::{ModuleHints, PeIdentity};
+
+    fault::install().expect("install fault handler");
+    let dir = TempDir::new("lazy_exec");
+    let base = 0x1_4800_0000u64;
+    const N: usize = LAZY_EXEC_THRESHOLD + 308; // 8,500 records (> 8,192)
+    const STRIDE: usize = 16;
+    const CALLEE_IDX: usize = 1_200; // 19.2 KiB after fn_0 (same 64 KiB window)
+    const FAR_IDX: usize = 6_000; // 96 KiB after fn_0 (different 64 KiB window)
+    const SMC_IDX: usize = 4_000; // unpublished when invalidated
+    const CLEAN_IDX: usize = 7_500; // clean page after SMC invalidation
+
+    let size = (0x1000 + N * STRIDE + 0x2000).next_multiple_of(0x1000);
+    let mut img = vec![0xccu8; size];
+
+    // fn_0: `jmp fn_{CALLEE_IDX}` (direct tail-jump exit 19.2 KiB away, inside 64 KiB window).
+    let pc0 = base + 0x1000;
+    let pc_callee = base + 0x1000 + (CALLEE_IDX * STRIDE) as u64;
+    let rel = (pc_callee as i64 - (pc0 as i64 + 5)) as i32;
+    img[0x1000] = 0xe9;
+    img[0x1001..0x1005].copy_from_slice(&rel.to_le_bytes());
+    img[0x1005] = 0x90;
+
+    // fn_k (k >= 1): `mov eax, (k + 100); ret` (6 bytes).
+    for k in 1..N {
+        let off = 0x1000 + k * STRIDE;
+        img[off] = 0xb8;
+        img[off + 1..off + 5].copy_from_slice(&((k as u32) + 100).to_le_bytes());
+        img[off + 5] = 0xc3;
+    }
+
+    let id = PeIdentity {
+        image_base: base,
+        time_date_stamp: 0x6700_a101,
+        size_of_image: size as u32,
+        checksum: 0x5555_aaaa,
+        header_hash: 0x1a2e_e8ec_0000_0001,
+    };
+    let hints = ModuleHints {
+        base,
+        end: base + size as u64,
+        identity: id,
+        exec_ranges: vec![AddrRange::new(base + 0x1000, base + size as u64)],
+        code_ranges: vec![AddrRange::new(base + 0x1000, base + size as u64)],
+        ..ModuleHints::default()
+    };
+    let opts = Options {
+        policy: Policy::Proven,
+        fuel_poll: false,
+        ..Options::default()
+    };
+    let mut cfg = cache_cfg(opts, DEFAULT_BUILD_TAG);
+    cfg.arena_size = 16 << 20;
+
+    // Pre-populate a valid v9 `.armorcache` file with all 8,500 real translated records.
+    let host = MacHost::with_cache_dir(&dir.0);
+    let key = CacheKey::for_module(DEFAULT_BUILD_TAG, &cfg, host.features(), id);
+    let mut regions = Vec::with_capacity(N);
+    let mut scratch = armor_core::Scratch::new();
+    let policy_hints = armor_core::policy::PolicyHints::EMPTY;
+    for k in 0..N {
+        let off = 0x1000 + k * STRIDE;
+        let rip = base + off as u64;
+        let c = armor_core::translate_with_scratch(
+            &mut scratch,
+            &img[off..off + 6],
+            rip,
+            &opts,
+            &|_| false,
+            &policy_hints,
+        )
+        .expect("translate fn");
+        let r = DiskRegion::from_compiled(base, size as u32, rip, &c, false, false)
+            .expect("disk region");
+        regions.push(r);
+    }
+    let blob = encode(&key, &regions).expect("encode 8500-region v9 cache");
+    let fname = armor_runtime::diskcache::cache_filename(&id, key.config());
+    assert!(host.cache_write_atomic(&fname, &blob));
+
+    let mut mem = vec![0u64; 0x1000];
+    let stack_top = (mem.as_mut_ptr() as u64 + 0x4000) & !15;
+    let stop = base + 0x800;
+    let run_fn = |c: &Cache<MacHost>, t: &mut armor_runtime::Thread, image: &[u8], idx: usize| {
+        // SAFETY: `stack_top` lies inside `mem`.
+        unsafe { *(stack_top as *mut u64) = stop };
+        t.state.rip = base + 0x1000 + (idx * STRIDE) as u64;
+        t.state.gpr[0] = 0;
+        t.state.gpr[4] = stack_top;
+        t.state.fuel = 1_000_000;
+        t.state.mxcsr = 0x1f80;
+        let fetch = slice_fetch(base, image);
+        assert_eq!(c.run(t, &fetch, Some(stop)), Stop::Done);
+        t.state.gpr[0]
+    };
+
+    // --- Run 1: Demand-paged LazyExec load + tight cluster + warm hits + SMC + rename ---
+    let c1 = Cache::new(MacHost::with_cache_dir(&dir.0), cfg).expect("cache1");
+    c1.add_pe_hints(hints.clone());
+    let mut t1 = c1.attach().expect("attach1");
+
+    // 1. First miss at fn_0 calls fn_{CALLEE_IDX} (19.2 KiB away, inside 64 KiB window).
+    assert_eq!(run_fn(&c1, &mut t1, &img, 0), (CALLEE_IDX as u64) + 100);
+    assert_eq!(stat(&c1.stats.compiles), 0, "first miss must hit LazyExec");
+    assert_eq!(stat(&c1.stats.disk_files_loaded), 1);
+    let loaded_after_1 = stat(&c1.stats.disk_loaded);
+    assert!(
+        (2..=33).contains(&loaded_after_1),
+        "expected tight demand cluster (2..=33), got {loaded_after_1}"
+    );
+    assert!(
+        c1.lookup(pc_callee).is_some(),
+        "in-window direct-exit callee must be clustered and published with fn_0"
+    );
+    assert!(
+        stat(&c1.stats.links) >= 1,
+        "intra-cluster direct edge fn_0 -> fn_callee must be pre-linked"
+    );
+
+    // 2. Warm hits on contiguous neighbors already in cluster 1: 0 compiles, 0 new disk_loaded.
+    for k in 1..=8 {
+        assert_eq!(run_fn(&c1, &mut t1, &img, k), (k as u64) + 100);
+    }
+    assert_eq!(stat(&c1.stats.compiles), 0);
+    assert_eq!(stat(&c1.stats.disk_loaded), loaded_after_1);
+
+    // 3. Miss in a distant 64 KiB window: demand-publishes cluster 2, still 0 compiles!
+    assert_eq!(run_fn(&c1, &mut t1, &img, FAR_IDX), (FAR_IDX as u64) + 100);
+    assert_eq!(stat(&c1.stats.compiles), 0);
+    assert_eq!(stat(&c1.stats.disk_files_loaded), 1);
+    let loaded_after_2 = stat(&c1.stats.disk_loaded);
+    assert!(
+        loaded_after_2 > loaded_after_1 && loaded_after_2 <= loaded_after_1 + 33,
+        "second cluster grew disk_loaded from {loaded_after_1} to {loaded_after_2}"
+    );
+
+    // 4. SMC invalidation on UNPUBLISHED LazyExec record `SMC_IDX`: mutate bytes,
+    //    invalidate, and verify fresh compile produces the updated value (never stale!).
+    let smc_off = 0x1000 + SMC_IDX * STRIDE;
+    let smc_pc = base + smc_off as u64;
+    assert!(
+        c1.lookup(smc_pc).is_none(),
+        "SMC_IDX must start unpublished"
+    );
+    img[smc_off + 1..smc_off + 5].copy_from_slice(&999_999u32.to_le_bytes());
+    c1.invalidate(Some(&mut t1), smc_pc, smc_pc + 6);
+    assert_eq!(run_fn(&c1, &mut t1, &img, SMC_IDX), 999_999);
+    assert_eq!(
+        stat(&c1.stats.compiles),
+        1,
+        "invalidated LazyExec record must cold-compile fresh bytes"
+    );
+
+    // An untouched distant page must STILL demand-publish cleanly from LazyExec (0 new compiles).
+    assert_eq!(
+        run_fn(&c1, &mut t1, &img, CLEAN_IDX),
+        (CLEAN_IDX as u64) + 100
+    );
+    assert_eq!(stat(&c1.stats.compiles), 1);
+
+    c1.detach(t1);
+
+    // 5. `ProcessTerm` save: drains LazyExec `Arc<CacheBuf>` views before atomic rename!
+    let saved = c1.save_disk_caches();
+    assert_eq!(
+        saved, N,
+        "all {N} records (including updated SMC_IDX) saved"
+    );
+    assert_eq!(stat(&c1.stats.disk_rewrites), 1);
+
+    // --- Run 2: Fresh Cache over renamed `.armorcache` loads updated SMC_IDX with 0 compiles ---
+    let c2 = Cache::new(MacHost::with_cache_dir(&dir.0), cfg).expect("cache2");
+    c2.add_pe_hints(hints);
+    let mut t2 = c2.attach().expect("attach2");
+    assert_eq!(run_fn(&c2, &mut t2, &img, SMC_IDX), 999_999);
+    assert_eq!(run_fn(&c2, &mut t2, &img, 0), (CALLEE_IDX as u64) + 100);
+    assert_eq!(
+        stat(&c2.stats.compiles),
+        0,
+        "warm run after ProcessTerm rename must hit LazyExec with 0 compiles"
+    );
+    assert_eq!(stat(&c2.stats.disk_files_loaded), 1);
+    assert!(stat(&c2.stats.disk_loaded) <= 66);
+    c2.detach(t2);
+    // Clean warm exit writes nothing and drains all Arc<CacheBuf> views cleanly.
+    assert_eq!(c2.save_disk_caches(), 0);
+    drop(mem);
+}
+
+/// Wave 3 `PageRec::known_rx` + `track_spans` fast-path & `DE-RT-4` invalidation:
+/// 1. First compile on a committed `Prot::ReadExec` page queries the host once and
+///    caches `known_rx = true`; subsequent compiles on the same page issue 0 `query()` calls.
+/// 2. `begin_commit` / `end_commit` (`VirtualAlloc(MEM_COMMIT)`, `DE-RT-4`) clears
+///    `known_rx` so the next compile re-queries the host, catches a newly writable
+///    page, protects it read-only (`rec.guest = Some(...)`), and executes updated bytes.
+/// 3. `begin_protect` / `end_protect` (`VirtualProtect`) clears `known_rx` as well,
+///    and once Armor holds a writable page read-only (`rec.guest.is_some()`), further
+///    compiles on that page also take the `track_spans` fast path with 0 `query()` calls.
+#[test]
+fn known_rx_fast_path_and_invalidation_on_end_commit_and_begin_protect() {
+    use armor_runtime::{BarrierMode, CodeMem, HostError, HostFeatures, MemInfo, Prot};
+
+    struct QueryCountingHost {
+        inner: MacHost,
+        queries: AtomicU64,
+    }
+    impl QueryCountingHost {
+        fn new() -> Self {
+            Self {
+                inner: MacHost::new(),
+                queries: AtomicU64::new(0),
+            }
+        }
+        fn query_count(&self) -> u64 {
+            self.queries.load(Ordering::Relaxed)
+        }
+    }
+    impl Host for QueryCountingHost {
+        fn features(&self) -> HostFeatures {
+            self.inner.features()
+        }
+        fn code_mem(&self, len: usize) -> Result<CodeMem, HostError> {
+            self.inner.code_mem(len)
+        }
+        unsafe fn write_code(&self, exec: *const u8, bytes: &[u8]) {
+            // SAFETY: delegates directly to `MacHost::write_code`.
+            unsafe { self.inner.write_code(exec, bytes) }
+        }
+        unsafe fn flush_icache(&self, exec: *const u8, len: usize) {
+            // SAFETY: delegates directly to `MacHost::flush_icache`.
+            unsafe { self.inner.flush_icache(exec, len) }
+        }
+        fn barrier_mode(&self) -> BarrierMode {
+            self.inner.barrier_mode()
+        }
+        fn process_barrier(&self) {
+            self.inner.process_barrier()
+        }
+        fn alloc(&self, len: usize, prot: Prot) -> Result<*mut u8, HostError> {
+            self.inner.alloc(len, prot)
+        }
+        unsafe fn dealloc(&self, addr: *mut u8, len: usize) {
+            // SAFETY: delegates directly to `MacHost::dealloc`.
+            unsafe { self.inner.dealloc(addr, len) }
+        }
+        fn protect(&self, addr: u64, len: usize, prot: Prot) -> Result<Prot, HostError> {
+            self.inner.protect(addr, len, prot)
+        }
+        fn query(&self, addr: u64) -> Option<MemInfo> {
+            self.queries.fetch_add(1, Ordering::Relaxed);
+            self.inner.query(addr)
+        }
+        fn page_size(&self) -> usize {
+            self.inner.page_size()
+        }
+        fn yield_now(&self) {
+            self.inner.yield_now()
+        }
+        fn now_ns(&self) -> u64 {
+            self.inner.now_ns()
+        }
+        fn log(&self, bytes: &[u8]) {
+            self.inner.log(bytes)
+        }
+        fn env(&self, name: &str, buf: &mut [u8]) -> Option<usize> {
+            self.inner.env(name, buf)
+        }
+    }
+
+    fault::install().expect("install fault handler");
+    let host = QueryCountingHost::new();
+    let ps = host.page_size();
+    let base = 0x85_0000_0000u64;
+    let mut map = crate::host::Mapping::new(base, ps).expect("map guest page");
+    // Place 8 distinct 6-byte functions (`mov eax, imm32; ret`) at 0x20-byte offsets.
+    let write_fn = |m: &mut crate::host::Mapping, idx: usize, val: u32| {
+        let off = idx * 0x20;
+        let b = m.bytes_mut();
+        b[off] = 0xb8;
+        b[off + 1..off + 5].copy_from_slice(&val.to_le_bytes());
+        b[off + 5] = 0xc3;
+    };
+    for i in 0..8 {
+        write_fn(&mut map, i, (i as u32) + 1);
+    }
+    let rx = libc::PROT_READ | libc::PROT_EXEC;
+    let rw = libc::PROT_READ | libc::PROT_WRITE;
+    // SAFETY: `base..base+ps` is our private mapping; make it RX before first compile.
+    assert_eq!(unsafe { libc::mprotect(base as *mut _, ps, rx) }, 0);
+
+    let cfg = Config {
+        arena_size: 2 << 20,
+        arenas: 2,
+        l2_log2: 10,
+        max_threads: 4,
+        opts: Options {
+            policy: Policy::Proven,
+            fuel_poll: false,
+            ..Options::default()
+        },
+        smc: true,
+        disk_cache: false,
+        ..Config::default()
+    };
+    let c = Cache::new(host, cfg).expect("cache");
+    let mut t = c.attach().expect("attach");
+    let mut stack = [0u64; 32];
+    let stack_top = (&mut stack[16] as *mut u64) as u64;
+    let stop = base + (ps as u64) - 0x20;
+    let fetch = |pc: u64, dst: &mut [u8]| -> usize {
+        if pc < base || pc >= base + ps as u64 {
+            return 0;
+        }
+        let n = ((base + ps as u64 - pc) as usize).min(dst.len());
+        // SAFETY: `base..base+ps` stays mapped readable throughout the test.
+        unsafe { core::ptr::copy_nonoverlapping(pc as *const u8, dst.as_mut_ptr(), n) };
+        n
+    };
+    let run_slot = |c: &Cache<QueryCountingHost>, t: &mut armor_runtime::Thread, idx: usize| {
+        // SAFETY: `stack_top` lies in `stack`.
+        unsafe { *(stack_top as *mut u64) = stop };
+        t.state.rip = base + (idx * 0x20) as u64;
+        t.state.gpr[0] = 0;
+        t.state.gpr[4] = stack_top;
+        t.state.fuel = 100_000;
+        t.state.mxcsr = 0x1f80;
+        assert_eq!(c.run(t, &fetch, Some(stop)), Stop::Done);
+        t.state.gpr[0]
+    };
+
+    // 1. First compile on RX page queries the host once and sets `known_rx`.
+    let q0 = c.host.query_count();
+    assert_eq!(run_slot(&c, &mut t, 0), 1);
+    let q1 = c.host.query_count();
+    assert_eq!(q1, q0 + 1, "first RX compile must query once");
+
+    // Subsequent compiles on the same RX page hit `known_rx` fast-path: 0 `query()` calls!
+    assert_eq!(run_slot(&c, &mut t, 1), 2);
+    assert_eq!(run_slot(&c, &mut t, 2), 3);
+    assert_eq!(
+        c.host.query_count(),
+        q1,
+        "known_rx fast-path must skip host.query on subsequent compiles"
+    );
+
+    // 2. `DE-RT-4`: `VirtualAlloc(MEM_COMMIT, RW)` clears `known_rx`; next compile
+    //    must re-query, see RW, hold the page RO (`Prot::Read`), and run new code.
+    c.begin_commit(base, base + ps as u64);
+    // SAFETY: our private mapping.
+    assert_eq!(unsafe { libc::mprotect(base as *mut _, ps, rw) }, 0);
+    write_fn(&mut map, 3, 333);
+    c.end_commit(base, base + ps as u64, true, true, false);
+    assert_eq!(run_slot(&c, &mut t, 3), 333);
+    let q2 = c.host.query_count();
+    assert!(
+        q2 > q1,
+        "end_commit must clear known_rx and force host.query on next compile"
+    );
+    assert_eq!(
+        MacHost::new().query(base).map(|m| m.prot),
+        Some(Prot::Read),
+        "newly writable page after end_commit must be protected read-only by Armor"
+    );
+
+    // Next compile on the Armor-held writable page (`rec.guest.is_some()`) also skips `query()`!
+    assert_eq!(run_slot(&c, &mut t, 4), 5);
+    assert_eq!(
+        c.host.query_count(),
+        q2,
+        "held rec.guest.is_some() fast-path must skip host.query"
+    );
+
+    // 3. Re-commit back to RX -> sets `known_rx`, then `begin_protect`/`end_protect` to RW
+    //    must clear `known_rx` and force re-query + RO hold.
+    c.begin_commit(base, base + ps as u64);
+    // SAFETY: our private mapping.
+    assert_eq!(unsafe { libc::mprotect(base as *mut _, ps, rx) }, 0);
+    c.end_commit(base, base + ps as u64, true, false, false);
+    assert_eq!(run_slot(&c, &mut t, 5), 6);
+    let q3 = c.host.query_count();
+    assert!(q3 > q2, "first compile after RX commit re-verifies RX");
+    assert_eq!(run_slot(&c, &mut t, 6), 7);
+    assert_eq!(
+        c.host.query_count(),
+        q3,
+        "re-cached known_rx skips host.query again"
+    );
+
+    c.begin_protect(base, base + ps as u64, false);
+    // SAFETY: our private mapping.
+    assert_eq!(unsafe { libc::mprotect(base as *mut _, ps, rw) }, 0);
+    write_fn(&mut map, 7, 777);
+    c.end_protect(base, base + ps as u64, true, true, false);
+    assert_eq!(run_slot(&c, &mut t, 7), 777);
+    assert!(
+        c.host.query_count() > q3,
+        "begin_protect/end_protect must clear known_rx and force host.query"
+    );
+    assert_eq!(
+        MacHost::new().query(base).map(|m| m.prot),
+        Some(Prot::Read),
+        "page made writable via protect must be re-protected read-only by Armor"
+    );
+
+    c.detach(t);
+    // Restore RW so `Mapping::drop` cleans up cleanly.
+    // SAFETY: our private mapping.
+    let _ = unsafe { libc::mprotect(base as *mut _, ps, rw) };
+    drop(map);
+}

@@ -58,6 +58,7 @@ use crate::host::{CacheBuf, HostFeatures};
 use crate::rt;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use armor_core::backend::{Compiled, ExitSite, IcKind, IcSite};
 use armor_core::ir::{ExtraSpans, MAX_EXTRA_SPAN_BYTES, MAX_EXTRA_SPANS, MAX_SUPERBLOCK_DIST};
@@ -111,6 +112,16 @@ const RECORD_HEADER: usize = 30;
 pub const MAX_TOMBSTONES_PER_SEGMENT: usize = 1 << 16;
 /// Unaligned RVAs one module keeps on disk.
 pub const MAX_UNALIGNED_PER_MODULE: usize = 1 << 16;
+/// Immutable exec-record count above which a module loads lazily on demand
+/// ([`LazyExec`]) instead of eagerly decoding and publishing every record.
+pub const LAZY_EXEC_THRESHOLD: usize = 8_192;
+/// Maximum records published under one `CodeLock` hold during eager warm loads.
+pub(crate) const EAGER_BATCH_CHUNK: usize = 256;
+/// Maximum neighbor records demand-published alongside a missing target in one
+/// [`LazyExec`] cluster.
+pub(crate) const LAZY_EXEC_CLUSTER_MAX: usize = 32;
+/// Guest RVA window size (64 KiB) for [`LazyExec`] neighbor clustering.
+pub(crate) const LAZY_EXEC_WINDOW: u32 = 64 << 10;
 
 const FLAG_SETS_MXCSR: u8 = 1 << 0;
 const FLAG_USED_RO_HINT: u8 = 1 << 1;
@@ -1755,13 +1766,174 @@ pub(crate) fn index_module(
     })
 }
 
+/// Reusable decode buffers avoiding per-record heap allocations when decoding
+/// `.armorcache` records in `publish_cached_batch` and verified hits.
+#[derive(Debug, Default)]
+pub(crate) struct DecodeScratch {
+    pub code: Vec<u8>,
+    pub exits: Vec<ExitSite>,
+    pub ic_sites: Vec<IcSite>,
+    pub pcs: Vec<(u32, u64)>,
+    pub faults: Vec<(u32, u32)>,
+    pub relocs: Vec<u32>,
+}
+
+impl DecodeScratch {
+    #[inline]
+    pub fn clear(&mut self) {
+        self.code.clear();
+        self.exits.clear();
+        self.ic_sites.clear();
+        self.pcs.clear();
+        self.faults.clear();
+        self.relocs.clear();
+    }
+
+    /// Return the 6 heap buffers of a consumed [`Compiled`] back into this
+    /// scratch for reuse on the next record, capping oversized code buffers.
+    #[inline]
+    pub fn reclaim(&mut self, mut c: Compiled) {
+        c.code.clear();
+        c.exits.clear();
+        c.ic_sites.clear();
+        c.pcs.clear();
+        c.faults.clear();
+        c.relocs.clear();
+        if c.code.capacity() <= 64 << 10 {
+            self.code = c.code;
+        }
+        if c.exits.capacity() <= MAX_EXITS_PER_REGION {
+            self.exits = c.exits;
+        }
+        if c.ic_sites.capacity() <= MAX_IC_SITES_PER_REGION {
+            self.ic_sites = c.ic_sites;
+        }
+        if c.pcs.capacity() <= MAX_PCS_PER_REGION {
+            self.pcs = c.pcs;
+        }
+        if c.faults.capacity() <= MAX_FAULTS_PER_REGION {
+            self.faults = c.faults;
+        }
+        if c.relocs.capacity() <= MAX_RELOCS_PER_REGION {
+            self.relocs = c.relocs;
+        }
+    }
+}
+
+/// Zero-alloc O(1) header + `extra_spans` parse of a pre-validated record at
+/// `backing[off..]` (for demand-paged [`LazyExec`] cluster filtering).
+pub(crate) fn record_span_at(backing: &[u8], off: u32) -> Option<RecordSpan> {
+    let start = off as usize;
+    let hdr = backing.get(start..start.checked_add(RECORD_HEADER)?)?;
+    let rip_rva = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let guest_len = u16::from_le_bytes([hdr[4], hdr[5]]);
+    let flags = hdr[8];
+    let exits_len = u16::from_le_bytes([hdr[10], hdr[11]]) as usize;
+    let ic_sites_len = u16::from_le_bytes([hdr[12], hdr[13]]) as usize;
+    let pcs_len = u16::from_le_bytes([hdr[14], hdr[15]]) as usize;
+    let faults_len = u16::from_le_bytes([hdr[16], hdr[17]]) as usize;
+    let code_len = u32::from_le_bytes([hdr[18], hdr[19], hdr[20], hdr[21]]) as usize;
+    let relocs_len = u16::from_le_bytes([hdr[26], hdr[27]]) as usize;
+    let extra_spans_len = hdr[28] as usize;
+    let flags2 = hdr[29];
+    if extra_spans_len > MAX_EXTRA_SPANS {
+        return None;
+    }
+    let extra_off = start
+        .checked_add(RECORD_HEADER)?
+        .checked_add(code_len)?
+        .checked_add(exits_len * 12)?
+        .checked_add(ic_sites_len * 13)?
+        .checked_add(pcs_len * 8)?
+        .checked_add(faults_len * 8)?
+        .checked_add(relocs_len * 4)?;
+    let mut extra_spans = [(0u32, 0u16); MAX_EXTRA_SPANS];
+    let mut ec = Cursor {
+        buf: backing,
+        pos: extra_off,
+    };
+    for slot in &mut extra_spans[..extra_spans_len] {
+        *slot = (ec.u32()?, ec.u16()?);
+    }
+    let verify_len = if flags & FLAG_VERIFIED != 0 {
+        8usize.checked_add(guest_len as usize)?
+    } else {
+        0
+    };
+    let end = ec.pos.checked_add(verify_len)?;
+    if end > backing.len() {
+        return None;
+    }
+    Some(RecordSpan {
+        rip_rva,
+        guest_len,
+        flags,
+        flags2,
+        extra_spans_len: extra_spans_len as u8,
+        extra_spans,
+        start: off,
+        end: u32::try_from(end).ok()?,
+    })
+}
+
+/// Zero-alloc extraction of up to 16 distinct in-module direct exit RVAs from
+/// a pre-validated record at `backing[off..]` (for [`LazyExec`] clustering).
+pub(crate) fn record_direct_exit_rvas(
+    backing: &[u8],
+    off: u32,
+    base: u64,
+    img_size: u32,
+    out: &mut [u32; 16],
+) -> usize {
+    let start = off as usize;
+    let Some(hdr) = backing.get(start..start.saturating_add(RECORD_HEADER)) else {
+        return 0;
+    };
+    let exits_len = u16::from_le_bytes([hdr[10], hdr[11]]) as usize;
+    let code_len = u32::from_le_bytes([hdr[18], hdr[19], hdr[20], hdr[21]]) as usize;
+    let Some(exits_off) = start
+        .checked_add(RECORD_HEADER)
+        .and_then(|p| p.checked_add(code_len))
+    else {
+        return 0;
+    };
+    let mut c = Cursor {
+        buf: backing,
+        pos: exits_off,
+    };
+    let mut len = 0usize;
+    for _ in 0..exits_len {
+        let Some(_) = c.u32() else {
+            break;
+        };
+        let Some(target) = c.u64() else {
+            break;
+        };
+        if let Some(rva) = target
+            .checked_sub(base)
+            .and_then(|d| u32::try_from(d).ok())
+            .filter(|&r| r < img_size)
+            && !out[..len].contains(&rva)
+        {
+            out[len] = rva;
+            len += 1;
+            if len == out.len() {
+                break;
+            }
+        }
+    }
+    len
+}
+
 /// Decode one validated record slice directly into [`Compiled`] + [`RecordFlags`],
-/// avoiding an intermediate [`DiskRegion`] allocation and `to_compiled` clone.
-pub(crate) fn decode_record_to_compiled(
+/// reusing the 6 heap buffers in `scratch` instead of allocating per record.
+pub(crate) fn decode_record_into(
     rec_bytes: &[u8],
     base: u64,
     img_size: u32,
+    scratch: &mut DecodeScratch,
 ) -> Option<(Compiled, RecordFlags)> {
+    scratch.clear();
     let mut c = Cursor {
         buf: rec_bytes,
         pos: 0,
@@ -1810,19 +1982,19 @@ pub(crate) fn decode_record_to_compiled(
         return None;
     }
     base.checked_add(rip_rva as u64)?;
-    let code = c.take(code_len)?.to_vec();
+    scratch.code.extend_from_slice(c.take(code_len)?);
     let code_u32 = code_len as u32;
 
-    let mut exits = Vec::with_capacity(exits_len);
+    scratch.exits.reserve(exits_len);
     for _ in 0..exits_len {
         let offset = c.u32()?;
         let target = c.u64()?;
         if !offset.is_multiple_of(4) || offset.checked_add(4)? > code_u32 {
             return None;
         }
-        exits.push(ExitSite { offset, target });
+        scratch.exits.push(ExitSite { offset, target });
     }
-    let mut ic_sites = Vec::with_capacity(ic_sites_len);
+    scratch.ic_sites.reserve(ic_sites_len);
     for _ in 0..ic_sites_len {
         let literal_offset = c.u32()?;
         let branch_offset = c.u32()?;
@@ -1841,7 +2013,7 @@ pub(crate) fn decode_record_to_compiled(
         {
             return None;
         }
-        ic_sites.push(IcSite {
+        scratch.ic_sites.push(IcSite {
             literal_offset,
             branch_offset,
             slow_offset,
@@ -1867,7 +2039,7 @@ pub(crate) fn decode_record_to_compiled(
         }
     }
     let extra_sl = &extra_rvas[..extra_spans_len];
-    let mut pcs = Vec::with_capacity(pcs_len);
+    scratch.pcs.reserve(pcs_len);
     let mut prev_off = 0u32;
     for i in 0..pcs_len {
         let host_off = c.u32()?;
@@ -1880,9 +2052,9 @@ pub(crate) fn decode_record_to_compiled(
             return None;
         }
         prev_off = host_off;
-        pcs.push((host_off, base + u64::from(guest_rva)));
+        scratch.pcs.push((host_off, base + u64::from(guest_rva)));
     }
-    let mut faults = Vec::with_capacity(faults_len);
+    scratch.faults.reserve(faults_len);
     let mut prev_fault = 0u32;
     for i in 0..faults_len {
         let at = c.u32()?;
@@ -1896,16 +2068,18 @@ pub(crate) fn decode_record_to_compiled(
             return None;
         }
         prev_fault = at;
-        faults.push((at, stub));
+        scratch.faults.push((at, stub));
     }
-    let mut relocs = Vec::with_capacity(relocs_len);
+    scratch.relocs.reserve(relocs_len);
     for i in 0..relocs_len {
         let at = c.u32()?;
-        if (i > 0 && at <= relocs[i - 1]) || !at.is_multiple_of(4) || at.checked_add(4)? > code_u32
+        if (i > 0 && at <= scratch.relocs[i - 1])
+            || !at.is_multiple_of(4)
+            || at.checked_add(4)? > code_u32
         {
             return None;
         }
-        relocs.push(at);
+        scratch.relocs.push(at);
     }
     c.take(extra_spans_len * 6)?;
     let mut extra_spans = ExtraSpans::default();
@@ -1913,18 +2087,18 @@ pub(crate) fn decode_record_to_compiled(
         extra_spans.push(base + u64::from(erva), elen);
     }
     let compiled = Compiled {
-        code,
+        code: core::mem::take(&mut scratch.code),
         hot_len,
-        relocs,
-        exits,
-        ic_sites,
-        pcs,
+        relocs: core::mem::take(&mut scratch.relocs),
+        exits: core::mem::take(&mut scratch.exits),
+        ic_sites: core::mem::take(&mut scratch.ic_sites),
+        pcs: core::mem::take(&mut scratch.pcs),
         guest_len: u64::from(guest_len),
         guest_insts: usize::from(guest_insts),
         spills: 0,
         relaxed: Vec::new(),
         ro_ranges: Vec::new(),
-        faults,
+        faults: core::mem::take(&mut scratch.faults),
         sets_mxcsr: (flags & FLAG_SETS_MXCSR) != 0,
         pure_x87: (flags & FLAG_PURE_X87) != 0,
         x87_sync: (flags & FLAG_X87_SYNC) != 0,
@@ -1940,6 +2114,49 @@ pub(crate) fn decode_record_to_compiled(
         uses_fp: ((flags2 & FLAG2_HAS_USES_FP) != 0).then_some((flags2 & FLAG2_USES_FP) != 0),
     };
     Some((compiled, rf))
+}
+
+/// Lock-free verification and zero-alloc decode of a verified candidate looked
+/// up via [`DiskCacheTable::lookup_verified_entry`].
+pub(crate) fn verify_and_decode_record(
+    backing: &[u8],
+    off: u32,
+    base: u64,
+    img_size: u32,
+    live: &[u8],
+    hints_for_len: impl FnOnce(u64) -> u64,
+    scratch: &mut DecodeScratch,
+) -> Option<Compiled> {
+    let off = off as usize;
+    let hdr = backing.get(off..off.checked_add(RECORD_HEADER)?)?;
+    let guest_len = u16::from_le_bytes([hdr[4], hdr[5]]) as usize;
+    let flags = hdr[8];
+    if guest_len == 0 || guest_len > live.len() || (flags & FLAG_VERIFIED) == 0 {
+        return None;
+    }
+    let exits = u16::from_le_bytes([hdr[10], hdr[11]]) as usize;
+    let ic = u16::from_le_bytes([hdr[12], hdr[13]]) as usize;
+    let pcs = u16::from_le_bytes([hdr[14], hdr[15]]) as usize;
+    let faults = u16::from_le_bytes([hdr[16], hdr[17]]) as usize;
+    let code_len = u32::from_le_bytes([hdr[18], hdr[19], hdr[20], hdr[21]]) as usize;
+    let relocs = u16::from_le_bytes([hdr[26], hdr[27]]) as usize;
+    let extra_len = hdr[28] as usize;
+    let tail_off = off
+        .checked_add(RECORD_HEADER)?
+        .checked_add(code_len)?
+        .checked_add(exits * 12)?
+        .checked_add(ic * 13)?
+        .checked_add(pcs * 8)?
+        .checked_add(faults * 8)?
+        .checked_add(relocs * 4)?
+        .checked_add(extra_len * 6)?;
+    let stored_hints = u64::from_le_bytes(backing.get(tail_off..tail_off + 8)?.try_into().ok()?);
+    let stored_bytes = backing.get(tail_off + 8..tail_off + 8 + guest_len)?;
+    if stored_hints != hints_for_len(guest_len as u64) || &live[..guest_len] != stored_bytes {
+        return None;
+    }
+    let rec_end = tail_off + 8 + guest_len;
+    decode_record_into(&backing[off..rec_end], base, img_size, scratch).map(|(c, _)| c)
 }
 
 /// Decode and validate the record at `c` of a module loaded at `base` with
@@ -2156,26 +2373,26 @@ const LAZY_TOMBSTONE: u32 = u32::MAX;
 const LAZY_FAIL_FAST_STREAK: u32 = 64;
 
 /// A module's verified records from its file, waiting for a miss at their
-/// RIP ([`DiskCacheTable::verified_candidate_match`]): backed directly by the
-/// read-only `mmap` [`CacheBuf`] (zero copy, zero anonymous heap bloat) and a
-/// sorted `(rip_rva, offset)` index.
+/// RIP ([`DiskCacheTable::lookup_verified_entry`]): backed directly by a
+/// shared read-only `mmap` [`Arc<CacheBuf>`] (zero copy, lock-free verify and
+/// decode) and a sorted `(rip_rva, offset)` index.
 #[derive(Debug)]
 pub(crate) struct Lazy {
-    backing: CacheBuf,
+    backing: Arc<CacheBuf>,
     /// `(rip_rva, offset into backing)`, sorted by RVA (`LAZY_TOMBSTONE` = dropped).
     index: Vec<(u32, u32)>,
     /// Live (non-tombstoned) entries remaining in `index`.
     live: usize,
     /// Candidates handed out minus failures (0 while every candidate failed).
     hits: u32,
-    /// Consecutive `verify_failed` calls with `hits == 0`.
+    /// Consecutive mismatches with `hits == 0`.
     miss_streak: u32,
     /// Last hit (or the load), for [`DiskCacheTable::release_idle_lazy`].
     last_use_ns: u64,
 }
 
 impl Lazy {
-    pub fn from_backing(backing: CacheBuf, mut index: Vec<(u32, u32)>) -> Option<Self> {
+    pub fn from_backing(backing: Arc<CacheBuf>, mut index: Vec<(u32, u32)>) -> Option<Self> {
         if index.is_empty() {
             return None;
         }
@@ -2192,17 +2409,76 @@ impl Lazy {
     }
 }
 
-/// Result of zero-alloc verified lookup ([`DiskCacheTable::verified_candidate_match`]).
-// Transient stack return value (never stored in collections); keeping `Compiled`
-// inline avoids an extra heap allocation per warm verified hit.
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum VerifiedMatch {
-    /// No lazy verified entry at this RIP.
-    Absent,
-    /// Entry existed but live bytes or hints mismatched (already tombstoned).
-    Mismatch,
-    /// Live bytes and hints matched; decoded directly into [`Compiled`].
-    Hit(Compiled),
+/// Demand-paged immutable exec records for large `.armorcache` modules
+/// (`> LAZY_EXEC_THRESHOLD` records): holds a shared read-only `mmap`
+/// [`Arc<CacheBuf>`] and a compact 8 B/record sorted `(rip_rva, rec_off)` index.
+#[derive(Debug)]
+pub(crate) struct LazyExec {
+    backing: Arc<CacheBuf>,
+    /// `(rip_rva, offset into backing)` sorted by RVA (`LAZY_TOMBSTONE` = published/invalidated).
+    index: Vec<(u32, u32)>,
+    /// Remaining live entries in `index`.
+    live: usize,
+    /// `hints_gen` captured at load if any record used `FLAG_USED_RO_HINT`.
+    ro_hints_gen: Option<u64>,
+    /// `disk_inval_seq` captured before indexing this module's file.
+    load_disk_seq: u64,
+}
+
+impl LazyExec {
+    pub fn from_backing(
+        backing: Arc<CacheBuf>,
+        mut index: Vec<(u32, u32)>,
+        ro_hints_gen: Option<u64>,
+        load_disk_seq: u64,
+    ) -> Option<Self> {
+        if index.is_empty() {
+            return None;
+        }
+        index.sort_unstable_by_key(|&(rva, _)| rva);
+        let live = index.len();
+        Some(LazyExec {
+            backing,
+            index,
+            live,
+            ro_hints_gen,
+            load_disk_seq,
+        })
+    }
+}
+
+/// Lock-free handle returned by [`DiskCacheTable::lookup_verified_entry`].
+pub(crate) struct VerifiedLookup {
+    pub base: u64,
+    pub img_size: u32,
+    pub rva: u32,
+    pub off: u32,
+    pub backing: Arc<CacheBuf>,
+}
+
+/// Candidate cluster returned by [`DiskCacheTable::lookup_lazy_exec_cluster`].
+pub(crate) struct LazyExecCluster {
+    pub base: u64,
+    pub img_size: u32,
+    pub target_rva: u32,
+    pub target_off: u32,
+    pub ro_hints_gen: Option<u64>,
+    pub load_disk_seq: u64,
+    pub backing: Arc<CacheBuf>,
+    pub exec_ranges: Vec<AddrRange>,
+    pub neighbors: [(u32, u32); LAZY_EXEC_CLUSTER_MAX],
+    pub neighbors_len: usize,
+    pub win_lo: u32,
+    pub win_hi: u32,
+}
+
+/// Pre-checked staging eligibility returned by [`DiskCacheTable::stage_target`]
+/// so `DiskRegion::from_compiled` runs outside both `CodeLock` and `self.disk`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StageTarget {
+    pub base: u64,
+    pub identity: PeIdentity,
+    pub needs_verify: bool,
 }
 
 /// Per-module `.armorcache` state. Regions already on disk are tracked only by
@@ -2218,6 +2494,8 @@ pub(crate) struct ModuleDiskCache {
     pub code_ranges: Vec<AddrRange>,
     /// Verified records loaded from the file, not yet released.
     pub lazy: Option<Lazy>,
+    /// Demand-paged immutable exec records for large modules (`> LAZY_EXEC_THRESHOLD`).
+    pub lazy_exec: Option<LazyExec>,
     pub filename: String,
     pub state: LoadState,
     pub dirty: bool,
@@ -2370,9 +2648,9 @@ pub(crate) struct DiskCacheTable {
     /// Bounding range and newest sequence number of every entry evicted from
     /// `inval_log`: a conservative stand-in for them.
     inval_floor: Option<(u64, u64, u64)>,
-    /// Retired `Lazy` file views queued for lock-free unmapping outside
-    /// `Cache::disk` and outside OS memory-notification callbacks.
-    retired_lazy: Vec<Lazy>,
+    /// Retired `Lazy` / `LazyExec` file views queued for lock-free unmapping
+    /// outside `Cache::disk` and outside OS memory-notification callbacks.
+    retired_lazy: Vec<Arc<CacheBuf>>,
 }
 
 /// Invalidations [`DiskCacheTable::invalidated_since`] tracks exactly.
@@ -2419,6 +2697,7 @@ impl DiskCacheTable {
                 exec_ranges,
                 code_ranges,
                 lazy: None,
+                lazy_exec: None,
                 filename,
                 state: LoadState::Unloaded,
                 dirty: false,
@@ -2450,7 +2729,10 @@ impl DiskCacheTable {
         {
             self.total_staged_bytes = self.total_staged_bytes.saturating_sub(m.bytes());
             if let Some(lazy) = m.lazy.take() {
-                self.retired_lazy.push(lazy);
+                self.retired_lazy.push(lazy.backing);
+            }
+            if let Some(le) = m.lazy_exec.take() {
+                self.retired_lazy.push(le.backing);
             }
         }
     }
@@ -2469,7 +2751,10 @@ impl DiskCacheTable {
             if let Some(mut m) = self.modules.remove(&b) {
                 self.total_staged_bytes = self.total_staged_bytes.saturating_sub(m.bytes());
                 if let Some(lazy) = m.lazy.take() {
-                    self.retired_lazy.push(lazy);
+                    self.retired_lazy.push(lazy.backing);
+                }
+                if let Some(le) = m.lazy_exec.take() {
+                    self.retired_lazy.push(le.backing);
                 }
             }
         }
@@ -2492,7 +2777,13 @@ impl DiskCacheTable {
             }
             touched = true;
             subtract_range(&mut m.exec_ranges, page_lo, page_hi);
-            Self::drop_staged_in_module(m, &mut self.total_staged_bytes, lo, hi);
+            Self::drop_staged_in_module(
+                m,
+                &mut self.total_staged_bytes,
+                &mut self.retired_lazy,
+                lo,
+                hi,
+            );
         }
         touched
     }
@@ -2536,7 +2827,13 @@ impl DiskCacheTable {
                 continue;
             }
             touched = true;
-            Self::drop_staged_in_module(m, &mut self.total_staged_bytes, lo, hi);
+            Self::drop_staged_in_module(
+                m,
+                &mut self.total_staged_bytes,
+                &mut self.retired_lazy,
+                lo,
+                hi,
+            );
         }
         touched
     }
@@ -2544,6 +2841,7 @@ impl DiskCacheTable {
     fn drop_staged_in_module(
         m: &mut ModuleDiskCache,
         total_staged_bytes: &mut usize,
+        retired_lazy: &mut Vec<Arc<CacheBuf>>,
         lo: u64,
         hi: u64,
     ) {
@@ -2598,6 +2896,14 @@ impl DiskCacheTable {
                     m.persisted_rvas.remove(i);
                     hit_persisted = true;
                 }
+                if let Some(le) = m.lazy_exec.as_mut()
+                    && let Ok(j) = le.index.binary_search_by_key(&owner, |&(r, _)| r)
+                    && le.index[j].1 != LAZY_TOMBSTONE
+                {
+                    le.index[j].1 = LAZY_TOMBSTONE;
+                    le.live = le.live.saturating_sub(1);
+                    hit_persisted = true;
+                }
             }
         }
         if removed_any {
@@ -2605,10 +2911,30 @@ impl DiskCacheTable {
             *total_staged_bytes = total_staged_bytes.saturating_sub(removed_bytes);
             m.dirty = true;
         }
-        // On-disk records: forget their RVAs (so a recompile can re-stage) and
-        // remember the range: a tombstone in the next appended segment, or a
-        // filter in the next full merge.
+        // On-disk records: forget their RVAs (so a recompile can re-stage),
+        // tombstone demand-paged `LazyExec` entries without touching `backing`,
+        // and remember the range for the next appended segment or full merge.
         if rva_lo < rva_hi {
+            if let Some(le) = m.lazy_exec.as_mut() {
+                let le_from = rva_lo.saturating_sub(MAX_GUEST as u32);
+                let mut i = le.index.partition_point(|&(r, _)| r < le_from);
+                while let Some(&(rva, off)) = le.index.get(i) {
+                    if rva >= rva_hi {
+                        break;
+                    }
+                    if off != LAZY_TOMBSTONE {
+                        le.index[i].1 = LAZY_TOMBSTONE;
+                        le.live = le.live.saturating_sub(1);
+                        hit_persisted = true;
+                    }
+                    i += 1;
+                }
+                if le.live == 0
+                    && let Some(old) = m.lazy_exec.take()
+                {
+                    retired_lazy.push(old.backing);
+                }
+            }
             if drop_persisted(&mut m.persisted_rvas, rva_lo, rva_hi) {
                 hit_persisted = true;
             }
@@ -2732,7 +3058,7 @@ impl DiskCacheTable {
         drop(loaded);
         let lazy = if !index.is_empty() {
             blob.shrink_to_fit();
-            Lazy::from_backing(CacheBuf::from_vec(blob), index)
+            Lazy::from_backing(Arc::new(CacheBuf::from_vec(blob)), index)
         } else {
             None
         };
@@ -2742,6 +3068,7 @@ impl DiskCacheTable {
             extra_spans,
             bytes,
             lazy,
+            None,
             rejected,
             layout,
             unaligned,
@@ -2749,7 +3076,8 @@ impl DiskCacheTable {
     }
 
     /// Zero-copy [`Self::finish_load`] from [`index_module`]: keeps the mapped
-    /// [`CacheBuf`] directly in `m.lazy` with zero re-encoding or heap copies.
+    /// [`Arc<CacheBuf>`] directly in `m.lazy` / `m.lazy_exec` with zero
+    /// re-encoding or heap copies.
     #[allow(clippy::too_many_arguments)]
     pub fn finish_load_indexed(
         &mut self,
@@ -2758,11 +3086,18 @@ impl DiskCacheTable {
         extra_spans: Vec<(u32, u16, u32)>,
         bytes: usize,
         lazy: Option<Lazy>,
+        lazy_exec: Option<LazyExec>,
         rejected: Vec<(u32, u32)>,
         layout: Option<Layout>,
         unaligned: Vec<u32>,
     ) {
         let Some(m) = self.modules.get_mut(&base) else {
+            if let Some(l) = lazy {
+                self.retired_lazy.push(l.backing);
+            }
+            if let Some(le) = lazy_exec {
+                self.retired_lazy.push(le.backing);
+            }
             return;
         };
         m.file_len = layout.and_then(|l| l.appendable_len);
@@ -2773,7 +3108,12 @@ impl DiskCacheTable {
         if let Some(new_lazy) = lazy
             && let Some(old_lazy) = m.lazy.replace(new_lazy)
         {
-            self.retired_lazy.push(old_lazy);
+            self.retired_lazy.push(old_lazy.backing);
+        }
+        if let Some(new_le) = lazy_exec
+            && let Some(old_le) = m.lazy_exec.replace(new_le)
+        {
+            self.retired_lazy.push(old_le.backing);
         }
         rvas.sort_unstable();
         rvas.dedup();
@@ -2806,6 +3146,147 @@ impl DiskCacheTable {
         m.state = LoadState::Loaded;
     }
 
+    /// Fast eligibility check under `self.disk` before building `DiskRegion`
+    /// lock-free outside `CodeLock` and `self.disk`.
+    pub fn stage_target(
+        &self,
+        rip: u64,
+        c: &Compiled,
+        used_ro_hint: bool,
+        disk_seq: u64,
+        cur_disk_seq: u64,
+    ) -> Option<StageTarget> {
+        let (&base, m) = self.modules.range(..=rip).next_back()?;
+        let len = c.guest_len.max(1);
+        if rip >= m.end {
+            return None;
+        }
+        if cur_disk_seq != disk_seq
+            && (self.invalidated_since(disk_seq, rip, rip.saturating_add(len))
+                || c.extra_spans.as_slice().iter().any(|&(epc, elen)| {
+                    self.invalidated_since(disk_seq, epc, epc.saturating_add(u64::from(elen)))
+                }))
+        {
+            return None;
+        }
+        if !c.flag_dep_targets.is_empty()
+            && !c
+                .exits
+                .iter()
+                .all(|x| span_in_ranges(&m.exec_ranges, x.target, 1))
+        {
+            return None;
+        }
+        let needs_verify = if span_in_ranges(&m.exec_ranges, rip, len)
+            && c.extra_spans
+                .as_slice()
+                .iter()
+                .all(|&(epc, elen)| span_in_ranges(&m.exec_ranges, epc, u64::from(elen)))
+        {
+            false
+        } else if !used_ro_hint
+            && c.extra_spans.is_empty()
+            && c.flag_dep_targets.is_empty()
+            && span_in_ranges(&m.code_ranges, rip, len)
+        {
+            true
+        } else {
+            return None;
+        };
+        let rva = u32::try_from(rip - base).ok()?;
+        if m.persisted_rvas.binary_search(&rva).is_ok()
+            || m.pending.contains_key(&rva)
+            || m.persisted_rvas.len() + m.pending.len() >= MAX_REGIONS_PER_MODULE
+            || HEADER_BYTES + m.bytes() >= MAX_MODULE_CACHE_BYTES
+            || self.total_staged_bytes >= MAX_TOTAL_CACHE_BYTES
+        {
+            return None;
+        }
+        Some(StageTarget {
+            base,
+            identity: m.identity,
+            needs_verify,
+        })
+    }
+
+    /// Insert a pre-built [`DiskRegion`] after `CodeLock` has been released,
+    /// re-checking `invalidated_since`, module ranges, duplicates, and caps.
+    pub fn insert_staged_region(
+        &mut self,
+        base: u64,
+        identity: &PeIdentity,
+        r: DiskRegion,
+        disk_seq: u64,
+        cur_disk_seq: u64,
+        now_ns: u64,
+    ) {
+        let rip = base + u64::from(r.rip_rva);
+        let len = u64::from(r.guest_len).max(1);
+        if cur_disk_seq != disk_seq
+            && (self.invalidated_since(disk_seq, rip, rip.saturating_add(len))
+                || r.extra_spans_slice().iter().any(|&(erva, elen)| {
+                    let epc = base + u64::from(erva);
+                    self.invalidated_since(disk_seq, epc, epc.saturating_add(u64::from(elen)))
+                }))
+        {
+            return;
+        }
+        let total = self.total_staged_bytes;
+        let Some(m) = self
+            .modules
+            .get_mut(&base)
+            .filter(|m| m.identity == *identity)
+        else {
+            return;
+        };
+        if r.used_ext_flags
+            && !r
+                .exits
+                .iter()
+                .all(|x| span_in_ranges(&m.exec_ranges, x.target, 1))
+        {
+            return;
+        }
+        let range_ok = if r.verify.is_some() {
+            !r.used_ro_hint
+                && r.extra_spans_len == 0
+                && !r.used_ext_flags
+                && span_in_ranges(&m.code_ranges, rip, len)
+        } else {
+            all_spans_in_ranges(
+                &m.exec_ranges,
+                base,
+                r.rip_rva,
+                r.guest_len,
+                r.extra_spans_slice(),
+            )
+        };
+        if !range_ok
+            || m.persisted_rvas.binary_search(&r.rip_rva).is_ok()
+            || m.pending.contains_key(&r.rip_rva)
+        {
+            return;
+        }
+        let sz = r.serialized_size();
+        if HEADER_BYTES + m.bytes() + sz > MAX_MODULE_CACHE_BYTES
+            || total + sz > MAX_TOTAL_CACHE_BYTES
+            || m.persisted_rvas.len() + m.pending.len() >= MAX_REGIONS_PER_MODULE
+        {
+            return;
+        }
+        m.pending_bytes += sz;
+        self.total_staged_bytes = total + sz;
+        if m.pending.is_empty() {
+            m.first_unsaved_ns = now_ns;
+        }
+        for &(erva, elen) in r.extra_spans_slice() {
+            m.extra_span_index.push((erva, elen, r.rip_rva));
+        }
+        m.pending.insert(r.rip_rva, r);
+        m.dirty = true;
+        m.last_dirty_ns = now_ns;
+    }
+
     /// Stage a freshly compiled cacheable region if `[rip, rip + guest_len)`
     /// lies inside a registered PE module's immutable `exec_ranges` and is not
     /// already on disk or staged. `split`: compiled with split accesses.
@@ -2835,6 +3316,7 @@ impl DiskCacheTable {
     /// module's `code_ranges` is staged as a verified record when `verify`
     /// (called under the disk lock, only then) gives its bytes and hints, and
     /// it used no read-only proof (those cover other modules' data too).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn record_compiled_with(
         &mut self,
@@ -3221,6 +3703,9 @@ impl DiskCacheTable {
             if m.state == LoadState::Loaded {
                 m.state = LoadState::Unloaded;
             }
+            if let Some(le) = m.lazy_exec.take() {
+                self.retired_lazy.push(le.backing);
+            }
         }
     }
 
@@ -3243,93 +3728,67 @@ impl DiskCacheTable {
         }
     }
 
-    /// Queue all `Lazy` file views for unmapping outside `Cache::disk` before a
-    /// `ProcessTerm` rewrite so Windows never sees an open section mapping when
-    /// atomically renaming `.armorcache`.
+    /// Queue all `Lazy` and `LazyExec` file views for unmapping outside
+    /// `Cache::disk` before a `ProcessTerm` rewrite so Windows never sees an
+    /// open section mapping when atomically renaming `.armorcache`.
     pub fn release_all_lazy(&mut self) {
         for m in self.modules.values_mut() {
             if let Some(lazy) = m.lazy.take() {
-                self.retired_lazy.push(lazy);
+                self.retired_lazy.push(lazy.backing);
+            }
+            if let Some(le) = m.lazy_exec.take() {
+                self.retired_lazy.push(le.backing);
             }
         }
     }
 
-    /// Take retired `Lazy` views so the caller can drop (unmap) them after
-    /// releasing `Cache::disk` and outside OS notification callbacks.
-    pub fn take_retired_lazy(&mut self) -> Vec<Lazy> {
+    /// Take retired `Lazy` / `LazyExec` views so the caller can drop (unmap)
+    /// them after releasing `Cache::disk` and outside OS notification callbacks.
+    pub fn take_retired_lazy(&mut self) -> Vec<Arc<CacheBuf>> {
         core::mem::take(&mut self.retired_lazy)
     }
 
-    /// Zero-alloc verified pre-check on `Lazy::backing`: compares `hints` and
-    /// `live` guest bytes directly against the mapped file before decoding.
-    /// On mismatch, tombstones the entry immediately (0 heap allocs); on hit,
-    /// decodes straight into [`Compiled`].
-    pub fn verified_candidate_match(
-        &mut self,
-        rip: u64,
-        live: &[u8],
-        hints_for_len: impl FnOnce(u64) -> u64,
-        now_ns: u64,
-    ) -> VerifiedMatch {
-        let Some((&base, m)) = self.modules.range_mut(..=rip).next_back() else {
-            return VerifiedMatch::Absent;
-        };
-        let Some(lazy) = m.lazy.as_mut() else {
-            return VerifiedMatch::Absent;
-        };
-        let Ok(rva) = u32::try_from(rip.saturating_sub(base)) else {
-            return VerifiedMatch::Absent;
-        };
+    /// Short-lock (~30 ns) binary search + `Arc::clone` for a verified record at
+    /// `rip`. Caller releases `self.disk`, runs [`verify_and_decode_record`]
+    /// lock-free, and calls [`Self::record_verified_mismatch`] only on mismatch.
+    pub fn lookup_verified_entry(&mut self, rip: u64, now_ns: u64) -> Option<VerifiedLookup> {
+        let (&base, m) = self.modules.range_mut(..=rip).next_back()?;
         if rip < base {
-            return VerifiedMatch::Absent;
+            return None;
         }
-        let Ok(i) = lazy.index.binary_search_by_key(&rva, |&(r, _)| r) else {
-            return VerifiedMatch::Absent;
-        };
+        let lazy = m.lazy.as_mut()?;
+        let rva = u32::try_from(rip - base).ok()?;
+        let i = lazy.index.binary_search_by_key(&rva, |&(r, _)| r).ok()?;
         let off = lazy.index[i].1;
         if off == LAZY_TOMBSTONE {
-            return VerifiedMatch::Absent;
+            return None;
         }
-        let off = off as usize;
-        let backing: &[u8] = &lazy.backing;
-        // Parse the 30-byte record header in place to jump straight to the verify tail.
-        let matched = (|| -> Option<usize> {
-            let hdr = backing.get(off..off.checked_add(RECORD_HEADER)?)?;
-            let guest_len = u16::from_le_bytes([hdr[4], hdr[5]]) as usize;
-            let flags = hdr[8];
-            if guest_len == 0 || guest_len > live.len() || (flags & FLAG_VERIFIED) == 0 {
-                return None;
-            }
-            let exits = u16::from_le_bytes([hdr[10], hdr[11]]) as usize;
-            let ic = u16::from_le_bytes([hdr[12], hdr[13]]) as usize;
-            let pcs = u16::from_le_bytes([hdr[14], hdr[15]]) as usize;
-            let faults = u16::from_le_bytes([hdr[16], hdr[17]]) as usize;
-            let code_len = u32::from_le_bytes([hdr[18], hdr[19], hdr[20], hdr[21]]) as usize;
-            let relocs = u16::from_le_bytes([hdr[26], hdr[27]]) as usize;
-            let extra_len = hdr[28] as usize;
-            let tail_off = off
-                .checked_add(RECORD_HEADER)?
-                .checked_add(code_len)?
-                .checked_add(exits * 12)?
-                .checked_add(ic * 13)?
-                .checked_add(pcs * 8)?
-                .checked_add(faults * 8)?
-                .checked_add(relocs * 4)?
-                .checked_add(extra_len * 6)?;
-            let stored_hints =
-                u64::from_le_bytes(backing.get(tail_off..tail_off + 8)?.try_into().ok()?);
-            let stored_bytes = backing.get(tail_off + 8..tail_off + 8 + guest_len)?;
-            if stored_hints == hints_for_len(guest_len as u64) && &live[..guest_len] == stored_bytes
+        lazy.last_use_ns = now_ns.max(1);
+        lazy.hits = lazy.hits.saturating_add(1);
+        Some(VerifiedLookup {
+            base,
+            img_size: m.identity.size_of_image,
+            rva,
+            off,
+            backing: Arc::clone(&lazy.backing),
+        })
+    }
+
+    /// Record a lock-free verified mismatch for `(base, rva)`: tombstones the
+    /// index entry in O(1), drops `rva` from `persisted_rvas`, and applies
+    /// [`LAZY_FAIL_FAST_STREAK`] fail-fast retirement.
+    pub fn record_verified_mismatch(&mut self, base: u64, rva: u32) {
+        let Some(m) = self.modules.get_mut(&base) else {
+            return;
+        };
+        if let Some(lazy) = m.lazy.as_mut() {
+            lazy.hits = lazy.hits.saturating_sub(1);
+            if let Ok(i) = lazy.index.binary_search_by_key(&rva, |&(r, _)| r)
+                && lazy.index[i].1 != LAZY_TOMBSTONE
             {
-                Some(tail_off + 8 + guest_len)
-            } else {
-                None
+                lazy.index[i].1 = LAZY_TOMBSTONE;
+                lazy.live = lazy.live.saturating_sub(1);
             }
-        })();
-        let Some(rec_end) = matched else {
-            // Tombstone in O(1) with 0 heap allocations.
-            lazy.index[i].1 = LAZY_TOMBSTONE;
-            lazy.live = lazy.live.saturating_sub(1);
             if lazy.hits == 0 {
                 lazy.miss_streak = lazy.miss_streak.saturating_add(1);
             } else {
@@ -3338,29 +3797,198 @@ impl DiskCacheTable {
             if (lazy.live == 0 || (lazy.hits == 0 && lazy.miss_streak >= LAZY_FAIL_FAST_STREAK))
                 && let Some(old) = m.lazy.take()
             {
-                self.retired_lazy.push(old);
+                self.retired_lazy.push(old.backing);
             }
+        }
+        if let Ok(pi) = m.persisted_rvas.binary_search(&rva) {
+            m.persisted_rvas.remove(pi);
+        }
+    }
+
+    /// Short-lock (~50 ns) demand lookup in [`LazyExec`] for `rip`: returns the
+    /// target record, `Arc::clone(&backing)`, current `exec_ranges`, and up to
+    /// [`LAZY_EXEC_CLUSTER_MAX`] live contiguous neighbors inside the 64 KiB
+    /// guest window around `rip` (touching zero bytes of `backing`).
+    pub fn lookup_lazy_exec_cluster(&self, rip: u64, cur_disk_seq: u64) -> Option<LazyExecCluster> {
+        let (&base, m) = self.modules.range(..=rip).next_back()?;
+        if rip < base || rip >= m.end {
+            return None;
+        }
+        let le = m.lazy_exec.as_ref()?;
+        let rva = u32::try_from(rip - base).ok()?;
+        let idx = le.index.binary_search_by_key(&rva, |&(r, _)| r).ok()?;
+        let target_off = le.index[idx].1;
+        if target_off == LAZY_TOMBSTONE {
+            return None;
+        }
+        let check_inval = cur_disk_seq != le.load_disk_seq;
+        if check_inval && self.invalidated_since(le.load_disk_seq, rip, rip.saturating_add(1)) {
+            return None;
+        }
+        let half = LAZY_EXEC_WINDOW / 2;
+        let win_lo = rva.saturating_sub(half);
+        let win_hi = rva.saturating_add(half);
+        let mut neighbors = [(0u32, 0u32); LAZY_EXEC_CLUSTER_MAX];
+        let mut nlen = 0usize;
+        // Prefer forward neighbors first (up to 24), then backward (up to 8), then
+        // fill remaining slots up to `LAZY_EXEC_CLUSTER_MAX` inside `[win_lo, win_hi)`.
+        const FWD_PREF: usize = 24;
+        let mut fwd = idx + 1;
+        while fwd < le.index.len() && nlen < FWD_PREF {
+            let (nrva, noff) = le.index[fwd];
+            if nrva >= win_hi {
+                break;
+            }
+            fwd += 1;
+            if noff != LAZY_TOMBSTONE
+                && (!check_inval
+                    || !self.invalidated_since(
+                        le.load_disk_seq,
+                        base + u64::from(nrva),
+                        base + u64::from(nrva) + 1,
+                    ))
+            {
+                neighbors[nlen] = (nrva, noff);
+                nlen += 1;
+            }
+        }
+        let mut bwd = idx;
+        while bwd > 0 && nlen < LAZY_EXEC_CLUSTER_MAX {
+            bwd -= 1;
+            let (nrva, noff) = le.index[bwd];
+            if nrva < win_lo {
+                break;
+            }
+            if noff != LAZY_TOMBSTONE
+                && (!check_inval
+                    || !self.invalidated_since(
+                        le.load_disk_seq,
+                        base + u64::from(nrva),
+                        base + u64::from(nrva) + 1,
+                    ))
+            {
+                neighbors[nlen] = (nrva, noff);
+                nlen += 1;
+            }
+        }
+        while fwd < le.index.len() && nlen < LAZY_EXEC_CLUSTER_MAX {
+            let (nrva, noff) = le.index[fwd];
+            if nrva >= win_hi {
+                break;
+            }
+            fwd += 1;
+            if noff != LAZY_TOMBSTONE
+                && (!check_inval
+                    || !self.invalidated_since(
+                        le.load_disk_seq,
+                        base + u64::from(nrva),
+                        base + u64::from(nrva) + 1,
+                    ))
+            {
+                neighbors[nlen] = (nrva, noff);
+                nlen += 1;
+            }
+        }
+        Some(LazyExecCluster {
+            base,
+            img_size: m.identity.size_of_image,
+            target_rva: rva,
+            target_off,
+            ro_hints_gen: le.ro_hints_gen,
+            load_disk_seq: le.load_disk_seq,
+            backing: Arc::clone(&le.backing),
+            exec_ranges: m.exec_ranges.clone(),
+            neighbors,
+            neighbors_len: nlen,
+            win_lo,
+            win_hi,
+        })
+    }
+
+    /// Look up additional direct-exit RVAs in `base`'s [`LazyExec`] index.
+    pub fn lookup_lazy_exec_rvas(
+        &self,
+        base: u64,
+        rvas: &[u32],
+        cur_disk_seq: u64,
+        out: &mut [(u32, u32); 16],
+    ) -> usize {
+        let Some(m) = self.modules.get(&base) else {
+            return 0;
+        };
+        let Some(le) = m.lazy_exec.as_ref() else {
+            return 0;
+        };
+        let check_inval = cur_disk_seq != le.load_disk_seq;
+        let mut len = 0usize;
+        for &rva in rvas {
+            if len == out.len() {
+                break;
+            }
+            if let Ok(i) = le.index.binary_search_by_key(&rva, |&(r, _)| r) {
+                let off = le.index[i].1;
+                if off != LAZY_TOMBSTONE
+                    && (!check_inval
+                        || !self.invalidated_since(
+                            le.load_disk_seq,
+                            base + u64::from(rva),
+                            base + u64::from(rva) + 1,
+                        ))
+                {
+                    out[len] = (rva, off);
+                    len += 1;
+                }
+            }
+        }
+        len
+    }
+
+    /// Tombstone published / skipped-RO / rejected records in `base`'s
+    /// [`LazyExec`] index after a demand cluster finishes.
+    pub fn finish_lazy_exec_cluster(
+        &mut self,
+        base: u64,
+        tombstone_only: &[u32],
+        rejected_rvas: &[u32],
+        rejected_spans: &[(u32, u32)],
+    ) {
+        let Some(m) = self.modules.get_mut(&base) else {
+            return;
+        };
+        if let Some(le) = m.lazy_exec.as_mut() {
+            for &rva in tombstone_only.iter().chain(rejected_rvas.iter()) {
+                if let Ok(i) = le.index.binary_search_by_key(&rva, |&(r, _)| r)
+                    && le.index[i].1 != LAZY_TOMBSTONE
+                {
+                    le.index[i].1 = LAZY_TOMBSTONE;
+                    le.live = le.live.saturating_sub(1);
+                }
+            }
+            if le.live == 0
+                && let Some(old) = m.lazy_exec.take()
+            {
+                self.retired_lazy.push(old.backing);
+            }
+        }
+        for &rva in rejected_rvas {
             if let Ok(pi) = m.persisted_rvas.binary_search(&rva) {
                 m.persisted_rvas.remove(pi);
             }
-            return VerifiedMatch::Mismatch;
-        };
-        let Some((compiled, _)) =
-            decode_record_to_compiled(&backing[off..rec_end], base, m.identity.size_of_image)
-        else {
-            lazy.index[i].1 = LAZY_TOMBSTONE;
-            lazy.live = lazy.live.saturating_sub(1);
-            if lazy.live == 0
-                && let Some(old) = m.lazy.take()
-            {
-                self.retired_lazy.push(old);
-            }
-            return VerifiedMatch::Mismatch;
-        };
-        lazy.last_use_ns = now_ns.max(1);
-        lazy.hits = lazy.hits.saturating_add(1);
-        lazy.miss_streak = 0;
-        VerifiedMatch::Hit(compiled)
+        }
+        if !rejected_spans.is_empty() {
+            m.invalidated.extend_from_slice(rejected_spans);
+            m.dirty = true;
+        }
+    }
+
+    /// Whether any module holds demand-paged [`LazyExec`] records.
+    pub fn has_lazy_exec(&self) -> bool {
+        self.modules.values().any(|m| m.lazy_exec.is_some())
+    }
+
+    /// Whether any retired file views are waiting to be dropped outside locks.
+    pub fn has_retired_lazy(&self) -> bool {
+        !self.retired_lazy.is_empty()
     }
 
     /// The verified record for a miss at `rip`, with its module's base, if the
@@ -3437,7 +4065,7 @@ impl DiskCacheTable {
                 && let Some(old) = m.lazy.take()
             {
                 freed += old.backing.len();
-                self.retired_lazy.push(old);
+                self.retired_lazy.push(old.backing);
             }
         }
         freed
@@ -5275,7 +5903,7 @@ mod tests {
         let mk_lazy = || {
             // SAFETY: static slice; `count_unmap` only increments a counter.
             let buf = unsafe { CacheBuf::from_mapped(DUMMY.as_ptr(), DUMMY.len(), count_unmap) };
-            Lazy::from_backing(buf, vec![(0x1000, 0)]).unwrap()
+            Lazy::from_backing(Arc::new(buf), vec![(0x1000, 0)]).unwrap()
         };
 
         let mut tbl = DiskCacheTable::default();
@@ -5291,6 +5919,7 @@ mod tests {
             Vec::new(),
             4,
             Some(mk_lazy()),
+            None,
             Vec::new(),
             None,
             Vec::new(),
@@ -5327,6 +5956,7 @@ mod tests {
             vec![0x0800],
             Vec::new(),
             rec_sz,
+            None,
             None,
             Vec::new(),
             Some(Layout {

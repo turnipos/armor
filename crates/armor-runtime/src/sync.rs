@@ -2,20 +2,22 @@
 //! lock spin is an ack-only wait (spec §3.5, §5.5): the callback acks
 //! flushes on the waiting thread's poll word and never suspends.
 //!
-//! Backoff: a waiter spins [`SPIN_BEFORE_YIELD`] times (`spin_loop`: a
-//! `yield` hint), then calls the host's yield hook between attempts, so a
-//! holder that was preempted or sits in a syscall gets the core back instead
-//! of N waiters burning theirs. The hook is a plain function the host
-//! installs once ([`set_yield_hook`]: `NtYieldExecution` in both DLLs, no new
-//! import; `sched_yield` / `std::thread::yield_now` elsewhere). Without one
-//! the waiter keeps spinning, as before.
+//! Backoff: a waiter spins [`SPIN_BEFORE_YIELD`] times using an
+//! architecture-calibrated short pause ([`spin_pause`]: `isb` on AArch64/ARM64EC
+//! for ~1.5–2 µs total instead of ~0.1 µs of 1-cycle `yield` hints), then calls
+//! the host's yield hook between attempts so a preempted holder gets the core
+//! back without storming `NtYieldExecution` on brief `CodeLock` bursts. The hook
+//! is a plain function the host installs once ([`set_yield_hook`]:
+//! `NtYieldExecution` in both DLLs, no new import; `sched_yield` /
+//! `std::thread::yield_now` elsewhere). Without one the waiter keeps spinning.
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-/// Spins before a waiter starts calling the yield hook (~1-2 µs on the
-/// target cores: longer than a typical critical section).
+/// Spins before a waiter starts calling the yield hook (~1.5–2.5 µs on
+/// AArch64/ARM64EC target cores with `isb`: longer than a typical critical
+/// section, short enough to yield promptly when a holder is preempted).
 pub const SPIN_BEFORE_YIELD: u32 = 128;
 
 /// The host's yield call, as a `fn()` pointer (null: none).
@@ -28,17 +30,36 @@ pub fn set_yield_hook(f: fn()) {
     YIELD_HOOK.store(f as *mut (), Ordering::Release);
 }
 
+/// Architecture-calibrated short spin pause (~12–20 ns on ARM64 cores).
+///
+/// On AArch64/ARM64EC, `core::hint::spin_loop()` emits `yield`, which retires
+/// as a ~1-cycle NOP on modern out-of-order ARM64 cores (~0.1 µs for 128
+/// rounds), causing contended waiters to storm `NtYieldExecution` on brief
+/// lock bursts. `isb` stalls instruction issue for ~12–20 ns without touching
+/// memory, keeping `wait()` callbacks responsive while calibrating total spin
+/// time to ~1.5–2.5 µs before yielding.
+#[inline(always)]
+pub fn spin_pause() {
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
+    // SAFETY: `isb` is an unprivileged EL0 pipeline barrier with no memory effects.
+    unsafe {
+        core::arch::asm!("isb", options(nomem, nostack, preserves_flags));
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm64ec")))]
+    core::hint::spin_loop();
+}
+
 /// Spin, or after [`SPIN_BEFORE_YIELD`] rounds call the yield hook.
 #[inline]
 pub fn backoff(spins: &mut u32) {
     if *spins < SPIN_BEFORE_YIELD {
         *spins += 1;
-        core::hint::spin_loop();
+        spin_pause();
         return;
     }
     let p = YIELD_HOOK.load(Ordering::Acquire);
     if p.is_null() {
-        core::hint::spin_loop();
+        spin_pause();
     } else {
         // SAFETY: only `set_yield_hook` stores here, always a `fn()`.
         let f: fn() = unsafe { core::mem::transmute::<*mut (), fn()>(p) };

@@ -31,6 +31,7 @@ use crate::sync::{Guard, SpinLock};
 use crate::thread::{L1Entry, Thread, l1_of, l1_set_index, pop_ras_if, reset_ras};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use armor_core::state::{CpuState, Reason};
 use armor_core::{Error, MXCSR_ALL_MASKED, Mode, Options, mxcsr_masks_of};
@@ -67,6 +68,9 @@ unsafe fn info_at<'a>(entry: u64) -> &'a RegionInfo {
 }
 /// Most guest bytes one region covers (64 instructions × 15 bytes).
 pub const MAX_GUEST: u64 = 1024;
+/// Fixed 4 KiB guest page size for [`Inner::by_guest`] page-bucket indexing.
+const GUEST_PAGE: u64 = 4096;
+const GUEST_PAGE_MASK: u64 = !(GUEST_PAGE - 1);
 
 /// EFLAGS.TF in `CpuState::eflags_sys`.
 pub const EFLAGS_TF: u32 = 1 << 8;
@@ -1140,15 +1144,47 @@ struct DirectEcStub {
     incoming: Vec<Incoming>,
 }
 
+/// Collect every unique 4 KiB guest page covered by Span 0 `[guest, guest + guest_len)`
+/// and any superblock `extra_spans`.
+fn region_guest_pages(
+    guest: u64,
+    guest_len: u64,
+    extra_spans: impl Iterator<Item = (u64, u64)>,
+) -> ([u64; 8], usize) {
+    let mut pages = [0u64; 8];
+    let mut len = 0usize;
+    let mut add_span = |lo: u64, slen: u64| {
+        let hi = lo.saturating_add(slen.max(1));
+        let mut p = lo & GUEST_PAGE_MASK;
+        let last = hi.saturating_sub(1) & GUEST_PAGE_MASK;
+        loop {
+            if !pages[..len].contains(&p) && len < pages.len() {
+                pages[len] = p;
+                len += 1;
+            }
+            if p >= last {
+                break;
+            }
+            p = p.saturating_add(GUEST_PAGE);
+        }
+    };
+    add_span(guest, guest_len);
+    for (epc, elen) in extra_spans {
+        add_span(epc, elen);
+    }
+    (pages, len)
+}
+
 #[derive(Debug)]
 struct Inner {
     arenas: Vec<Arena>,
     active: usize,
     free: Vec<usize>,
     retired: Vec<usize>,
-    /// Live regions as `(guest start, slot)` in `arenas[active].metas`
-    /// (including extra spans of superblocks).
-    by_guest: BTreeSet<(u64, u32)>,
+    /// Live regions bucketed by 4 KiB guest page (`guest_pc & !4095`): each
+    /// region is inserted into every 4 KiB page touched by its Span 0 or
+    /// superblock extra spans (no duplicate `slot` per page).
+    by_guest: BTreeMap<u64, Vec<u32>>,
     /// Reverse index for cross-region `entry_flags_live` dependencies: maps an
     /// exact target `guest` RIP to active-arena source slots whose exit
     /// narrowed flags using that target. Drained atomically on unlink / exact
@@ -1190,6 +1226,46 @@ struct Inner {
 // SAFETY: raw L2 table and `RegionInfo` pointers are owned by `Inner` / its slabs
 // and only freed after an ack round.
 unsafe impl Send for Inner {}
+
+impl Inner {
+    /// Insert `slot` into every 4 KiB guest page bucket touched by Span 0 and
+    /// `extra_spans` (deduplicated per page).
+    fn insert_by_guest(
+        &mut self,
+        slot: u32,
+        guest: u64,
+        guest_len: u64,
+        extra_spans: &[(u64, u16)],
+    ) {
+        let (pages, len) = region_guest_pages(
+            guest,
+            guest_len,
+            extra_spans
+                .iter()
+                .map(|&(epc, elen)| (epc, u64::from(elen))),
+        );
+        for &p in &pages[..len] {
+            self.by_guest.entry(p).or_default().push(slot);
+        }
+    }
+
+    /// Remove `slot` from each page bucket in `pages`, pruning empty buckets.
+    fn remove_by_guest_pages(&mut self, slot: u32, pages: &[u64]) {
+        for &p in pages {
+            let empty = if let Some(bucket) = self.by_guest.get_mut(&p) {
+                if let Some(pos) = bucket.iter().position(|&s| s == slot) {
+                    bucket.swap_remove(pos);
+                }
+                bucket.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.by_guest.remove(&p);
+            }
+        }
+    }
+}
 
 /// Region lookup by host address without locks (fault handlers). Per arena,
 /// an append-only, demand-allocated array of block offsets.
@@ -1587,6 +1663,11 @@ impl Stats {
 #[repr(C, align(64))]
 struct CachePadded<T>(T);
 
+const _: () = {
+    assert!(core::mem::size_of::<CachePadded<AtomicU64>>() == 64);
+    assert!(core::mem::size_of::<CachePadded<AtomicUsize>>() == 64);
+};
+
 impl<T> core::ops::Deref for CachePadded<T> {
     type Target = T;
     fn deref(&self) -> &T {
@@ -1652,6 +1733,41 @@ fn pick_l1_way(l1: &[L1Entry], rip: u64, host: u64) -> &L1Entry {
     if (host >> 6) & 1 == 0 { w0 } else { w1 }
 }
 
+/// Cold / infrequently contended leaf tables boxed out of [`Cache`] so
+/// `size_of::<Cache<H>>()` stays well below the 4 KiB Windows ARM64EC/WoW64
+/// stack-probe (`__chkstk`) threshold even when callers construct
+/// `Result<Cache<H>, Error>` by value while hot atomics stay `CachePadded`
+/// inline.
+struct ColdTables {
+    /// Pool of detached, unreferenced [`Thread`]s ready for reuse by [`Cache::attach`].
+    free_threads: SpinLock<Vec<Thread>>,
+    /// In-flight in-process `begin_protect` ranges covering pages not yet in `pages`,
+    /// so data-page `mprotect`/`VirtualProtect` calls never leak permanent `PageRec`s.
+    pending_protects: SpinLock<Vec<(u64, u64)>>,
+    /// Guest instructions whose access crossed 16 bytes (`unaligned_rips`,
+    /// §5.4). A leaf lock, outside region metadata, so it outlives unlinks
+    /// and flushes.
+    unaligned: SpinLock<BTreeSet<u64>>,
+    /// `Mode::X86` region starts entered with another x87 `TOP` than their
+    /// code assumed, and how often (`Reason::X87TopMiss`). From the second
+    /// miss on a start compiles with a dynamic `TOP` (`Options::x87_top =
+    /// None`). A leaf lock, like `unaligned`.
+    x87_top_misses: SpinLock<BTreeMap<u64, u8>>,
+    /// Preallocated 2-page snapshot buffer for [`Cache::on_patch_fault`], avoiding
+    /// heap allocation inside signal/exception handlers (locked only under `PageLock`).
+    patch_buf: SpinLock<Box<[u8]>>,
+    /// Guest stores that rewrote their own region (inline SMC, §4.2 step
+    /// 4): each runs as a one-instruction region, and no region runs past it.
+    single: SpinLock<BTreeSet<u64>>,
+    /// Per-module PE64 `.rdata` and `/volatileMetadata` hints for `Policy::Proven`.
+    hints: SpinLock<crate::hints::PolicyHintTable>,
+    /// Per-PE-module persistent `.armorcache` staging and load state (leaf lock).
+    disk: SpinLock<crate::diskcache::DiskCacheTable>,
+    /// Serializes `.armorcache` merges/writes (held across file I/O, never
+    /// with another lock taken inside except the `disk` leaf).
+    disk_io: SpinLock<()>,
+}
+
 pub struct Cache<H: Host> {
     pub host: H,
     mem: CodeMem,
@@ -1663,13 +1779,11 @@ pub struct Cache<H: Host> {
     threads: Box<[AtomicPtr<CpuState>]>,
     /// One past the highest occupied index in `threads`, so `each_thread` only
     /// scans active slots instead of all `max_threads` entries.
-    threads_hi: AtomicUsize,
+    threads_hi: CachePadded<AtomicUsize>,
     /// Number of threads currently inside [`Self::each_thread`]: allows
     /// [`Self::detach`] to recycle or drop detached [`Thread`]s immediately
     /// when 0 instead of leaking them until a full cache flush.
-    each_thread_readers: AtomicUsize,
-    /// Pool of detached, unreferenced [`Thread`]s ready for reuse by [`Self::attach`].
-    free_threads: SpinLock<Vec<Thread>>,
+    each_thread_readers: CachePadded<AtomicUsize>,
     /// Per-arena bitmask of lazily initialized branch-veneer island headers (`+0..32`).
     island_inited: Box<[AtomicU32]>,
     /// Per-arena bitmask of islands whose persistent direct-EC band (`+32..PERSIST_EC_BYTES`)
@@ -1680,15 +1794,12 @@ pub struct Cache<H: Host> {
     direct_ec_bloom: [AtomicU64; 4],
     /// Sticky/live flag indicating at least one persistent direct-EC stub was created.
     has_direct_ec: AtomicBool,
-    /// In-flight in-process `begin_protect` ranges covering pages not yet in `pages`,
-    /// so data-page `mprotect`/`VirtualProtect` calls never leak permanent `PageRec`s.
-    pending_protects: SpinLock<Vec<(u64, u64)>>,
     has_pending_protects: AtomicBool,
-    epoch: AtomicU64,
+    epoch: CachePadded<AtomicU64>,
     /// Highest flush epoch whose Step 3 ack round has finished (every thread
     /// in simulation has acked and left retired arenas).
     completed_epoch: AtomicU64,
-    ras_epoch: AtomicU64,
+    ras_epoch: CachePadded<AtomicU64>,
     flush_owner: AtomicBool,
     /// Monotonic single-thread → multi-thread TSO state:
     /// `0 = ST_ACTIVE`, `1 = MT_TRANSITIONING`, `2 = MT_READY` (sticky).
@@ -1698,20 +1809,14 @@ pub struct Cache<H: Host> {
     ever_attached: AtomicUsize,
     shared: Box<SharedLookup>,
     barrier: BarrierMode,
-    /// Guest instructions whose access crossed 16 bytes (`unaligned_rips`,
-    /// §5.4). A leaf lock, outside region metadata, so it outlives unlinks
-    /// and flushes.
-    unaligned: SpinLock<BTreeSet<u64>>,
     has_unaligned: AtomicBool,
     /// Some module holds `.armorcache` verified records waiting for a miss
-    /// (`DiskCacheTable::verified_candidate`): set at load, cleared when the
+    /// (`DiskCacheTable::lookup_verified_entry`): set at load, cleared when the
     /// last store is released.
     has_verified: AtomicBool,
-    /// `Mode::X86` region starts entered with another x87 `TOP` than their
-    /// code assumed, and how often (`Reason::X87TopMiss`). From the second
-    /// miss on a start compiles with a dynamic `TOP` (`Options::x87_top =
-    /// None`). A leaf lock, like `unaligned`.
-    x87_top_misses: SpinLock<BTreeMap<u64, u8>>,
+    /// Some large module holds demand-paged `.armorcache` exec records
+    /// (`LazyExec`): set at load, cleared when all views drain.
+    has_lazy_exec: AtomicBool,
     has_x87_top_misses: AtomicBool,
     /// The SMC page tracker (`PageLock`, §4.1), by page address. Order:
     /// CodeLock before PageLock.
@@ -1723,25 +1828,12 @@ pub struct Cache<H: Host> {
     /// Lock-free 512-bit 1 MiB granule bloom filter of PE modules registered
     /// via `add_pe_hints` (covering both `hints` and `disk` module ranges).
     module_bloom: [AtomicU64; 8],
-    /// Preallocated 2-page snapshot buffer for [`Self::on_patch_fault`], avoiding
-    /// heap allocation inside signal/exception handlers (locked only under `PageLock`).
-    patch_buf: SpinLock<Box<[u8]>>,
     /// Monotonic generation seed for fresh `PageRec`s so evicting a page in
     /// `release_pages` and later re-inserting it never collides with an
     /// in-flight `pages_unchanged` snapshot (ABA-free).
     page_gen_seed: AtomicU64,
-    /// Guest stores that rewrote their own region (inline SMC, §4.2 step
-    /// 4): each runs as a one-instruction region, and no region runs past it.
-    single: SpinLock<BTreeSet<u64>>,
     has_single: AtomicBool,
-    /// Per-module PE64 `.rdata` and `/volatileMetadata` hints for `Policy::Proven`.
-    hints: SpinLock<crate::hints::PolicyHintTable>,
     hints_gen: AtomicU64,
-    /// Per-PE-module persistent `.armorcache` staging and load state (leaf lock).
-    disk: SpinLock<crate::diskcache::DiskCacheTable>,
-    /// Serializes `.armorcache` merges/writes (held across file I/O, never
-    /// with another lock taken inside except the `disk` leaf).
-    disk_io: SpinLock<()>,
     /// Timestamp (`host.now_ns()`) of the last quiescent `.armorcache` checkpoint.
     disk_checkpoint_ns: AtomicU64,
     /// Bumped under the `disk` lock whenever an invalidation touches a
@@ -1751,6 +1843,9 @@ pub struct Cache<H: Host> {
     /// queued for the module's file (tombstones in the same segment, and the
     /// full merge, keep it).
     disk_inval_seq: AtomicU64,
+    /// Boxed cold leaf tables (`free_threads`, `pending_protects`, `unaligned`,
+    /// `x87_top_misses`, `patch_buf`, `single`, `hints`, `disk`, `disk_io`).
+    cold: Box<ColdTables>,
     /// Small pool of reusable `armor_core::Scratch` + fetch buffers so compiles
     /// avoid heap churn and keep `Cache::compile`'s stack frame tiny (`0 __chkstk`).
     #[allow(clippy::vec_box)]
@@ -1762,6 +1857,7 @@ const MAX_SCRATCH_POOL: usize = 4;
 
 struct CompileSlot {
     scratch: armor_core::Scratch,
+    decode: crate::diskcache::DecodeScratch,
     buf: [u8; MAX_GUEST as usize],
     again: [u8; MAX_GUEST as usize],
     extra_buf: [[u8; armor_core::ir::MAX_EXTRA_SPAN_BYTES]; armor_core::ir::MAX_EXTRA_SPANS],
@@ -1807,6 +1903,7 @@ impl<H: Host> Drop for ScratchGuard<'_, H> {
 fn alloc_compile_slot() -> Box<CompileSlot> {
     Box::new(CompileSlot {
         scratch: armor_core::Scratch::new(),
+        decode: crate::diskcache::DecodeScratch::default(),
         buf: [0u8; MAX_GUEST as usize],
         again: [0u8; MAX_GUEST as usize],
         extra_buf: [[0u8; armor_core::ir::MAX_EXTRA_SPAN_BYTES]; armor_core::ir::MAX_EXTRA_SPANS],
@@ -1903,6 +2000,12 @@ struct PageRec {
     /// takes or replaces `guest` waits ([`Cache::lock_pages_quiet`]), compiles
     /// treat the page as busy, and `prescan` does not count it as held.
     busy: bool,
+    /// True once `host.query` verified this page is committed `Prot::ReadExec`
+    /// (`guest.is_none()`, not Checked, no protect/commit/free since). Cleared
+    /// atomically under `PageLock` on every protect, commit, release, drop, or
+    /// write fault (`DE-RT-4`), letting `track_spans` skip redundant `query`
+    /// syscalls and Step 3's second `PageLock` on cold compiles.
+    known_rx: bool,
 }
 
 impl PageRec {
@@ -2363,7 +2466,7 @@ impl<H: Host> Cache<H> {
             active: 0,
             free: (1..cfg.arenas).rev().collect(),
             retired: Vec::new(),
-            by_guest: BTreeSet::new(),
+            by_guest: BTreeMap::new(),
             flag_deps_by_target: BTreeMap::new(),
             ro_deps_by_page: BTreeMap::new(),
             ro_blocks_legacy: Vec::new(),
@@ -2383,6 +2486,17 @@ impl<H: Host> Cache<H> {
             && cfg.opts.policy == armor_core::policy::Policy::Proven
             && !cfg.opts.hw_tso
             && host.os_thread_count() == Some(1);
+        let cold = Box::new(ColdTables {
+            free_threads: SpinLock::new(Vec::new()),
+            pending_protects: SpinLock::new(Vec::new()),
+            unaligned: SpinLock::new(BTreeSet::new()),
+            x87_top_misses: SpinLock::new(BTreeMap::new()),
+            patch_buf: SpinLock::new(patch_buf),
+            single: SpinLock::new(BTreeSet::new()),
+            hints: SpinLock::new(crate::hints::PolicyHintTable::new()),
+            disk: SpinLock::new(crate::diskcache::DiskCacheTable::new(disk_config)),
+            disk_io: SpinLock::new(()),
+        });
         let cache = Cache {
             barrier: host.barrier_mode(),
             host,
@@ -2395,18 +2509,16 @@ impl<H: Host> Cache<H> {
             threads: (0..cfg.max_threads)
                 .map(|_| AtomicPtr::new(core::ptr::null_mut()))
                 .collect(),
-            threads_hi: AtomicUsize::new(0),
-            each_thread_readers: AtomicUsize::new(0),
-            free_threads: SpinLock::new(Vec::new()),
+            threads_hi: CachePadded(AtomicUsize::new(0)),
+            each_thread_readers: CachePadded(AtomicUsize::new(0)),
             island_inited: (0..cfg.arenas).map(|_| AtomicU32::new(0)).collect(),
             island_ec_inited: (0..cfg.arenas).map(|_| AtomicU32::new(0)).collect(),
             direct_ec_bloom: core::array::from_fn(|_| AtomicU64::new(0)),
             has_direct_ec: AtomicBool::new(false),
-            pending_protects: SpinLock::new(Vec::new()),
             has_pending_protects: AtomicBool::new(false),
-            epoch: AtomicU64::new(1),
+            epoch: CachePadded(AtomicU64::new(1)),
             completed_epoch: AtomicU64::new(1),
-            ras_epoch: AtomicU64::new(1),
+            ras_epoch: CachePadded(AtomicU64::new(1)),
             flush_owner: AtomicBool::new(false),
             mt_state: core::sync::atomic::AtomicU8::new(if st_eligible {
                 ST_ACTIVE
@@ -2415,24 +2527,19 @@ impl<H: Host> Cache<H> {
             }),
             ever_attached: AtomicUsize::new(0),
             shared,
-            unaligned: SpinLock::new(BTreeSet::new()),
             has_unaligned: AtomicBool::new(false),
             has_verified: AtomicBool::new(false),
-            x87_top_misses: SpinLock::new(BTreeMap::new()),
+            has_lazy_exec: AtomicBool::new(false),
             has_x87_top_misses: AtomicBool::new(false),
             pages: CachePadded(SpinLock::new(BTreeMap::new())),
             page_bloom: core::array::from_fn(|_| AtomicU64::new(0)),
             module_bloom: core::array::from_fn(|_| AtomicU64::new(0)),
-            patch_buf: SpinLock::new(patch_buf),
             page_gen_seed: AtomicU64::new(1),
-            single: SpinLock::new(BTreeSet::new()),
             has_single: AtomicBool::new(false),
-            hints: SpinLock::new(crate::hints::PolicyHintTable::new()),
             hints_gen: AtomicU64::new(0),
-            disk: SpinLock::new(crate::diskcache::DiskCacheTable::new(disk_config)),
-            disk_io: SpinLock::new(()),
             disk_checkpoint_ns: AtomicU64::new(0),
             disk_inval_seq: AtomicU64::new(0),
+            cold,
             scratch_pool: CachePadded(SpinLock::new(Vec::new())),
             stats: Stats::default(),
         };
@@ -2526,11 +2633,11 @@ impl<H: Host> Cache<H> {
     /// a lock-free, consistent cache. Call [`ForkGuard::after_fork_child`] in the
     /// child, or drop the guard in the parent.
     pub fn quiesce_for_fork(&self) -> ForkGuard<'_, H> {
-        let disk_io = self.disk_io.lock_with(|| {});
+        let disk_io = self.cold.disk_io.lock_with(|| {});
         let thread_lock = self.thread_lock.lock_with(|| {});
         let code = self.code.lock_with(|| {});
         let pages = self.pages.lock_with(|| {});
-        let disk = self.disk.lock_with(|| {});
+        let disk = self.cold.disk.lock_with(|| {});
         ForkGuard {
             cache: self,
             _disk_io: disk_io,
@@ -2554,14 +2661,14 @@ impl<H: Host> Cache<H> {
         crate::hints::fold_frame_hints(&mut module);
         if self.cfg.disk_cache && !(module.exec_ranges.is_empty() && module.code_ranges.is_empty())
         {
-            self.disk.lock_with(|| {}).register_module_code(
+            self.cold.disk.lock_with(|| {}).register_module_code(
                 module.identity,
                 module.end,
                 module.exec_ranges.clone(),
                 module.code_ranges.clone(),
             );
         }
-        self.hints.lock_with(|| {}).add_module(module);
+        self.cold.hints.lock_with(|| {}).add_module(module);
     }
 
     /// The `.armorcache` file name this process uses for `identity`
@@ -2580,9 +2687,9 @@ impl<H: Host> Cache<H> {
     /// or `MEM_RELEASE`). Returns the removed module's `(base, end)` if present.
     pub fn remove_pe_hints_at(&self, addr: u64) -> Option<(u64, u64)> {
         if self.cfg.disk_cache {
-            self.disk.lock_with(|| {}).remove_containing(addr);
+            self.cold.disk.lock_with(|| {}).remove_containing(addr);
         }
-        let removed = self.hints.lock_with(|| {}).remove_containing(addr);
+        let removed = self.cold.hints.lock_with(|| {}).remove_containing(addr);
         if removed.is_some() {
             self.hints_gen.fetch_add(1, Ordering::AcqRel);
         }
@@ -2592,9 +2699,9 @@ impl<H: Host> Cache<H> {
     /// Remove hints for any module overlapping `[lo, hi)` (`NotifyMemoryFree`).
     pub fn remove_pe_hints_range(&self, lo: u64, hi: u64) -> bool {
         if self.cfg.disk_cache {
-            self.disk.lock_with(|| {}).remove_overlap(lo, hi);
+            self.cold.disk.lock_with(|| {}).remove_overlap(lo, hi);
         }
-        let removed = self.hints.lock_with(|| {}).remove_overlap(lo, hi);
+        let removed = self.cold.hints.lock_with(|| {}).remove_overlap(lo, hi);
         if removed {
             self.hints_gen.fetch_add(1, Ordering::AcqRel);
         }
@@ -2610,7 +2717,7 @@ impl<H: Host> Cache<H> {
             self.disk_invalidate(lo, hi, |d| d.taint_writable_range(lo, hi));
         }
         let needs_unlink = {
-            let mut h = self.hints.lock_with(|| {});
+            let mut h = self.cold.hints.lock_with(|| {});
             let (changed, needs_flush) = h.make_writable(lo, hi);
             if changed {
                 self.hints_gen.fetch_add(1, Ordering::AcqRel);
@@ -2647,6 +2754,29 @@ impl<H: Host> Cache<H> {
         self.unlink_batch(&mut g, &slots)
     }
 
+    /// Drain retired `Arc<CacheBuf>` views, waiting briefly for any concurrent
+    /// lock-free reader that cloned an `Arc` before `release_all_lazy()` to
+    /// finish decoding and release its handle so Windows never sees an open
+    /// section mapping during atomic `.armorcache` rename.
+    fn drain_retired_bufs(&self, retired: Vec<Arc<crate::host::CacheBuf>>, wait_readers: bool) {
+        const MAX_WAIT_YIELDS: u32 = 256;
+        const MAX_WAIT_NS: u64 = 50_000_000;
+        for buf in retired {
+            if wait_readers && Arc::strong_count(&buf) > 1 {
+                let t0 = self.host.now_ns();
+                let mut yields = 0u32;
+                while Arc::strong_count(&buf) > 1
+                    && yields < MAX_WAIT_YIELDS
+                    && self.host.now_ns().saturating_sub(t0) < MAX_WAIT_NS
+                {
+                    yields += 1;
+                    self.host.yield_now();
+                }
+            }
+            drop(buf);
+        }
+    }
+
     /// Persist all dirty per-module `.armorcache` staging tables atomically via
     /// [`Host::cache_write_atomic`] (`ProcessTerm` or explicit test save).
     /// Returns the total number of regions written across all saved files.
@@ -2655,14 +2785,17 @@ impl<H: Host> Cache<H> {
         if !self.cfg.disk_cache {
             return 0;
         }
-        let _io = self.disk_io.lock_with(|| {});
+        let _io = self.cold.disk_io.lock_with(|| {});
         let (snapshots, retired) = {
-            let mut d = self.disk.lock_with(|| {});
-            // Unmap any `Lazy` read-only views outside `self.disk` before atomic renames (`ProcessTerm`).
+            let mut d = self.cold.disk.lock_with(|| {});
+            // Unmap every `Lazy` and `LazyExec` view outside `self.cold.disk` before
+            // atomic renames (`ProcessTerm`) for Windows file-lock safety.
             d.release_all_lazy();
+            self.has_verified.store(false, Ordering::Release);
+            self.has_lazy_exec.store(false, Ordering::Release);
             (d.take_dirty_snapshots(), d.take_retired_lazy())
         };
-        drop(retired);
+        self.drain_retired_bufs(retired, true);
         self.write_disk_snapshots(None, snapshots)
     }
 
@@ -2672,10 +2805,10 @@ impl<H: Host> Cache<H> {
         if !self.cfg.disk_cache {
             return 0;
         }
-        let _io = self.disk_io.lock_with(|| {});
+        let _io = self.cold.disk_io.lock_with(|| {});
         let now = self.host.now_ns();
         let snapshots = {
-            let mut d = self.disk.lock_with(|| {});
+            let mut d = self.cold.disk.lock_with(|| {});
             let s = d.take_checkpoint_snapshots(now, 0, usize::MAX, 0);
             self.stats
                 .disk_ckpt_deferred
@@ -2734,7 +2867,7 @@ impl<H: Host> Cache<H> {
                         self.stats
                             .disk_ckpt_deferred
                             .fetch_add(1, Ordering::Relaxed);
-                        self.disk.lock_with(|| {}).restore_failed(
+                        self.cold.disk.lock_with(|| {}).restore_failed(
                             snap.base,
                             &snap.identity,
                             snap.pending,
@@ -2752,7 +2885,7 @@ impl<H: Host> Cache<H> {
                     self.stats
                         .disk_tombstones
                         .fetch_add(snap.invalidated.len() as u64, Ordering::Relaxed);
-                    self.disk.lock_with(|| {}).commit_appended(
+                    self.cold.disk.lock_with(|| {}).commit_appended(
                         snap.base,
                         &snap.identity,
                         at + seg.len(),
@@ -2763,7 +2896,7 @@ impl<H: Host> Cache<H> {
                     self.stats
                         .disk_ckpt_deferred
                         .fetch_add(1, Ordering::Relaxed);
-                    self.disk.lock_with(|| {}).restore_failed(
+                    self.cold.disk.lock_with(|| {}).restore_failed(
                         snap.base,
                         &snap.identity,
                         snap.pending,
@@ -2794,7 +2927,7 @@ impl<H: Host> Cache<H> {
             let skip = empty && !snap.read_existing;
             let ok = skip || self.host.cache_write_atomic(&snap.filename, &merged.blob);
             if !ok {
-                self.disk.lock_with(|| {}).restore_failed(
+                self.cold.disk.lock_with(|| {}).restore_failed(
                     snap.base,
                     &snap.identity,
                     snap.pending,
@@ -2819,7 +2952,7 @@ impl<H: Host> Cache<H> {
                 fresh.fetch_add(1, Ordering::Relaxed);
             }
             let saved = merged.into_saved();
-            self.disk.lock_with(|| {}).commit_saved(
+            self.cold.disk.lock_with(|| {}).commit_saved(
                 snap.base,
                 &snap.identity,
                 saved,
@@ -2875,23 +3008,32 @@ impl<H: Host> Cache<H> {
         if !self.cfg.disk_cache {
             return;
         }
-        if self.has_verified.load(Ordering::Acquire) {
-            let retired = {
-                let mut d = self.disk.lock_with(|| {});
+        let retired = {
+            let mut d = self.cold.disk.lock_with(|| {});
+            if self.has_verified.load(Ordering::Acquire) {
                 d.release_idle_lazy(now, LAZY_IDLE_NS);
                 if !d.has_lazy() {
                     self.has_verified.store(false, Ordering::Release);
                 }
+            }
+            if !d.has_lazy_exec() {
+                self.has_lazy_exec.store(false, Ordering::Release);
+            }
+            if d.has_retired_lazy() {
                 d.take_retired_lazy()
-            };
-            drop(retired);
+            } else {
+                Vec::new()
+            }
+        };
+        if !retired.is_empty() {
+            self.drain_retired_bufs(retired, false);
         }
         // Another thread is writing: skip this tick instead of waiting.
-        let Some(_io) = self.disk_io.try_lock() else {
+        let Some(_io) = self.cold.disk_io.try_lock() else {
             return;
         };
         let snapshots = {
-            let mut d = self.disk.lock_with(|| {});
+            let mut d = self.cold.disk.lock_with(|| {});
             let s = d.take_quiescent_dirty_snapshots(now, QUIET_NS, MAX_MODULES_PER_TICK);
             self.stats
                 .disk_ckpt_deferred
@@ -2916,7 +3058,7 @@ impl<H: Host> Cache<H> {
         hi: u64,
         f: impl FnOnce(&mut crate::diskcache::DiskCacheTable) -> bool,
     ) {
-        let mut d = self.disk.lock_with(|| {});
+        let mut d = self.cold.disk.lock_with(|| {});
         if f(&mut d) {
             let seq = self.disk_inval_seq.fetch_add(1, Ordering::Release) + 1;
             d.note_invalidation(seq, lo, hi);
@@ -2925,7 +3067,7 @@ impl<H: Host> Cache<H> {
 
     /// Counts `(modules, readonly_ranges, metadata_ranges)` currently registered.
     pub fn hints_counts(&self) -> (usize, usize, usize) {
-        self.hints.lock_with(|| {}).counts()
+        self.cold.hints.lock_with(|| {}).counts()
     }
 
     pub fn config(&self) -> &Config {
@@ -4114,7 +4256,7 @@ impl<H: Host> Cache<H> {
                 }
                 if st_blocks > 0 {
                     if self.cfg.disk_cache {
-                        self.disk.lock_with(|| {}).reset_loaded_after_flush();
+                        self.cold.disk.lock_with(|| {}).reset_loaded_after_flush();
                     }
                     let dt = self.host.now_ns().saturating_sub(t0);
                     self.stats.st_tso_flushes.fetch_add(1, Ordering::Relaxed);
@@ -4153,7 +4295,7 @@ impl<H: Host> Cache<H> {
         {
             self.force_multi_thread(None);
         }
-        let mut t = match self.free_threads.lock_with(|| {}).pop() {
+        let mut t = match self.cold.free_threads.lock_with(|| {}).pop() {
             Some(mut reused) => {
                 reused.reset_for_reuse();
                 reused
@@ -4239,7 +4381,7 @@ impl<H: Host> Cache<H> {
             };
             let mut excess = Vec::new();
             {
-                let mut pool = self.free_threads.lock_with(|| {});
+                let mut pool = self.cold.free_threads.lock_with(|| {});
                 if pool.len() < MAX_FREE_THREADS {
                     pool.push(t);
                 } else {
@@ -4836,7 +4978,7 @@ impl<H: Host> Cache<H> {
             return None;
         }
         let (base, identity, filename, exec_ranges, code_ranges) = loop {
-            let state = self.disk.lock_with(|| {}).begin_load_for_pc(rip);
+            let state = self.cold.disk.lock_with(|| {}).begin_load_for_pc(rip);
             match state {
                 None => return None,
                 Some((_, LoadState::Loaded, _)) => return None,
@@ -4881,66 +5023,29 @@ impl<H: Host> Cache<H> {
         hit
     }
 
-    /// [`Cache::try_load_module_cache`] once this thread holds the module's
-    /// load claim: zero-copy `mmap` + cursor-only index, publish, `finish_load_indexed`.
-    fn load_claimed_module(
+    /// Filter candidate `.armorcache` [`RecordSpan`]s against `unaligned`,
+    /// `single`, `is_native`, current `exec_ranges` (including `used_ext_flags`
+    /// exit targets), and live OS VMA `Prot::ReadExec` (coalesced by VMA
+    /// extent). Appends rejected RVAs and spans for tombstoning.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn filter_exec_spans(
         &self,
-        st: *mut CpuState,
-        rip: u64,
         base: u64,
-        identity: crate::hints::PeIdentity,
-        filename: &str,
-        [exec_ranges, code_ranges]: [&[armor_core::policy::AddrRange]; 2],
-    ) -> Option<Target> {
-        use crate::diskcache::{
-            CacheKey, Lazy, MAX_MODULE_CACHE_BYTES, RecordSpan, index_module, record_all_exits_ok,
-        };
-        let expected = CacheKey::for_module(
-            self.cfg.build_tag,
-            &self.cfg,
-            self.host.features(),
-            identity,
-        );
-        let indexed = self
-            .host
-            .cache_map(filename, MAX_MODULE_CACHE_BYTES)
-            .and_then(|buf| index_module(buf, &expected, exec_ranges, code_ranges));
-        let Some(crate::diskcache::IndexedModule {
-            buf,
-            mut exec_spans,
-            verified_spans,
-            layout,
-            unaligned,
-            outside,
-        }) = indexed
-        else {
-            self.disk
-                .lock_with(|| {})
-                .finish_load(base, Vec::new(), Vec::new(), None, Vec::new());
-            return None;
-        };
-
-        // Sites earlier processes saw fault (§5.4): compile them split from
-        // the start instead of faulting, unlinking and retranslating again.
-        if !unaligned.is_empty() {
-            let mut added = 0u64;
-            {
-                let mut u = self.unaligned.lock_with(|| {});
-                for &rva in &unaligned {
-                    added += u64::from(u.insert(base + rva as u64));
-                }
-            }
-            self.has_unaligned.store(true, Ordering::Release);
-            self.stats
-                .unaligned_loaded
-                .fetch_add(added, Ordering::Relaxed);
+        end: u64,
+        buf: &[u8],
+        exec_ranges: &[armor_core::policy::AddrRange],
+        spans: &mut Vec<crate::diskcache::RecordSpan>,
+        rejected_rvas: &mut Vec<u32>,
+        rejected_spans: &mut Vec<(u32, u32)>,
+    ) {
+        use crate::diskcache::{RecordSpan, record_all_exits_ok};
+        if spans.is_empty() {
+            return;
         }
-
-        // Filter out any region overlapping a single-step RIP, or an
-        // unaligned one unless it was compiled split (checking Span 0 + extra spans).
-        let end = base.saturating_add(identity.size_of_image as u64);
         let skip_unaligned: Vec<u64> = if self.has_unaligned.load(Ordering::Acquire) {
-            self.unaligned
+            self.cold
+                .unaligned
                 .lock_with(|| {})
                 .range(base..end)
                 .copied()
@@ -4949,7 +5054,8 @@ impl<H: Host> Cache<H> {
             Vec::new()
         };
         let skip_single: Vec<u64> = if self.has_single.load(Ordering::Acquire) {
-            self.single
+            self.cold
+                .single
                 .lock_with(|| {})
                 .range(base..end)
                 .copied()
@@ -4957,87 +5063,73 @@ impl<H: Host> Cache<H> {
         } else {
             Vec::new()
         };
-        let mut rejected: Vec<(u32, u32)> = outside;
         let mut reject = |sp: &RecordSpan| {
-            rejected.push((sp.rip_rva, sp.rip_rva + u32::from(sp.guest_len)));
+            rejected_rvas.push(sp.rip_rva);
+            rejected_spans.push((sp.rip_rva, sp.rip_rva + u32::from(sp.guest_len)));
             for &(erva, elen) in sp.extra_spans_slice() {
-                rejected.push((erva, erva + u32::from(elen)));
+                rejected_spans.push((erva, erva + u32::from(elen)));
             }
         };
         let span_hits = |list: &[u64], lo: u64, hi: u64| {
             list.partition_point(|&p| p < lo)
                 .lt(&list.partition_point(|&p| p < hi))
         };
-        if !skip_unaligned.is_empty() || !skip_single.is_empty() {
-            exec_spans.retain(|sp| {
-                let mut has_u = false;
-                let mut has_s = false;
-                let lo0 = base + u64::from(sp.rip_rva);
-                let hi0 = lo0 + u64::from(sp.guest_len);
-                if !sp.is_split() && span_hits(&skip_unaligned, lo0, hi0) {
-                    has_u = true;
-                }
-                if span_hits(&skip_single, lo0, hi0) {
-                    has_s = true;
-                }
-                for &(erva, elen) in sp.extra_spans_slice() {
-                    let elo = base + u64::from(erva);
-                    let ehi = elo + u64::from(elen);
-                    if !sp.is_split() && span_hits(&skip_unaligned, elo, ehi) {
-                        has_u = true;
-                    }
-                    if span_hits(&skip_single, elo, ehi) {
-                        has_s = true;
-                    }
-                }
-                let keep = !has_u && !has_s;
-                if !keep {
-                    reject(sp);
-                }
-                keep
-            });
-        }
-
-        // Never publish a cached record whose entry or any superblock extra span
-        // lies in host-native code (e.g. ARM64EC pages sharing a hybrid PE `.text`).
-        exec_spans.retain(|sp| {
-            let ok = !self.host.is_native(base + u64::from(sp.rip_rva))
-                && sp
-                    .extra_spans_slice()
-                    .iter()
-                    .all(|&(erva, _)| !self.host.is_native(base + u64::from(erva)));
-            if !ok {
-                reject(sp);
+        let in_exec_span = |lo: u64, len: u64| {
+            if len == 0 || exec_ranges.is_empty() {
+                return false;
             }
-            ok
-        });
-
-        // Verify cross-region `FLAG2_USED_EXT_FLAGS` exit targets lie in `exec_ranges`.
-        let in_exec = |t: u64| {
-            let idx = exec_ranges.partition_point(|r| r.start <= t);
+            let idx = exec_ranges.partition_point(|r| r.start <= lo);
             idx.checked_sub(1)
                 .and_then(|i| exec_ranges.get(i))
-                .is_some_and(|r| r.contains_span(t, 1))
+                .is_some_and(|r| r.contains_span(lo, len))
         };
-        if exec_spans.iter().any(RecordSpan::used_ext_flags) {
-            exec_spans.retain(|sp| {
-                if !sp.used_ext_flags() {
-                    return true;
+        // Check current `exec_ranges`, `unaligned`, `single`, `is_native`, and
+        // `FLAG2_USED_EXT_FLAGS` exit targets in one pass.
+        spans.retain(|sp| {
+            let lo0 = base + u64::from(sp.rip_rva);
+            let len0 = u64::from(sp.guest_len);
+            let hi0 = lo0 + len0;
+            let mut keep = in_exec_span(lo0, len0) && !self.host.is_native(lo0);
+            if keep && !skip_unaligned.is_empty() && !sp.is_split() {
+                keep = !span_hits(&skip_unaligned, lo0, hi0);
+            }
+            if keep && !skip_single.is_empty() {
+                keep = !span_hits(&skip_single, lo0, hi0);
+            }
+            if keep {
+                for &(erva, elen) in sp.extra_spans_slice() {
+                    let elo = base + u64::from(erva);
+                    let elen64 = u64::from(elen);
+                    let ehi = elo + elen64;
+                    if !in_exec_span(elo, elen64)
+                        || self.host.is_native(elo)
+                        || (!skip_unaligned.is_empty()
+                            && !sp.is_split()
+                            && span_hits(&skip_unaligned, elo, ehi))
+                        || (!skip_single.is_empty() && span_hits(&skip_single, elo, ehi))
+                    {
+                        keep = false;
+                        break;
+                    }
                 }
-                let ok = record_all_exits_ok(&buf[sp.start as usize..sp.end as usize], in_exec);
-                if !ok {
-                    reject(sp);
-                }
-                ok
-            });
-        }
+            }
+            if keep && sp.used_ext_flags() {
+                keep = record_all_exits_ok(&buf[sp.start as usize..sp.end as usize], |t| {
+                    in_exec_span(t, 1)
+                });
+            }
+            if !keep {
+                reject(sp);
+            }
+            keep
+        });
 
         // Under SMC mode, verify covered pages (Span 0, extra spans, and `used_ext_flags`
         // exit target pages) are still immutable `ReadExec`.
-        if self.cfg.smc && !exec_spans.is_empty() {
+        if self.cfg.smc && !spans.is_empty() {
             let ps = self.host.page_size() as u64;
             let mask = !(ps - 1);
-            let mut pages = Vec::with_capacity(exec_spans.len().min(2048));
+            let mut pages = Vec::with_capacity(spans.len().min(2048));
             let push_span_pages = |pages: &mut Vec<u64>, lo: u64, hi: u64| {
                 let p0 = lo & mask;
                 let p1 = (hi - 1) & mask;
@@ -5046,7 +5138,7 @@ impl<H: Host> Cache<H> {
                     pages.push(p1);
                 }
             };
-            for sp in &exec_spans {
+            for sp in spans.iter() {
                 let lo0 = base + u64::from(sp.rip_rva);
                 push_span_pages(&mut pages, lo0, lo0 + u64::from(sp.guest_len));
                 for &(erva, elen) in sp.extra_spans_slice() {
@@ -5084,7 +5176,7 @@ impl<H: Host> Cache<H> {
                     bad_pages.binary_search(&p0).is_err()
                         && (p1 == p0 || bad_pages.binary_search(&p1).is_err())
                 };
-                exec_spans.retain(|sp| {
+                spans.retain(|sp| {
                     let lo0 = base + u64::from(sp.rip_rva);
                     let mut keep = span_ok(lo0, lo0 + u64::from(sp.guest_len));
                     if keep {
@@ -5108,33 +5200,207 @@ impl<H: Host> Cache<H> {
                 });
             }
         }
+    }
 
-        let ro_hints_gen = if exec_spans.iter().any(RecordSpan::used_ro_hint) {
-            let mut h = self.hints.lock_with(|| {});
-            h.mark_all_ro_cached();
-            Some(self.hints_gen.load(Ordering::Acquire))
-        } else {
-            None
+    /// [`Cache::try_load_module_cache`] once this thread holds the module's
+    /// load claim: zero-copy `mmap` + cursor-only index. Small modules
+    /// (`<= LAZY_EXEC_THRESHOLD`) eagerly publish in 256-record `CodeLock`
+    /// chunks; large immutable modules (`> LAZY_EXEC_THRESHOLD`) install a
+    /// compact 8 B/record [`LazyExec`] index and demand-publish only the tight
+    /// cluster around `rip`.
+    #[inline(never)]
+    fn load_claimed_module(
+        &self,
+        st: *mut CpuState,
+        rip: u64,
+        base: u64,
+        identity: crate::hints::PeIdentity,
+        filename: &str,
+        [exec_ranges, code_ranges]: [&[armor_core::policy::AddrRange]; 2],
+    ) -> Option<Target> {
+        use crate::diskcache::{
+            CacheKey, EAGER_BATCH_CHUNK, LAZY_EXEC_THRESHOLD, Lazy, LazyExec,
+            MAX_MODULE_CACHE_BYTES, RecordSpan, index_module,
         };
-        let published_len = if !exec_spans.is_empty() {
-            self.publish_cached_batch(
-                st,
+        let load_disk_seq = self.disk_inval_seq.load(Ordering::Acquire);
+        let expected = CacheKey::for_module(
+            self.cfg.build_tag,
+            &self.cfg,
+            self.host.features(),
+            identity,
+        );
+        let indexed = self
+            .host
+            .cache_map(filename, MAX_MODULE_CACHE_BYTES)
+            .and_then(|buf| index_module(buf, &expected, exec_ranges, code_ranges));
+        let Some(crate::diskcache::IndexedModule {
+            buf,
+            mut exec_spans,
+            verified_spans,
+            layout,
+            unaligned,
+            outside,
+        }) = indexed
+        else {
+            self.cold.disk.lock_with(|| {}).finish_load(
                 base,
-                identity.size_of_image,
-                &buf,
-                &exec_spans,
-                ro_hints_gen,
-            )
-        } else {
-            0
+                Vec::new(),
+                Vec::new(),
+                None,
+                Vec::new(),
+            );
+            return None;
         };
+
+        // Sites earlier processes saw fault (§5.4): compile them split from
+        // the start instead of faulting, unlinking and retranslating again.
+        if !unaligned.is_empty() {
+            let mut added = 0u64;
+            {
+                let mut u = self.cold.unaligned.lock_with(|| {});
+                for &rva in &unaligned {
+                    added += u64::from(u.insert(base + rva as u64));
+                }
+            }
+            self.has_unaligned.store(true, Ordering::Release);
+            self.stats
+                .unaligned_loaded
+                .fetch_add(added, Ordering::Relaxed);
+        }
+
         self.stats
             .disk_segments_loaded
             .fetch_add(u64::from(layout.segments), Ordering::Relaxed);
         self.stats
             .disk_verified_loaded
             .fetch_add(verified_spans.len() as u64, Ordering::Relaxed);
+
+        let end = base.saturating_add(identity.size_of_image as u64);
         let any_verified = !verified_spans.is_empty();
+
+        // Large immutable module (> 8,192 exec records): keep `Arc<CacheBuf>` +
+        // 8 B/record `(rip_rva, rec_off)` index in `LazyExec` and demand-publish
+        // tight clusters on miss instead of stalling for ~1.5s under `CodeLock`.
+        if exec_spans.len() > LAZY_EXEC_THRESHOLD {
+            let ro_hints_gen = if exec_spans.iter().any(RecordSpan::used_ro_hint) {
+                let mut h = self.cold.hints.lock_with(|| {});
+                h.mark_all_ro_cached();
+                Some(self.hints_gen.load(Ordering::Acquire))
+            } else {
+                None
+            };
+            let mut loaded_rvas = Vec::with_capacity(exec_spans.len() + verified_spans.len());
+            let mut loaded_extra = Vec::new();
+            let mut loaded_bytes = 0usize;
+            let mut lazy_exec_index = Vec::with_capacity(exec_spans.len());
+            for sp in &exec_spans {
+                loaded_rvas.push(sp.rip_rva);
+                loaded_bytes += sp.byte_len();
+                lazy_exec_index.push((sp.rip_rva, sp.start));
+                for &(erva, elen) in sp.extra_spans_slice() {
+                    loaded_extra.push((erva, elen, sp.rip_rva));
+                }
+            }
+            let mut lazy_index = Vec::with_capacity(verified_spans.len());
+            for sp in &verified_spans {
+                loaded_rvas.push(sp.rip_rva);
+                loaded_bytes += sp.byte_len();
+                lazy_index.push((sp.rip_rva, sp.start));
+            }
+            drop(exec_spans);
+            drop(verified_spans);
+            let backing = Arc::new(buf);
+            let lazy = if any_verified {
+                Lazy::from_backing(Arc::clone(&backing), lazy_index)
+            } else {
+                None
+            };
+            let lazy_exec =
+                LazyExec::from_backing(backing, lazy_exec_index, ro_hints_gen, load_disk_seq);
+            let has_le = lazy_exec.is_some();
+            let retired = {
+                let mut d = self.cold.disk.lock_with(|| {});
+                d.finish_load_indexed(
+                    base,
+                    loaded_rvas,
+                    loaded_extra,
+                    loaded_bytes,
+                    lazy,
+                    lazy_exec,
+                    outside,
+                    Some(layout),
+                    unaligned,
+                );
+                d.take_retired_lazy()
+            };
+            self.drain_retired_bufs(retired, false);
+            if any_verified {
+                self.has_verified.store(true, Ordering::Release);
+            }
+            if has_le {
+                self.has_lazy_exec.store(true, Ordering::Release);
+                self.stats.disk_files_loaded.fetch_add(1, Ordering::Relaxed);
+                return self.try_demand_publish_exec(st, rip);
+            }
+            return None;
+        }
+
+        // Small module (<= 8,192 exec records): eager filtered publish, chunked
+        // in 256-record `CodeLock` batches so other threads are never starved.
+        let mut rejected_rvas = Vec::new();
+        let mut rejected: Vec<(u32, u32)> = outside;
+        self.filter_exec_spans(
+            base,
+            end,
+            &buf,
+            exec_ranges,
+            &mut exec_spans,
+            &mut rejected_rvas,
+            &mut rejected,
+        );
+
+        let ro_hints_gen = if exec_spans.iter().any(RecordSpan::used_ro_hint) {
+            let mut h = self.cold.hints.lock_with(|| {});
+            h.mark_all_ro_cached();
+            Some(self.hints_gen.load(Ordering::Acquire))
+        } else {
+            None
+        };
+        let mut published_len = 0usize;
+        let mut any_published = false;
+        if !exec_spans.is_empty() {
+            let mut slot = self.take_scratch();
+            while published_len < exec_spans.len() {
+                let chunk_end = (published_len + EAGER_BATCH_CHUNK).min(exec_spans.len());
+                let chunk = &exec_spans[published_len..chunk_end];
+                let (done, loaded) = self.publish_cached_batch(
+                    st,
+                    base,
+                    identity.size_of_image,
+                    &buf,
+                    chunk,
+                    ro_hints_gen,
+                    &mut slot.decode,
+                    Some((load_disk_seq, base, end)),
+                    true,
+                    None,
+                );
+                published_len += done;
+                any_published |= loaded > 0;
+                if done < chunk.len() {
+                    break;
+                }
+                if published_len < exec_spans.len() {
+                    // SAFETY: `st` is the calling thread's registered state.
+                    unsafe { self.ack_if_flush(st) };
+                }
+            }
+            drop(slot);
+        }
+        if any_published {
+            self.stats.disk_files_loaded.fetch_add(1, Ordering::Relaxed);
+        }
+
         let published_spans = &exec_spans[..published_len];
         let mut loaded_rvas = Vec::with_capacity(published_spans.len() + verified_spans.len());
         let mut loaded_extra = Vec::new();
@@ -5155,26 +5421,27 @@ impl<H: Host> Cache<H> {
         // Keep the zero-copy `CacheBuf` in `Lazy` iff verified records exist;
         // otherwise `buf` drops right here (zero lingering file views!).
         let lazy = if any_verified {
-            Lazy::from_backing(buf, lazy_index)
+            Lazy::from_backing(Arc::new(buf), lazy_index)
         } else {
             drop(buf);
             None
         };
         let retired = {
-            let mut d = self.disk.lock_with(|| {});
+            let mut d = self.cold.disk.lock_with(|| {});
             d.finish_load_indexed(
                 base,
                 loaded_rvas,
                 loaded_extra,
                 loaded_bytes,
                 lazy,
+                None,
                 rejected,
                 Some(layout),
                 unaligned,
             );
             d.take_retired_lazy()
         };
-        drop(retired);
+        self.drain_retired_bufs(retired, false);
         if any_verified {
             self.has_verified.store(true, Ordering::Release);
         }
@@ -5192,12 +5459,208 @@ impl<H: Host> Cache<H> {
         })
     }
 
+    /// Demand-publish a tight cluster (missing target + up to 32 contiguous /
+    /// direct-exit neighbors in the same 64 KiB guest window) from a large
+    /// module's [`LazyExec`] store in `< 0.2 ms`, enforcing VMA `ReadExec`,
+    /// `skip_unaligned`/`skip_single`/`is_native`/`used_ext_flags`, and
+    /// `disk_inval_seq` SMC tainting.
+    #[inline(never)]
+    fn try_demand_publish_exec(&self, st: *mut CpuState, rip: u64) -> Option<Target> {
+        use crate::diskcache::{
+            LAZY_EXEC_CLUSTER_MAX, RecordSpan, record_direct_exit_rvas, record_span_at,
+        };
+        let pre_seq = self.disk_inval_seq.load(Ordering::Acquire);
+        let cluster = self
+            .cold
+            .disk
+            .lock_with(|| {})
+            .lookup_lazy_exec_cluster(rip, pre_seq)?;
+        let base = cluster.base;
+        let end = base.saturating_add(u64::from(cluster.img_size));
+        let backing = cluster.backing;
+        let win_lo = cluster.win_lo;
+        let win_hi = cluster.win_hi;
+
+        // Lock-free: inspect target's in-window direct exits so callees / jump
+        // targets inside the 64 KiB window pre-link immediately in the same cluster.
+        let mut exit_rvas = [0u32; 16];
+        let exit_len = record_direct_exit_rvas(
+            &backing,
+            cluster.target_off,
+            base,
+            cluster.img_size,
+            &mut exit_rvas,
+        );
+        let mut missing_exits = [0u32; 16];
+        let mut missing_len = 0usize;
+        let contig = &cluster.neighbors[..cluster.neighbors_len];
+        for &erva in &exit_rvas[..exit_len] {
+            if erva >= win_lo
+                && erva < win_hi
+                && erva != cluster.target_rva
+                && !contig.iter().any(|&(r, _)| r == erva)
+                && missing_len < missing_exits.len()
+            {
+                missing_exits[missing_len] = erva;
+                missing_len += 1;
+            }
+        }
+        let mut direct_hits = [(0u32, 0u32); 16];
+        let direct_len = if missing_len > 0 {
+            self.cold.disk.lock_with(|| {}).lookup_lazy_exec_rvas(
+                base,
+                &missing_exits[..missing_len],
+                pre_seq,
+                &mut direct_hits,
+            )
+        } else {
+            0
+        };
+
+        // Build candidate list: target first (always gets priority), then
+        // in-window direct-exit targets, then contiguous neighbors (cap 1 + 32).
+        let mut spans: Vec<RecordSpan> = Vec::with_capacity(1 + LAZY_EXEC_CLUSTER_MAX);
+        spans.push(record_span_at(&backing, cluster.target_off)?);
+        for &(rva, off) in &direct_hits[..direct_len] {
+            if spans.len() > LAZY_EXEC_CLUSTER_MAX {
+                break;
+            }
+            if !spans.iter().any(|s| s.rip_rva == rva)
+                && let Some(sp) = record_span_at(&backing, off)
+            {
+                spans.push(sp);
+            }
+        }
+        for &(rva, off) in contig {
+            if spans.len() > LAZY_EXEC_CLUSTER_MAX {
+                break;
+            }
+            if !spans.iter().any(|s| s.rip_rva == rva)
+                && let Some(sp) = record_span_at(&backing, off)
+            {
+                spans.push(sp);
+            }
+        }
+
+        // Enforce all safety filters (unaligned, single, is_native, exec_ranges,
+        // used_ext_flags, coalesced VMA ReadExec) completely outside `CodeLock`.
+        let mut rejected_rvas = Vec::new();
+        let mut rejected_spans = Vec::new();
+        self.filter_exec_spans(
+            base,
+            end,
+            &backing,
+            &cluster.exec_ranges,
+            &mut spans,
+            &mut rejected_rvas,
+            &mut rejected_spans,
+        );
+
+        // If any invalidation occurred between initial file load and `pre_seq`,
+        // check each remaining span's exact Span 0, extra spans, and
+        // `used_ext_flags` exit targets per-record (avoids false aborts from
+        // unrelated invalidated pages sitting inside the cluster's bounding box).
+        if pre_seq != cluster.load_disk_seq && !spans.is_empty() {
+            let d = self.cold.disk.lock_with(|| {});
+            spans.retain(|sp| {
+                let lo0 = base + u64::from(sp.rip_rva);
+                let hi0 = lo0 + u64::from(sp.guest_len);
+                let mut ok = !d.invalidated_since(cluster.load_disk_seq, lo0, hi0);
+                if ok {
+                    for &(erva, elen) in sp.extra_spans_slice() {
+                        let elo = base + u64::from(erva);
+                        if d.invalidated_since(cluster.load_disk_seq, elo, elo + u64::from(elen)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && sp.used_ext_flags() {
+                    ok = crate::diskcache::record_all_exits_ok(
+                        &backing[sp.start as usize..sp.end as usize],
+                        |t| !d.invalidated_since(cluster.load_disk_seq, t, t.saturating_add(1)),
+                    );
+                }
+                if !ok {
+                    rejected_rvas.push(sp.rip_rva);
+                    rejected_spans.push((sp.rip_rva, sp.rip_rva + u32::from(sp.guest_len)));
+                    for &(erva, elen) in sp.extra_spans_slice() {
+                        rejected_spans.push((erva, erva + u32::from(elen)));
+                    }
+                }
+                ok
+            });
+        }
+
+        // Compute tight guest address bounds for concurrent `pre_seq` race check.
+        let (mut span_lo, mut span_hi) = (u64::MAX, 0u64);
+        for sp in &spans {
+            let lo0 = base + u64::from(sp.rip_rva);
+            let hi0 = lo0.saturating_add(u64::from(sp.guest_len));
+            span_lo = span_lo.min(lo0);
+            span_hi = span_hi.max(hi0);
+            for &(erva, elen) in sp.extra_spans_slice() {
+                let elo = base + u64::from(erva);
+                span_lo = span_lo.min(elo);
+                span_hi = span_hi.max(elo.saturating_add(u64::from(elen)));
+            }
+        }
+
+        let mut tombstoned_rvas = Vec::with_capacity(spans.len());
+        if !spans.is_empty() {
+            let mut slot = self.take_scratch();
+            let _ = self.publish_cached_batch(
+                st,
+                base,
+                cluster.img_size,
+                &backing,
+                &spans,
+                cluster.ro_hints_gen,
+                &mut slot.decode,
+                Some((pre_seq, span_lo, span_hi)),
+                false,
+                Some(&mut tombstoned_rvas),
+            );
+            drop(slot);
+        }
+        // Release our `Arc<CacheBuf>` clone before touching `self.cold.disk` so
+        // `ProcessTerm` draining never sees a lingering reference.
+        drop(backing);
+
+        if !tombstoned_rvas.is_empty() || !rejected_rvas.is_empty() {
+            let retired = {
+                let mut d = self.cold.disk.lock_with(|| {});
+                d.finish_lazy_exec_cluster(base, &tombstoned_rvas, &rejected_rvas, &rejected_spans);
+                if !d.has_lazy_exec() {
+                    self.has_lazy_exec.store(false, Ordering::Release);
+                }
+                d.take_retired_lazy()
+            };
+            if !retired.is_empty() {
+                self.drain_retired_bufs(retired, false);
+            }
+        }
+
+        let e = self.lookup(rip)?;
+        // SAFETY: `e` is live in L2 while this thread is in simulation.
+        let info = unsafe { info_at(e) };
+        (!info.checked()).then_some(Target {
+            entry: e,
+            checked: false,
+            has_call: false,
+            uses_fp: info.uses_fp(),
+            pure_x87: info.pure_x87(),
+            l1_host: info.l1_host(),
+        })
+    }
+
     /// Publish a validated batch of `.armorcache` spans into the active arena
-    /// directly from `buf` (zero intermediate `DiskRegion` copies) with one
-    /// shared `pub_seq`, intra-module direct pre-linking, and window-exact
-    /// `flush_icache` (zero dead-air gap flushing). Returns the number of
-    /// leading spans processed before stopping (e.g. on arena cap). Never
-    /// increments `stats.compiles`.
+    /// directly from `buf` (reusing `scratch`'s 6 `Vec`s with zero per-record
+    /// allocations) with one shared `pub_seq`, intra-batch direct pre-linking,
+    /// and window-exact `flush_icache`. Returns `(processed_spans, loaded_count)`.
+    /// Never increments `stats.compiles`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn publish_cached_batch(
         &self,
         st: *mut CpuState,
@@ -5206,8 +5669,34 @@ impl<H: Host> Cache<H> {
         buf: &[u8],
         spans: &[crate::diskcache::RecordSpan],
         ro_hints_gen: Option<u64>,
-    ) -> usize {
+        scratch: &mut crate::diskcache::DecodeScratch,
+        check_inval: Option<(u64, u64, u64)>,
+        enforce_half_cap: bool,
+        mut tombstoned_out: Option<&mut Vec<u32>>,
+    ) -> (usize, u64) {
+        struct ScopedCompiled<'a> {
+            scratch: &'a mut crate::diskcache::DecodeScratch,
+            compiled: Option<armor_core::backend::Compiled>,
+        }
+        impl Drop for ScopedCompiled<'_> {
+            fn drop(&mut self) {
+                if let Some(c) = self.compiled.take() {
+                    self.scratch.reclaim(c);
+                }
+            }
+        }
+
         let mut g = self.lock_code(Some(st));
+        if let Some((seq0, check_lo, check_hi)) = check_inval
+            && self.disk_inval_seq.load(Ordering::Acquire) != seq0
+            && self
+                .cold
+                .disk
+                .lock_with(|| {})
+                .invalidated_since(seq0, check_lo, check_hi)
+        {
+            return (0, 0);
+        }
         let ro_stale =
             ro_hints_gen.is_some_and(|hgen| self.hints_gen.load(Ordering::Acquire) != hgen);
         let k = g.active;
@@ -5234,36 +5723,52 @@ impl<H: Host> Cache<H> {
 
         for sp in spans {
             if sp.used_ro_hint() && ro_stale {
+                if let Some(out) = tombstoned_out.as_deref_mut() {
+                    out.push(sp.rip_rva);
+                }
                 processed += 1;
                 continue;
             }
             let r_rip = base + u64::from(sp.rip_rva);
             if self.lookup(r_rip).is_some() || batch_targets.contains_key(&r_rip) {
+                if let Some(out) = tombstoned_out.as_deref_mut() {
+                    out.push(sp.rip_rva);
+                }
                 processed += 1;
                 continue;
             }
-            if ix_n >= ix.capacity() || !disk_load_fits(g.arenas[k].used, 64, self.cfg.arena_size) {
+            if ix_n >= ix.capacity()
+                || (enforce_half_cap && !disk_load_fits(g.arenas[k].used, 64, self.cfg.arena_size))
+            {
                 break;
             }
-            let Some((mut c, rf)) = crate::diskcache::decode_record_to_compiled(
+            let Some((decoded, rf)) = crate::diskcache::decode_record_into(
                 &buf[sp.start as usize..sp.end as usize],
                 base,
                 img_size,
+                scratch,
             ) else {
                 processed += 1;
                 continue;
             };
+            let mut scoped = ScopedCompiled {
+                scratch,
+                compiled: Some(decoded),
+            };
+            let c = scoped.compiled.as_mut().expect("decoded");
             let sets_mxcsr = c.sets_mxcsr;
             let pure_x87 = c.pure_x87;
             let uses_fp = rf
                 .uses_fp
                 .unwrap_or_else(|| pure_x87 || c.x87_sync || uses_fp_code(&c.code));
-            let need = region_bytes(&c, !sets_mxcsr, uses_fp);
+            let need = region_bytes(c, !sets_mxcsr, uses_fp);
             if (need.0 + need.1 + 15) & !15 > self.cfg.arena_size || ix_n >= ix.capacity() {
                 processed += 1;
                 continue;
             }
-            if !disk_load_fits(g.arenas[k].used, need.0 + need.1, self.cfg.arena_size) {
+            if enforce_half_cap
+                && !disk_load_fits(g.arenas[k].used, need.0 + need.1, self.cfg.arena_size)
+            {
                 break;
             }
             let Some(place) = self.alloc(&mut g, need) else {
@@ -5276,7 +5781,7 @@ impl<H: Host> Cache<H> {
             let ic_start = g.arenas[k].ic_pool.len() as u32;
             let ic_pool_len = g.arenas[k].ic_pool.len();
             let Some((ic_len, slow)) = lay_out(
-                &mut c,
+                c,
                 r_rip,
                 place,
                 !sets_mxcsr,
@@ -5365,7 +5870,7 @@ impl<H: Host> Cache<H> {
             hdr[..8].copy_from_slice(&(seq | (reused as u64) << 63).to_le_bytes());
             hdr[8..16].copy_from_slice(&(info_ptr as u64).to_le_bytes());
             if !self.cfg.opts.inline_ras && !sets_mxcsr {
-                self.patch_direct_ras(k, block, entry, &mut c);
+                self.patch_direct_ras(k, block, entry, c);
             }
             // SAFETY: freshly allocated arena space not yet visible in L2 or CodeIndex.
             unsafe { self.write_region(block, &hdr, pro.bytes(), &c.code, hot, place.cold) };
@@ -5379,10 +5884,7 @@ impl<H: Host> Cache<H> {
                 ic_start,
                 ic_len,
             ));
-            g.by_guest.insert((r_rip, slot));
-            for &(epc, _) in c.extra_spans.as_slice() {
-                g.by_guest.insert((epc, slot));
-            }
+            g.insert_by_guest(slot, r_rip, c.guest_len, c.extra_spans.as_slice());
             if rf.used_ro_hint {
                 g.ro_blocks_legacy.push(slot);
             }
@@ -5416,13 +5918,16 @@ impl<H: Host> Cache<H> {
             if !link_exits.is_empty() {
                 pending_links.push((slot, r_rip, uses_fp, pure_x87, link_exits));
             }
+            if let Some(out) = tombstoned_out.as_deref_mut() {
+                out.push(sp.rip_rva);
+            }
             loaded_count += 1;
             if rf.compiled_loop {
                 loop_count += 1;
             }
         }
 
-        // Intra-module direct pre-linking before the single batched `flush_icache`
+        // Intra-batch direct pre-linking before the single batched `flush_icache`
         // and before any region in this batch is published to L2.
         for (src_slot, src_guest, src_uses_fp, src_pure_x87, exits) in pending_links {
             for (off, site, orig, target_rip, is_call_cont) in exits {
@@ -5503,7 +6008,6 @@ impl<H: Host> Cache<H> {
             self.stats
                 .disk_loaded
                 .fetch_add(loaded_count, Ordering::Relaxed);
-            self.stats.disk_files_loaded.fetch_add(1, Ordering::Relaxed);
             if loop_count > 0 {
                 self.stats
                     .loops_compiled
@@ -5515,7 +6019,7 @@ impl<H: Host> Cache<H> {
                     .fetch_add(prelinked_count, Ordering::Relaxed);
             }
         }
-        processed
+        (processed, loaded_count)
     }
 
     // ---- compile and publish (§3.6) ----
@@ -5543,11 +6047,15 @@ impl<H: Host> Cache<H> {
         masks: u8,
         fetch: &dyn Fn(u64, &mut [u8]) -> usize,
     ) -> Result<Target, Stop> {
-        if self.cfg.disk_cache
-            && masks == MXCSR_ALL_MASKED
-            && let Some(hit) = self.try_load_module_cache(st, rip)
-        {
-            return Ok(hit);
+        if self.cfg.disk_cache && masks == MXCSR_ALL_MASKED {
+            if let Some(hit) = self.try_load_module_cache(st, rip) {
+                return Ok(hit);
+            }
+            if self.has_lazy_exec.load(Ordering::Acquire)
+                && let Some(hit) = self.try_demand_publish_exec(st, rip)
+            {
+                return Ok(hit);
+            }
         }
         self.maybe_checkpoint_disk_caches(st);
         let mut slot = self.take_scratch();
@@ -5605,7 +6113,7 @@ impl<H: Host> Cache<H> {
             }
             opts.single_thread = st_tso;
             if self.has_single.load(Ordering::Acquire) {
-                let single = self.single.lock_with(|| {});
+                let single = self.cold.single.lock_with(|| {});
                 if single.contains(&rip) {
                     opts.max_insts = 1;
                 } else if let Some(&s) = single.range(rip + 1..rip + n as u64).next() {
@@ -5634,7 +6142,7 @@ impl<H: Host> Cache<H> {
                 });
             }
             let split: Vec<u64> = if self.has_unaligned.load(Ordering::Acquire) {
-                let u = self.unaligned.lock_with(|| {});
+                let u = self.cold.unaligned.lock_with(|| {});
                 u.range(rip..rip.saturating_add(n as u64))
                     .copied()
                     .collect()
@@ -5642,7 +6150,7 @@ impl<H: Host> Cache<H> {
                 Vec::new()
             };
             let hint_snap = if opts.policy == armor_core::policy::Policy::Proven {
-                Some(self.hints.lock_with(|| {}).snapshot())
+                Some(self.cold.hints.lock_with(|| {}).snapshot())
             } else {
                 None
             };
@@ -5693,7 +6201,7 @@ impl<H: Host> Cache<H> {
             // Under every policy: code outside the x64 ABI gets fault-free TSO.
             let no_unwind = hint_snap
                 .clone()
-                .unwrap_or_else(|| self.hints.lock_with(|| {}).snapshot())
+                .unwrap_or_else(|| self.cold.hints.lock_with(|| {}).snapshot())
                 .no_unwind_ranges(rip, hi);
             policy_hints.no_unwind_ranges = &no_unwind;
             if pre_checked {
@@ -5730,32 +6238,47 @@ impl<H: Host> Cache<H> {
                 && !opts.single_thread
                 && masks == MXCSR_ALL_MASKED
                 && opts.max_insts == self.cfg.opts.max_insts;
-            // Zero-alloc verified record lookup directly on mapped `Lazy::backing`:
-            // checks live bytes and hints before decoding (0 allocs on mismatch).
+            // Lock-free verified record check + zero-alloc decode: hold
+            // `self.cold.disk` only for the ~30 ns binary search + `Arc::clone`,
+            // verify bytes and decode into `slot.decode` completely unlocked,
+            // and re-acquire `self.cold.disk` only on mismatch to tombstone.
             let from_disk = if stageable && self.has_verified.load(Ordering::Acquire) {
-                let (matched, retired) = {
-                    let mut d = self.disk.lock_with(|| {});
-                    let m = d.verified_candidate_match(
-                        rip,
-                        &slot.buf[..n],
+                let lookup = self
+                    .cold
+                    .disk
+                    .lock_with(|| {})
+                    .lookup_verified_entry(rip, self.host.now_ns());
+                if let Some(v) = lookup {
+                    let s = &mut *slot;
+                    let decoded = crate::diskcache::verify_and_decode_record(
+                        &v.backing,
+                        v.off,
+                        v.base,
+                        v.img_size,
+                        &s.buf[..n],
                         |len| fingerprint(&policy_hints, len),
-                        self.host.now_ns(),
+                        &mut s.decode,
                     );
-                    if matches!(m, crate::diskcache::VerifiedMatch::Mismatch) && !d.has_lazy() {
-                        self.has_verified.store(false, Ordering::Release);
-                    }
-                    (m, d.take_retired_lazy())
-                };
-                drop(retired);
-                match matched {
-                    crate::diskcache::VerifiedMatch::Hit(c) => Some(c),
-                    crate::diskcache::VerifiedMatch::Mismatch => {
+                    drop(v.backing);
+                    if decoded.is_none() {
+                        let retired = {
+                            let mut d = self.cold.disk.lock_with(|| {});
+                            d.record_verified_mismatch(v.base, v.rva);
+                            if !d.has_lazy() {
+                                self.has_verified.store(false, Ordering::Release);
+                            }
+                            d.take_retired_lazy()
+                        };
+                        if !retired.is_empty() {
+                            self.drain_retired_bufs(retired, false);
+                        }
                         self.stats
                             .disk_verify_misses
                             .fetch_add(1, Ordering::Relaxed);
-                        None
                     }
-                    crate::diskcache::VerifiedMatch::Absent => None,
+                    decoded
+                } else {
+                    None
                 }
             } else {
                 None
@@ -5782,7 +6305,7 @@ impl<H: Host> Cache<H> {
                                 rip,
                                 rip.saturating_add(1),
                             )
-                            || self.disk.lock_with(|| {}).exec_span_cap(rip, 1) > 0);
+                            || self.cold.disk.lock_with(|| {}).exec_span_cap(rip, 1) > 0);
                     let bitness = if self.cfg.opts.mode == armor_core::Mode::X86 {
                         32
                     } else {
@@ -5831,7 +6354,7 @@ impl<H: Host> Cache<H> {
                         if pc >= rip && pc < rip.saturating_add(n as u64) {
                             split.binary_search(&pc).is_ok()
                         } else if has_unaligned_global {
-                            self.unaligned.lock_with(|| {}).contains(&pc)
+                            self.cold.unaligned.lock_with(|| {}).contains(&pc)
                         } else {
                             false
                         }
@@ -5878,7 +6401,8 @@ impl<H: Host> Cache<H> {
                                         target.saturating_add(1),
                                     )
                                 {
-                                    self.disk
+                                    self.cold
+                                        .disk
                                         .lock_with(|| {})
                                         .exec_span_cap(target, dst.len().min(page_rem))
                                 } else {
@@ -5973,6 +6497,9 @@ impl<H: Host> Cache<H> {
                     nspans += 1;
                 }
                 let Some(t) = self.track_spans(st, &span_ranges[..nspans]) else {
+                    if from_disk_hit {
+                        slot.decode.reclaim(c);
+                    }
                     self.stats.discarded.fetch_add(1, Ordering::Relaxed);
                     self.host.yield_now();
                     continue;
@@ -6075,6 +6602,9 @@ impl<H: Host> Cache<H> {
                         }
                     }
                     if changed {
+                        if from_disk_hit {
+                            slot.decode.reclaim(c);
+                        }
                         self.stats.discarded.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
@@ -6123,10 +6653,62 @@ impl<H: Host> Cache<H> {
                 && !snap.ro_used.load(Ordering::Relaxed)
                 && used_ro_hint
             {
-                let mut h = self.hints.lock_with(|| {});
+                let mut h = self.cold.hints.lock_with(|| {});
                 snap.ro_used.store(true, Ordering::Release);
                 h.mark_all_ro_cached();
             }
+            let compiled_loop = opts.in_region_loops && is_in_region_loop(rip, &c);
+            // Prepare `DiskRegion` lock-free outside both `CodeLock` and `self.cold.disk`,
+            // capturing the unmutated position-independent `Compiled` before `publish`
+            // relocates branches and patches direct RAS.
+            let staged = if !from_disk_hit
+                && stageable
+                && !checked
+                && Self::bloom_may_hit(&self.module_bloom, rip, rip.saturating_add(1))
+            {
+                debug_assert!(
+                    !opts.single_thread
+                        && !c.relaxed.iter().any(|r| {
+                            r.why
+                                == armor_core::policy::Provenance::Proof(
+                                    armor_core::policy::PROOF_SINGLE_THREAD,
+                                )
+                        })
+                );
+                let cur_seq = self.disk_inval_seq.load(Ordering::Acquire);
+                let target = self.cold.disk.lock_with(|| {}).stage_target(
+                    rip,
+                    &c,
+                    used_ro_hint,
+                    disk_seq,
+                    cur_seq,
+                );
+                target.and_then(|st_tgt| {
+                    let mut r = crate::diskcache::DiskRegion::from_compiled(
+                        st_tgt.base,
+                        st_tgt.identity.size_of_image,
+                        rip,
+                        &c,
+                        used_ro_hint,
+                        compiled_loop,
+                    )?;
+                    r.split = !split.is_empty();
+                    r.uses_fp = Some(uses_fp);
+                    if st_tgt.needs_verify {
+                        let bytes = &slot.buf[..len];
+                        if bytes.len() as u64 != c.guest_len {
+                            return None;
+                        }
+                        r.verify = Some(crate::diskcache::Verify {
+                            hints: fingerprint(&policy_hints, c.guest_len),
+                            bytes: bytes.to_vec(),
+                        });
+                    }
+                    Some((st_tgt.base, st_tgt.identity, r))
+                })
+            } else {
+                None
+            };
             let mut g = self.lock_code(Some(st));
             // Step 3: discard if a flush ran, ST-TSO transitioned to MT, PE
             // hints changed, any source page's generation moved, or any
@@ -6153,6 +6735,10 @@ impl<H: Host> Cache<H> {
                 || !self.pages_unchanged(&tracked.pages[..tracked.len])
                 || !flag_deps_ok
             {
+                drop(g);
+                if from_disk_hit {
+                    slot.decode.reclaim(c);
+                }
                 self.stats.discarded.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -6165,26 +6751,36 @@ impl<H: Host> Cache<H> {
                 // SAFETY: `e` is live under CodeLock.
                 let other = unsafe { info_at(e) };
                 if !other.checked() {
-                    self.stats.discarded.fetch_add(1, Ordering::Relaxed);
-                    return Ok(Target {
+                    let tgt = Target {
                         entry: e,
                         checked: false,
                         has_call: false,
                         uses_fp: other.uses_fp(),
                         pure_x87: other.pure_x87(),
                         l1_host: other.l1_host(),
-                    });
+                    };
+                    drop(g);
+                    if from_disk_hit {
+                        slot.decode.reclaim(c);
+                    }
+                    self.stats.discarded.fetch_add(1, Ordering::Relaxed);
+                    return Ok(tgt);
                 }
                 if checked && other.guest_bytes() == &slot.buf[..len] {
-                    self.stats.discarded.fetch_add(1, Ordering::Relaxed);
-                    return Ok(Target {
+                    let tgt = Target {
                         entry: e,
                         checked: true,
                         has_call: other.has_call(),
                         uses_fp: other.uses_fp(),
                         pure_x87: other.pure_x87(),
                         l1_host: other.l1_host(),
-                    });
+                    };
+                    drop(g);
+                    if from_disk_hit {
+                        slot.decode.reclaim(c);
+                    }
+                    self.stats.discarded.fetch_add(1, Ordering::Relaxed);
+                    return Ok(tgt);
                 }
                 let blk = other.block();
                 if let Some(other_slot) = self.active_slot_exact(&g, blk) {
@@ -6193,58 +6789,17 @@ impl<H: Host> Cache<H> {
             }
             let Some(place) = self.alloc(&mut g, need) else {
                 drop(g);
+                if from_disk_hit {
+                    slot.decode.reclaim(c);
+                }
                 self.flush_st(Some(st), epoch);
                 continue;
             };
-            let compiled_loop = opts.in_region_loops && is_in_region_loop(rip, &c);
-            if from_disk_hit {
-                // Already in the file.
-                self.stats.disk_verified.fetch_add(1, Ordering::Relaxed);
-            } else if stageable && !checked {
-                debug_assert!(
-                    !opts.single_thread
-                        && !c.relaxed.iter().any(|r| {
-                            r.why
-                                == armor_core::policy::Provenance::Proof(
-                                    armor_core::policy::PROOF_SINGLE_THREAD,
-                                )
-                        })
-                );
-                let mut d = self.disk.lock_with(|| {});
-                // An invalidation reached this region's pages since this
-                // compile fetched its bytes: don't stage (the region may
-                // predate it). Invalidations elsewhere in the module (an
-                // unpacker rewriting another page) don't cost the record.
-                let invalidated = self.disk_inval_seq.load(Ordering::Acquire) != disk_seq
-                    && (d.invalidated_since(disk_seq, rip, rip.saturating_add(len as u64))
-                        || c.extra_spans.as_slice().iter().any(|&(epc, elen)| {
-                            d.invalidated_since(disk_seq, epc, epc.saturating_add(u64::from(elen)))
-                        }));
-                if !invalidated {
-                    let glen = c.guest_len;
-                    let bytes = &slot.buf[..len];
-                    d.record_compiled_with(
-                        rip,
-                        &c,
-                        used_ro_hint,
-                        compiled_loop,
-                        !split.is_empty(),
-                        Some(uses_fp),
-                        self.host.now_ns(),
-                        || {
-                            Some(crate::diskcache::Verify {
-                                hints: fingerprint(&policy_hints, glen),
-                                bytes: bytes.to_vec(),
-                            })
-                        },
-                    );
-                }
-            }
             let Some(entry) = self.publish(
                 &mut g,
                 place,
                 rip,
-                c,
+                &mut c,
                 checked,
                 tracked.immutable,
                 has_call,
@@ -6255,6 +6810,10 @@ impl<H: Host> Cache<H> {
                 &slot.buf[..len],
                 inline_check,
             ) else {
+                drop(g);
+                if from_disk_hit {
+                    slot.decode.reclaim(c);
+                }
                 return Err(Stop::Translate {
                     pc: rip,
                     error: Error::Internal("cold part out of branch range".into()),
@@ -6264,11 +6823,28 @@ impl<H: Host> Cache<H> {
                 g.st_blocks = g.st_blocks.saturating_add(1);
                 self.stats.st_tso_compiles.fetch_add(1, Ordering::Relaxed);
             }
+            // SAFETY: just published under `CodeLock`, which `g` still holds.
+            let l1_host = unsafe { info_at(entry) }.l1_host();
+            drop(g);
+            if from_disk_hit {
+                slot.decode.reclaim(c);
+                self.stats.disk_verified.fetch_add(1, Ordering::Relaxed);
+            } else if let Some((base, id, r)) = staged
+                && (!r.used_ro_hint || self.hints_gen.load(Ordering::Acquire) == hints_gen)
+            {
+                let cur_seq = self.disk_inval_seq.load(Ordering::Acquire);
+                self.cold.disk.lock_with(|| {}).insert_staged_region(
+                    base,
+                    &id,
+                    r,
+                    disk_seq,
+                    cur_seq,
+                    self.host.now_ns(),
+                );
+            }
             if compiled_loop {
                 self.stats.loops_compiled.fetch_add(1, Ordering::Relaxed);
             }
-            // SAFETY: just published under `CodeLock`, which `g` still holds.
-            let l1_host = unsafe { info_at(entry) }.l1_host();
             return Ok(Target {
                 entry,
                 checked,
@@ -6310,7 +6886,7 @@ impl<H: Host> Cache<H> {
         g: &mut Inner,
         place: Place,
         rip: u64,
-        mut c: armor_core::backend::Compiled,
+        c: &mut armor_core::backend::Compiled,
         checked: bool,
         immutable: bool,
         has_call: bool,
@@ -6328,7 +6904,7 @@ impl<H: Host> Cache<H> {
         let ic_start = g.arenas[k].ic_pool.len() as u32;
         let ic = !checked && !sets_mxcsr && mxcsr_masks == MXCSR_ALL_MASKED;
         let ic_pool_len = g.arenas[k].ic_pool.len();
-        let (ic_len, slow) = lay_out(&mut c, rip, place, ic, uses_fp, &mut g.arenas[k].ic_pool)?;
+        let (ic_len, slow) = lay_out(c, rip, place, ic, uses_fp, &mut g.arenas[k].ic_pool)?;
         let has_xpwl = self.host.has_xpwl();
         if inline_check {
             // The inline byte check goes last (`RegionInfo::check_entry`),
@@ -6411,7 +6987,7 @@ impl<H: Host> Cache<H> {
         hdr[..8].copy_from_slice(&(seq | (reused as u64) << 63).to_le_bytes());
         hdr[8..16].copy_from_slice(&(info_ptr as u64).to_le_bytes());
         if !self.cfg.opts.inline_ras && !checked && !sets_mxcsr && mxcsr_masks == MXCSR_ALL_MASKED {
-            self.patch_direct_ras(k, block, entry, &mut c);
+            self.patch_direct_ras(k, block, entry, c);
         }
         // SAFETY: `block..block+len` and the cold part were just allocated in
         // the active arena; nothing executes them before they are published below.
@@ -6432,10 +7008,7 @@ impl<H: Host> Cache<H> {
             ic_start,
             ic_len,
         ));
-        g.by_guest.insert((rip, slot));
-        for &(epc, _) in c.extra_spans.as_slice() {
-            g.by_guest.insert((epc, slot));
-        }
+        g.insert_by_guest(slot, rip, c.guest_len, c.extra_spans.as_slice());
         if self.cfg.smc {
             let ps = self.host.page_size() as u64;
             let mask = !(ps - 1);
@@ -6934,6 +7507,7 @@ impl<H: Host> Cache<H> {
                         continue;
                     }
                     rec.checked = false;
+                    rec.known_rx = false;
                     rec.checked_page_crc = None;
                     rec.fault_count = 0;
                     rec.recompiles_heat = 0;
@@ -6985,11 +7559,13 @@ impl<H: Host> Cache<H> {
                             || (r.xproc_write_until != 0
                                 && self.host.now_ns() < r.xproc_write_until));
                 }
-                // Armor holds the page read-only: from here on, every in-process
-                // write faults into `on_write_fault`, and every protect, free,
-                // flush or drained cross-process entry bumps `generation`.
+                // Armor holds the page read-only (or verified immutable RX):
+                // from here on, every in-process write faults into
+                // `on_write_fault` (or faults as an RX violation), and every
+                // protect, commit, free, flush or drained cross-process entry
+                // bumps `generation` and clears `known_rx`.
                 if !pp
-                    && r.guest.is_some()
+                    && (r.guest.is_some() || r.known_rx)
                     && !r.busy
                     && !r.checked
                     && r.protect_pending == 0
@@ -7112,6 +7688,31 @@ impl<H: Host> Cache<H> {
                         all_immutable = false;
                         snap[snap_len] = (p, rec.generation);
                         snap_len += 1;
+                    } else if let Some(rec) = rec
+                        && rec.guest.is_some()
+                        && !rec.busy
+                        && !rec.checked
+                        && rec.protect_pending == 0
+                        && rec.xproc_write_until == 0
+                    {
+                        // Already held read-only by Armor: skip `host.query`
+                        // and Step 3's second `PageLock`.
+                        all_immutable = false;
+                        snap[snap_len] = (p, rec.generation);
+                        snap_len += 1;
+                    } else if let Some(rec) = rec
+                        && rec.known_rx
+                        && rec.guest.is_none()
+                        && !rec.busy
+                        && !rec.checked
+                        && rec.protect_pending == 0
+                        && now >= rec.xproc_write_until
+                    {
+                        // Verified committed `Prot::ReadExec` with no protect,
+                        // commit, release, drop, or write fault since: skip
+                        // `host.query` and Step 3's second `PageLock`.
+                        snap[snap_len] = (p, rec.generation);
+                        snap_len += 1;
                     } else {
                         if rec.is_some_and(|r| r.busy || r.protect_pending != 0) {
                             return None;
@@ -7120,6 +7721,14 @@ impl<H: Host> Cache<H> {
                         ask_len += 1;
                     }
                 }
+            }
+            if ask_len == 0 {
+                return Some(TrackedPages {
+                    pages: snap,
+                    len: snap_len,
+                    checked: any_checked,
+                    immutable: all_immutable,
+                });
             }
             // Step 2.
             let mut info = [None::<MemInfo>; MAX_TRACKED];
@@ -7161,8 +7770,10 @@ impl<H: Host> Cache<H> {
                     if rec.checked {
                         any_checked = true;
                         all_immutable = false;
+                        rec.known_rx = false;
                     } else if writable(info.prot) {
                         all_immutable = false;
+                        rec.known_rx = false;
                         if rec.guest.take().is_some() {
                             rec.generation += 1;
                             if dirty_len < dirty.len() {
@@ -7184,10 +7795,14 @@ impl<H: Host> Cache<H> {
                             any_checked = true;
                         }
                     } else if rec.guest.is_some()
+                        || !info.committed
                         || info.prot != Prot::ReadExec
                         || now < rec.xproc_write_until
                     {
                         all_immutable = false;
+                        rec.known_rx = false;
+                    } else {
+                        rec.known_rx = true;
                     }
                     if snap_len < snap.len() {
                         snap[snap_len] = (p, rec.generation);
@@ -7247,7 +7862,7 @@ impl<H: Host> Cache<H> {
             drop(g);
             if spins < 64 {
                 spins += 1;
-                core::hint::spin_loop();
+                crate::sync::spin_pause();
             } else {
                 self.host.yield_now();
             }
@@ -7289,6 +7904,7 @@ impl<H: Host> Cache<H> {
             };
             match rec.guest.take() {
                 Some(prot) => {
+                    rec.known_rx = false;
                     rec.generation += 1;
                     // Clean for `DEMOTION_DECAY_NS` since it demoted: forget the backoff.
                     if !rec.checked
@@ -7423,14 +8039,23 @@ impl<H: Host> Cache<H> {
         } else {
             let g = self.lock_code(None);
             let k = g.active;
-            g.by_guest
-                .range((ea.saturating_sub(MAX_GUEST), 0)..(end, 0))
-                .any(|&(_, slot)| {
+            let first_gp = ea & GUEST_PAGE_MASK;
+            let last_gp = end.saturating_sub(1) & GUEST_PAGE_MASK;
+            let check_bucket = |bucket: &[u32]| {
+                bucket.iter().any(|&slot| {
                     g.arenas[k]
                         .metas
                         .get(slot as usize)
                         .is_some_and(|m| !m.is_dead() && m.info().overlaps_guest(ea, end))
                 })
+            };
+            if first_gp == last_gp {
+                g.by_guest.get(&first_gp).is_some_and(|b| check_bucket(b))
+            } else {
+                g.by_guest
+                    .range(first_gp..=last_gp)
+                    .any(|(_, b)| check_bucket(b))
+            }
         };
         let generation = {
             let mut g = self.pages.lock_with(|| {});
@@ -7489,7 +8114,7 @@ impl<H: Host> Cache<H> {
         let mut race_len = 0usize;
         let clean = {
             let mut g = self.pages.lock_with(|| {});
-            let mut snap = self.patch_buf.lock_with(|| {});
+            let mut snap = self.cold.patch_buf.lock_with(|| {});
             let (before, after) = snap[..2 * ps as usize].split_at_mut(ps as usize);
             let rec = g.get_mut(&p)?;
             rec.protect_pending = rec.protect_pending.saturating_sub(1);
@@ -7520,6 +8145,7 @@ impl<H: Host> Cache<H> {
                 // Leave it writable, as the page path would: the next
                 // compile on the page re-protects it and drops its regions.
                 rec.guest = None;
+                rec.known_rx = false;
                 drop(g);
                 self.invalidate_st(None, p, p + ps);
                 return Some(ea..end);
@@ -7658,7 +8284,7 @@ impl<H: Host> Cache<H> {
             }
             let clean = {
                 let mut g = self.pages.lock_with(|| {});
-                let mut snap = self.patch_buf.lock_with(|| {});
+                let mut snap = self.cold.patch_buf.lock_with(|| {});
                 let (before, after) = snap[..2 * ps as usize].split_at_mut(ps as usize);
                 let Some(rec) = g.get_mut(&p) else {
                     return false;
@@ -7689,6 +8315,7 @@ impl<H: Host> Cache<H> {
                 }
                 if self.host.protect(p, ps as usize, ro).is_err() {
                     rec.guest = None;
+                    rec.known_rx = false;
                     drop(g);
                     self.invalidate_st(None, p, p + ps);
                     off += seg_len;
@@ -7758,7 +8385,7 @@ impl<H: Host> Cache<H> {
     fn x87_top_miss(&self, rip: u64) {
         self.stats.x87_top_misses.fetch_add(1, Ordering::Relaxed);
         {
-            let mut m = self.x87_top_misses.lock_with(|| {});
+            let mut m = self.cold.x87_top_misses.lock_with(|| {});
             let n = m.entry(rip).or_insert(0);
             *n = n.saturating_add(1);
         }
@@ -7774,6 +8401,7 @@ impl<H: Host> Cache<H> {
         }
         if self.has_x87_top_misses.load(Ordering::Acquire)
             && self
+                .cold
                 .x87_top_misses
                 .lock_with(|| {})
                 .get(&rip)
@@ -7788,7 +8416,7 @@ impl<H: Host> Cache<H> {
     /// The guest store at `rip` wrote into its own region: from now on it
     /// runs alone (§4.2 step 4). Unlinks the regions holding it.
     pub fn mark_single(&self, rip: u64) {
-        self.single.lock_with(|| {}).insert(rip);
+        self.cold.single.lock_with(|| {}).insert(rip);
         self.has_single.store(true, Ordering::Release);
         if self.cfg.disk_cache {
             self.disk_invalidate(rip, rip.saturating_add(1), |d| {
@@ -7802,7 +8430,7 @@ impl<H: Host> Cache<H> {
         if !self.has_pending_protects.load(Ordering::Acquire) {
             return false;
         }
-        let p = self.pending_protects.lock_with(|| {});
+        let p = self.cold.pending_protects.lock_with(|| {});
         p.iter().any(|&(lo, hi)| page >= lo && page < hi)
     }
 
@@ -7838,6 +8466,7 @@ impl<H: Host> Cache<H> {
                     let _ = self.host.protect(p, ps as usize, prot);
                 }
                 rec.checked = false;
+                rec.known_rx = false;
                 rec.checked_page_crc = None;
                 rec.fault_count = 0;
                 rec.recompiles_heat = 0;
@@ -7907,12 +8536,12 @@ impl<H: Host> Cache<H> {
             return false;
         }
         {
-            let mut pp = self.pending_protects.lock_with(|| {});
+            let mut pp = self.cold.pending_protects.lock_with(|| {});
             pp.push((first, hi_aligned));
             self.has_pending_protects.store(true, Ordering::Release);
         }
         let pop_pending = || {
-            let mut pp = self.pending_protects.lock_with(|| {});
+            let mut pp = self.cold.pending_protects.lock_with(|| {});
             if let Some(pos) = pp.iter().rposition(|&r| r == (first, hi_aligned)) {
                 pp.swap_remove(pos);
             }
@@ -7939,20 +8568,21 @@ impl<H: Host> Cache<H> {
                     p = p.saturating_add(ps);
                 }
             };
-            for &(_, slot) in g
-                .by_guest
-                .range((first.saturating_sub(MAX_GUEST), 0)..(hi_aligned, 0))
-            {
-                let Some(m) = g.arenas[k].metas.get(slot as usize) else {
-                    continue;
-                };
-                if m.is_dead() {
-                    continue;
-                }
-                let info = m.info();
-                add_span(info.guest, info.guest.saturating_add(info.guest_len.max(1)));
-                for &(epc, elen) in info.extra_spans() {
-                    add_span(epc, epc.saturating_add(elen.max(1)));
+            let first_gp = first & GUEST_PAGE_MASK;
+            let last_gp = hi_aligned.saturating_sub(1) & GUEST_PAGE_MASK;
+            for (_, bucket) in g.by_guest.range(first_gp..=last_gp) {
+                for &slot in bucket {
+                    let Some(m) = g.arenas[k].metas.get(slot as usize) else {
+                        continue;
+                    };
+                    if m.is_dead() {
+                        continue;
+                    }
+                    let info = m.info();
+                    add_span(info.guest, info.guest.saturating_add(info.guest_len.max(1)));
+                    for &(epc, elen) in info.extra_spans() {
+                        add_span(epc, epc.saturating_add(elen.max(1)));
+                    }
                 }
             }
         }
@@ -7982,6 +8612,7 @@ impl<H: Host> Cache<H> {
                         }
                     });
                     rec.code_lines |= mask;
+                    rec.known_rx = false;
                     if !rec.checked && rec.xproc_write_until == 0 {
                         let prev = rec.guest;
                         rec.guest = Some(Prot::ReadWriteExec);
@@ -8002,6 +8633,7 @@ impl<H: Host> Cache<H> {
                     let rec = pg.get_mut(&p).unwrap();
                     let prev = rec.guest;
                     rec.guest = Some(Prot::ReadWriteExec);
+                    rec.known_rx = false;
                     rec.protect_pending += 1;
                     rec.generation += 1;
                     armed.push((p, prev, false));
@@ -8067,12 +8699,12 @@ impl<H: Host> Cache<H> {
             return false;
         }
         {
-            let mut pp = self.pending_protects.lock_with(|| {});
+            let mut pp = self.cold.pending_protects.lock_with(|| {});
             pp.push((first, hi_aligned));
             self.has_pending_protects.store(true, Ordering::Release);
         }
         let pop_pending = || {
-            let mut pp = self.pending_protects.lock_with(|| {});
+            let mut pp = self.cold.pending_protects.lock_with(|| {});
             if let Some(pos) = pp.iter().rposition(|&r| r == (first, hi_aligned)) {
                 pp.swap_remove(pos);
             }
@@ -8134,6 +8766,7 @@ impl<H: Host> Cache<H> {
                     rec.busy = false;
                     if ok {
                         rec.guest = None;
+                        rec.known_rx = false;
                         rec.patched_lines = 0;
                         rec.fresh_buckets = 0;
                         rec.fresh_count = 0;
@@ -8148,6 +8781,7 @@ impl<H: Host> Cache<H> {
                     rec.busy = false;
                     if ok {
                         rec.guest = None;
+                        rec.known_rx = false;
                         rec.checked = false;
                         rec.checked_page_crc = None;
                         rec.fault_count = 0;
@@ -8191,7 +8825,7 @@ impl<H: Host> Cache<H> {
             0
         };
         if !from_xproc && first < hi_aligned {
-            let mut pp = self.pending_protects.lock_with(|| {});
+            let mut pp = self.cold.pending_protects.lock_with(|| {});
             pp.push((first, hi_aligned));
             self.has_pending_protects.store(true, Ordering::Release);
         }
@@ -8209,6 +8843,7 @@ impl<H: Host> Cache<H> {
                         }
                     });
                     rec.guest.take();
+                    rec.known_rx = false;
                     rec.xproc_write_until = rec.xproc_write_until.max(hold);
                     rec.checked = false;
                     rec.fault_count = 0;
@@ -8224,6 +8859,7 @@ impl<H: Host> Cache<H> {
                     {
                         let _ = self.host.protect(*p, ps as usize, prot);
                     }
+                    rec.known_rx = false;
                     if from_xproc {
                         rec.xproc_write_until = rec.xproc_write_until.max(hold);
                         rec.checked = false;
@@ -8269,6 +8905,7 @@ impl<H: Host> Cache<H> {
                             ..PageRec::default()
                         }
                     });
+                    rec.known_rx = false;
                     rec.xproc_write_until = rec.xproc_write_until.max(hold);
                     rec.generation += 1;
                     p += ps;
@@ -8277,6 +8914,7 @@ impl<H: Host> Cache<H> {
             } else {
                 for (_, rec) in g.range_mut(first..hi) {
                     had_tracked = true;
+                    rec.known_rx = false;
                     if !from_xproc {
                         rec.protect_pending = rec.protect_pending.saturating_sub(1);
                     }
@@ -8294,7 +8932,7 @@ impl<H: Host> Cache<H> {
             }
         }
         if !from_xproc && first < hi_aligned {
-            let mut pp = self.pending_protects.lock_with(|| {});
+            let mut pp = self.cold.pending_protects.lock_with(|| {});
             if let Some(pos) = pp.iter().rposition(|&r| r == (first, hi_aligned)) {
                 pp.swap_remove(pos);
             }
@@ -8332,6 +8970,7 @@ impl<H: Host> Cache<H> {
                 if let Some(prot) = rec.guest.take() {
                     let _ = self.host.protect(*p, ps as usize, prot);
                 }
+                rec.known_rx = false;
                 rec.protect_pending = rec.protect_pending.saturating_add(1);
                 rec.generation += 1;
             }
@@ -8357,6 +8996,7 @@ impl<H: Host> Cache<H> {
             let mut g = self.lock_pages_quiet(first, hi);
             for (_, rec) in g.range_mut(first..hi) {
                 tracked = true;
+                rec.known_rx = false;
                 rec.protect_pending = rec.protect_pending.saturating_sub(1);
                 if !ok {
                     continue;
@@ -8391,6 +9031,7 @@ impl<H: Host> Cache<H> {
         {
             let mut g = self.pages.lock_with(|| {});
             for (_, rec) in g.range_mut(first..hi) {
+                rec.known_rx = false;
                 rec.xproc_write_until = 0;
                 rec.generation += 1;
             }
@@ -8410,7 +9051,7 @@ impl<H: Host> Cache<H> {
         if lo >= hi {
             return 0;
         }
-        if self.hints.lock_with(|| {}).forget_code(lo, hi) {
+        if self.cold.hints.lock_with(|| {}).forget_code(lo, hi) {
             self.hints_gen.fetch_add(1, Ordering::AcqRel);
         }
         // Also taints the disk cache's immutable code ranges.
@@ -8436,6 +9077,7 @@ impl<H: Host> Cache<H> {
             for (&p, rec) in g.range_mut(first..hi) {
                 had_tracked = true;
                 rec.guest = None;
+                rec.known_rx = false;
                 rec.xproc_write_until = 0;
                 rec.checked = false;
                 rec.checked_page_crc = None;
@@ -8467,12 +9109,12 @@ impl<H: Host> Cache<H> {
     /// a fault handler on a thread in simulation: it doesn't ack flushes, so
     /// the region it resumes in stays mapped.
     pub fn mark_unaligned(&self, rip: u64) {
-        if self.unaligned.lock_with(|| {}).insert(rip) {
+        if self.cold.unaligned.lock_with(|| {}).insert(rip) {
             self.has_unaligned.store(true, Ordering::Release);
             self.stats.unaligned.fetch_add(1, Ordering::Relaxed);
             if self.cfg.disk_cache {
                 // Persisted with the module's file (`.armorcache` trailer).
-                self.disk.lock_with(|| {}).note_unaligned(rip);
+                self.cold.disk.lock_with(|| {}).note_unaligned(rip);
             }
         }
         self.invalidate_st(None, rip, rip.saturating_add(1));
@@ -8520,23 +9162,36 @@ impl<H: Host> Cache<H> {
         let mut g = self.lock_code(st);
         let k = g.active;
         let mut overwrote = false;
-        let mut slots: Vec<u32> = g
-            .by_guest
-            .range((lo.saturating_sub(MAX_GUEST), 0)..(hi, 0))
-            .map(|&(_, slot)| slot)
-            .filter(|&slot| {
-                g.arenas[k].metas.get(slot as usize).is_some_and(|m| {
-                    let info = m.info();
-                    if let Some(a) = hit
-                        && !m.is_dead()
-                        && info.overlaps_guest(a, a.saturating_add(1))
-                    {
-                        overwrote = true;
+        let mut slots: Vec<u32> = Vec::new();
+        if lo < hi {
+            let first_gp = lo & GUEST_PAGE_MASK;
+            let last_gp = hi.saturating_sub(1) & GUEST_PAGE_MASK;
+            let mut scan = |bucket: &[u32]| {
+                for &slot in bucket {
+                    if g.arenas[k].metas.get(slot as usize).is_some_and(|m| {
+                        let info = m.info();
+                        if let Some(a) = hit
+                            && !m.is_dead()
+                            && info.overlaps_guest(a, a.saturating_add(1))
+                        {
+                            overwrote = true;
+                        }
+                        info.overlaps_guest(lo, hi)
+                    }) {
+                        slots.push(slot);
                     }
-                    info.overlaps_guest(lo, hi)
-                })
-            })
-            .collect();
+                }
+            };
+            if first_gp == last_gp {
+                if let Some(bucket) = g.by_guest.get(&first_gp) {
+                    scan(bucket);
+                }
+            } else {
+                for (_, bucket) in g.by_guest.range(first_gp..=last_gp) {
+                    scan(bucket);
+                }
+            }
+        }
         if bytes_changed && !g.flag_deps_by_target.is_empty() && lo < hi {
             // Exact byte range (never page-rounded): catches callers targeting
             // an address inside `[lo, hi)` even if the target was previously
@@ -8703,11 +9358,12 @@ impl<H: Host> Cache<H> {
                 clear_l1.push((guest, host));
                 bump_ras |= !checked;
             }
-            g.by_guest.remove(&(guest, slot));
-            if let Some(m) = g.arenas[k].metas.get(slot as usize) {
-                for &(epc, _) in m.info().extra_spans() {
-                    g.by_guest.remove(&(epc, slot));
-                }
+            let guest_pages = g.arenas[k].metas.get(slot as usize).map(|m| {
+                let info = m.info();
+                region_guest_pages(guest, info.guest_len, info.extra_spans().iter().copied())
+            });
+            if let Some((pages, npages)) = guest_pages {
+                g.remove_by_guest_pages(slot, &pages[..npages]);
             }
             if !g.flag_deps_by_target.is_empty()
                 && let Some(deps) = g.flag_deps_by_target.remove(&guest)
@@ -8863,7 +9519,17 @@ impl<H: Host> Cache<H> {
             e
         };
         if self.cfg.disk_cache {
-            self.disk.lock_with(|| {}).reset_loaded_after_flush();
+            let retired = {
+                let mut d = self.cold.disk.lock_with(|| {});
+                d.reset_loaded_after_flush();
+                if !d.has_lazy_exec() {
+                    self.has_lazy_exec.store(false, Ordering::Release);
+                }
+                d.take_retired_lazy()
+            };
+            if !retired.is_empty() {
+                self.drain_retired_bufs(retired, false);
+            }
         }
         // Step 2.
         match self.barrier {
@@ -9034,7 +9700,7 @@ impl<H: Host> Drop for Cache<H> {
         }
         let limbo_threads = core::mem::take(&mut g.limbo_threads);
         drop(g);
-        let free_threads = core::mem::take(&mut *self.free_threads.lock_with(|| {}));
+        let free_threads = core::mem::take(&mut *self.cold.free_threads.lock_with(|| {}));
         for mut t in limbo_threads.into_iter().chain(free_threads) {
             // SAFETY: cache is dropping; no readers remain.
             unsafe { t.free_ras(&self.host) };
@@ -9339,13 +10005,13 @@ mod tests {
                 assert!(g.arenas[k].slab.is_empty());
                 for off in 0..8u64 {
                     let pc = 0x2000 + round * 0x100 + off * 16;
-                    let tr = armor_core::translate(&code, pc, &Options::default()).unwrap();
+                    let mut tr = armor_core::translate(&code, pc, &Options::default()).unwrap();
                     let place = c.alloc(&mut g, region_bytes(&tr, false, false)).unwrap();
                     c.publish(
                         &mut g,
                         place,
                         pc,
-                        tr,
+                        &mut tr,
                         false,
                         true,
                         false,
@@ -9638,13 +10304,13 @@ mod tests {
         let code = [0xb8u8, 1, 0, 0, 0, 0xc3];
         let mut g = cache.lock_code(None);
         for off in [0u64, 16, 32] {
-            let c = armor_core::translate(&code, 0x1000 + off, &Options::default()).unwrap();
+            let mut c = armor_core::translate(&code, 0x1000 + off, &Options::default()).unwrap();
             let place = cache.alloc(&mut g, region_bytes(&c, false, false)).unwrap();
             cache.publish(
                 &mut g,
                 place,
                 0x1000 + off,
-                c,
+                &mut c,
                 false,
                 true,
                 false,
@@ -10456,7 +11122,7 @@ mod tests {
         let code = [
             0x8bu8, 0x01, 0x85, 0xc0, 0x74, 0x02, 0xff, 0xe0, 0xe9, 0, 0, 0, 0,
         ];
-        let tr = armor_core::translate(&code, 0x1000, &Options::default()).unwrap();
+        let mut tr = armor_core::translate(&code, 0x1000, &Options::default()).unwrap();
         let mut g = c.lock_code(None);
         let place = c.alloc(&mut g, region_bytes(&tr, false, false)).unwrap();
         let block = place.block;
@@ -10464,7 +11130,7 @@ mod tests {
             &mut g,
             place,
             0x1000,
-            tr,
+            &mut tr,
             false,
             true,
             false,
@@ -10618,7 +11284,7 @@ mod tests {
         let mut published = Vec::new();
         for i in 0..20_000u64 {
             let pc = 0x10_0000 + i * 0x20;
-            let tr = armor_core::translate(&code, pc, &opts).unwrap();
+            let mut tr = armor_core::translate(&code, pc, &opts).unwrap();
             let Some(place) = c.alloc(&mut g, region_bytes(&tr, true, false)) else {
                 break;
             };
@@ -10628,7 +11294,7 @@ mod tests {
                     &mut g,
                     place,
                     pc,
-                    tr,
+                    &mut tr,
                     false,
                     true,
                     false,
@@ -10824,5 +11490,98 @@ mod tests {
         assert!(!c.is_persistent_ec_stub(fast_exit));
         assert_eq!(c.persistent_ec_stub_guest_rip(fast_exit), None);
         c.detach(t);
+    }
+
+    #[test]
+    fn by_guest_page_buckets_stay_exact_across_page_boundaries_and_superblocks() {
+        let c = clock_cache();
+        // 1. Region crossing a 4 KiB boundary: `0x1ff8..0x2006` (14 bytes).
+        let cross_code = [
+            0x90u8, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, // 8 nops (page 0x1000)
+            0xb8, 42, 0, 0, 0,    // mov eax, 42 (page 0x2000)
+            0xc3, // ret
+        ];
+        let mut tr_cross = armor_core::translate(&cross_code, 0x1ff8, &Options::default()).unwrap();
+        assert_eq!(tr_cross.guest_len, 14);
+
+        // 2. Superblock with Span 0 on `0x3000`, extra span 1 on SAME page `0x3800`,
+        //    and extra span 2 crossing `0x5ffc..0x6004` (pages `0x5000` and `0x6000`).
+        let mut tr_sb =
+            armor_core::translate(&[0xb8, 7, 0, 0, 0, 0xc3], 0x3000, &Options::default()).unwrap();
+        tr_sb.extra_spans.push(0x3800, 8);
+        tr_sb.extra_spans.push(0x5ffc, 8);
+
+        {
+            let mut g = c.lock_code(None);
+            let p1 = c
+                .alloc(&mut g, region_bytes(&tr_cross, false, false))
+                .unwrap();
+            c.publish(
+                &mut g,
+                p1,
+                0x1ff8,
+                &mut tr_cross,
+                false,
+                true,
+                false,
+                false,
+                false,
+                MXCSR_ALL_MASKED,
+                false,
+                &[],
+                false,
+            );
+            let p2 = c.alloc(&mut g, region_bytes(&tr_sb, false, false)).unwrap();
+            c.publish(
+                &mut g,
+                p2,
+                0x3000,
+                &mut tr_sb,
+                false,
+                true,
+                false,
+                false,
+                false,
+                MXCSR_ALL_MASKED,
+                false,
+                &[],
+                false,
+            );
+            assert_eq!(g.by_guest.get(&0x1000).map(Vec::len), Some(1));
+            assert_eq!(g.by_guest.get(&0x2000).map(Vec::len), Some(1));
+            // Same-page Span 0 + extra span 1 must NOT insert duplicate slots.
+            assert_eq!(g.by_guest.get(&0x3000).map(Vec::len), Some(1));
+            assert_eq!(g.by_guest.get(&0x5000).map(Vec::len), Some(1));
+            assert_eq!(g.by_guest.get(&0x6000).map(Vec::len), Some(1));
+        }
+
+        // Invalidating a single byte on the trailing page (`0x2002`) unlinks `0x1ff8`
+        // and prunes BOTH `0x1000` and `0x2000` buckets.
+        assert_eq!(c.invalidate(None, 0x2002, 0x2003), 1);
+        assert!(c.lookup(0x1ff8).is_none());
+        {
+            let g = c.lock_code(None);
+            assert!(!g.by_guest.contains_key(&0x1000));
+            assert!(!g.by_guest.contains_key(&0x2000));
+            assert_eq!(g.by_guest.len(), 3);
+        }
+
+        // Invalidating a byte on the trailing page of extra span 2 (`0x6002`)
+        // unlinks the superblock and leaves `by_guest` completely empty.
+        assert_eq!(c.invalidate(None, 0x6002, 0x6003), 1);
+        assert!(c.lookup(0x3000).is_none());
+        assert!(c.lock_code(None).by_guest.is_empty());
+    }
+
+    #[test]
+    fn cache_size_stays_under_chkstk_budget() {
+        // Callers such as ARM64EC `process_init` / `selftest` construct
+        // `Result<Cache<H>, Error>` by value on a 4 KiB `__chkstk`-free stack
+        // frame, so `size_of::<Cache<H>>()` must remain well under 1,792 B.
+        assert!(
+            core::mem::size_of::<Cache<ClockHost>>() <= 1792,
+            "Cache<ClockHost> grew to {} bytes (> 1792 B __chkstk budget)",
+            core::mem::size_of::<Cache<ClockHost>>(),
+        );
     }
 }
