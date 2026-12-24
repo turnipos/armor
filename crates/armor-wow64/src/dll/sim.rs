@@ -35,7 +35,10 @@ struct Wow64Fast {
     /// Bit 2: `!afp` (`1` => host lacks FEAT_AFP, so `FPCR == 0` satisfies default
     /// `mxcsr == 0x1f80` and fast return can pre-arm `OFF_FP_ARMED = 2`).
     flags: AtomicU32,
-    _pad: u32,
+    /// Guest EIP of the unixcall bridge stub (`BRIDGE_BASE + 4`), reloaded into
+    /// `w16` on cold bailout (`armor_wow64_unixcall_slow` / `fault`) so `glue::poll`
+    /// and `glue::trap` always observe the exact bridge EIP.
+    unixcall_rip: AtomicU32,
     unix_dispatch: AtomicUsize,
     has_reused: AtomicPtr<AtomicBool>,
     pub_seq: AtomicPtr<AtomicU64>,
@@ -47,7 +50,7 @@ const FAST_FLAG_NO_AFP: u32 = 1 << 2;
 
 static WOW64_FAST: Wow64Fast = Wow64Fast {
     flags: AtomicU32::new(FAST_FLAG_DISABLED),
-    _pad: 0,
+    unixcall_rip: AtomicU32::new(0),
     unix_dispatch: AtomicUsize::new(0),
     has_reused: AtomicPtr::new(core::ptr::null_mut()),
     pub_seq: AtomicPtr::new(core::ptr::null_mut()),
@@ -453,6 +456,9 @@ pub fn process_init() -> Result<(), &'static str> {
     }
     // SAFETY: `c_ptr` is the live leaked `Cache<Wow64Host>`.
     let (has_reused, pub_seq) = unsafe { ((*c_ptr).has_reused_ptr(), (*c_ptr).pub_seq_ptr()) };
+    WOW64_FAST
+        .unixcall_rip
+        .store(BRIDGE_BASE.load(Relaxed) + bridge::UNIXCALL_OFFSET, Relaxed);
     WOW64_FAST.unix_dispatch.store(dispatch, Relaxed);
     WOW64_FAST.has_reused.store(has_reused.cast_mut(), Relaxed);
     WOW64_FAST.pub_seq.store(pub_seq.cast_mut(), Relaxed);
@@ -1167,7 +1173,8 @@ extern "C" fn armor_wow64_unixcall_park(p: *mut ThreadData) {
 /// Cold return helper for `armor_wow64_unixcall_fast`: runs when a nested
 /// callback, `BTCpuSetContext`, area rewrite, or pending `W_POLL`/`W_XPWL`
 /// occurred during `__wine_unix_call_dispatcher`. Leaves `CpuState` ready for
-/// `Cache::dispatch` to resume with `Reason::Exit` and `W_IN_SIM = 1`.
+/// `Cache::dispatch` to resume with `Reason::Exit` and `W_IN_SIM = 1` (since
+/// `Cache::run::enter_sim` holds `W_IN_SIM = 1` across `Cache::dispatch`).
 #[inline(never)]
 extern "C" fn armor_wow64_unixcall_slow_return(
     p: *mut ThreadData,
@@ -1184,7 +1191,8 @@ extern "C" fn armor_wow64_unixcall_slow_return(
     finish_unixcall_slow(td, r, tok, depth);
     let st: *mut CpuState = &mut *td.thread.state;
     // SAFETY: `st` is this thread's registered `CpuState`; prepare clean `Reason::Exit`
-    // and re-enter runtime simulation before returning into `Cache::dispatch`.
+    // and re-enter runtime simulation (`W_IN_SIM = 1` + Dekker/ISB) before `9:` returns
+    // directly into `Cache::dispatch`.
     unsafe {
         (*st).reason = Reason::Exit as u64;
         (*st).exit_site = 0;
@@ -1517,6 +1525,9 @@ core::arch::global_asm!(
 
     ".globl armor_wow64_unixcall_slow",
     "armor_wow64_unixcall_slow:",
+    "  adrp x16, {wow64_fast}",
+    "  add  x16, x16, :lo12:{wow64_fast}",
+    "  ldr  w16, [x16, #{fast_unixcall_rip}]",
     "  ldr  x30, [x28, #{w_glue_poll}]",
     "  br   x30",
 
@@ -1525,6 +1536,9 @@ core::arch::global_asm!(
     // `STATUS_GUARD_PAGE_VIOLATION` / `STATUS_ACCESS_VIOLATION` (`x16 = bridge+4`).
     ".globl armor_wow64_unixcall_fault",
     "armor_wow64_unixcall_fault:",
+    "  adrp x16, {wow64_fast}",
+    "  add  x16, x16, :lo12:{wow64_fast}",
+    "  ldr  w16, [x16, #{fast_unixcall_rip}]",
     "  mov  x17, #1",
     "  ldr  x30, [x28, #{glue_trap}]",
     "  br   x30",
@@ -1555,6 +1569,7 @@ core::arch::global_asm!(
     host_fp = const 160usize,
     teb_armor_thread = const rt::TEB_TLS_SLOTS + 8 * rt::TLS_ARMOR_THREAD,
     fast_flags = const core::mem::offset_of!(Wow64Fast, flags),
+    fast_unixcall_rip = const core::mem::offset_of!(Wow64Fast, unixcall_rip),
     fast_dispatch = const core::mem::offset_of!(Wow64Fast, unix_dispatch),
     fast_has_reused = const core::mem::offset_of!(Wow64Fast, has_reused),
     fast_pub_seq = const core::mem::offset_of!(Wow64Fast, pub_seq),
