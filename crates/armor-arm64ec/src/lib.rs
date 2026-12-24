@@ -315,7 +315,7 @@ fn env(name: &[u16], out: &mut [u16; 64]) -> Option<usize> {
     }
 }
 use armor_arm64ec_pure::access::commit_sets_protection;
-use armor_arm64ec_pure::path::{BIN_CLASSES, bin_class, bin_hot_cap, env_is};
+use armor_arm64ec_pure::path::env_is;
 /// Environment variable `name` as ASCII (`None` when unset, longer than 255
 /// UTF-16 units or not ASCII): the getter `armor_runtime::knobs` reads.
 pub(crate) fn env_string(name: &str) -> Option<alloc::string::String> {
@@ -1511,41 +1511,13 @@ fn armor_boot(quiet: bool, knobs: &armor_runtime::knobs::Knobs) -> Option<armor:
 /// Armor's allocator (spec §6.3): never the process heap, whose lock the guest may hold, and no ntdll heap at all.
 /// Wine's heap commits through `#NtAllocateVirtualMemory$hybpatch_thunk`, which honours an x64 hook on that export:
 /// a game's hook then ran inside Armor, from ThreadInit with no `CpuState` yet (an AV in `ExitToX64`, test
-/// `hooked_ntdll`) or under Armor's locks. Pages come from direct syscalls ([`syscall::alloc_pages`]):
-/// - up to `BIN_MAX_SIZE` (16 KiB): power-of-two classes, each a free list refilled from a 64 KiB bump chunk;
-///   page-sized classes (4K/8K/16K) cap their hot intrusive free lists and place excess freed blocks into an
-///   out-of-band cold ring after discarding physical pages via raw Linux `madvise(MADV_DONTNEED)`;
-/// - larger (> 16 KiB): their own pages, released immediately on free.
+/// `hooked_ntdll`) or under Armor's locks. Pages come from direct syscalls ([`syscall::alloc_pages`]) fed into the
+/// shared chunk-reclaiming [`armor_runtime::slab::SlabHeap`]:
+/// - up to 16 KiB: 10 power-of-two classes carved from 64 KiB chunks (`MADV_NOHUGEPAGE`). Empty chunks beyond 1
+///   warm chunk per class are unmapped immediately via `syscall::free_pages`; excess free slots in 4K/8K/16K
+///   classes are discarded with no cold-ring cap via raw Linux `madvise(MADV_DONTNEED)`;
+/// - larger (> 16 KiB): direct pages released immediately on free, with demand-paged `alloc_zeroed`.
 struct Heap;
-
-const COLD_CAP: usize = 32;
-
-struct Bin {
-    free: *mut u8,
-    free_len: usize,
-    cold: [usize; COLD_CAP],
-    cold_len: usize,
-    cur: usize,
-    end: usize,
-}
-// SAFETY: the free list, cold ring, and chunk hold blocks owned by this allocator only.
-unsafe impl Send for Bin {}
-
-static BINS: [armor_runtime::sync::SpinLock<Bin>; BIN_CLASSES] = [const {
-    armor_runtime::sync::SpinLock::new(Bin {
-        free: core::ptr::null_mut(),
-        free_len: 0,
-        cold: [0; COLD_CAP],
-        cold_len: 0,
-        cur: 0,
-        end: 0,
-    })
-}; BIN_CLASSES];
-
-/// Smallest chunk a class carves from (64 KiB matches `NtAllocateVirtualMemory` granularity).
-const CHUNK_MIN: usize = 64 << 10;
-/// `NtAllocateVirtualMemory`'s allocation granularity: the alignment of large blocks.
-const PAGES_ALIGN: usize = 64 << 10;
 
 /// Host Linux kernel page size (probed once via read-only `madvise(MADV_NORMAL)`).
 /// Guarding `madvise(MADV_DONTNEED)` with `size >= host_page_size && addr % host_page_size == 0`
@@ -1589,6 +1561,11 @@ fn host_page_size(probe_block: u64) -> usize {
     ps
 }
 
+fn madvise_nohugepage(addr: u64, len: usize) {
+    const MADV_NOHUGEPAGE: u64 = 15;
+    let _ = madvise_raw(addr, len, MADV_NOHUGEPAGE);
+}
+
 fn madvise_dontneed(addr: u64, len: usize) {
     const MADV_DONTNEED: u64 = 4;
     let ps = host_page_size(addr);
@@ -1597,77 +1574,51 @@ fn madvise_dontneed(addr: u64, len: usize) {
     }
 }
 
-// SAFETY: class blocks are `size`-aligned (chunks are 64 KiB aligned and carved in `size` steps, `size` ≤ 16 KiB)
-// and hold `max(size, align)` bytes; large blocks are whole fresh allocations.
+fn slab_alloc_chunk(size: usize) -> Option<*mut u8> {
+    let p = syscall::alloc_pages(size)?;
+    madvise_nohugepage(p, size);
+    Some(p as *mut u8)
+}
+
+fn slab_free_chunk(p: *mut u8, _size: usize) {
+    syscall::free_pages(p as u64);
+}
+
+fn slab_discard_page(p: *mut u8, len: usize) {
+    madvise_dontneed(p as u64, len);
+}
+
+static SLAB: armor_runtime::slab::SlabHeap =
+    armor_runtime::slab::SlabHeap::new(armor_runtime::slab::SlabOps {
+        alloc_chunk: slab_alloc_chunk,
+        free_chunk: slab_free_chunk,
+        discard_page: slab_discard_page,
+    });
+
+// SAFETY: `SLAB` serves aligned blocks backed solely by `syscall::alloc_pages`
+// and releases empty chunks / excess pages via `syscall::free_pages` / `MADV_DONTNEED`.
 unsafe impl alloc::alloc::GlobalAlloc for Heap {
     // Not inlined: one copy, and big callers (`ProcessInit`) stay under the 4 KiB frame that needs `__chkstk`.
     #[inline(never)]
     unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
-        if let Some((idx, size)) = bin_class(l.size().max(l.align())) {
-            let mut b = BINS[idx].lock_with(|| {});
-            if !b.free.is_null() {
-                let p = b.free;
-                // SAFETY: a freed block of this class holds the next pointer.
-                b.free = unsafe { *(p as *const *mut u8) };
-                b.free_len -= 1;
-                return p;
-            }
-            if b.cold_len > 0 {
-                b.cold_len -= 1;
-                return b.cold[b.cold_len] as *mut u8;
-            }
-            if b.end - b.cur < size {
-                let chunk = CHUNK_MIN.max(size * 4);
-                let Some(base) = syscall::alloc_pages(chunk) else {
-                    return core::ptr::null_mut();
-                };
-                // The old chunk's tail (< `size`) is dropped.
-                (b.cur, b.end) = (base as usize, base as usize + chunk);
-            }
-            let p = b.cur;
-            b.cur += size;
-            return p as *mut u8;
-        }
-        if l.align() > PAGES_ALIGN {
-            return core::ptr::null_mut();
-        }
-        syscall::alloc_pages(l.size()).map_or(core::ptr::null_mut(), |p| p as *mut u8)
+        SLAB.alloc(l)
+    }
+
+    #[inline(never)]
+    unsafe fn alloc_zeroed(&self, l: core::alloc::Layout) -> *mut u8 {
+        SLAB.alloc_zeroed(l)
+    }
+
+    #[inline(never)]
+    unsafe fn realloc(&self, p: *mut u8, l: core::alloc::Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: forwarded with identical `GlobalAlloc::realloc` contract.
+        unsafe { SLAB.realloc(p, l, new_size) }
     }
 
     #[inline(never)]
     unsafe fn dealloc(&self, p: *mut u8, l: core::alloc::Layout) {
-        if let Some((idx, size)) = bin_class(l.size().max(l.align())) {
-            let discard = {
-                let mut b = BINS[idx].lock_with(|| {});
-                if size < 4096 || b.free_len < bin_hot_cap(size) || b.cold_len >= COLD_CAP {
-                    // SAFETY: a block of this class (at least 32 bytes, 16-byte aligned) that the caller gave up.
-                    unsafe { *(p as *mut *mut u8) = b.free };
-                    b.free = p;
-                    b.free_len += 1;
-                    false
-                } else {
-                    true
-                }
-            };
-            if discard {
-                // `p` is exclusively owned (neither in `free` nor `cold`), page-aligned
-                // (`size` is 4K/8K/16K carved from 64K chunks), and holds no live free-list link.
-                madvise_dontneed(p as u64, size);
-                let mut b = BINS[idx].lock_with(|| {});
-                if b.cold_len < COLD_CAP {
-                    let slot = b.cold_len;
-                    b.cold[slot] = p as usize;
-                    b.cold_len = slot + 1;
-                } else {
-                    // SAFETY: cold ring filled concurrently; `p` is still exclusively ours.
-                    unsafe { *(p as *mut *mut u8) = b.free };
-                    b.free = p;
-                    b.free_len += 1;
-                }
-            }
-            return;
-        }
-        syscall::free_pages(p as u64);
+        // SAFETY: forwarded with identical `GlobalAlloc::dealloc` contract.
+        unsafe { SLAB.dealloc(p, l) };
     }
 }
 

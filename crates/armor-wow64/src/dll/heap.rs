@@ -1,123 +1,136 @@
-//! Armor's private heap: an `RtlCreateHeap` heap inside one reservation
-//! above 4 GiB, never the process heap (the guest may hold its lock, and
-//! it can hand out low addresses the 32-bit game needs).
+//! Armor's private WoW64 heap: shared `no_std` chunk-reclaiming slab allocator
+//! (`armor_runtime::slab::SlabHeap`) backed directly by `virt_alloc_high` above
+//! 4 GiB, never the process heap and never a pre-committed `RtlCreateHeap`
+//! subheap (Wine's `RtlHeap` never decommits a 256 MiB committed subheap,
+//! pinning every transient compile/cache/pdata spike permanently in RSS and
+//! serializing threads on Wine's heap lock).
+//!
+//! - Up to 16 KiB: 10 power-of-two slab classes carved from 64 KiB-aligned high
+//!   chunks (`MADV_NOHUGEPAGE`). Empty chunks beyond 1 warm chunk per class are
+//!   unmapped immediately via `NtFreeVirtualMemory(MEM_RELEASE)`. Excess free
+//!   slots in 4/8/16 KiB classes are discarded via raw Linux
+//!   `madvise(MADV_DONTNEED)` (guarded by probed host `PAGE_SIZE`).
+//! - Above 16 KiB (up to 64 KiB align): direct `virt_alloc_high` / `free`,
+//!   unmapped immediately on `dealloc`, with demand-paged `alloc_zeroed`.
 
 use super::host::{free, virt_alloc_high};
-use super::nt::*;
-use super::rt::line;
-use crate::mem::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, is_high};
-use core::sync::atomic::{AtomicPtr, Ordering};
+use super::nt::NTSTATUS;
+use crate::mem::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+use armor_runtime::slab::{CHUNK_SIZE, SlabHeap, SlabOps};
+use core::alloc::{GlobalAlloc, Layout};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-/// Address space for the small-block heap above 4 GiB (Linux demand-pages
-/// anonymous `MEM_COMMIT` lazily, so only touched pages consume RSS).
-pub const HEAP_RESERVE: usize = 256 << 20;
-const HEAP_GROWABLE: u32 = 2;
-/// Threshold above which allocations go directly through `virt_alloc_high`
-/// (keeps 16–64 KiB allocations like `Thread`'s 16 KiB `l1` table on the
-/// 256 MiB high `RtlHeap` instead of burning 64 KiB syscalls, while sending
-/// large tables like L2 directly to `virt_alloc_high`).
-const LARGE_ALLOC: usize = 128 << 10;
-/// `RtlAllocateHeap`'s alignment on 64-bit.
-const HEAP_ALIGN: usize = 16;
+/// Host Linux kernel page size (probed once via read-only `madvise(MADV_NORMAL)`).
+static HOST_PAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(Debug)]
-pub struct Heap(AtomicPtr<core::ffi::c_void>);
-
-impl Heap {
-    /// Create the heap (once, in `BTCpuProcessInit`). Fails rather than fall
-    /// back to low memory.
-    pub fn init(&self) -> Result<u64, NTSTATUS> {
-        let cur = self.0.load(Ordering::Acquire);
-        if !cur.is_null() {
-            return Ok(cur as u64);
-        }
-        let base = virt_alloc_high(HEAP_RESERVE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)?;
-        // SAFETY: `base` is our fresh high committed block of `HEAP_RESERVE` bytes.
-        let h = unsafe {
-            RtlCreateHeap(
-                HEAP_GROWABLE,
-                base as PVOID,
-                HEAP_RESERVE,
-                HEAP_RESERVE,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-            )
-        };
-        if h.is_null() || !is_high(h as u64, HEAP_RESERVE as u64) {
-            line("heap: RtlCreateHeap rejected handle=")
-                .x(h as u64)
-                .err();
-            free(base);
-            return Err(STATUS_NOT_IMPLEMENTED);
-        }
-        match self.0.compare_exchange(
-            core::ptr::null_mut(),
-            h,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => Ok(h as u64),
-            Err(won) => Ok(won as u64),
-        }
+fn madvise_raw(addr: u64, len: usize, advice: u64) -> i64 {
+    const SYS_MADVISE: u64 = 233;
+    let r: i64;
+    // SAFETY: plain Linux arm64 `madvise(addr, len, advice)` syscall on memory owned by this process.
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") SYS_MADVISE,
+            inlateout("x0") addr => r,
+            in("x1") len as u64,
+            in("x2") advice,
+            options(nostack),
+        );
     }
+    r
+}
 
-    fn get(&self) -> PVOID {
-        self.0.load(Ordering::Acquire)
+fn host_page_size(probe_block: u64) -> usize {
+    let cached = HOST_PAGE_SIZE.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    const MADV_NORMAL: u64 = 0;
+    let base64 = probe_block & !0xffff;
+    let ps = if madvise_raw(base64 + 4096, 4096, MADV_NORMAL) == 0 {
+        4096
+    } else if madvise_raw(base64 + 16384, 16384, MADV_NORMAL) == 0 {
+        16384
+    } else {
+        65536
+    };
+    HOST_PAGE_SIZE.store(ps, Ordering::Relaxed);
+    ps
+}
+
+fn madvise_nohugepage(addr: u64, len: usize) {
+    const MADV_NOHUGEPAGE: u64 = 15;
+    let _ = madvise_raw(addr, len, MADV_NOHUGEPAGE);
+}
+
+fn madvise_dontneed(addr: u64, len: usize) {
+    const MADV_DONTNEED: u64 = 4;
+    let ps = host_page_size(addr);
+    if len >= ps && (addr as usize).is_multiple_of(ps) {
+        let _ = madvise_raw(addr, len, MADV_DONTNEED);
     }
 }
 
-// SAFETY: small blocks come from RtlAllocateHeap above 4 GiB; large blocks
-// (`>= LARGE_ALLOC`) come directly from `virt_alloc_high` (64 KiB aligned).
-unsafe impl core::alloc::GlobalAlloc for Heap {
-    unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
-        if l.size() >= LARGE_ALLOC && l.align() <= 0x1_0000 {
-            return match virt_alloc_high(l.size(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) {
-                Ok(a) => a as *mut u8,
-                Err(_) => core::ptr::null_mut(),
-            };
-        }
-        let mut heap = self.get();
-        if heap.is_null() {
-            // Allocated before `BTCpuProcessInit` made the heap (a bug there:
-            // it reads only stack buffers first). Make it now rather than
-            // fail into `handle_alloc_error`; the 4 GiB wrap guard may then
-            // miss its spot and turn itself off.
-            heap = match self.init() {
-                Ok(h) => h as PVOID,
-                Err(_) => return core::ptr::null_mut(),
-            };
-        }
-        if l.align() <= HEAP_ALIGN {
-            // SAFETY: a valid heap handle.
-            return unsafe { RtlAllocateHeap(heap, 0, l.size()) } as *mut u8;
-        }
-        // SAFETY: as above; room for the pointer and the alignment slack.
-        unsafe {
-            let raw = RtlAllocateHeap(heap, 0, l.size() + l.align() + 8) as usize;
-            if raw == 0 {
-                return core::ptr::null_mut();
-            }
-            let p = (raw + 8 + l.align() - 1) & !(l.align() - 1);
-            *((p - 8) as *mut usize) = raw;
-            p as *mut u8
-        }
+fn alloc_chunk(size: usize) -> Option<*mut u8> {
+    let a = virt_alloc_high(size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE).ok()?;
+    madvise_nohugepage(a, size);
+    Some(a as *mut u8)
+}
+
+fn free_chunk(p: *mut u8, _size: usize) {
+    free(p as u64);
+}
+
+fn discard_page(p: *mut u8, len: usize) {
+    madvise_dontneed(p as u64, len);
+}
+
+static SLAB: SlabHeap = SlabHeap::new(SlabOps {
+    alloc_chunk,
+    free_chunk,
+    discard_page,
+});
+
+#[derive(Debug)]
+pub struct Heap;
+
+impl Heap {
+    /// Verify high (`>= 4 GiB`) allocation works, warm `HIGH_EX_SUPPORTED`, and
+    /// probe the host page size once in `BTCpuProcessInit`. Fails rather than
+    /// falling back to low 32-bit memory.
+    pub fn init(&self) -> Result<u64, NTSTATUS> {
+        let probe = virt_alloc_high(CHUNK_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)?;
+        let _ = host_page_size(probe);
+        free(probe);
+        Ok(probe)
+    }
+}
+
+// SAFETY: `SLAB` serves aligned blocks backed solely by `virt_alloc_high` above
+// 4 GiB and unmaps/discards reclaimed blocks via `free` / `MADV_DONTNEED`.
+unsafe impl GlobalAlloc for Heap {
+    #[inline(never)]
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        SLAB.alloc(l)
     }
 
-    unsafe fn dealloc(&self, p: *mut u8, l: core::alloc::Layout) {
-        if l.size() >= LARGE_ALLOC && l.align() <= 0x1_0000 {
-            free(p as u64);
-            return;
-        }
-        let raw = if l.align() <= HEAP_ALIGN {
-            p as PVOID
-        } else {
-            // SAFETY: written by `alloc` just below the block.
-            unsafe { *((p as usize - 8) as *const usize) as PVOID }
-        };
-        // SAFETY: a block of this heap.
-        unsafe { RtlFreeHeap(self.get(), 0, raw) };
+    #[inline(never)]
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        SLAB.alloc_zeroed(l)
+    }
+
+    #[inline(never)]
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: forwarded with identical `GlobalAlloc::realloc` contract.
+        unsafe { SLAB.realloc(p, l, new_size) }
+    }
+
+    #[inline(never)]
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        // SAFETY: forwarded with identical `GlobalAlloc::dealloc` contract.
+        unsafe { SLAB.dealloc(p, l) };
     }
 }
 
 #[global_allocator]
-pub static HEAP: Heap = Heap(AtomicPtr::new(core::ptr::null_mut()));
+pub static HEAP: Heap = Heap;

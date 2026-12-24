@@ -148,10 +148,14 @@ mod tests {
     use core::sync::atomic::AtomicU32;
 
     static YIELDS: AtomicU32 = AtomicU32::new(0);
+    extern crate std;
+    std::thread_local! {
+        static THREAD_YIELDS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    }
 
     fn count_yield() {
-        extern crate std;
         YIELDS.fetch_add(1, Ordering::Relaxed);
+        THREAD_YIELDS.with(|c| c.set(c.get() + 1));
         std::thread::yield_now();
     }
 
@@ -159,15 +163,15 @@ mod tests {
     /// lock exactly when it is free (no lost increments).
     #[test]
     fn contended_waiters_back_off_through_the_hook() {
-        extern crate std;
         set_yield_hook(count_yield);
         let mut spins = 0;
         for _ in 0..SPIN_BEFORE_YIELD {
             backoff(&mut spins);
         }
+        let thread_before = THREAD_YIELDS.with(core::cell::Cell::get);
         let before = YIELDS.load(Ordering::Relaxed);
         backoff(&mut spins);
-        assert_eq!(YIELDS.load(Ordering::Relaxed), before + 1);
+        assert_eq!(THREAD_YIELDS.with(core::cell::Cell::get), thread_before + 1);
 
         let lock = SpinLock::new(0u64);
         let held = lock.lock_with(|| {});

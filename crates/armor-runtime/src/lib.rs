@@ -22,6 +22,7 @@ pub mod l2;
 pub mod patch;
 pub mod rt;
 pub mod sampler;
+pub mod slab;
 pub mod sync;
 pub mod thread;
 pub mod unaligned;

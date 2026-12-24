@@ -162,16 +162,6 @@ unsafe extern "system" {
     pub fn NtContinue(ctx: *mut u8, alert: u8) -> NTSTATUS;
     pub fn RtlCaptureContext(ctx: *mut u8);
     pub fn NtTerminateProcess(p: HANDLE, status: NTSTATUS) -> NTSTATUS;
-    pub fn RtlCreateHeap(
-        flags: u32,
-        base: PVOID,
-        reserve: usize,
-        commit: usize,
-        lock: PVOID,
-        params: PVOID,
-    ) -> PVOID;
-    pub fn RtlAllocateHeap(heap: PVOID, flags: u32, size: usize) -> PVOID;
-    pub fn RtlFreeHeap(heap: PVOID, flags: u32, p: PVOID) -> u8;
     pub fn RtlWow64GetCurrentCpuArea(
         machine: *mut u16,
         context: *mut PVOID,
