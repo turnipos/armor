@@ -415,8 +415,8 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
     };
     let mut rsp_taint: Vec<bool> = filled(&mut s.rsp_taint, n, false);
 
-    // Count predecessors so only single-predecessor trace continuations inherit
-    // stack provenance; merge blocks conservatively reset to escaped/unknown.
+    // Count predecessors so single-predecessor continuations inherit stack
+    // provenance directly and diamond merges intersect unescaped local stacks.
     let mut preds = filled(&mut s.preds, nb, 0u32);
     for b in &f.blocks {
         if let Some(t) = &b.term {
@@ -473,32 +473,45 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
     // Pass 1 (pure SSA): compute known constants, exact entry stack offsets,
     // and conservative SP taint across all instructions before escape/order pass.
     for bi in 0..nb {
-        // Union incoming `Term::Br` ranges for block parameters (forward DAG in RPO).
-        if track_ro && !f.blocks[bi].params.is_empty() {
+        if !f.blocks[bi].params.is_empty() {
             for (pi, &p) in f.blocks[bi].params.iter().enumerate() {
+                // Propagate `rsp_taint` across join params (OR of incoming `Term::Br` args;
+                // conservatively tainted if any predecessor is not a forward `Term::Br`).
+                let mut seen_br = 0u32;
+                let mut tainted = false;
                 let mut acc: Option<(u64, u64)> = None;
-                let mut ok = false;
+                let mut ro_ok = track_ro;
                 for pred in 0..bi {
                     if let Some(Term::Br(t, args)) = &f.blocks[pred].term
                         && t.0 as usize == bi
                     {
+                        seen_br += 1;
                         let Some(&a) = args.get(pi) else {
-                            ok = false;
+                            tainted = true;
+                            ro_ok = false;
                             break;
                         };
-                        let Some((la, ha)) = range_in_block(a, pred, &addr_range, &block_bound)
-                        else {
-                            ok = false;
-                            break;
-                        };
-                        acc = Some(match acc {
-                            None => (la, ha),
-                            Some((cl, ch)) => (cl.min(la), ch.max(ha)),
-                        });
-                        ok = true;
+                        if rsp_taint[a.0 as usize] {
+                            tainted = true;
+                        }
+                        if ro_ok {
+                            if let Some((la, ha)) =
+                                range_in_block(a, pred, &addr_range, &block_bound)
+                            {
+                                acc = Some(match acc {
+                                    None => (la, ha),
+                                    Some((cl, ch)) => (cl.min(la), ch.max(ha)),
+                                });
+                            } else {
+                                ro_ok = false;
+                            }
+                        }
                     }
                 }
-                if ok {
+                if tainted || seen_br != preds[bi] {
+                    rsp_taint[p.0 as usize] = true;
+                }
+                if ro_ok && seen_br > 0 {
                     addr_range[p.0 as usize] = acc;
                 }
             }
@@ -592,7 +605,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                             };
                         }
                     }
-                    if relax.immutable_teb {
+                    if relax.immutable_teb && matches!(ty, Ty::I32 | Ty::I64) {
                         let pair = match (teb_off[ai], const_val[bi_], const_val[ai], teb_off[bi_])
                         {
                             (Some(o), Some(c), _, _) => Some((o, c)),
@@ -796,7 +809,10 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                     }
                     if relax.immutable_teb
                         && x86
-                        && matches!(c, Cast::Trunc | Cast::Zext)
+                        && matches!(
+                            (c, from, ty),
+                            (Cast::Trunc, Ty::I64, Ty::I32) | (Cast::Zext, Ty::I32, Ty::I64)
+                        )
                         && let Some(o) = teb_off[ai]
                         && (0..=0x100).contains(&o)
                     {

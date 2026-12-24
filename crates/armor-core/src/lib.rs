@@ -57,7 +57,7 @@ pub struct Features {
     pub lrcpc3: bool,
     /// FlagM `cfinv`/`rmif`/`setf`. Lowering's flag scheme needs it: without, `Unsupported`.
     pub flagm: bool,
-    /// FlagM2 `axflag`. Without: `mrs`/bit ops/`msr` (6 instructions).
+    /// FlagM2 `axflag`. Without: `b.vc; ccmp; rmif` (3 instructions, zero GPRs).
     pub flagm2: bool,
     /// AFP: FPCR.AH/FIZ/NEP. Without: SSE float uses software lane-merging and
     /// compare+select `min`/`max` (exact for finite/±0/NaN `min`/`max`, with

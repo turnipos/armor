@@ -2561,9 +2561,7 @@ impl Ctx<'_> {
                         } else if c == Callee::Local(t) {
                             saw_self = true;
                             max_arg = None;
-                            if s.esp.is_none() || s.slot.zip(s.esp).is_some_and(|(sl, e)| sl < e) {
-                                s.slot = None;
-                            }
+                            s.slot = None;
                             if let Some(n) = self_pops {
                                 s.esp = s.esp.map(|e| e + n as i32);
                                 succ_buf[0] = Some((next, s));
@@ -2585,9 +2583,8 @@ impl Ctx<'_> {
                                         }
                                     } else {
                                         max_arg = None;
-                                        if s.slot.is_some_and(|sl| sl < e) {
-                                            s.slot = None;
-                                        }
+                                        // Unknown-`max_arg` callee may overwrite caller slots at `>= e`.
+                                        s.slot = None;
                                     }
                                     s.esp = Some(e + cs.pops as i32);
                                 }
@@ -2789,16 +2786,20 @@ impl Ctx<'_> {
                                             max_arg = max_arg.map(|cur| cur.max((hi - 4) as u16));
                                         }
                                         // Reading the saved `E::Entry` `ebp` slot into another
-                                        // register would expose caller's frame pointer chain.
+                                        // register (or partially overlapping it) exposes caller's
+                                        // frame pointer chain.
                                         if is_read(mm.access())
-                                            && !is_pop_ebp
                                             && m != Mnemonic::Leave
-                                            && !is_fpo_restore
                                             && let Some(sl) = s.slot
                                             && lo < sl as i64 + 4
                                             && hi > sl as i64
                                         {
-                                            max_arg = None;
+                                            let exact_restore = (is_pop_ebp || is_fpo_restore)
+                                                && lo == sl as i64
+                                                && hi == sl as i64 + 4;
+                                            if !exact_restore {
+                                                max_arg = None;
+                                            }
                                         }
                                     }
                                     None => max_arg = None,
@@ -2822,7 +2823,7 @@ impl Ctx<'_> {
                                 }
                             }
                         }
-                        if let Some(sl) = s.slot
+                        if s.slot.is_some()
                             && m == Mnemonic::Lea
                             && reg_op(&i, 0) != Some(ESP)
                             && !matches!(i.memory_segment(), Register::FS | Register::GS)
@@ -2832,25 +2833,10 @@ impl Ctx<'_> {
                             let touches_stack = b == Some(ESP)
                                 || ixr == Some(ESP)
                                 || (fp_ebp && (b == Some(EBP) || ixr == Some(EBP)));
+                            // Any stack-derived `lea` into a non-ESP GPR can later write
+                            // through that pointer at an offset hitting `s.slot`.
                             if touches_stack {
-                                let sl = sl as i64;
-                                let base_off = match (b, ixr) {
-                                    (Some(ESP), None) => s.esp,
-                                    (Some(EBP), None) => match s.ebp {
-                                        E::Frame(o) => Some(o),
-                                        _ => None,
-                                    },
-                                    _ => None,
-                                };
-                                match base_off {
-                                    Some(bo) => {
-                                        let a = bo as i64 + off32(i.memory_displacement64());
-                                        if a >= sl && a < sl + 4 {
-                                            clobbers_slot = true;
-                                        }
-                                    }
-                                    None => clobbers_slot = true,
-                                }
+                                clobbers_slot = true;
                             }
                         }
                         let mut reads_sp = false;
@@ -2869,7 +2855,7 @@ impl Ctx<'_> {
                                 {
                                     max_arg = None;
                                 }
-                                if max_arg.is_some()
+                                if (max_arg.is_some() || s.slot.is_some())
                                     && (g == ESP || (fp_ebp && g == EBP))
                                     && is_read(u.access())
                                 {
@@ -2883,11 +2869,29 @@ impl Ctx<'_> {
                                 }
                             }
                         }
+                        // Standard prologue/epilogue stack adjustments that never leak
+                        // `ESP` or frame-`EBP` into another GPR or memory slot.
+                        let safe_push = m == Mnemonic::Push
+                            && reg_op(&i, 0) != Some(ESP)
+                            && !(fp_ebp && reg_op(&i, 0) == Some(EBP));
+                        let std_frame_op = safe_push
+                            || matches!(
+                                m,
+                                Mnemonic::Pop
+                                    | Mnemonic::Pushfd
+                                    | Mnemonic::Pushf
+                                    | Mnemonic::Popfd
+                                    | Mnemonic::Popf
+                                    | Mnemonic::Leave
+                            )
+                            || (m == Mnemonic::Mov
+                                && ((reg_op(&i, 0) == Some(EBP) && reg_op(&i, 1) == Some(ESP))
+                                    || (reg_op(&i, 0) == Some(ESP) && reg_op(&i, 1) == Some(EBP))))
+                            || (m == Mnemonic::Lea && reg_op(&i, 0) == Some(ESP))
+                            || (matches!(m, Mnemonic::Add | Mnemonic::Sub | Mnemonic::And)
+                                && reg_op(&i, 0) == Some(ESP));
                         if s.slot.is_some()
-                            && ((m == Mnemonic::Push && reg_op(&i, 0) == Some(ESP))
-                                || (m == Mnemonic::Mov
-                                    && reg_op(&i, 1) == Some(ESP)
-                                    && reg_op(&i, 0) != Some(EBP))
+                            && ((!std_frame_op && reads_sp)
                                 || matches!(
                                     m,
                                     Mnemonic::Pushad | Mnemonic::Pusha | Mnemonic::Enter
@@ -2895,46 +2899,18 @@ impl Ctx<'_> {
                         {
                             clobbers_slot = true;
                         }
-                        if max_arg.is_some() {
-                            // Standard prologue/epilogue stack adjustments that never leak
-                            // `ESP` or frame-`EBP` into another GPR or memory slot.
-                            let safe_push = m == Mnemonic::Push
-                                && reg_op(&i, 0) != Some(ESP)
-                                && !(fp_ebp && reg_op(&i, 0) == Some(EBP));
-                            let std_frame_op = safe_push
-                                || matches!(
-                                    m,
-                                    Mnemonic::Pop
-                                        | Mnemonic::Pushfd
-                                        | Mnemonic::Pushf
-                                        | Mnemonic::Popfd
-                                        | Mnemonic::Popf
-                                        | Mnemonic::Leave
-                                )
-                                || (m == Mnemonic::Mov
-                                    && ((reg_op(&i, 0) == Some(EBP)
-                                        && reg_op(&i, 1) == Some(ESP))
-                                        || (reg_op(&i, 0) == Some(ESP)
-                                            && reg_op(&i, 1) == Some(EBP))))
-                                || (m == Mnemonic::Lea && reg_op(&i, 0) == Some(ESP))
-                                || (matches!(m, Mnemonic::Add | Mnemonic::Sub | Mnemonic::And)
-                                    && reg_op(&i, 0) == Some(ESP));
-                            if !std_frame_op {
-                                let lea_stack = m == Mnemonic::Lea
-                                    && (gpr(i.memory_base()) == Some(ESP)
-                                        || gpr(i.memory_index()) == Some(ESP)
-                                        || (fp_ebp
-                                            && (gpr(i.memory_base()) == Some(EBP)
-                                                || gpr(i.memory_index()) == Some(EBP))));
-                                if lea_stack
-                                    || reads_sp
-                                    || matches!(
-                                        m,
-                                        Mnemonic::Pushad | Mnemonic::Pusha | Mnemonic::Enter
-                                    )
-                                {
-                                    max_arg = None;
-                                }
+                        if max_arg.is_some() && !std_frame_op {
+                            let lea_stack = m == Mnemonic::Lea
+                                && (gpr(i.memory_base()) == Some(ESP)
+                                    || gpr(i.memory_index()) == Some(ESP)
+                                    || (fp_ebp
+                                        && (gpr(i.memory_base()) == Some(EBP)
+                                            || gpr(i.memory_index()) == Some(EBP))));
+                            if lea_stack
+                                || reads_sp
+                                || matches!(m, Mnemonic::Pushad | Mnemonic::Pusha | Mnemonic::Enter)
+                            {
+                                max_arg = None;
                             }
                         }
                         if clobbers_slot {

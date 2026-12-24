@@ -21,9 +21,7 @@ use crate::ir::{
     BinOp, Block, Cast, Cc, ExitKind, ExitState, Flag, FlagOp, FlagSet, Gpr, HostReg, IntCc, Op,
     Ordering, Term, TrapKind, Ty, UnOp, Value, X87Ctrl, X87Snapshot, X87UnOp,
 };
-use crate::policy::{
-    PROOF_FRAME_DERIVED, PROOF_FRAME_SLOT, PROOF_LOCAL_STACK, PROOF_READONLY_PAGE, Provenance,
-};
+use crate::policy::{PROOF_FRAME_SLOT, PROOF_READONLY_PAGE, Provenance};
 use crate::state::{self, Reason};
 use alloc::boxed::Box;
 use alloc::format;
@@ -199,6 +197,7 @@ pub(super) struct CountedChunk {
     pub kind: CountedKind,
     pub sz: Sz,
     pub step: i64,
+    pub is_result_cmp: bool,
     pub needs_iv_init: bool,
     pub chunk_limit: Reg,
     pub iv_init: Option<Reg>,
@@ -293,11 +292,17 @@ impl Lower<'_> {
             return None;
         }
 
-        // 1. Collect all direct back-edges targeting `f.pc` (Block(0)).
+        // 1. Collect all direct back-edges targeting `f.pc` (Block(0)) — zero `unsafe`, zero alloc <= 16.
         let mut is_backedge = vec![false; nb];
-        let mut backedges_buf = [(0usize, 0usize); 16];
+        let mut backedges_idx = [0usize; 16];
         let mut n_be = 0usize;
         let mut backedges_overflow: Vec<(usize, &ExitState)> = Vec::new();
+        let state_of = |bi: usize| -> &ExitState {
+            match &f.blocks[bi].term {
+                Some(Term::Exit { state, .. }) => state,
+                _ => unreachable!(),
+            }
+        };
         for (bi, b) in f.blocks.iter().enumerate() {
             if let Some(Term::Exit {
                 kind:
@@ -310,15 +315,14 @@ impl Lower<'_> {
                 && *target == f.pc
             {
                 is_backedge[bi] = true;
-                if n_be < backedges_buf.len() && backedges_overflow.is_empty() {
-                    backedges_buf[n_be] = (bi, state as *const ExitState as usize);
+                if n_be < backedges_idx.len() && backedges_overflow.is_empty() {
+                    backedges_idx[n_be] = bi;
                     n_be += 1;
                 } else {
                     if backedges_overflow.is_empty() {
                         backedges_overflow.reserve(n_be + 1);
-                        for &(bbi, ptr) in &backedges_buf[..n_be] {
-                            // SAFETY: `ptr` was taken from `&ExitState` borrowed from `f` above.
-                            backedges_overflow.push((bbi, unsafe { &*(ptr as *const ExitState) }));
+                        for &bbi in &backedges_idx[..n_be] {
+                            backedges_overflow.push((bbi, state_of(bbi)));
                         }
                     }
                     backedges_overflow.push((bi, state));
@@ -328,18 +332,12 @@ impl Lower<'_> {
         if n_be == 0 {
             return None;
         }
-        let mut backedges_inline = [(
-            0usize,
-            match &f.blocks[backedges_buf[0].0].term {
-                Some(Term::Exit { state, .. }) => state,
-                _ => unreachable!(),
-            },
-        ); 16];
+        let first_state = state_of(backedges_idx[0]);
+        let mut backedges_inline = [(0usize, first_state); 16];
         if backedges_overflow.is_empty() {
             for k in 0..n_be {
-                let (bbi, ptr) = backedges_buf[k];
-                // SAFETY: `ptr` was taken from `&ExitState` borrowed from `f` in this function.
-                backedges_inline[k] = (bbi, unsafe { &*(ptr as *const ExitState) });
+                let bbi = backedges_idx[k];
+                backedges_inline[k] = (bbi, state_of(bbi));
             }
         }
         let backedges: &[(usize, &ExitState)] = if backedges_overflow.is_empty() {
@@ -647,6 +645,7 @@ impl Lower<'_> {
         let hoist_ro_loads = self.select_hoist_ro_loads(
             &in_loop,
             backedges,
+            &preheader_align,
             ymm_homes.len() + hoist_ymm_hi.len() + shufb_masks.len(),
             x87.is_some(),
         );
@@ -2730,33 +2729,69 @@ impl Lower<'_> {
 
         // Case 1: Countdown `dec r; jne` / `sub r, k; jne` / `add r, -k; jne` where
         // `fl_src`'s own result `r` IS `iv_next` and `jne` tests `iv_next != 0`
-        // (only when `LoopFlags::Dead` and `exit_bi` does not read `fl_src`).
-        let exit_reads_fl_src = {
-            let eb = &f.blocks[exit_bi];
-            let mut reads = eb.insts.iter().any(|&v| {
-                let mut hit = false;
-                f.op(v).for_each_arg(|arg| {
-                    if f.ty(arg) == Ty::Flags
-                        && Flag::ALL.iter().any(|&fl| self.src(arg, fl) == fl_src)
-                    {
-                        hit = true;
-                    }
-                });
-                hit
-            });
-            if !reads
-                && let Some(Term::Exit { state, .. }) = &eb.term
-                && state.flags_live.0 != 0
-                && let Some(efl) = state.flags
-            {
-                reads = Flag::ALL
+        // (only when `LoopFlags::Dead`, `s_back.flags_live == 0`, and no post-loop
+        // block, `Term::Br` arg, exit, or fault snapshot reads `fl_src`).
+        let fl_reads_src = |arg: Value, mask: FlagSet| -> bool {
+            f.ty(arg) == Ty::Flags
+                && Flag::ALL
                     .iter()
-                    .any(|&fl| state.flags_live.has(fl) && self.src(efl, fl) == fl_src);
+                    .any(|&fl| mask.has(fl) && self.src(arg, fl) == fl_src)
+        };
+        let exit_reads_fl_src = {
+            let mut reads = false;
+            for (bi, eb) in f.blocks.iter().enumerate() {
+                if in_loop[bi] {
+                    continue;
+                }
+                if eb.insts.iter().any(|&v| {
+                    let mut hit = false;
+                    f.op(v).for_each_arg(|arg| {
+                        if fl_reads_src(arg, FlagSet::ALL) {
+                            hit = true;
+                        }
+                    });
+                    hit
+                }) {
+                    reads = true;
+                    break;
+                }
+                match &eb.term {
+                    Some(Term::Br(_, args)) => {
+                        if args.iter().any(|&arg| fl_reads_src(arg, FlagSet::ALL)) {
+                            reads = true;
+                            break;
+                        }
+                    }
+                    Some(Term::Exit { state, .. }) => {
+                        if state.flags_live.0 != 0
+                            && state
+                                .flags
+                                .is_some_and(|efl| fl_reads_src(efl, state.flags_live))
+                        {
+                            reads = true;
+                            break;
+                        }
+                    }
+                    Some(Term::BrIf { cond, .. }) => {
+                        if fl_reads_src(*cond, FlagSet::ALL) {
+                            reads = true;
+                            break;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if !reads {
+                reads = f
+                    .snapshots
+                    .iter()
+                    .any(|(_, st)| st.flags.is_some_and(|efl| fl_reads_src(efl, FlagSet::ALL)));
             }
             reads
         };
         let (is_result_cmp, iv_on_left, iv_next, iv_gpr, step, lim_val, lim) = if cc == Cc::Ne
             && matches!(flags, LoopFlags::Dead)
+            && s_back.flags_live.0 == 0
             && !exit_reads_fl_src
             && let Some((g, s)) = match_iv(r)
             && s.unsigned_abs().is_power_of_two()
@@ -2856,6 +2891,7 @@ impl Lower<'_> {
             kind,
             sz,
             step,
+            is_result_cmp,
             needs_iv_init,
             chunk_limit: ZR,
             iv_init: None,
@@ -2967,31 +3003,32 @@ impl Lower<'_> {
         (off.abs() <= 4095).then_some((g, off as i32, false))
     }
 
-    fn expr_mentions_frame_reg(&self, v: Value, depth: u8) -> bool {
-        if depth == 0 {
-            return true;
-        }
-        match self.f.op(v) {
-            Op::GetReg(Gpr::RSP | Gpr(5)) => true,
-            Op::GetReg(Gpr(g)) if self.f.x86 && g as usize == crate::state::X86_ESP => true,
-            Op::Const(_) | Op::GetReg(_) | Op::ReadHost(_) => false,
-            Op::Cast(_, a) | Op::Un(_, a) | Op::Extract(a, _) => {
-                self.expr_mentions_frame_reg(a, depth - 1)
-            }
-            Op::Bin(_, a, b) => {
-                self.expr_mentions_frame_reg(a, depth - 1)
-                    || self.expr_mentions_frame_reg(b, depth - 1)
-            }
-            _ => true,
+    /// Match an invariant address-base operand: `GetReg(g)`, `Zext(GetReg(g): I32)`,
+    /// or `Zext(Trunc.I32(GetReg(g)))` (always verifying the `Zext` input is `Ty::I32`).
+    fn inv_gpr_addr_base(&self, x: Value) -> Option<(u8, bool)> {
+        let f = self.f;
+        match f.op(x) {
+            Op::GetReg(Gpr(g)) => Some((g, false)),
+            Op::Cast(Cast::Zext, inner) if f.ty(inner) == Ty::I32 => match f.op(inner) {
+                Op::GetReg(Gpr(g)) => Some((g, true)),
+                Op::Cast(Cast::Trunc, gval) => match f.op(gval) {
+                    Op::GetReg(Gpr(g)) => Some((g, true)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
         }
     }
 
-    /// Select loop-invariant `PROOF_READONLY_PAGE` constant-address and unaliased
-    /// `PROOF_FRAME_SLOT` `Plain` loads inside `in_loop` to hoist once into the preheader.
+    /// Select loop-invariant `PROOF_READONLY_PAGE` constant-address and strictly
+    /// non-aliased `PROOF_FRAME_SLOT` `Plain` loads inside `in_loop` to hoist once
+    /// into the preheader.
     fn select_hoist_ro_loads(
         &self,
         in_loop: &[bool],
         backedges: &[(usize, &ExitState)],
+        preheader_align: &[PreheaderAlignCheck],
         used_neon_pre: usize,
         has_loop_x87: bool,
     ) -> Vec<HoistLoad> {
@@ -3008,10 +3045,10 @@ impl Lower<'_> {
         };
         let mut gpr_budget = 2usize;
 
-        // Bitmask of GPRs invariant across every back-edge (`RSP` is always invariant).
-        let mut inv_gpr = 1u16 << Gpr::RSP.0;
+        // Bitmask of GPRs invariant across every back-edge (`RSP` is always invariant in x64).
+        let mut inv_gpr = if f.x86 { 0u16 } else { 1u16 << Gpr::RSP.0 };
         for g in 0..16u8 {
-            if g == Gpr::RSP.0 {
+            if !f.x86 && g == Gpr::RSP.0 {
                 continue;
             }
             if backedges.iter().all(|(_, sb)| match sb.gpr[g as usize] {
@@ -3022,11 +3059,12 @@ impl Lower<'_> {
             }
         }
 
-        // Summarize stores in `in_loop` for sound `PROOF_FRAME_SLOT` non-aliasing.
-        // Whole-function `PROOF_FRAME_SLOT` proves the frame never escaped anywhere
-        // in the function, so strictly non-frame stores cannot alias it.
-        let mut frame_hoist_blocked = false;
-        let mut frame_stores: Vec<(u8, i32, i32)> = Vec::new();
+        // Summarize stores in `in_loop`: to avoid any aliasing with `.pdata`
+        // `V::MaybeFrame` pointers, block `PROOF_FRAME_SLOT` hoisting whenever ANY
+        // store/atomic in `in_loop` is not an exact `parse_frame_addr` store.
+        let mut frame_hoist_blocked = self.sp_gapped;
+        let mut frame_stores_buf = [(0u8, 0i32, 0i32); 16];
+        let mut n_fstores = 0usize;
         for (bi, b) in f.blocks.iter().enumerate() {
             if !in_loop[bi] || frame_hoist_blocked {
                 continue;
@@ -3043,82 +3081,98 @@ impl Lower<'_> {
                     }
                     Op::Store { addr, v: sv, .. } => {
                         let bytes = (f.ty(sv).bits() / 8) as i32;
-                        if let Some((sg, so, _)) = self.parse_frame_addr(addr) {
-                            frame_stores.push((sg, so, bytes));
+                        if let Some((sg, so, _)) = self.parse_frame_addr(addr)
+                            && n_fstores < frame_stores_buf.len()
+                        {
+                            frame_stores_buf[n_fstores] = (sg, so, bytes);
+                            n_fstores += 1;
                         } else {
-                            let is_frame = f.provenance.iter().any(|r| {
-                                r.value == v
-                                    && matches!(
-                                        r.why,
-                                        Provenance::Proof(
-                                            PROOF_FRAME_SLOT
-                                                | PROOF_FRAME_DERIVED
-                                                | PROOF_LOCAL_STACK
-                                        )
-                                    )
-                            });
-                            if is_frame || self.expr_mentions_frame_reg(addr, 8) {
-                                frame_hoist_blocked = true;
-                                break;
-                            }
+                            frame_hoist_blocked = true;
+                            break;
                         }
                     }
                     Op::Store256 { addr, .. } => {
-                        if let Some((sg, so, _)) = self.parse_frame_addr(addr) {
-                            frame_stores.push((sg, so, 32));
+                        if let Some((sg, so, _)) = self.parse_frame_addr(addr)
+                            && n_fstores < frame_stores_buf.len()
+                        {
+                            frame_stores_buf[n_fstores] = (sg, so, 32);
+                            n_fstores += 1;
                         } else {
-                            let is_frame = f.provenance.iter().any(|r| {
-                                r.value == v
-                                    && matches!(
-                                        r.why,
-                                        Provenance::Proof(
-                                            PROOF_FRAME_SLOT
-                                                | PROOF_FRAME_DERIVED
-                                                | PROOF_LOCAL_STACK
-                                        )
-                                    )
-                            });
-                            if is_frame || self.expr_mentions_frame_reg(addr, 8) {
-                                frame_hoist_blocked = true;
-                                break;
-                            }
+                            frame_hoist_blocked = true;
+                            break;
                         }
                     }
                     _ => {}
                 }
             }
         }
+        let frame_stores = &frame_stores_buf[..n_fstores];
 
-        // Unconditional in-loop spine from `Block(0)` (following `Br` and non-trap fallthroughs).
-        let mut on_spine = vec![false; f.blocks.len()];
-        let mut sbi = 0usize;
-        let mut steps = 0usize;
-        while sbi < f.blocks.len() && in_loop[sbi] && steps < f.blocks.len() {
-            on_spine[sbi] = true;
-            steps += 1;
-            match &f.blocks[sbi].term {
-                Some(Term::Br(t, _)) => sbi = t.0 as usize,
-                Some(Term::BrIf { then, els, .. })
-                    if matches!(
-                        f.block(*then).term,
-                        Some(Term::Exit {
-                            kind: ExitKind::Trap { .. },
-                            ..
-                        })
-                    ) =>
+        // Track which blocks can host fault-exact preheader `PROOF_FRAME_SLOT` loads:
+        // only blocks along the entry spine BEFORE any non-frame memory access or
+        // non-preheader-hoisted trap/branch (preserving I3 exact fault ordering).
+        let is_frame_slot = |v: Value| {
+            f.provenance
+                .iter()
+                .any(|r| r.value == v && r.why == Provenance::Proof(PROOF_FRAME_SLOT))
+        };
+        let mut frame_safe_blocks = [usize::MAX; 16];
+        let mut n_fsafe = 0usize;
+        if !frame_hoist_blocked {
+            let mut sbi = 0usize;
+            let mut steps = 0usize;
+            while sbi < f.blocks.len()
+                && in_loop[sbi]
+                && steps < f.blocks.len()
+                && n_fsafe < frame_safe_blocks.len()
+            {
+                frame_safe_blocks[n_fsafe] = sbi;
+                n_fsafe += 1;
+                steps += 1;
+                if f.blocks[sbi]
+                    .insts
+                    .iter()
+                    .any(|&u| f.op(u).is_access() && !is_frame_slot(u))
                 {
-                    sbi = els.0 as usize;
+                    break;
                 }
-                _ => break,
+                match &f.blocks[sbi].term {
+                    Some(Term::Br(t, _)) => sbi = t.0 as usize,
+                    Some(Term::BrIf { then, els, .. })
+                        if matches!(
+                            f.block(*then).term,
+                            Some(Term::Exit {
+                                kind: ExitKind::Trap {
+                                    kind: TrapKind::Protection,
+                                    pc: trap_pc,
+                                },
+                                ..
+                            }) if preheader_align.iter().any(|pa| pa.trap_pc == trap_pc)
+                        ) =>
+                    {
+                        sbi = els.0 as usize;
+                    }
+                    _ => break,
+                }
             }
         }
+        let sp_gpr = if f.x86 {
+            crate::state::X86_ESP as u8
+        } else {
+            Gpr::RSP.0
+        };
 
         let mut out: Vec<HoistLoad> = Vec::new();
         for (bi, b) in f.blocks.iter().enumerate() {
             if !in_loop[bi] {
                 continue;
             }
+            let mut saw_non_frame_access = false;
+            let bi_frame_safe = frame_safe_blocks[..n_fsafe].contains(&bi);
             for &v in &b.insts {
+                if f.op(v).is_access() && !is_frame_slot(v) {
+                    saw_non_frame_access = true;
+                }
                 if !self.hot_live[v.0 as usize] || self.sext_load[v.0 as usize].is_some() {
                     continue;
                 }
@@ -3145,20 +3199,19 @@ impl Lower<'_> {
                         continue;
                     }
                     HoistAddr::Const(c)
-                } else if on_spine[bi]
+                } else if bi_frame_safe
+                    && !saw_non_frame_access
                     && !frame_hoist_blocked
+                    && is_frame_slot(v)
                     && let Some((gpr, off, wrap32)) = self.parse_frame_addr(addr)
                     && (inv_gpr >> gpr) & 1 != 0
+                    && (gpr != sp_gpr || off >= 0)
                 {
-                    let is_frame = f
-                        .provenance
-                        .iter()
-                        .any(|r| r.value == v && r.why == Provenance::Proof(PROOF_FRAME_SLOT));
                     let bytes = (ty.bits() / 8) as i32;
                     let disjoint = frame_stores
                         .iter()
                         .all(|&(sg, so, sb)| sg == gpr && (off + bytes <= so || so + sb <= off));
-                    if !is_frame || !disjoint {
+                    if !disjoint {
                         continue;
                     }
                     HoistAddr::Frame { gpr, off, wrap32 }
@@ -3407,20 +3460,11 @@ impl Lower<'_> {
         lb.consts.clear();
         lb.seen_const.clear();
         let inv_gpr_of = |x: Value| -> Option<(u8, bool)> {
-            match f.op(x) {
-                Op::GetReg(Gpr(g)) if (inv_gpr >> g) & 1 != 0 => Some((g, false)),
-                Op::Cast(Cast::Zext, inner) if f.ty(inner) == Ty::I32 => match f.op(inner) {
-                    Op::GetReg(Gpr(g)) if (inv_gpr >> g) & 1 != 0 => Some((g, true)),
-                    Op::Cast(Cast::Trunc, gval) => match f.op(gval) {
-                        Op::GetReg(Gpr(g)) if (inv_gpr >> g) & 1 != 0 => Some((g, true)),
-                        _ => None,
-                    },
-                    _ => None,
-                },
-                _ => None,
-            }
+            self.inv_gpr_addr_base(x)
+                .filter(|&(g, _)| (inv_gpr >> g) & 1 != 0)
         };
-        let mut seen_addr: Vec<(BinOp, u8, bool, u64)> = Vec::new();
+        let mut seen_addr_buf = [(BinOp::Add, 0u8, false, 0u64); 16];
+        let mut n_seen_addr = 0usize;
         for (bi, b) in f.blocks.iter().enumerate() {
             if !in_loop[bi] {
                 continue;
@@ -3446,8 +3490,11 @@ impl Lower<'_> {
                             && c.wrapping_neg() > 255 =>
                     {
                         let key = (op, g, zext32, c);
-                        if !seen_addr.contains(&key) {
-                            seen_addr.push(key);
+                        if !seen_addr_buf[..n_seen_addr].contains(&key)
+                            && n_seen_addr < seen_addr_buf.len()
+                        {
+                            seen_addr_buf[n_seen_addr] = key;
+                            n_seen_addr += 1;
                             lb.hosts.push(v);
                         }
                     }
@@ -4001,17 +4048,8 @@ impl Lower<'_> {
                 }
                 Op::Bin(op @ (BinOp::Add | BinOp::Sub), x, y) => {
                     let Some(c) = self.konst(y) else { continue };
-                    let (g, zext32) = match self.f.op(x) {
-                        Op::GetReg(Gpr(g)) => (g, false),
-                        Op::Cast(Cast::Zext, inner) => match self.f.op(inner) {
-                            Op::GetReg(Gpr(g)) => (g, true),
-                            Op::Cast(Cast::Trunc, gval) => match self.f.op(gval) {
-                                Op::GetReg(Gpr(g)) => (g, true),
-                                _ => continue,
-                            },
-                            _ => continue,
-                        },
-                        _ => continue,
+                    let Some((g, zext32)) = self.inv_gpr_addr_base(x) else {
+                        continue;
                     };
                     let base = if zext32 {
                         let z = self.new_v();
@@ -4080,19 +4118,7 @@ impl Lower<'_> {
                         && self.f.ty(v) == Ty::I64
                         && let Some(c) = self.konst(y)
                     {
-                        let key = match self.f.op(x) {
-                            Op::GetReg(Gpr(g)) => Some((g, false)),
-                            Op::Cast(Cast::Zext, inner) => match self.f.op(inner) {
-                                Op::GetReg(Gpr(g)) => Some((g, true)),
-                                Op::Cast(Cast::Trunc, gval) => match self.f.op(gval) {
-                                    Op::GetReg(Gpr(g)) => Some((g, true)),
-                                    _ => None,
-                                },
-                                _ => None,
-                            },
-                            _ => None,
-                        };
-                        if let Some((g, zext32)) = key
+                        if let Some((g, zext32)) = self.inv_gpr_addr_base(x)
                             && let Some(&(_, _, _, _, r)) =
                                 hoisted_addrs.iter().find(|&&(ho, hg, hz, hc, _)| {
                                     ho == op && hg == g && hz == zext32 && hc == c
@@ -4214,7 +4240,7 @@ impl Lower<'_> {
                         }
                     }
                     HoistAddr::Frame { gpr, off, wrap32 } => {
-                        let base_r = if gpr == Gpr::RSP.0 {
+                        let base_r = if !self.f.x86 && gpr == Gpr::RSP.0 {
                             Reg::P(PReg::SP)
                         } else {
                             Reg::P(HOMES[gpr as usize])
@@ -4222,36 +4248,15 @@ impl Lower<'_> {
                         let abs_off = off.unsigned_abs() as u16;
                         let op = if off < 0 { AddOp::Sub } else { AddOp::Add };
                         if wrap32 {
-                            // Always compute into GPR `x16` (SA0-safe) with exact 32-bit wrap.
-                            if gpr == Gpr::RSP.0 {
-                                self.emit(Inst::AddImm {
-                                    op: AddOp::Add,
-                                    sz: Sz::X,
-                                    rd: x16,
-                                    rn: base_r,
-                                    imm12: 0,
-                                    lsl12: false,
-                                });
-                                if abs_off != 0 {
-                                    self.emit(Inst::AddImm {
-                                        op,
-                                        sz: Sz::W,
-                                        rd: x16,
-                                        rn: x16,
-                                        imm12: abs_off,
-                                        lsl12: false,
-                                    });
-                                }
-                            } else {
-                                self.emit(Inst::AddImm {
-                                    op,
-                                    sz: Sz::W,
-                                    rd: x16,
-                                    rn: base_r,
-                                    imm12: abs_off,
-                                    lsl12: false,
-                                });
-                            }
+                            // Always compute into GPR `x16` with exact 32-bit zero-extension.
+                            self.emit(Inst::AddImm {
+                                op,
+                                sz: Sz::W,
+                                rd: x16,
+                                rn: base_r,
+                                imm12: abs_off,
+                                lsl12: false,
+                            });
                             if self.f.guest_base != 0 {
                                 for inst in mov_imm_seq(x17, ZR, self.f.guest_base, Sz::X) {
                                     self.emit(inst);
@@ -5789,6 +5794,7 @@ impl Lower<'_> {
                     c.iv_on_left,
                     c.kind,
                     c.sz,
+                    c.is_result_cmp,
                     c.chunk_limit,
                 ),
             )
@@ -5803,6 +5809,7 @@ impl Lower<'_> {
             iv_on_left,
             kind,
             sz,
+            is_result_cmp,
             chunk_limit,
         )) = counted_match
         {
@@ -5835,7 +5842,11 @@ impl Lower<'_> {
             };
             let exit_check_lbl = self.label();
             self.alu_to(AluOp::Subs, sz, ZR, hot_lhs, hot_rhs, Shift::Lsl, 0);
-            self.nzcv = Some((fl_src, Form::Sub));
+            self.nzcv = if is_result_cmp {
+                None
+            } else {
+                Some((fl_src, Form::Sub))
+            };
             self.emit(Inst::Bcond(arm_cc.invert(), exit_check_lbl));
 
             // Hot back-edge continuation: zero `LoopDec`, zero unused label between Bcond and B!
@@ -5902,7 +5913,11 @@ impl Lower<'_> {
                 self.in_loop_cold_exit,
             );
             self.in_loop_cold_exit = true;
-            self.nzcv = Some((fl_src, Form::Sub));
+            self.nzcv = if is_result_cmp {
+                None
+            } else {
+                Some((fl_src, Form::Sub))
+            };
             self.out.push(MInst::TrapBegin);
             self.out.push(MInst::Label(yield_lbl));
             self.leave_x87_fp();
@@ -5918,7 +5933,11 @@ impl Lower<'_> {
             self.in_loop_active = ysaved.2;
             self.in_loop_cold_exit = ysaved.3;
 
-            self.nzcv = Some((fl_src, Form::Sub));
+            self.nzcv = if is_result_cmp {
+                None
+            } else {
+                Some((fl_src, Form::Sub))
+            };
             return Ok((els.0 as usize, true));
         }
         self.branch_unless(cond, block_labels[els.0 as usize])?;

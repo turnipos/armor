@@ -4610,12 +4610,11 @@ fn rep_string_erms_codegen_is_barrier_bracketed_in_both_modes() {
                 counts.push((name, count_dmb(&c.code)));
             }
             for (name, (ish, ishst)) in counts {
-                // Hot path: entry barriers (aligned/unaligned 64B/16B: `dmb ishst` on the
-                // store-only `stos` fast entries, `dmb ish` elsewhere) + 1 exit barrier
-                // (tail, fuel chunk, unaligned page-bridge: `dmb ishst` for `stos`, `dmb ish`
-                // for `movs`); the cold fault stub adds an 8th.
+                // Hot path: entry barriers (`dmb ishst` on all 4 store-only `stos`
+                // fast entries, `dmb ish` for `movs`) + 3 exit barriers (`dmb ishst`
+                // for `stos`, `dmb ish` for `movs`); the cold fault stub adds 1 `dmb ish`.
                 let expected = if name.contains("stos") {
-                    (3, 5)
+                    (1, 7)
                 } else {
                     (8, 0)
                 };
