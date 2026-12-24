@@ -3016,13 +3016,29 @@ impl Lower<'_> {
             && s_back.flags_live.0 == 0
             && let Some((g, iv0_v, s)) = match_iv(r)
             && s.unsigned_abs().is_power_of_two()
-            && (!exit_reads_fl_src || can_result_exit_flags(g, iv0_v))
-        {
-            let ref_flags = exit_reads_fl_src.then(|| {
-                let is_sub = fl_op == FlagOp::Sub;
-                let af_nonzero = !is_sub && (s.unsigned_abs() & 0xf) != 0;
-                (is_sub, af_nonzero)
-            });
+            && let Some(ref_flags) = if !exit_reads_fl_src {
+                Some(None)
+            } else if !can_result_exit_flags(g, iv0_v) {
+                None
+            } else if fl_op == FlagOp::Sub {
+                // `a - b == 0` => `a == b`: SF=0, ZF=1, PF=1, OF=0, CF=0, AF=0 for every `b`.
+                Some(Some((true, false)))
+            } else {
+                // `FlagOp::Add`: `a + k == 0 (mod 2^N)`. Derive CF/AF/OF from ADD's own
+                // constant operand, NOT the net IV step (e.g. `sub r, 17; add r, 16` has
+                // step = -1 but k = 16 => AF = 0; `dec r; add r, 0` has k = 0 => CF = 0, AF = 0).
+                let add_k = self.konst(b).or_else(|| self.konst(a));
+                let (mask, sign_bit) = if sz == Sz::W {
+                    (0xffff_ffffu64, 1u64 << 31)
+                } else {
+                    (u64::MAX, 1u64 << 63)
+                };
+                match add_k.map(|k| k & mask) {
+                    Some(0) => Some(Some((true, false))),
+                    Some(k) if k != sign_bit => Some(Some((false, (k & 0xf) != 0))),
+                    _ => None,
+                }
+            } {
             (
                 true,
                 ref_flags,

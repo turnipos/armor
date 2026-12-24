@@ -346,12 +346,10 @@ impl Tr {
             }
             // CLZERO (AMD APM): zero the 64-byte cache line containing `[seg:rAX]`.
             M::Clzero => {
-                let reg = if i.op_count() > 0 && i.op0_kind() == OpKind::Register {
-                    i.op0_register()
-                } else if self.x86 {
-                    Register::EAX
-                } else {
-                    Register::RAX
+                let reg = match i.code() {
+                    Code::Clzerow => Register::AX,
+                    Code::Clzerod => Register::EAX,
+                    _ => Register::RAX,
                 };
                 let raw = self.read_reg(i, reg)?;
                 let mut a = self.cast(Cast::Zext, raw, Ty::I64);

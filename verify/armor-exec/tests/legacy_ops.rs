@@ -1132,7 +1132,39 @@ fn clwb_serialize_rdpid_and_clzero_match_architectural_semantics() {
         "line 2 untouched"
     );
 
-    // 3. CLZERO (32-bit mode): mid-cacheline EAX zeroes only the 64-byte aligned line.
+    // 3. `a32 clzero` (`67 0F 01 FC`, 64-bit mode): truncates address to 32-bit EAX,
+    //    ignoring non-zero upper 32 bits of RAX (faults at low32 `0x1000`, never
+    //    at `0xdead_beef_0000_1000`), and `fs:[eax]` (`64 67 0F 01 FC`) adds FS base
+    //    to zero-extended EAX cleanly.
+    let (stop, st, _) = run64_stop_at(&[0x67, 0x0f, 0x01, 0xfc], CODE_BASE + 4, |s, _| {
+        s.gpr[RAX] = 0xdead_beef_0000_1000;
+    });
+    assert_eq!(
+        stop,
+        Stop::Fault {
+            reason: Reason::Access,
+            rip: CODE_BASE,
+        },
+        "a32 clzero must truncate RAX to unmapped 32-bit EAX"
+    );
+    assert_eq!(
+        st.rt[armor_runtime::rt::W_FAULT_ADDR],
+        0x1000,
+        "a32 clzero fault address must ignore upper 32 bits of RAX"
+    );
+
+    let (stop, st, mem) = run64_stop_at(&[0x64, 0x67, 0x0f, 0x01, 0xfc], CODE_BASE + 5, |s, m| {
+        m[0x100..0x1c0].fill(0x5a);
+        s.seg_base[0] = MEM_BASE + 0x100;
+        s.gpr[RAX] = 0xdead_beef_0000_0068; // EAX=0x68 -> fs+0x68 -> line [0x140..0x180)
+    });
+    assert_eq!(stop, Stop::Done);
+    assert_eq!(st.gpr[RAX], 0xdead_beef_0000_0068);
+    assert!(mem[0x100..0x140].iter().all(|&b| b == 0x5a));
+    assert!(mem[0x140..0x180].iter().all(|&b| b == 0x00));
+    assert!(mem[0x180..0x1c0].iter().all(|&b| b == 0x5a));
+
+    // 4. CLZERO (32-bit mode): mid-cacheline EAX zeroes only the 64-byte aligned line.
     let _g = lock();
     let mut x = X86Runner::new();
     for off in (0x100u32..0x1c0).step_by(4) {
@@ -1143,6 +1175,27 @@ fn clwb_serialize_rdpid_and_clzero_match_architectural_semantics() {
     });
     assert_eq!(stop, Stop::Done);
     assert_eq!(st.gpr[RAX], u64::from(MEM32 + 0x16c));
+    for off in (0x100u32..0x140).step_by(4) {
+        assert_eq!(x.get32(MEM32 + off), 0x5a5a_5a5a);
+    }
+    for off in (0x140u32..0x180).step_by(4) {
+        assert_eq!(x.get32(MEM32 + off), 0);
+    }
+    for off in (0x180u32..0x1c0).step_by(4) {
+        assert_eq!(x.get32(MEM32 + off), 0x5a5a_5a5a);
+    }
+
+    // 5. `a16 clzero` (`67 0F 01 FC`, 32-bit mode): uses 16-bit AX only, ignoring
+    //    upper 16 bits of EAX (`fs:[ax]`).
+    for off in (0x100u32..0x1c0).step_by(4) {
+        x.put32(MEM32 + off, 0x5a5a_5a5a);
+    }
+    let (stop, st) = x.run(&[0x64, 0x67, 0x0f, 0x01, 0xfc], |s| {
+        s.seg_base[0] = u64::from(MEM32 + 0x100);
+        s.gpr[RAX] = 0xdead_006c; // AX=0x6c -> fs+0x6c -> line [0x140..0x180)
+    });
+    assert_eq!(stop, Stop::Done);
+    assert_eq!(st.gpr[RAX], 0xdead_006c);
     for off in (0x100u32..0x140).step_by(4) {
         assert_eq!(x.get32(MEM32 + off), 0x5a5a_5a5a);
     }
@@ -1362,5 +1415,26 @@ fn counted_chunk_countdown_preserves_exact_exit_flags_across_chunks() {
             want_cf | PF | ZF,
             "add1_dec exit flags n={n} rax0={rax0:#x}: got {fl:#x}"
         );
+    }
+
+    // 7. Two-step countdown latches where ADD's own operand differs from net IV step:
+    //    - `sub ecx, 17; add ecx, 16; jnz; ret`: net step = -1, ADD b = 16 => CF=1, AF=0!
+    //    - `dec ecx; add ecx, 0; jnz; ret`:      net step = -1, ADD b = 0  => CF=0, AF=0!
+    //    - `sub ecx, 15; add ecx, 14; jnz; ret`: net step = -1, ADD b = 14 => CF=1, AF=1!
+    let sub17_add16: &[u8] = &[0x83, 0xe9, 0x11, 0x83, 0xc1, 0x10, 0x75, 0xf8, 0xc3];
+    let dec_add0: &[u8] = &[0xff, 0xc9, 0x83, 0xc1, 0x00, 0x75, 0xf9, 0xc3];
+    let sub15_add14: &[u8] = &[0x83, 0xe9, 0x0f, 0x83, 0xc1, 0x0e, 0x75, 0xf8, 0xc3];
+    for n in [1u64, 513] {
+        let (_, rcx, fl) = run_loop(sub17_add16, n, 0, 0x202 | AF);
+        assert_eq!(rcx, 0);
+        assert_eq!(fl, CF | PF | ZF, "sub17_add16 n={n}: got {fl:#x}");
+
+        let (_, rcx, fl) = run_loop(dec_add0, n, 0, 0x202 | CF | AF);
+        assert_eq!(rcx, 0);
+        assert_eq!(fl, PF | ZF, "dec_add0 n={n}: got {fl:#x}");
+
+        let (_, rcx, fl) = run_loop(sub15_add14, n, 0, 0x202);
+        assert_eq!(rcx, 0);
+        assert_eq!(fl, CF | PF | AF | ZF, "sub15_add14 n={n}: got {fl:#x}");
     }
 }
