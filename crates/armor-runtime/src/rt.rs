@@ -73,6 +73,10 @@ pub const DEV_TIMEOUT: u64 = 1 << 35;
 /// `ARMOR_SAMPLE_RIP=1`: record this thread's guest RIP at its next poll
 /// (`crate::sampler`).
 pub const SAMPLE: u64 = 1 << 36;
+/// Non-flushing L2 table quiesce bit: threads clear this at their next guest
+/// boundary or `leave_sim` so retired L2 tables in `limbo_l2` can be freed
+/// without flushing JIT code, L1, or RAS.
+pub const L2_QUIESCE: u64 = 1 << 37;
 
 /// Word `w` of a registered thread's state, shared with other threads.
 ///

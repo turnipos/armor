@@ -264,6 +264,21 @@ pub trait Host: Sync {
         let _ = (exec, len);
     }
 
+    /// Lazily advise transparent huge pages (`MADV_HUGEPAGE`) on a 2 MiB-aligned
+    /// band `[exec, exec + len)` of a code arena once the arena has grown past
+    /// 2 MiB. Advice-only; tiny helper processes never trigger THP.
+    fn advise_huge_code(&self, exec: *const u8, len: usize) {
+        let _ = (exec, len);
+    }
+
+    /// Reclaim clean page-cache / resident pages of a read-only file-backed
+    /// `.armorcache` mapping (`CacheBuf::is_mapped()`) via `MADV_PAGEOUT`
+    /// (falling back to `MADV_DONTNEED`). Advice-only: the mapping stays valid
+    /// and subsequent demand reads transparently fault pages back from disk.
+    fn advise_cold_cache(&self, ptr: *const u8, len: usize) {
+        let _ = (ptr, len);
+    }
+
     /// `rip` is host-native code the guest calls or returns into (Wine's EC
     /// code bitmap); the dispatcher stops with [`crate::Stop::Native`].
     fn is_native(&self, rip: u64) -> bool {

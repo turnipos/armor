@@ -621,6 +621,471 @@ impl DiskRegion {
     }
 }
 
+const PENDING_FLAG_RO_HINT: u8 = 1 << 0;
+const PENDING_FLAG_VERIFIED: u8 = 1 << 1;
+const PENDING_FLAG_EXT_FLAGS: u8 = 1 << 2;
+
+/// Compact per-entry metadata for a record stored inside [`PendingStore::blob`]
+/// or [`PendingBatch::blob`] (zero heap allocations per record).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingMeta {
+    pub offset: u32,
+    pub len: u32,
+    pub guest_len: u16,
+    pub flags: u8,
+    pub extra_spans_len: u8,
+    pub extra_spans: [(u32, u16); MAX_EXTRA_SPANS],
+}
+
+impl PendingMeta {
+    #[inline]
+    pub fn used_ro_hint(&self) -> bool {
+        (self.flags & PENDING_FLAG_RO_HINT) != 0
+    }
+
+    #[inline]
+    pub fn is_verified(&self) -> bool {
+        (self.flags & PENDING_FLAG_VERIFIED) != 0
+    }
+
+    #[inline]
+    pub fn extra_spans_slice(&self) -> &[(u32, u16)] {
+        &self.extra_spans[..self.extra_spans_len as usize]
+    }
+
+    #[inline]
+    pub fn serialized_size(&self) -> usize {
+        self.len as usize
+    }
+}
+
+/// Pre-encoded record built lock-free directly from [`Compiled`] in one flat
+/// byte buffer (avoiding [`DiskRegion`]'s 7 separate `Vec` allocations).
+#[derive(Debug)]
+pub(crate) struct PackedRecord {
+    pub rip_rva: u32,
+    pub guest_len: u16,
+    pub flags: u8,
+    pub extra_spans_len: u8,
+    pub extra_spans: [(u32, u16); MAX_EXTRA_SPANS],
+    pub bytes: Vec<u8>,
+}
+
+impl PackedRecord {
+    #[inline]
+    pub fn used_ro_hint(&self) -> bool {
+        (self.flags & PENDING_FLAG_RO_HINT) != 0
+    }
+
+    #[inline]
+    pub fn is_verified(&self) -> bool {
+        (self.flags & PENDING_FLAG_VERIFIED) != 0
+    }
+
+    #[inline]
+    pub fn used_ext_flags(&self) -> bool {
+        (self.flags & PENDING_FLAG_EXT_FLAGS) != 0
+    }
+
+    #[inline]
+    pub fn extra_spans_slice(&self) -> &[(u32, u16)] {
+        &self.extra_spans[..self.extra_spans_len as usize]
+    }
+
+    #[inline]
+    pub fn serialized_size(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Encode `c` directly into the exact wire format of [`encode_record`]
+    /// without cloning intermediate `Vec`s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_compiled(
+        module_base: u64,
+        module_size: u32,
+        rip: u64,
+        c: &Compiled,
+        used_ro_hint: bool,
+        compiled_loop: bool,
+        split: bool,
+        uses_fp: Option<bool>,
+        verify: Option<(u64, &[u8])>,
+    ) -> Option<Self> {
+        let rip_rva = u32::try_from(rip.checked_sub(module_base)?).ok()?;
+        let guest_len = u16::try_from(c.guest_len).ok()?;
+        let guest_insts = u16::try_from(c.guest_insts).ok()?;
+        if guest_len == 0
+            || guest_len as u64 > MAX_GUEST
+            || guest_insts == 0
+            || rip_rva.checked_add(guest_len as u32)? > module_size
+        {
+            return None;
+        }
+        if c.code.is_empty()
+            || !c.code.len().is_multiple_of(4)
+            || c.code.len() > MAX_REGION_CODE_BYTES
+            || c.exits.len() > MAX_EXITS_PER_REGION
+            || c.ic_sites.len() > MAX_IC_SITES_PER_REGION
+            || c.pcs.is_empty()
+            || c.pcs.len() > MAX_PCS_PER_REGION
+            || c.faults.len() > MAX_FAULTS_PER_REGION
+            || c.relocs.len() > MAX_RELOCS_PER_REGION
+        {
+            return None;
+        }
+        if let Some((_, vbytes)) = verify
+            && vbytes.len() != usize::from(guest_len)
+        {
+            return None;
+        }
+        let mut extra_spans = [(0u32, 0u16); MAX_EXTRA_SPANS];
+        let mut extra_spans_len = 0u8;
+        for &(epc, elen) in c.extra_spans.as_slice() {
+            let erva = u32::try_from(epc.checked_sub(module_base)?).ok()?;
+            extra_spans[extra_spans_len as usize] = (erva, elen);
+            extra_spans_len += 1;
+        }
+        let extra_sl = &extra_spans[..extra_spans_len as usize];
+        if !spans_disjoint_and_valid(rip_rva, guest_len, extra_sl, module_size) {
+            return None;
+        }
+        for &(_, gpc) in &c.pcs {
+            let rva = u32::try_from(gpc.checked_sub(module_base)?).ok()?;
+            if !rva_in_spans(rva, rip_rva, guest_len, extra_sl) {
+                return None;
+            }
+        }
+        let used_ext_flags = !c.flag_dep_targets.is_empty();
+        let total_len = RECORD_HEADER
+            + c.code.len()
+            + c.exits.len() * 12
+            + c.ic_sites.len() * 13
+            + c.pcs.len() * 8
+            + c.faults.len() * 8
+            + c.relocs.len() * 4
+            + usize::from(extra_spans_len) * 6
+            + verify.map_or(0, |(_, vb)| 8 + vb.len());
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&rip_rva.to_le_bytes());
+        out.extend_from_slice(&guest_len.to_le_bytes());
+        out.extend_from_slice(&guest_insts.to_le_bytes());
+        let rec_flags = (u8::from(c.sets_mxcsr) * FLAG_SETS_MXCSR)
+            | (u8::from(used_ro_hint) * FLAG_USED_RO_HINT)
+            | (u8::from(compiled_loop) * FLAG_COMPILED_LOOP)
+            | (u8::from(split) * FLAG_SPLIT)
+            | (u8::from(verify.is_some()) * FLAG_VERIFIED)
+            | (u8::from(c.pure_x87) * FLAG_PURE_X87)
+            | (u8::from(c.x87_sync) * FLAG_X87_SYNC)
+            | (u8::from(c.skip_l1_poll) * FLAG_SKIP_L1_POLL);
+        out.push(rec_flags);
+        out.push(c.entry_flags_live & 0x3f);
+        out.extend_from_slice(&(c.exits.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(c.ic_sites.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(c.pcs.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(c.faults.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(c.code.len() as u32).to_le_bytes());
+        out.extend_from_slice(&c.hot_len.to_le_bytes());
+        out.extend_from_slice(&(c.relocs.len() as u16).to_le_bytes());
+        out.push(extra_spans_len);
+        let flags2 = (u8::from(used_ext_flags) * FLAG2_USED_EXT_FLAGS)
+            | match uses_fp {
+                Some(v) => FLAG2_HAS_USES_FP | (u8::from(v) * FLAG2_USES_FP),
+                None => 0,
+            };
+        out.push(flags2);
+        out.extend_from_slice(&c.code);
+        for x in &c.exits {
+            out.extend_from_slice(&x.offset.to_le_bytes());
+            out.extend_from_slice(&x.target.to_le_bytes());
+        }
+        for s in &c.ic_sites {
+            out.extend_from_slice(&s.literal_offset.to_le_bytes());
+            out.extend_from_slice(&s.branch_offset.to_le_bytes());
+            out.extend_from_slice(&s.slow_offset.to_le_bytes());
+            out.push(match s.kind {
+                IcKind::Jump => 0,
+                IcKind::Call => 1,
+            });
+        }
+        for &(off, gpc) in &c.pcs {
+            let rva = (gpc - module_base) as u32;
+            out.extend_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&rva.to_le_bytes());
+        }
+        for &(at, stub) in &c.faults {
+            out.extend_from_slice(&at.to_le_bytes());
+            out.extend_from_slice(&stub.to_le_bytes());
+        }
+        for &at in &c.relocs {
+            out.extend_from_slice(&at.to_le_bytes());
+        }
+        for &(erva, elen) in extra_sl {
+            out.extend_from_slice(&erva.to_le_bytes());
+            out.extend_from_slice(&elen.to_le_bytes());
+        }
+        if let Some((hints, vb)) = verify {
+            out.extend_from_slice(&hints.to_le_bytes());
+            out.extend_from_slice(vb);
+        }
+        debug_assert_eq!(out.len(), total_len);
+        let flags = (u8::from(used_ro_hint) * PENDING_FLAG_RO_HINT)
+            | (u8::from(verify.is_some()) * PENDING_FLAG_VERIFIED)
+            | (u8::from(used_ext_flags) * PENDING_FLAG_EXT_FLAGS);
+        Some(PackedRecord {
+            rip_rva,
+            guest_len,
+            flags,
+            extra_spans_len,
+            extra_spans,
+            bytes: out,
+        })
+    }
+}
+
+/// Contiguous flat byte store backing a module's unsaved staged records.
+/// Replaces `BTreeMap<u32, DiskRegion>` (7 heap `Vec`s per staged region) with
+/// one growable `blob` + a flat `PendingMeta` map, cutting cold/semi-warm
+/// staging RSS by ~3–4× and turning checkpoint serialization into raw `memcpy`.
+#[derive(Debug, Default)]
+pub(crate) struct PendingStore {
+    blob: Vec<u8>,
+    dead_bytes: usize,
+    entries: BTreeMap<u32, PendingMeta>,
+}
+
+/// Moved-out packed pending delta handed to the lock-free disk writer.
+#[derive(Debug, Default)]
+pub(crate) struct PendingBatch {
+    pub blob: Vec<u8>,
+    /// Sorted by `rip_rva`.
+    pub entries: Vec<(u32, PendingMeta)>,
+}
+
+impl PendingBatch {
+    #[cfg(test)]
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn bytes(&self, meta: &PendingMeta) -> &[u8] {
+        let start = meta.offset as usize;
+        &self.blob[start..start + meta.len as usize]
+    }
+
+    #[cfg(test)]
+    pub fn total_bytes(&self) -> usize {
+        self.entries.iter().map(|(_, m)| m.len as usize).sum()
+    }
+
+    #[cfg(test)]
+    pub fn decode_regions(&self, base: u64, img_size: u32) -> Vec<DiskRegion> {
+        self.entries
+            .iter()
+            .filter_map(|(_, meta)| {
+                let mut c = Cursor {
+                    buf: self.bytes(meta),
+                    pos: 0,
+                };
+                decode_record(&mut c, base, img_size)
+            })
+            .collect()
+    }
+}
+
+impl PendingStore {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn contains_key(&self, rva: &u32) -> bool {
+        self.entries.contains_key(rva)
+    }
+
+    #[inline]
+    pub fn first_size(&self) -> usize {
+        self.entries
+            .values()
+            .next()
+            .map_or(usize::MAX, PendingMeta::serialized_size)
+    }
+
+    #[cfg(test)]
+    pub fn blob_capacity(&self) -> usize {
+        self.blob.capacity()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.blob = Vec::new();
+        self.dead_bytes = 0;
+    }
+
+    fn compact(&mut self) {
+        if self.entries.is_empty() {
+            self.blob = Vec::new();
+            self.dead_bytes = 0;
+            return;
+        }
+        let live_bytes: usize = self.entries.values().map(|m| m.len as usize).sum();
+        let mut new_blob = Vec::with_capacity(live_bytes);
+        for meta in self.entries.values_mut() {
+            let old_start = meta.offset as usize;
+            let len = meta.len as usize;
+            let new_off = new_blob.len() as u32;
+            new_blob.extend_from_slice(&self.blob[old_start..old_start + len]);
+            meta.offset = new_off;
+        }
+        self.blob = new_blob;
+        self.dead_bytes = 0;
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.entries.is_empty() {
+            self.blob = Vec::new();
+            self.dead_bytes = 0;
+        } else if self.dead_bytes >= 64 * 1024
+            && self.dead_bytes.saturating_mul(3) > self.blob.len()
+        {
+            self.compact();
+        }
+    }
+
+    pub fn insert_packed(&mut self, r: PackedRecord) {
+        if self.blob.len().saturating_add(r.bytes.len()) > u32::MAX as usize {
+            self.compact();
+        }
+        let Ok(offset) = u32::try_from(self.blob.len()) else {
+            return;
+        };
+        let Ok(len) = u32::try_from(r.bytes.len()) else {
+            return;
+        };
+        self.blob.extend_from_slice(&r.bytes);
+        let meta = PendingMeta {
+            offset,
+            len,
+            guest_len: r.guest_len,
+            flags: r.flags,
+            extra_spans_len: r.extra_spans_len,
+            extra_spans: r.extra_spans,
+        };
+        if let Some(old) = self.entries.insert(r.rip_rva, meta) {
+            self.dead_bytes += old.len as usize;
+        }
+    }
+
+    pub fn insert_raw_if_vacant(&mut self, rva: u32, mut meta: PendingMeta, bytes: &[u8]) -> bool {
+        if self.entries.contains_key(&rva) {
+            return false;
+        }
+        if self.blob.len().saturating_add(bytes.len()) > u32::MAX as usize {
+            self.compact();
+        }
+        let Ok(offset) = u32::try_from(self.blob.len()) else {
+            return false;
+        };
+        self.blob.extend_from_slice(bytes);
+        meta.offset = offset;
+        meta.len = bytes.len() as u32;
+        self.entries.insert(rva, meta);
+        true
+    }
+
+    pub fn remove(&mut self, rva: &u32) -> Option<PendingMeta> {
+        let old = self.entries.remove(rva)?;
+        self.dead_bytes += old.len as usize;
+        self.maybe_compact();
+        Some(old)
+    }
+
+    pub fn retain_entries(&mut self, mut keep: impl FnMut(u32, &PendingMeta) -> bool) -> usize {
+        let mut dropped = 0usize;
+        self.entries.retain(|&rva, meta| {
+            let k = keep(rva, meta);
+            if !k {
+                dropped += meta.len as usize;
+            }
+            k
+        });
+        if dropped > 0 {
+            self.dead_bytes += dropped;
+            self.maybe_compact();
+        }
+        dropped
+    }
+
+    /// Move out the leading entries (in RVA order) fitting within `budget`
+    /// bytes. When all entries fit and `dead_bytes == 0`, moves `self.blob`
+    /// out in O(1) with zero copying.
+    pub fn take_upto(&mut self, budget: usize) -> (PendingBatch, usize) {
+        let mut taken_bytes = 0usize;
+        let cut = self
+            .entries
+            .iter()
+            .find(|(_, m)| {
+                taken_bytes += m.len as usize;
+                taken_bytes > budget
+            })
+            .map(|(&rva, m)| {
+                taken_bytes -= m.len as usize;
+                rva
+            });
+        match cut {
+            None => {
+                if self.dead_bytes == 0 {
+                    let entries: Vec<(u32, PendingMeta)> =
+                        core::mem::take(&mut self.entries).into_iter().collect();
+                    let blob = core::mem::take(&mut self.blob);
+                    (PendingBatch { blob, entries }, taken_bytes)
+                } else {
+                    let mut blob = Vec::with_capacity(taken_bytes);
+                    let mut entries = Vec::with_capacity(self.entries.len());
+                    for (rva, mut meta) in core::mem::take(&mut self.entries) {
+                        let start = meta.offset as usize;
+                        let len = meta.len as usize;
+                        meta.offset = blob.len() as u32;
+                        blob.extend_from_slice(&self.blob[start..start + len]);
+                        entries.push((rva, meta));
+                    }
+                    self.blob = Vec::new();
+                    self.dead_bytes = 0;
+                    (PendingBatch { blob, entries }, taken_bytes)
+                }
+            }
+            Some(cut_rva) => {
+                let rest = self.entries.split_off(&cut_rva);
+                let taken_map = core::mem::replace(&mut self.entries, rest);
+                let mut blob = Vec::with_capacity(taken_bytes);
+                let mut entries = Vec::with_capacity(taken_map.len());
+                for (rva, mut meta) in taken_map {
+                    let start = meta.offset as usize;
+                    let len = meta.len as usize;
+                    meta.offset = blob.len() as u32;
+                    blob.extend_from_slice(&self.blob[start..start + len]);
+                    entries.push((rva, meta));
+                }
+                self.dead_bytes += taken_bytes;
+                self.maybe_compact();
+                (PendingBatch { blob, entries }, taken_bytes)
+            }
+        }
+    }
+}
+
 fn encode_record(out: &mut Vec<u8>, r: &DiskRegion) {
     out.extend_from_slice(&r.rip_rva.to_le_bytes());
     out.extend_from_slice(&r.guest_len.to_le_bytes());
@@ -1178,6 +1643,81 @@ pub fn merge_encode(
     }
 }
 
+/// [`merge_encode`] over a pre-encoded [`PendingBatch`] (straight `memcpy` of
+/// already-encoded bytes, zero per-region re-encoding).
+pub(crate) fn merge_encode_packed(
+    key: &CacheKey,
+    existing: Option<&[u8]>,
+    exec_ranges: &[AddrRange],
+    invalidated: &[(u32, u32)],
+    pending: &PendingBatch,
+    unaligned: &[u32],
+) -> Merged {
+    let base = key.module_load_base;
+    let in_exec = |rva: u32, len: u16, extra: &[(u32, u16)], verified: bool| {
+        verified || all_spans_in_ranges(exec_ranges, base, rva, len, extra)
+    };
+    let old = existing.and_then(|b| read_old(b, key, invalidated).map(|o| (b, o)));
+    let img = key.pe_size_of_image;
+    let mut all_unaligned = merge_sorted(
+        old.as_ref().map_or(&[][..], |(_, (_, u))| u),
+        unaligned.iter().copied().filter(|&r| r < img),
+    );
+    all_unaligned.dedup();
+    all_unaligned.truncate(MAX_UNALIGNED_PER_MODULE);
+    let old_bytes: usize = old
+        .as_ref()
+        .map_or(0, |(_, (s, _))| s.iter().map(|sp| sp.end - sp.start).sum());
+    let new_bytes: usize = pending.entries.iter().map(|(_, m)| m.len as usize).sum();
+    let tail = trailer_size(0, all_unaligned.len());
+    let cap = (HEADER_BYTES + old_bytes + new_bytes + tail).min(MAX_MODULE_CACHE_BYTES);
+    let mut out = Vec::with_capacity(cap);
+    out.resize(HEADER_BYTES, 0);
+    let mut rvas =
+        Vec::with_capacity(old.as_ref().map_or(0, |(_, (s, _))| s.len()) + pending.entries.len());
+    let fits = |out: &Vec<u8>, n: usize, sz: usize| {
+        n < MAX_REGIONS_PER_MODULE && out.len() + sz + tail <= MAX_MODULE_CACHE_BYTES
+    };
+    if let Some((b, (spans, _))) = &old {
+        for sp in spans {
+            if !in_exec(sp.rva, sp.len, sp.extra(), sp.verified)
+                || pending
+                    .entries
+                    .binary_search_by_key(&sp.rva, |&(rva, _)| rva)
+                    .is_ok()
+                || !fits(&out, rvas.len(), sp.end - sp.start)
+            {
+                continue;
+            }
+            out.extend_from_slice(&b[sp.start..sp.end]);
+            rvas.push(sp.rva);
+        }
+    }
+    for &(rva, ref meta) in &pending.entries {
+        if !in_exec(
+            rva,
+            meta.guest_len,
+            meta.extra_spans_slice(),
+            meta.is_verified(),
+        ) || !fits(&out, rvas.len(), meta.len as usize)
+        {
+            continue;
+        }
+        out.extend_from_slice(pending.bytes(meta));
+        rvas.push(rva);
+    }
+    encode_trailer(&mut out, &[], &all_unaligned);
+    finish_header(&mut out, key, rvas.len());
+    rvas.sort_unstable();
+    rvas.dedup();
+    Merged {
+        payload_bytes: out.len() - HEADER_BYTES,
+        blob: out,
+        rvas,
+        unaligned: all_unaligned,
+    }
+}
+
 struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -1271,6 +1811,69 @@ pub fn encode_segment(
     un.sort_unstable();
     un.dedup();
     encode_one(key, &keep, &tombs, &un).map(|b| (b, keep.len()))
+}
+
+/// [`encode_segment`] over a pre-encoded [`PendingBatch`] (zero per-region
+/// re-encoding).
+pub(crate) fn encode_segment_packed(
+    key: &CacheKey,
+    exec_ranges: &[AddrRange],
+    pending: &PendingBatch,
+    invalidated: &[(u32, u32)],
+    unaligned: &[u32],
+) -> Option<(Vec<u8>, usize)> {
+    let base = key.module_load_base;
+    let img = key.pe_size_of_image;
+    let tombs = normalize_ranges(invalidated, img);
+    let mut un: Vec<u32> = unaligned.iter().copied().filter(|&r| r < img).collect();
+    un.sort_unstable();
+    un.dedup();
+    let mut keep_count = 0usize;
+    let mut payload_len = trailer_size(tombs.len(), un.len());
+    for &(rva, ref meta) in &pending.entries {
+        if meta.is_verified()
+            || all_spans_in_ranges(
+                exec_ranges,
+                base,
+                rva,
+                meta.guest_len,
+                meta.extra_spans_slice(),
+            )
+        {
+            keep_count += 1;
+            payload_len = payload_len.checked_add(meta.len as usize)?;
+        }
+    }
+    if (keep_count == 0 && tombs.is_empty() && un.is_empty())
+        || keep_count > MAX_REGIONS_PER_MODULE
+        || tombs.len() > MAX_TOMBSTONES_PER_SEGMENT
+        || un.len() > MAX_UNALIGNED_PER_MODULE
+    {
+        return None;
+    }
+    let total = HEADER_BYTES.checked_add(payload_len)?;
+    if total > MAX_MODULE_CACHE_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(total);
+    out.resize(HEADER_BYTES, 0);
+    for &(rva, ref meta) in &pending.entries {
+        if meta.is_verified()
+            || all_spans_in_ranges(
+                exec_ranges,
+                base,
+                rva,
+                meta.guest_len,
+                meta.extra_spans_slice(),
+            )
+        {
+            out.extend_from_slice(pending.bytes(meta));
+        }
+    }
+    encode_trailer(&mut out, &tombs, &un);
+    debug_assert_eq!(out.len(), total);
+    finish_header(&mut out, key, keep_count);
+    Some((out, keep_count))
 }
 
 /// What [`decode_with_layout`] found besides the regions.
@@ -2054,7 +2657,7 @@ impl DecodeScratch {
         c.pcs.clear();
         c.faults.clear();
         c.relocs.clear();
-        if c.code.capacity() <= 64 << 10 {
+        if c.code.capacity() <= 8 << 10 {
             self.code = c.code;
         }
         if c.exits.capacity() <= MAX_EXITS_PER_REGION {
@@ -2354,6 +2957,10 @@ pub(crate) struct Lazy {
     miss_streak: u32,
     /// Last hit (or the load), for [`DiskCacheTable::release_idle_lazy`].
     last_use_ns: u64,
+    /// Last periodic `advise_cold_cache` timestamp.
+    last_advise_ns: u64,
+    /// Verified hits handed out since the last cold-cache pageout.
+    consumed_since_advise: u32,
 }
 
 impl Lazy {
@@ -2362,6 +2969,7 @@ impl Lazy {
             return None;
         }
         index.sort_unstable_by_key(|&(rva, _)| rva);
+        index.shrink_to_fit();
         let live = index.len();
         Some(Lazy {
             backing,
@@ -2370,6 +2978,8 @@ impl Lazy {
             hits: 0,
             miss_streak: 0,
             last_use_ns: 0,
+            last_advise_ns: 0,
+            consumed_since_advise: 0,
         })
     }
 }
@@ -2389,6 +2999,12 @@ pub(crate) struct LazyExec {
     /// `readonly_ranges` page in this module becomes writable/non-readable or
     /// the module unmaps (immune to unrelated DLL unloads and `.text`/`.data` protects).
     ro_tainted: Option<Arc<AtomicBool>>,
+    /// Timestamp of the last demand-publish lookup.
+    last_use_ns: u64,
+    /// Last periodic `advise_cold_cache` timestamp.
+    last_advise_ns: u64,
+    /// Records consumed (published/rejected) since the last cold-cache pageout.
+    consumed_since_advise: u32,
 }
 
 impl LazyExec {
@@ -2401,12 +3017,16 @@ impl LazyExec {
             return None;
         }
         index.sort_unstable_by_key(|&(rva, _)| rva);
+        index.shrink_to_fit();
         let live = index.len();
         Some(LazyExec {
             backing,
             index,
             live,
             ro_tainted,
+            last_use_ns: 0,
+            last_advise_ns: 0,
+            consumed_since_advise: 0,
         })
     }
 }
@@ -2476,8 +3096,8 @@ pub(crate) struct ModuleDiskCache {
     /// so SMC writes into a distant extra span invalidate the owner in `pending`
     /// and `persisted_rvas`. Empty when no superblocks are present.
     pub extra_span_index: Vec<(u32, u16, u32)>,
-    /// Regions compiled since the last write, not yet on disk.
-    pub pending: BTreeMap<u32, DiskRegion>,
+    /// Regions compiled since the last write, packed into a single contiguous blob.
+    pub pending: PendingStore,
     pub pending_bytes: usize,
     /// RVA ranges `[lo, hi)` whose on-disk records must go: tombstones in the
     /// next appended segment, or filtered out by the next full merge (SMC,
@@ -2534,7 +3154,7 @@ pub(crate) struct DiskSnapshot {
     /// Merge with the existing file (false only when it is known to be absent/invalid).
     pub read_existing: bool,
     pub invalidated: Vec<(u32, u32)>,
-    pub pending: Vec<DiskRegion>,
+    pub pending: PendingBatch,
     /// Unaligned RVAs not yet on disk (sorted).
     pub unaligned: Vec<u32>,
     /// Mid-run checkpoint: append `pending`, tombstones and `unaligned` as one
@@ -2683,7 +3303,7 @@ impl DiskCacheTable {
                 persisted_rvas: Vec::new(),
                 persisted_bytes: 0,
                 extra_span_index: Vec::new(),
-                pending: BTreeMap::new(),
+                pending: PendingStore::default(),
                 pending_bytes: 0,
                 invalidated: Vec::new(),
                 unaligned_disk: Vec::new(),
@@ -2807,18 +3427,10 @@ impl DiskCacheTable {
             }
             touched = true;
             m.ro_tainted.store(true, Ordering::Release);
-            let ro_drop: Vec<u32> = m
-                .pending
-                .iter()
-                .filter(|(_, r)| r.used_ro_hint)
-                .map(|(&rva, _)| rva)
-                .collect();
-            for rva in ro_drop {
-                if let Some(r) = m.pending.remove(&rva) {
-                    let b = r.serialized_size();
-                    m.pending_bytes = m.pending_bytes.saturating_sub(b);
-                    self.total_staged_bytes = self.total_staged_bytes.saturating_sub(b);
-                }
+            let dropped = m.pending.retain_entries(|_, meta| !meta.used_ro_hint());
+            if dropped > 0 {
+                m.pending_bytes = m.pending_bytes.saturating_sub(dropped);
+                self.total_staged_bytes = self.total_staged_bytes.saturating_sub(dropped);
             }
         }
         touched
@@ -2908,18 +3520,19 @@ impl DiskCacheTable {
             while from < end && from <= u32::MAX as u64 {
                 let hit = m
                     .pending
+                    .entries
                     .range(from as u32..)
                     .take_while(|&(&rva, _)| (rva as u64) < end)
-                    .find(|&(&rva, r)| {
+                    .find(|&(&rva, meta)| {
                         let r_lo = base + rva as u64;
-                        r_lo + r.guest_len as u64 > lo && r_lo < hi
+                        r_lo + meta.guest_len as u64 > lo && r_lo < hi
                     })
                     .map(|(&rva, _)| rva);
                 let Some(rva) = hit else {
                     break;
                 };
-                if let Some(r) = m.pending.remove(&rva) {
-                    removed_bytes += r.serialized_size();
+                if let Some(meta) = m.pending.remove(&rva) {
+                    removed_bytes += meta.serialized_size();
                     removed_any = true;
                 }
                 from = rva as u64 + 1;
@@ -3192,15 +3805,10 @@ impl DiskCacheTable {
         }
         // Regions another thread compiled while this load ran are on disk already.
         if !m.pending.is_empty() {
-            let mut dup_bytes = 0usize;
             let rv = &m.persisted_rvas;
-            m.pending.retain(|rva, r| {
-                let dup = rv.binary_search(rva).is_ok();
-                if dup {
-                    dup_bytes += r.serialized_size();
-                }
-                !dup
-            });
+            let dup_bytes = m
+                .pending
+                .retain_entries(|rva, _| rv.binary_search(&rva).is_err());
             m.pending_bytes = m.pending_bytes.saturating_sub(dup_bytes);
             self.total_staged_bytes = self.total_staged_bytes.saturating_sub(dup_bytes);
         }
@@ -3295,13 +3903,13 @@ impl DiskCacheTable {
         })
     }
 
-    /// Insert a pre-built [`DiskRegion`] after `CodeLock` has been released,
+    /// Insert a pre-encoded [`PackedRecord`] after `CodeLock` has been released,
     /// re-checking `invalidated_since`, module ranges, duplicates, and caps.
-    pub fn insert_staged_region(
+    pub fn insert_staged_packed(
         &mut self,
         base: u64,
         identity: &PeIdentity,
-        r: DiskRegion,
+        r: PackedRecord,
         disk_seq: u64,
         cur_disk_seq: u64,
         now_ns: u64,
@@ -3314,9 +3922,9 @@ impl DiskCacheTable {
                     let epc = base + u64::from(erva);
                     self.invalidated_since(disk_seq, epc, epc.saturating_add(u64::from(elen)))
                 })
-                || (r.used_ext_flags
-                    && r.exits.iter().any(|x| {
-                        self.invalidated_since(disk_seq, x.target, x.target.saturating_add(1))
+                || (r.used_ext_flags()
+                    && !record_all_exits_ok(&r.bytes, |target| {
+                        !self.invalidated_since(disk_seq, target, target.saturating_add(1))
                     })))
         {
             return;
@@ -3329,21 +3937,18 @@ impl DiskCacheTable {
         else {
             return;
         };
-        if r.used_ro_hint && m.ro_tainted.load(Ordering::Acquire) {
+        if r.used_ro_hint() && m.ro_tainted.load(Ordering::Acquire) {
             return;
         }
-        if r.used_ext_flags
-            && !r
-                .exits
-                .iter()
-                .all(|x| span_in_ranges(&m.exec_ranges, x.target, 1))
+        if r.used_ext_flags()
+            && !record_all_exits_ok(&r.bytes, |target| span_in_ranges(&m.exec_ranges, target, 1))
         {
             return;
         }
-        let range_ok = if r.verify.is_some() {
-            !r.used_ro_hint
+        let range_ok = if r.is_verified() {
+            !r.used_ro_hint()
                 && r.extra_spans_len == 0
-                && !r.used_ext_flags
+                && !r.used_ext_flags()
                 && span_in_ranges(&m.code_ranges, rip, len)
         } else {
             all_spans_in_ranges(
@@ -3375,7 +3980,7 @@ impl DiskCacheTable {
         for &(erva, elen) in r.extra_spans_slice() {
             m.extra_span_index.push((erva, elen, r.rip_rva));
         }
-        m.pending.insert(r.rip_rva, r);
+        m.pending.insert_packed(r);
         m.dirty = true;
         m.last_dirty_ns = now_ns;
     }
@@ -3474,19 +4079,19 @@ impl DiskCacheTable {
         if m.persisted_rvas.binary_search(&rva).is_ok() || m.pending.contains_key(&rva) {
             return;
         }
-        let Some(mut r) = DiskRegion::from_compiled(
+        let Some(r) = PackedRecord::from_compiled(
             m.identity.image_base,
             m.identity.size_of_image,
             rip,
             c,
             used_ro_hint,
             compiled_loop,
+            split,
+            uses_fp,
+            verify.as_ref().map(|v| (v.hints, v.bytes.as_slice())),
         ) else {
             return;
         };
-        r.split = split;
-        r.uses_fp = uses_fp;
-        r.verify = verify;
         let sz = r.serialized_size();
         if HEADER_BYTES + m.bytes() + sz > MAX_MODULE_CACHE_BYTES
             || self.total_staged_bytes + sz > MAX_TOTAL_CACHE_BYTES
@@ -3502,7 +4107,7 @@ impl DiskCacheTable {
         for &(erva, elen) in r.extra_spans_slice() {
             m.extra_span_index.push((erva, elen, rva));
         }
-        m.pending.insert(rva, r);
+        m.pending.insert_packed(r);
         m.dirty = true;
         m.last_dirty_ns = now_ns;
     }
@@ -3524,35 +4129,14 @@ impl DiskCacheTable {
         now_ns: u64,
     ) -> DiskSnapshot {
         let read_existing = m.has_disk_data();
-        let mut taken_bytes = 0usize;
-        let cut = m
-            .pending
-            .iter()
-            .find(|(_, r)| {
-                taken_bytes += r.serialized_size();
-                taken_bytes > budget
-            })
-            .map(|(&rva, r)| {
-                taken_bytes -= r.serialized_size();
-                rva
-            });
-        let pending: Vec<DiskRegion> = match cut {
-            Some(rva) => {
-                let rest = m.pending.split_off(&rva);
-                m.first_unsaved_ns = now_ns;
-                core::mem::replace(&mut m.pending, rest)
-                    .into_values()
-                    .collect()
-            }
-            None => {
-                taken_bytes = m.pending_bytes;
-                m.first_unsaved_ns = 0;
-                core::mem::take(&mut m.pending).into_values().collect()
-            }
-        };
-        m.persisted_rvas = merge_sorted(&m.persisted_rvas, pending.iter().map(|r| r.rip_rva));
+        let (pending, taken_bytes) = m.pending.take_upto(budget);
+        m.first_unsaved_ns = if m.pending.is_empty() { 0 } else { now_ns };
+        m.persisted_rvas = merge_sorted(
+            &m.persisted_rvas,
+            pending.entries.iter().map(|&(rva, _)| rva),
+        );
         m.persisted_bytes += taken_bytes;
-        m.pending_bytes -= taken_bytes;
+        m.pending_bytes = m.pending_bytes.saturating_sub(taken_bytes);
         let unaligned = core::mem::take(&mut m.unaligned_new);
         m.unaligned_disk = merge_sorted(&m.unaligned_disk, unaligned.iter().copied());
         m.dirty = !m.pending.is_empty();
@@ -3632,11 +4216,7 @@ impl DiskCacheTable {
                 usize::MAX
             };
             let overhead = HEADER_BYTES + trailer_size(m.invalidated.len(), m.unaligned_new.len());
-            let first_sz = m
-                .pending
-                .values()
-                .next()
-                .map_or(usize::MAX, DiskRegion::serialized_size);
+            let first_sz = m.pending.first_size();
             let append_at = match m.file_len {
                 Some(len)
                     if m.state == LoadState::Loaded
@@ -3765,7 +4345,7 @@ impl DiskCacheTable {
         &mut self,
         base: u64,
         identity: &PeIdentity,
-        regions: Vec<DiskRegion>,
+        regions: PendingBatch,
         unaligned: Vec<u32>,
         file_changed: bool,
     ) {
@@ -3773,15 +4353,16 @@ impl DiskCacheTable {
             return;
         };
         let mut superseded = 0usize;
-        for r in regions {
-            let sz = r.serialized_size();
+        for &(rva, meta) in &regions.entries {
+            let sz = meta.serialized_size();
             m.persisted_bytes = m.persisted_bytes.saturating_sub(sz);
-            if let Ok(i) = m.persisted_rvas.binary_search(&r.rip_rva) {
+            if let Ok(i) = m.persisted_rvas.binary_search(&rva) {
                 m.persisted_rvas.remove(i);
             }
-            if let alloc::collections::btree_map::Entry::Vacant(e) = m.pending.entry(r.rip_rva) {
+            if m.pending
+                .insert_raw_if_vacant(rva, meta, regions.bytes(&meta))
+            {
                 m.pending_bytes += sz;
-                e.insert(r);
             } else {
                 superseded += sz;
             }
@@ -3868,6 +4449,7 @@ impl DiskCacheTable {
         }
         lazy.last_use_ns = now_ns.max(1);
         lazy.hits = lazy.hits.saturating_add(1);
+        lazy.consumed_since_advise = lazy.consumed_since_advise.saturating_add(1);
         Some(VerifiedLookup {
             base,
             identity: m.identity,
@@ -3932,18 +4514,19 @@ impl DiskCacheTable {
     /// `le.index` tombstones (via `drop_staged_in_module` / `finish_load_indexed`),
     /// `m.exec_ranges`, `m.ro_tainted`, and `m.exec_flushed`, so `LazyExec` is
     /// completely immune to process-wide `inval_log` overflow from unrelated DLLs.
-    pub fn lookup_lazy_exec_cluster(&self, rip: u64) -> Option<LazyExecCluster> {
-        let (&base, m) = self.modules.range(..=rip).next_back()?;
+    pub fn lookup_lazy_exec_cluster(&mut self, rip: u64, now_ns: u64) -> Option<LazyExecCluster> {
+        let (&base, m) = self.modules.range_mut(..=rip).next_back()?;
         if rip < base || rip >= m.end {
             return None;
         }
-        let le = m.lazy_exec.as_ref()?;
+        let le = m.lazy_exec.as_mut()?;
         let rva = u32::try_from(rip - base).ok()?;
         let idx = le.index.binary_search_by_key(&rva, |&(r, _)| r).ok()?;
         let target_off = le.index[idx].1;
         if target_off == LAZY_TOMBSTONE {
             return None;
         }
+        le.last_use_ns = now_ns.max(1);
         let half = LAZY_EXEC_WINDOW / 2;
         let win_lo = rva.saturating_sub(half);
         let win_hi = rva.saturating_add(half);
@@ -4095,6 +4678,7 @@ impl DiskCacheTable {
                 {
                     le.index[i].1 = LAZY_TOMBSTONE;
                     le.live = le.live.saturating_sub(1);
+                    le.consumed_since_advise = le.consumed_since_advise.saturating_add(1);
                 }
             }
             if le.live == 0
@@ -4202,6 +4786,46 @@ impl DiskCacheTable {
             }
         }
         freed
+    }
+
+    /// Collect mapped `Lazy` / `LazyExec` file views that have either consumed
+    /// `>= 512` records since the last pageout or been idle for `>= 15 s` since
+    /// their last demand read, so the caller can invoke `Host::advise_cold_cache`
+    /// outside `Cache::disk` without duplicating decoded code in page-cache RAM.
+    pub fn take_cold_advise_backings(&mut self, now_ns: u64) -> Vec<Arc<CacheBuf>> {
+        const COLD_ADVISE_CONSUMED: u32 = 512;
+        const COLD_ADVISE_IDLE_NS: u64 = 15_000_000_000;
+        let mut out: Vec<Arc<CacheBuf>> = Vec::new();
+        let mut push_unique = |b: &Arc<CacheBuf>| {
+            if b.is_mapped() && !out.iter().any(|x| Arc::ptr_eq(x, b)) {
+                out.push(Arc::clone(b));
+            }
+        };
+        for m in self.modules.values_mut() {
+            if let Some(l) = m.lazy.as_mut() {
+                let due = l.consumed_since_advise >= COLD_ADVISE_CONSUMED
+                    || (l.last_use_ns != 0
+                        && now_ns.saturating_sub(l.last_use_ns) >= COLD_ADVISE_IDLE_NS
+                        && l.last_advise_ns < l.last_use_ns);
+                if due {
+                    l.consumed_since_advise = 0;
+                    l.last_advise_ns = now_ns.max(1);
+                    push_unique(&l.backing);
+                }
+            }
+            if let Some(le) = m.lazy_exec.as_mut() {
+                let due = le.consumed_since_advise >= COLD_ADVISE_CONSUMED
+                    || (le.last_use_ns != 0
+                        && now_ns.saturating_sub(le.last_use_ns) >= COLD_ADVISE_IDLE_NS
+                        && le.last_advise_ns < le.last_use_ns);
+                if due {
+                    le.consumed_since_advise = 0;
+                    le.last_advise_ns = now_ns.max(1);
+                    push_unique(&le.backing);
+                }
+            }
+        }
+        out
     }
 
     /// Whether any module holds verified records waiting for a miss.
@@ -5055,7 +5679,7 @@ mod tests {
         assert_eq!(tbl.module_counts(MOD_BASE).unwrap().0, 4);
         assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 0);
 
-        let m = merge_encode(
+        let m = merge_encode_packed(
             &key,
             Some(&old),
             &snap.exec_ranges,
@@ -5122,15 +5746,21 @@ mod tests {
         for (lo, hi) in ranges {
             tbl.remove_staged_range(MOD_BASE + lo, MOD_BASE + hi);
             model.retain(|&(rva, len)| !(rva as u64 + len as u64 > lo && (rva as u64) < hi));
-            let left: Vec<u32> = tbl.modules[&MOD_BASE].pending.keys().copied().collect();
+            let left: Vec<u32> = tbl.modules[&MOD_BASE]
+                .pending
+                .entries
+                .keys()
+                .copied()
+                .collect();
             let want: Vec<u32> = model.iter().map(|&(rva, _)| rva).collect();
             assert_eq!(left, want, "after dropping [{lo:#x}, {hi:#x})");
         }
         // Byte accounting follows the drops.
         let bytes: usize = tbl.modules[&MOD_BASE]
             .pending
+            .entries
             .values()
-            .map(DiskRegion::serialized_size)
+            .map(PendingMeta::serialized_size)
             .sum();
         assert_eq!(tbl.module_counts(MOD_BASE).unwrap().2, bytes);
         assert_eq!(tbl.total_staged_bytes, bytes);
@@ -5163,7 +5793,7 @@ mod tests {
             .expect("invalidation dirties");
         assert_eq!(snap.invalidated, vec![(0x2002, 0x2003)]);
         assert!(snap.pending.is_empty());
-        let m = merge_encode(
+        let m = merge_encode_packed(
             &key,
             Some(&old),
             &snap.exec_ranges,
@@ -5197,7 +5827,7 @@ mod tests {
         );
         t2.taint_writable_range(MOD_BASE + 0x2000, MOD_BASE + 0x2001);
         let snap = t2.take_dirty_snapshots().pop().unwrap();
-        let m = merge_encode(&key, Some(&old), &snap.exec_ranges, &[], &snap.pending, &[]);
+        let m = merge_encode_packed(&key, Some(&old), &snap.exec_ranges, &[], &snap.pending, &[]);
         assert_eq!(m.rvas, vec![0x1000]);
 
         // Everything invalidated: header-only image that decodes as a miss.
@@ -5231,7 +5861,7 @@ mod tests {
         // Invalidation lands while the write is in flight.
         tbl.remove_staged_range(MOD_BASE + 0x3000, MOD_BASE + 0x3001);
         let key = sample_key(MOD_BASE);
-        let m = merge_encode(
+        let m = merge_encode_packed(
             &key,
             None,
             &snap.exec_ranges,
@@ -5385,7 +6015,8 @@ mod tests {
         stage(&mut tbl, 0x2000, 64);
         let snap = quiet(&mut tbl).pop().unwrap();
         assert_eq!(snap.append_at, Some(old.len()));
-        let (seg, n) = encode_segment(&key, &snap.exec_ranges, &snap.pending, &[], &[]).unwrap();
+        let (seg, n) =
+            encode_segment_packed(&key, &snap.exec_ranges, &snap.pending, &[], &[]).unwrap();
         assert_eq!(n, 64);
         tbl.commit_appended(MOD_BASE, &snap.identity, old.len() + seg.len(), 0);
         let mut file = old.clone();
@@ -5424,7 +6055,7 @@ mod tests {
         let snap = quiet(&mut t3).pop().unwrap();
         assert_eq!(snap.append_at, Some(old.len()));
         assert_eq!(snap.invalidated, vec![(0x1000, 0x1001)]);
-        let (seg3, _) = encode_segment(
+        let (seg3, _) = encode_segment_packed(
             &key,
             &snap.exec_ranges,
             &snap.pending,
@@ -5454,7 +6085,7 @@ mod tests {
         assert_eq!(snap.append_at, None);
         assert!(snap.mid_run && !snap.read_existing);
         // After a full write the file is known again (one segment).
-        let m = merge_encode(&key, None, &snap.exec_ranges, &[], &snap.pending, &[]);
+        let m = merge_encode_packed(&key, None, &snap.exec_ranges, &[], &snap.pending, &[]);
         t4.commit_saved(MOD_BASE, &snap.identity, m.saved(), 0);
         stage(&mut t4, 0x3000, 64);
         assert_eq!(quiet(&mut t4).pop().unwrap().append_at, Some(m.blob.len()));
@@ -5853,7 +6484,8 @@ mod tests {
             "outside every code range"
         );
         let snap = tbl.take_dirty_snapshots().pop().unwrap();
-        assert_eq!(snap.pending[0].verify, vb());
+        let decoded = snap.pending.decode_regions(MOD_BASE, 0x10_000);
+        assert_eq!(decoded[0].verify, vb());
 
         // Idle release: last used at 5 above.
         assert_eq!(tbl.release_idle_lazy(30, 60), 0);
@@ -5951,11 +6583,7 @@ mod tests {
         busy(&mut tbl, 16 * S);
         let snaps = tbl.take_quiescent_dirty_snapshots(16 * S, 3 * S, 8);
         assert_eq!(snaps.len(), 1);
-        let taken: usize = snaps[0]
-            .pending
-            .iter()
-            .map(DiskRegion::serialized_size)
-            .sum();
+        let taken: usize = snaps[0].pending.total_bytes();
         assert!(
             taken <= STALE_CHECKPOINT_BYTES && taken + per > STALE_CHECKPOINT_BYTES,
             "{taken}"
@@ -5965,7 +6593,7 @@ mod tests {
         assert_eq!(left + snaps[0].pending.len(), n + 2);
         // The writer's fresh file (`write_disk_snapshots`).
         let key = sample_key(MOD_BASE);
-        let m = merge_encode(
+        let m = merge_encode_packed(
             &key,
             None,
             &snaps[0].exec_ranges,
@@ -6205,7 +6833,7 @@ mod tests {
         assert!(tbl.taint_writable_range(MOD_BASE + 0x5000, MOD_BASE + 0x6000));
         assert!(!ro_flag.load(Ordering::Acquire));
         assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 2);
-        assert!(tbl.lookup_lazy_exec_cluster(MOD_BASE + 0x1000).is_some());
+        assert!(tbl.lookup_lazy_exec_cluster(MOD_BASE + 0x1000, 1).is_some());
 
         // Actual readonly_ranges taint MUST flip ro_tainted, drop only the
         // used_ro_hint pending region, keep the non-RO pending region, and keep
@@ -6214,7 +6842,7 @@ mod tests {
         assert!(ro_flag.load(Ordering::Acquire));
         assert_eq!(tbl.module_counts(MOD_BASE).unwrap().1, 1);
         let cl = tbl
-            .lookup_lazy_exec_cluster(MOD_BASE + 0x1000)
+            .lookup_lazy_exec_cluster(MOD_BASE + 0x1000, 2)
             .expect("non-RO LazyExec must survive taint_ro_range");
         assert!(cl.ro_tainted.unwrap().load(Ordering::Acquire));
 
@@ -6287,8 +6915,8 @@ mod tests {
 
         // 0x3000 must have been tombstoned by the loading-window replay; 0x1000
         // and 0x2000 remain live.
-        assert!(tbl.lookup_lazy_exec_cluster(MOD_BASE + 0x3000).is_none());
-        assert!(tbl.lookup_lazy_exec_cluster(MOD_BASE + 0x1000).is_some());
+        assert!(tbl.lookup_lazy_exec_cluster(MOD_BASE + 0x3000, 1).is_none());
+        assert!(tbl.lookup_lazy_exec_cluster(MOD_BASE + 0x1000, 2).is_some());
         assert!(tbl.target_exec_flushed(MOD_BASE, &sample_id(MOD_BASE), MOD_BASE + 0x3000));
         assert!(!tbl.target_exec_flushed(MOD_BASE, &sample_id(MOD_BASE), MOD_BASE + 0x1000));
 
@@ -6303,7 +6931,7 @@ mod tests {
         }
         assert!(tbl.invalidated_since(0, MOD_BASE + 0x1000, MOD_BASE + 0x1001));
         let cl = tbl
-            .lookup_lazy_exec_cluster(MOD_BASE + 0x1000)
+            .lookup_lazy_exec_cluster(MOD_BASE + 0x1000, 3)
             .expect("LazyExec must survive inval_log overflow");
         assert!(cl.has_exec_flushed);
         let mut out = [(0u32, 0u32); 16];
@@ -6320,7 +6948,225 @@ mod tests {
         // Direct invalidation on 0x2000 tombstones 0x2000 immediately while
         // keeping 0x1000 live.
         assert!(tbl.remove_staged_range(MOD_BASE + 0x2000, MOD_BASE + 0x2004));
-        assert!(tbl.lookup_lazy_exec_cluster(MOD_BASE + 0x2000).is_none());
-        assert!(tbl.lookup_lazy_exec_cluster(MOD_BASE + 0x1000).is_some());
+        assert!(tbl.lookup_lazy_exec_cluster(MOD_BASE + 0x2000, 4).is_none());
+        assert!(tbl.lookup_lazy_exec_cluster(MOD_BASE + 0x1000, 5).is_some());
+    }
+
+    #[test]
+    fn packed_record_matches_encode_record_bit_for_bit() {
+        let mut c = nop_compiled(MOD_BASE + 0x1200);
+        c.code = vec![0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6];
+        c.hot_len = 4;
+        c.exits = vec![ExitSite {
+            offset: 0,
+            target: MOD_BASE + 0x1300,
+        }];
+        c.ic_sites = vec![IcSite {
+            literal_offset: 0,
+            branch_offset: 0,
+            slow_offset: 0,
+            kind: IcKind::Call,
+        }];
+        c.pcs = vec![(0, MOD_BASE + 0x1200), (4, MOD_BASE + 0x1204)];
+        c.faults = vec![(0, 4)];
+        c.relocs = vec![0];
+        c.guest_len = 8;
+        c.guest_insts = 3;
+        c.sets_mxcsr = true;
+        c.pure_x87 = false;
+        c.x87_sync = true;
+        c.skip_l1_poll = true;
+        c.entry_flags_live = 0x2b;
+        c.flag_dep_targets = vec![(MOD_BASE + 0x1300, 0x01)];
+        c.extra_spans.push(MOD_BASE + 0x1400, 12);
+
+        let mut dr =
+            DiskRegion::from_compiled(MOD_BASE, 0x10_000, MOD_BASE + 0x1200, &c, true, true)
+                .unwrap();
+        dr.split = true;
+        dr.uses_fp = Some(true);
+        let vbytes = [0x90u8; 8];
+        dr.verify = Some(Verify {
+            hints: 0xdead_beef_cafe_babe,
+            bytes: vbytes.to_vec(),
+        });
+        let mut via_dr = Vec::new();
+        encode_record(&mut via_dr, &dr);
+
+        let packed = PackedRecord::from_compiled(
+            MOD_BASE,
+            0x10_000,
+            MOD_BASE + 0x1200,
+            &c,
+            true,
+            true,
+            true,
+            Some(true),
+            Some((0xdead_beef_cafe_babe, &vbytes)),
+        )
+        .unwrap();
+        assert_eq!(packed.bytes, via_dr);
+    }
+
+    #[test]
+    fn pending_store_compacts_dead_bytes_and_reclaims_blob_on_clear() {
+        let mut store = PendingStore::default();
+        let mut c = nop_compiled(MOD_BASE + 0x1000);
+        c.code = vec![0x1f; 4096];
+        for i in 0..64u32 {
+            let rip = MOD_BASE + 0x1000 + u64::from(i) * 16;
+            c.pcs = vec![(0, rip)];
+            let p = PackedRecord::from_compiled(
+                MOD_BASE, 0x10_000, rip, &c, false, false, false, None, None,
+            )
+            .unwrap();
+            store.insert_packed(p);
+        }
+        let peak_cap = store.blob_capacity();
+        assert!(peak_cap >= 64 * 4096);
+        for i in 0..56u32 {
+            assert!(store.remove(&(0x1000 + i * 16)).is_some());
+        }
+        assert!(
+            store.blob_capacity() < peak_cap / 2,
+            "expected compaction: peak={peak_cap}, after={}",
+            store.blob_capacity()
+        );
+        let (batch, taken) = store.take_upto(usize::MAX);
+        assert_eq!(batch.len(), 8);
+        assert!(taken >= 8 * 4096);
+        assert_eq!(store.blob_capacity(), 0);
+    }
+
+    #[test]
+    #[ignore = "benchmarks PendingStore vs DiskRegion heap bytes & encode speed"]
+    fn pending_store_ram_and_speed_bench() {
+        extern crate std;
+        use std::time::Instant;
+
+        const N: usize = 50_000;
+        const IMG: u32 = 0x0200_0000;
+        let exec = vec![AddrRange::new(MOD_BASE + 0x1000, MOD_BASE + IMG as u64)];
+        let key = CacheKey {
+            pe_size_of_image: IMG,
+            ..sample_key(MOD_BASE)
+        };
+        // Realistic ~280 B compiled region (32 AArch64 insts, 2 exits, 1 IC, 6 pcs, 2 faults, 1 reloc, 48 B verify).
+        let mk_compiled = |rip: u64| {
+            let mut c = nop_compiled(rip);
+            c.code = vec![0x1f; 128];
+            c.hot_len = 96;
+            c.exits = vec![
+                ExitSite {
+                    offset: 16,
+                    target: rip + 32,
+                },
+                ExitSite {
+                    offset: 64,
+                    target: rip + 64,
+                },
+            ];
+            c.ic_sites = vec![IcSite {
+                literal_offset: 96,
+                branch_offset: 32,
+                slow_offset: 104,
+                kind: IcKind::Call,
+            }];
+            c.pcs = (0..6u32)
+                .map(|k| (k * 16, rip + u64::from(k) * 4))
+                .collect();
+            c.faults = vec![(8, 112), (40, 120)];
+            c.relocs = vec![16];
+            c.guest_len = 48;
+            c.guest_insts = 12;
+            c
+        };
+        let vbytes = [0x90u8; 48];
+
+        // 1. Old representation: BTreeMap<u32, DiskRegion> (7 Vecs per region).
+        let t0 = Instant::now();
+        let mut old_map: BTreeMap<u32, DiskRegion> = BTreeMap::new();
+        let mut old_vec_heap = 0usize;
+        let mut old_vec_allocs = 0usize;
+        for i in 0..N {
+            let rva = 0x1000 + (i as u32) * 64;
+            let rip = MOD_BASE + u64::from(rva);
+            let c = mk_compiled(rip);
+            let mut r = DiskRegion::from_compiled(MOD_BASE, IMG, rip, &c, false, false).unwrap();
+            r.verify = Some(Verify {
+                hints: 42,
+                bytes: vbytes.to_vec(),
+            });
+            // Measure exact slab-rounded heap usage (32 B min class, next_power_of_two).
+            let slab = |b: usize| {
+                if b == 0 {
+                    0
+                } else {
+                    b.max(32).next_power_of_two()
+                }
+            };
+            old_vec_heap += slab(r.code.capacity())
+                + slab(r.exits.capacity() * core::mem::size_of::<ExitSite>())
+                + slab(r.ic_sites.capacity() * core::mem::size_of::<IcSite>())
+                + slab(r.pcs.capacity() * 8)
+                + slab(r.faults.capacity() * 8)
+                + slab(r.relocs.capacity() * 4)
+                + slab(r.verify.as_ref().map_or(0, |v| v.bytes.capacity()));
+            old_vec_allocs += 7;
+            old_map.insert(rva, r);
+        }
+        let old_stage_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let old_struct_bytes = N * (core::mem::size_of::<DiskRegion>() + 16);
+        let old_total_bytes = old_struct_bytes + old_vec_heap;
+        let old_vec: Vec<DiskRegion> = old_map.into_values().collect();
+        let t1 = Instant::now();
+        let (old_seg, old_n) = encode_segment(&key, &exec, &old_vec, &[], &[]).unwrap();
+        let old_enc_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        // 2. New representation: PendingStore (1 flat blob + compact PendingMeta).
+        let t2 = Instant::now();
+        let mut store = PendingStore::default();
+        for i in 0..N {
+            let rva = 0x1000 + (i as u32) * 64;
+            let rip = MOD_BASE + u64::from(rva);
+            let c = mk_compiled(rip);
+            let p = PackedRecord::from_compiled(
+                MOD_BASE,
+                IMG,
+                rip,
+                &c,
+                false,
+                false,
+                false,
+                Some(false),
+                Some((42, &vbytes)),
+            )
+            .unwrap();
+            store.insert_packed(p);
+        }
+        let new_stage_ms = t2.elapsed().as_secs_f64() * 1e3;
+        let new_meta_bytes = N * (core::mem::size_of::<PendingMeta>() + 16);
+        let new_total_bytes = new_meta_bytes + store.blob_capacity();
+        let (batch, _) = store.take_upto(usize::MAX);
+        let t3 = Instant::now();
+        let (new_seg, new_n) = encode_segment_packed(&key, &exec, &batch, &[], &[]).unwrap();
+        let new_enc_ms = t3.elapsed().as_secs_f64() * 1e3;
+
+        assert_eq!(old_n, N);
+        assert_eq!(new_n, N);
+        assert_eq!(old_seg.len(), new_seg.len());
+        std::println!(
+            "50k staged verified regions ({:.1} MiB wire):\n  Old BTreeMap<DiskRegion>: {:.2} MiB ({} per-region Vec allocs), stage {:.1} ms, encode {:.1} ms\n  New PendingStore:         {:.2} MiB (1 flat blob),            stage {:.1} ms, encode {:.1} ms\n  RAM reduction: -{:.2} MiB (-{:.1}%)",
+            new_seg.len() as f64 / (1024.0 * 1024.0),
+            old_total_bytes as f64 / (1024.0 * 1024.0),
+            old_vec_allocs,
+            old_stage_ms,
+            old_enc_ms,
+            new_total_bytes as f64 / (1024.0 * 1024.0),
+            new_stage_ms,
+            new_enc_ms,
+            (old_total_bytes - new_total_bytes) as f64 / (1024.0 * 1024.0),
+            (1.0 - new_total_bytes as f64 / old_total_bytes as f64) * 100.0,
+        );
     }
 }
