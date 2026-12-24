@@ -395,7 +395,7 @@ pub(super) struct Lower<'a> {
     fault: Option<Label>,
     /// True while hardware SP is lowered by [`UNWINDLESS_SP_GAP`] across a
     /// contiguous run of unwindless gapped stores/atomics in one block.
-    sp_gapped: bool,
+    pub(super) sp_gapped: bool,
     /// Flags values computed before a later access of the same guest
     /// instruction: their PF/AF bytes must not be stored early, or a fault
     /// there would see them instead of the instruction's old flags.
@@ -1696,7 +1696,7 @@ impl<'a> Lower<'a> {
                         if op == BinOp::And
                             && let Some(mask) = self.konst(b_arg)
                             && mask > 0
-                            && (mask & (mask + 1)) == 0
+                            && (mask & mask.wrapping_add(1)) == 0
                             && let Op::Bin(BinOp::Lshr, _, k) = f.op(a)
                             && f.ty(a) == ty
                             && def_block[a.0 as usize] == bi
@@ -1741,7 +1741,7 @@ impl<'a> Lower<'a> {
                                     }
                                     (BinOp::Shl, Op::Bin(BinOp::And, _, m))
                                         if self.konst(m).is_some_and(|mask| {
-                                            mask > 0 && (mask & (mask + 1)) == 0
+                                            mask > 0 && (mask & mask.wrapping_add(1)) == 0
                                         }) =>
                                     {
                                         self.fold[lhs.0 as usize] = true;
@@ -11276,7 +11276,7 @@ impl<'a> Lower<'a> {
             && self.vreg[a.0 as usize].is_none()
             && let Some(mask) = kb
             && mask > 0
-            && (mask & (mask + 1)) == 0
+            && (mask & mask.wrapping_add(1)) == 0
             && let Op::Bin(BinOp::Lshr, x, k) = self.f.op(a)
             && let Some(sh) = self.konst(k)
             && sh < bits as u64
@@ -11856,8 +11856,9 @@ impl<'a> Lower<'a> {
                         return Ok(());
                     }
                     (BinOp::Shl, Op::Bin(BinOp::And, x, m))
-                        if let Some(mask) =
-                            self.konst(m).filter(|&m| m > 0 && (m & (m + 1)) == 0) =>
+                        if let Some(mask) = self
+                            .konst(m)
+                            .filter(|&m| m > 0 && (m & m.wrapping_add(1)) == 0) =>
                     {
                         let w = mask.trailing_ones().min(bits - k);
                         let rx = self.val(x)?;
@@ -14180,7 +14181,11 @@ impl<'a> Lower<'a> {
                 amt: 0,
             });
             if fence {
-                self.emit(Inst::Dmb(Barrier::Ish));
+                self.emit(Inst::Dmb(if op == RepStringOp::Stos {
+                    Barrier::IshSt
+                } else {
+                    Barrier::Ish
+                }));
             }
             self.out.push(MInst::Label(unaligned_loop64));
             match op {
@@ -14250,7 +14255,11 @@ impl<'a> Lower<'a> {
             cbz(self, false, x9, scalar_lbl);
             check_page_safe(self, 16, unaligned_bridge_loop);
             if fence {
-                self.emit(Inst::Dmb(Barrier::Ish));
+                self.emit(Inst::Dmb(if op == RepStringOp::Stos {
+                    Barrier::IshSt
+                } else {
+                    Barrier::Ish
+                }));
             }
             self.out.push(MInst::Label(unaligned_loop16));
             if op == RepStringOp::Movs {
@@ -14931,8 +14940,9 @@ impl<'a> Lower<'a> {
             amt: 0,
         });
         if fence {
-            // `REPE CMPSB` / `REPNE SCASB` perform loads only: `dmb ishld` suffices.
-            self.emit(Inst::Dmb(Barrier::IshLd));
+            // Entry requires full `dmb ish` so prior `LOCK` RMWs (`swpal`/`casal`,
+            // which emit no trailing `dmb ish`) are ordered before plain `ldr q` loads.
+            self.emit(Inst::Dmb(Barrier::Ish));
         }
         self.out.push(MInst::Label(bulk_loop));
         if is_cmps {

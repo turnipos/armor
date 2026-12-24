@@ -1271,6 +1271,9 @@ struct MemEntry {
     /// one. A relaxed (unproven `Plain`) access may have read or written out of
     /// order, so a `Tso` load can't take its value.
     tso_ok: bool,
+    /// True iff this entry came from a byte-split `Ordering::TsoSplit` load
+    /// (never cross-width forwarded into an atomic `Ordering::Tso` narrow load).
+    split_load: bool,
     /// Ordered loads seen before it was recorded ([`Cfg::tso_forward`]): a
     /// `Tso` load reuses it only if no ordered load ran since.
     epoch: u32,
@@ -2962,6 +2965,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
                                 proven_private: proven_private[vi],
                                 readonly: false,
                                 tso_ok: tso || proven_private[vi],
+                                split_load: false,
                                 epoch,
                                 guest_idx,
                             },
@@ -3021,6 +3025,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
                                 proven_private: proven_private[vi],
                                 readonly: proven_readonly[vi],
                                 tso_ok: proven_private[vi],
+                                split_load: false,
                                 epoch,
                                 guest_idx,
                             },
@@ -3031,6 +3036,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
                         if let Some(&e) = mem.get(&(l_addr, l_tid))
                             && e.tso_ok
                             && e.epoch == epoch
+                            && !(eff_ord == Ordering::Tso && e.split_load)
                             && window(&e)
                         {
                             subst[vi] = subst[e.val.0 as usize];
@@ -3043,6 +3049,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
                                     && e.size > l_sz
                                     && e.tso_ok
                                     && e.epoch == epoch
+                                    && !(eff_ord == Ordering::Tso && e.split_load)
                                     && f.insts[e.val.0 as usize].ty.is_int()
                                     && window(&e))
                                 .then_some(e.val)
@@ -3066,6 +3073,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
                                 proven_private: false,
                                 readonly: false,
                                 tso_ok: true,
+                                split_load: eff_ord == Ordering::TsoSplit,
                                 epoch,
                                 guest_idx,
                             },
@@ -3103,6 +3111,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
                             proven_private: proven_private[vi],
                             readonly: false,
                             tso_ok: tso || proven_private[vi],
+                            split_load: false,
                             epoch,
                             guest_idx,
                         };

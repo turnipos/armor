@@ -90,28 +90,46 @@ impl Lower<'_> {
             return Ok(());
         }
         self.leave_x87_fp();
-        let (esz, signal, a, b) = match self.f.op(f) {
+        let (esz, signal, cold, a, b) = match self.f.op(f) {
             Op::Flags {
                 op: FlagOp::FCmp { esz, signal },
                 a,
                 b,
                 ..
-            } => (esz, signal, a, b),
+            } => (esz, signal, false, a, b),
             Op::Flags {
                 op: FlagOp::FCmpCold { esz },
                 a,
                 b,
                 ..
-            } => (esz, false, a, b),
+            } => (esz, false, true, a, b),
             _ => return Err(internal("not a float compare")),
         };
         let (rn, rm) = (self.val(a)?, self.val(b)?);
+        let saved_fpsr = if cold {
+            // Cold speculative rebuild behind `FlagsSel`: preserve `FPSR` so an
+            // untaken arm's `sNaN` operand never sets `FPSR.IOC` (`MXCSR.IE`).
+            let s = self.new_v();
+            self.emit(Inst::MrsFp {
+                rd: s,
+                reg: super::a64::FpReg::Fpsr,
+            });
+            Some(s)
+        } else {
+            None
+        };
         self.emit(Inst::Fcmp {
             esz,
             signal,
             rn,
             rm,
         });
+        if let Some(s) = saved_fpsr {
+            self.emit(Inst::MsrFp {
+                reg: super::a64::FpReg::Fpsr,
+                rn: s,
+            });
+        }
         self.nzcv = Some((f, Form::Fcmp));
         Ok(())
     }

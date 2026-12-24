@@ -2678,7 +2678,11 @@ pub(crate) fn analyze_discovered(
     // Phase 4: classify every reachable instruction under its fixpoint state.
     let homes = core::mem::take(&mut ctx.homes);
     let tainted_homes = core::mem::take(&mut ctx.tainted_homes);
-    let local_ranges = ctx.ranges.clone();
+    let local_ranges = if cfg.save_slots && cfg.derived && !inp.saves.is_empty() {
+        ctx.ranges.clone()
+    } else {
+        Vec::new()
+    };
     let mut exact = Vec::new();
     let mut derived = Vec::new();
     let mut frame_insts = 0u32;
