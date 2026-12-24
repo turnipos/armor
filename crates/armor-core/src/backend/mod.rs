@@ -236,6 +236,13 @@ pub struct Compiled {
     /// changing guest `MXCSR` exception masks. Hoisted x87 `FPCR` saves/restores
     /// keep `MXCSR` unchanged and leave this `false`.
     pub sets_mxcsr: bool,
+    /// True iff the region executes `Op::SetSegBase(1, _)` (`WRGSBASE`),
+    /// invalidating the Windows `Options::immutable_teb` GS-base invariant.
+    pub writes_gs_base: bool,
+    /// True iff lowered as a chunked counted loop (`CountedChunk`).
+    pub counted_chunk: bool,
+    /// True iff lowered as a countdown `CountedChunk` with live exit flags.
+    pub counted_chunk_exit_flags: bool,
     /// True iff the region is pure x87 compiled with `Options::x87_fp_armed`
     /// (omits per-region `enter_x87_fp`/`leave_x87_fp` and expects the runtime
     /// to arm x87 FPCR/FPSR once via `OFF_X87_ARMED`).
@@ -667,6 +674,11 @@ fn assemble(
             .iter()
             .any(|&v| matches!(f.op(v), crate::ir::Op::SetMxcsr(_)))
     });
+    let writes_gs_base = f.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|&v| matches!(f.op(v), crate::ir::Op::SetSegBase(1, _)))
+    });
     // Values still in a block (one table instead of a block scan per record).
     let mut placed = core::mem::take(&mut s.placed);
     placed.clear();
@@ -722,6 +734,9 @@ fn assemble(
         ro_ranges,
         faults,
         sets_mxcsr,
+        writes_gs_base,
+        counted_chunk: low.counted_chunk,
+        counted_chunk_exit_flags: low.counted_chunk_exit_flags,
         pure_x87: low.pure_x87,
         x87_sync: low.x87_sync,
         skip_l1_poll: low.skip_l1_poll,
