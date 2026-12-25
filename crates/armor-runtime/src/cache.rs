@@ -2072,9 +2072,6 @@ pub struct Cache<H: Host> {
     has_limbo_l2: AtomicBool,
     /// Single-owner non-blocking guard for non-flushing `limbo_l2` reclamation.
     l2_reclaim_owner: AtomicBool,
-    /// Rate-limiting counter for periodic maintenance ticks from warm `serve_poll`
-    /// hits (fills alignment padding before `disk_inval_seq`: 0 extra struct bytes).
-    maint_ticks: AtomicU32,
     /// Bumped under the `disk` lock whenever an invalidation touches a
     /// registered module. A compile reads it before fetching guest bytes and
     /// stages its region only if it is unchanged at `record_compiled` (same
@@ -2981,7 +2978,6 @@ impl<H: Host> Cache<H> {
             arena_thp_end: (0..cfg.arenas).map(|_| AtomicUsize::new(0)).collect(),
             has_limbo_l2: AtomicBool::new(false),
             l2_reclaim_owner: AtomicBool::new(false),
-            maint_ticks: AtomicU32::new(0),
             disk_inval_seq: AtomicU64::new(0),
             cold,
             scratch_pool: CachePadded(SpinLock::new(Vec::new())),
@@ -3630,13 +3626,17 @@ impl<H: Host> Cache<H> {
     /// Cheap rate-limited maintenance tick callable from warm `serve_poll` /
     /// dispatch hits so `limbo_l2` reclamation and 15 s idle `.armorcache`
     /// page-outs still run when a warmed game stops taking compile misses.
+    /// Uses per-thread `ticks` (`Thread::maint_ticks`) for zero cross-thread
+    /// cache-line writes on hot dispatch.
     #[inline]
-    fn maybe_tick_maintenance(&self, st: *mut CpuState, force: bool) {
+    fn maybe_tick_maintenance(&self, st: *mut CpuState, ticks: &mut u32, force: bool) {
         if !self.cfg.disk_cache && !self.cfg.stats_log && !self.has_limbo_l2.load(Ordering::Relaxed)
         {
             return;
         }
-        if force || (self.maint_ticks.fetch_add(1, Ordering::Relaxed) & 63) == 0 {
+        let n = *ticks;
+        *ticks = n.wrapping_add(1);
+        if force || (n & 63) == 0 {
             self.maybe_checkpoint_disk_caches(st);
         }
     }
@@ -5427,7 +5427,7 @@ impl<H: Host> Cache<H> {
 
     /// Serve the poll word at a guest boundary (`st` holds exact guest state).
     /// Returns a stop for `DEV_TIMEOUT`.
-    fn serve_poll(&self, st: *mut CpuState) -> Option<Stop> {
+    fn serve_poll(&self, st: *mut CpuState, maint_ticks: &mut u32) -> Option<Stop> {
         // Drain Wine's cross-process work list when its header is non-zero (§4.4).
         // SAFETY: `st` is the calling thread's state; W_XPWL points at a valid
         // AtomicU32 (either &ZERO_XPWL or the host's work-list header).
@@ -5439,7 +5439,7 @@ impl<H: Host> Cache<H> {
         let poll = unsafe { word(st, W_POLL) };
         let p = poll.load(Ordering::Acquire);
         if p == 0 {
-            self.maybe_tick_maintenance(st, false);
+            self.maybe_tick_maintenance(st, maint_ticks, false);
             return None;
         }
         if p & FLUSH != 0 {
@@ -5495,7 +5495,7 @@ impl<H: Host> Cache<H> {
                 rip,
             });
         }
-        self.maybe_tick_maintenance(st, true);
+        self.maybe_tick_maintenance(st, maint_ticks, true);
         None
     }
 
@@ -5624,7 +5624,7 @@ impl<H: Host> Cache<H> {
             assert!(holds, "ymm_clean set over nonzero ymm_hi");
         }
         self.enter_sim(st);
-        let r = self.dispatch(st, fetch, stop);
+        let r = self.dispatch(st, &mut t.maint_ticks, fetch, stop);
         self.leave_sim(st);
         r
     }
@@ -5645,7 +5645,7 @@ impl<H: Host> Cache<H> {
         self.host.trace("exit", s.rip, s.reason);
         let r = match self.handle_exit(s) {
             Some(stop) => stop,
-            None => self.dispatch(st, fetch, stop),
+            None => self.dispatch(st, &mut t.maint_ticks, fetch, stop),
         };
         self.leave_sim(st);
         r
@@ -5712,11 +5712,12 @@ impl<H: Host> Cache<H> {
     fn dispatch(
         &self,
         st: *mut CpuState,
+        maint_ticks: &mut u32,
         fetch: &dyn Fn(u64, &mut [u8]) -> usize,
         stop: Option<u64>,
     ) -> Stop {
         loop {
-            if let Some(s) = self.serve_poll(st) {
+            if let Some(s) = self.serve_poll(st, maint_ticks) {
                 return s;
             }
             // SAFETY: the calling thread's own state (see `run`).
@@ -11133,15 +11134,10 @@ impl<H: Host> Cache<H> {
         // Step 1, under CodeLock.
         let (e, flush_limbo_l2, switched_next) = {
             let mut g = self.lock_code(st);
-            let e = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            if g.st_blocks > 0 {
-                g.retired_st_epoch = e;
-                g.st_blocks = 0;
-            }
-            if g.teb_blocks > 0 {
-                g.retired_teb_epoch = e;
-                g.teb_blocks = 0;
-            }
+            let had_st_blocks = g.st_blocks > 0;
+            g.st_blocks = 0;
+            let had_teb_blocks = g.teb_blocks > 0;
+            g.teb_blocks = 0;
             let old = g.active;
             g.retired.push(old);
             g.arenas[old].clear_control();
@@ -11182,15 +11178,23 @@ impl<H: Host> Cache<H> {
             }
             g.branch_veneers.clear();
             g.mxcsr_veneers.clear();
-            // Snapshot every L2 table already retired BEFORE signaling `FLUSH`
-            // so step 5 frees ONLY this snapshot and never frees a table retired
-            // after threads have already acked epoch `e`.
+            // Snapshot every L2 table already retired BEFORE publishing the new
+            // epoch and signaling `FLUSH` so step 5 frees ONLY this snapshot and
+            // no thread racing on a stale `FLUSH` bit can ack epoch `e` before
+            // `shared.l2` already points to `fresh`.
             let mut flush_limbo_l2 = core::mem::take(&mut g.limbo_l2);
             flush_limbo_l2.extend(core::mem::take(&mut g.limbo_l2_pending));
             let fresh = Box::into_raw(Box::new(Table::new(self.cfg.l2_log2)));
             let old_l2 = self.shared.l2.swap(fresh, Ordering::AcqRel);
             flush_limbo_l2.push(old_l2);
             self.has_limbo_l2.store(false, Ordering::Release);
+            let e = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            if had_st_blocks {
+                g.retired_st_epoch = e;
+            }
+            if had_teb_blocks {
+                g.retired_teb_epoch = e;
+            }
             self.signal_all(FLUSH);
             (e, flush_limbo_l2, (next != old).then_some(next))
         };
@@ -14144,7 +14148,7 @@ mod tests {
         c.try_reclaim_limbo_l2(Some(st1));
         assert_eq!(c.lock_code(Some(st1)).limbo_l2_pending.len(), 1);
         // t2 reaches a guest poll boundary (clears L2_QUIESCE, does NOT clear L1/RAS).
-        assert!(c.serve_poll(st2).is_none());
+        assert!(c.serve_poll(st2, &mut t2.maint_ticks).is_none());
         // SAFETY: `st2` cleared L2_QUIESCE in `serve_poll`.
         let poll2 = unsafe { word(st2, W_POLL).load(Ordering::Acquire) };
         assert_eq!(poll2 & L2_QUIESCE, 0);
@@ -14201,7 +14205,7 @@ mod tests {
         }
         // `t2` acks epoch `e` and resumes simulation on the post-flush L2, then
         // retires `t_after` into `limbo_l2` WHILE `flush` is still in step 3.
-        assert!(c.serve_poll(st2).is_none());
+        assert!(c.serve_poll(st2, &mut t2.maint_ticks).is_none());
         let t_after = {
             let mut g = c.lock_code(Some(st2));
             let bigger = Box::into_raw(Box::new(c.l2().grown()));
@@ -14212,7 +14216,7 @@ mod tests {
         };
 
         // Release `t3` so `flush` executes step 5 and completes.
-        assert!(c.serve_poll(st3).is_none());
+        assert!(c.serve_poll(st3, &mut t3.maint_ticks).is_none());
         flusher.join().unwrap();
 
         // Step 5 MUST NOT have freed `t_after` (which was retired after step 1).
@@ -14541,14 +14545,14 @@ mod tests {
         }
 
         // First `serve_poll` initializes `disk_checkpoint_ns` at t = 1 s.
-        assert!(c.serve_poll(st1).is_none());
+        assert!(c.serve_poll(st1, &mut t1.maint_ticks).is_none());
         assert_eq!(c.host.cold_advises.load(Ordering::Relaxed), 0);
 
         // Advance clock to t = 20 s (> 15 s idle) and hit warm `serve_poll` 64 times
         // with ZERO compile misses: must reclaim `limbo_l2` AND advise cold cache!
         c.host.now.store(20_000_000_000, Ordering::Relaxed);
         for _ in 0..64 {
-            assert!(c.serve_poll(st1).is_none());
+            assert!(c.serve_poll(st1, &mut t1.maint_ticks).is_none());
         }
         assert!(
             !c.has_limbo_l2.load(Ordering::Acquire),
@@ -14585,5 +14589,65 @@ mod tests {
         assert!(!c.has_limbo_l2.load(Ordering::Acquire));
         assert!(c.lock_code(Some(st1)).limbo_l2.is_empty());
         c.detach(t1);
+    }
+
+    #[test]
+    fn flush_bumps_epoch_only_after_l2_swap() {
+        extern crate std;
+        let c = alloc::sync::Arc::new(clock_cache());
+        let mut t_reader = c.attach().unwrap();
+        let st_r: *mut CpuState = &mut *t_reader.state;
+        c.enter_sim(st_r);
+
+        // Seed some tracked pages so step 1 performs work before the L2 swap,
+        // maximizing the window where an early epoch bump would be observed.
+        {
+            let mut pg = c.pages.lock_with(|| {});
+            for k in 0..256u64 {
+                pg.insert(0x4000_0000 + (k << 12), PageRec::default());
+            }
+        }
+
+        let done = alloc::sync::Arc::new(AtomicBool::new(false));
+        let c_bg = alloc::sync::Arc::clone(&c);
+        let done_bg = alloc::sync::Arc::clone(&done);
+        let flusher = std::thread::spawn(move || {
+            for _ in 0..120 {
+                c_bg.flush(None);
+            }
+            done_bg.store(true, Ordering::Release);
+        });
+
+        let mut last_epoch = c.epoch();
+        let mut last_l2 = c.shared.l2.load(Ordering::Acquire);
+        let mut observed_advances = 0usize;
+        while !done.load(Ordering::Acquire) {
+            // Simulate a thread returning with a stale `FLUSH` bit already set:
+            // if `epoch` bumped BEFORE `shared.l2.swap`, acking the new epoch
+            // would still observe `last_l2` (which step 5 is about to free!).
+            // SAFETY: `st_r` is this thread's live registered state.
+            unsafe {
+                word(st_r, W_POLL).fetch_or(FLUSH, Ordering::AcqRel);
+                c.ack_if_flush(st_r);
+            }
+            // SAFETY: `st_r` is this thread's live registered state.
+            let acked = unsafe { word(st_r, W_ACK_EPOCH).load(Ordering::Acquire) };
+            let cur_l2 = c.shared.l2.load(Ordering::Acquire);
+            if acked > last_epoch {
+                assert_ne!(
+                    cur_l2, last_l2,
+                    "epoch advanced ({last_epoch} -> {acked}) before shared.l2 swapped!"
+                );
+                // SAFETY: `cur_l2` is the post-swap live table (protected by `W_IN_SIM == 1`).
+                let _ = unsafe { (*cur_l2).get(0xdead_beef) };
+                last_epoch = acked;
+                last_l2 = cur_l2;
+                observed_advances += 1;
+            }
+        }
+        c.leave_sim(st_r);
+        flusher.join().unwrap();
+        assert!(observed_advances > 0, "reader must observe flushes");
+        c.detach(t_reader);
     }
 }
