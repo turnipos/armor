@@ -2282,12 +2282,14 @@ enum Na {
     Other,
 }
 
-/// Proven `ESP` delta and optional upper bound on bytes read/written above
-/// `[callee_entry_esp + 4]` (caller outgoing arguments).
+/// Proven `ESP` delta, optional upper bound on bytes read/written above
+/// `[callee_entry_esp + 4]` (caller outgoing arguments), and whether incoming
+/// `EBP` (and any stack slot where it is saved) is provably unread/unescaped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Sum {
     pops: u16,
     max_arg: Option<u16>,
+    ebp_clean: bool,
 }
 
 struct Ctx<'a> {
@@ -2471,14 +2473,17 @@ impl Ctx<'_> {
             Callee::Import(Import::NoCapture, n) => Some(Sum {
                 pops: 0,
                 max_arg: Some(n),
+                ebp_clean: true,
             }),
             Callee::Import(Import::Cdecl, _) => Some(Sum {
                 pops: 0,
                 max_arg: None,
+                ebp_clean: true,
             }),
             Callee::Import(Import::Stdcall(n), _) => Some(Sum {
                 pops: n,
                 max_arg: Some(n),
+                ebp_clean: true,
             }),
             Callee::Import(Import::Other, _) | Callee::Unknown => None,
             Callee::Local(t) => {
@@ -2533,6 +2538,7 @@ impl Ctx<'_> {
             states.insert(t, init);
             let mut pops: Option<u16> = None;
             let mut max_arg: Option<u16> = Some(0);
+            let mut ebp_clean = true;
             let mut saw_self = false;
             let mut steps = 0usize;
             while let Some(pc) = work.pop() {
@@ -2589,10 +2595,16 @@ impl Ctx<'_> {
                         let noreturn = self.ix.is_entry(next);
                         if noreturn {
                             max_arg = None;
+                            if s.ebp == E::Entry || s.slot.is_some() {
+                                ebp_clean = false;
+                            }
                             s.slot = None;
                         } else if c == Callee::Local(t) {
                             saw_self = true;
                             max_arg = None;
+                            if s.slot.is_some() {
+                                ebp_clean = false;
+                            }
                             s.slot = None;
                             if let Some(n) = self_pops {
                                 s.esp = s.esp.map(|e| e + n as i32);
@@ -2601,6 +2613,34 @@ impl Ctx<'_> {
                             }
                         } else {
                             let csum = self.summary(c, depth + 1);
+                            let known_import = matches!(
+                                c,
+                                Callee::Import(
+                                    Import::NoCapture | Import::Cdecl | Import::Stdcall(_),
+                                    _
+                                )
+                            );
+                            if s.ebp == E::Entry && !csum.is_some_and(|cs| cs.ebp_clean) {
+                                ebp_clean = false;
+                            }
+                            if let Some(sl) = s.slot
+                                && !known_import
+                            {
+                                let slot_safe = matches!(
+                                    (s.esp, csum),
+                                    (
+                                        Some(e),
+                                        Some(Sum {
+                                            max_arg: Some(cm),
+                                            ebp_clean: true,
+                                            ..
+                                        })
+                                    ) if (e as i64) + 4 + (cm as i64) <= (sl as i64)
+                                );
+                                if !slot_safe {
+                                    ebp_clean = false;
+                                }
+                            }
                             match (s.esp, csum) {
                                 (Some(e), Some(cs)) => {
                                     if let Some(cm) = cs.max_arg {
@@ -2611,16 +2651,19 @@ impl Ctx<'_> {
                                             max_arg = max_arg.map(|cur| cur.max(hi as u16));
                                         }
                                         if s.slot.is_some_and(|sl| sl < e + cm as i32) {
+                                            ebp_clean = false;
                                             s.slot = None;
                                         }
                                     } else {
                                         max_arg = None;
+                                        ebp_clean &= s.slot.is_none();
                                         // Unknown-`max_arg` callee may overwrite caller slots at `>= e`.
                                         s.slot = None;
                                     }
                                     s.esp = Some(e + cs.pops as i32);
                                 }
                                 _ => {
+                                    ebp_clean &= s.slot.is_none();
                                     s.esp = None;
                                     s.slot = None;
                                     max_arg = None;
@@ -2680,6 +2723,7 @@ impl Ctx<'_> {
                                 return None;
                             }
                             pops = Some(cs.pops);
+                            ebp_clean &= cs.ebp_clean;
                             max_arg = match (max_arg, cs.max_arg) {
                                 (Some(a), Some(b)) => Some(a.max(b)),
                                 _ => None,
@@ -2696,9 +2740,11 @@ impl Ctx<'_> {
                     FlowControl::IndirectBranch => {
                         if s.ebp == E::Entry
                             && (gpr(i.memory_base()) == Some(EBP)
-                                || gpr(i.memory_index()) == Some(EBP))
+                                || gpr(i.memory_index()) == Some(EBP)
+                                || reg_op(&i, 0) == Some(EBP))
                         {
                             max_arg = None;
+                            ebp_clean = false;
                         }
                         if let Some(targets) = self.sw_callee_targets(t, &i, &s.bnd) {
                             sw_succ = Some(targets);
@@ -2781,6 +2827,7 @@ impl Ctx<'_> {
                             }
                             if entry_ebp && (b == Some(EBP) || ixr == Some(EBP)) {
                                 max_arg = None;
+                                ebp_clean = false;
                             }
                             if matches!(mm.access(), OpAccess::NoMemAccess | OpAccess::None)
                                 || matches!(mm.segment(), Register::FS | Register::GS)
@@ -2831,10 +2878,37 @@ impl Ctx<'_> {
                                                 && hi == sl as i64 + 4;
                                             if !exact_restore {
                                                 max_arg = None;
+                                                ebp_clean = false;
                                             }
                                         }
                                     }
-                                    None => max_arg = None,
+                                    None => {
+                                        max_arg = None;
+                                        if s.slot.is_some() && is_read(mm.access()) {
+                                            ebp_clean = false;
+                                        }
+                                    }
+                                }
+                            } else if s.slot.is_some()
+                                && touches_stack
+                                && is_read(mm.access())
+                                && m != Mnemonic::Leave
+                            {
+                                match exact_range {
+                                    Some((lo, hi)) => {
+                                        if let Some(sl) = s.slot
+                                            && lo < sl as i64 + 4
+                                            && hi > sl as i64
+                                        {
+                                            let exact_restore = (is_pop_ebp || is_fpo_restore)
+                                                && lo == sl as i64
+                                                && hi == sl as i64 + 4;
+                                            if !exact_restore {
+                                                ebp_clean = false;
+                                            }
+                                        }
+                                    }
+                                    None => ebp_clean = false,
                                 }
                             }
                             if let Some(sl) = s.slot
@@ -2869,7 +2943,16 @@ impl Ctx<'_> {
                             // through that pointer at an offset hitting `s.slot`.
                             if touches_stack {
                                 clobbers_slot = true;
+                                ebp_clean = false;
                             }
+                        }
+                        if entry_ebp
+                            && m == Mnemonic::Lea
+                            && (gpr(i.memory_base()) == Some(EBP)
+                                || gpr(i.memory_index()) == Some(EBP))
+                        {
+                            max_arg = None;
+                            ebp_clean = false;
                         }
                         let mut reads_sp = false;
                         for u in info.used_registers() {
@@ -2877,8 +2960,7 @@ impl Ctx<'_> {
                                 if is_write(u.access()) {
                                     writes_mask |= 1 << g;
                                 }
-                                if max_arg.is_some()
-                                    && entry_ebp
+                                if entry_ebp
                                     && g == EBP
                                     && is_read(u.access())
                                     && !is_push_entry_ebp
@@ -2886,8 +2968,9 @@ impl Ctx<'_> {
                                     && !is_ebp_zero
                                 {
                                     max_arg = None;
+                                    ebp_clean = false;
                                 }
-                                if (max_arg.is_some() || s.slot.is_some())
+                                if (max_arg.is_some() || s.slot.is_some() || entry_ebp)
                                     && (g == ESP || (fp_ebp && g == EBP))
                                     && is_read(u.access())
                                 {
@@ -2922,6 +3005,22 @@ impl Ctx<'_> {
                             || (m == Mnemonic::Lea && reg_op(&i, 0) == Some(ESP))
                             || (matches!(m, Mnemonic::Add | Mnemonic::Sub | Mnemonic::And)
                                 && reg_op(&i, 0) == Some(ESP));
+                        if entry_ebp
+                            && ((!std_frame_op && reads_sp)
+                                || (m == Mnemonic::Lea
+                                    && reg_op(&i, 0) != Some(ESP)
+                                    && (gpr(i.memory_base()) == Some(ESP)
+                                        || gpr(i.memory_index()) == Some(ESP))))
+                        {
+                            ebp_clean = false;
+                        }
+                        // A second save, or a save at an unknown/positive stack depth,
+                        // leaves a saved copy of caller's `EBP` untracked.
+                        if (is_push_entry_ebp && (s.slot.is_some() || s.esp.is_none_or(|e| e > 0)))
+                            || (fpo_save_slot.is_some() && s.slot.is_some())
+                        {
+                            ebp_clean = false;
+                        }
                         if s.slot.is_some()
                             && ((!std_frame_op && reads_sp)
                                 || matches!(
@@ -2930,6 +3029,7 @@ impl Ctx<'_> {
                                 ))
                         {
                             clobbers_slot = true;
+                            ebp_clean = false;
                         }
                         if max_arg.is_some() && !std_frame_op {
                             let lea_stack = m == Mnemonic::Lea
@@ -2946,6 +3046,7 @@ impl Ctx<'_> {
                             }
                         }
                         if clobbers_slot {
+                            ebp_clean = false;
                             s.slot = None;
                         }
                         let wesp = writes_mask & (1 << ESP) != 0;
@@ -2962,6 +3063,11 @@ impl Ctx<'_> {
                                             && (sl as i64) + 4 > (oe as i64) - 4
                                     })
                                 {
+                                    if old_e.is_none_or(|oe| {
+                                        sl + 4 > oe || sl < s.esp.unwrap_or(i32::MAX)
+                                    }) {
+                                        ebp_clean = false;
+                                    }
                                     s.slot = None;
                                 }
                             }
@@ -2975,6 +3081,11 @@ impl Ctx<'_> {
                                             && (sl as i64) + 4 > (oe as i64) - d as i64
                                     })
                                 {
+                                    if old_e.is_none_or(|oe| {
+                                        sl + 4 > oe || sl < s.esp.unwrap_or(i32::MAX)
+                                    }) {
+                                        ebp_clean = false;
+                                    }
                                     s.slot = None;
                                 }
                             }
@@ -3106,9 +3217,13 @@ impl Ctx<'_> {
                             j.esp = None;
                         }
                         if j.ebp != edge.ebp {
+                            if j.ebp == E::Entry || edge.ebp == E::Entry {
+                                ebp_clean = false;
+                            }
                             j.ebp = E::Other;
                         }
                         if j.slot != edge.slot {
+                            ebp_clean = false;
                             j.slot = None;
                         }
                         merge_bounds(&mut j.bnd, &edge.bnd);
@@ -3138,6 +3253,7 @@ impl Ctx<'_> {
                 return Some(Sum {
                     pops: p,
                     max_arg: max_arg.map(|m| m.max(p)),
+                    ebp_clean,
                 });
             }
             self_pops = Some(p);
@@ -3494,7 +3610,14 @@ impl Ctx<'_> {
                                 }
                                 s.esp = own_add(s.esp, n as i64)?;
                             }
-                            Callee::Local(tc) if !a.any => {
+                            Callee::Local(tc)
+                                if !a.any
+                                    && (!a.fp_ebp
+                                        || tc != t
+                                        || self
+                                            .summary(c, depth + 1)
+                                            .is_some_and(|x| x.ebp_clean)) =>
+                            {
                                 if tc == t {
                                     saw_self = true;
                                     if let Some(ns) = assumed {
@@ -3507,6 +3630,9 @@ impl Ctx<'_> {
                                     }
                                 } else {
                                     let sum = self.summary(c, depth + 1)?;
+                                    if a.fp_ebp && !sum.ebp_clean {
+                                        return None;
+                                    }
                                     for g in [0, 1, 2] {
                                         s.r[g] = Sv::Top;
                                     }
@@ -3514,13 +3640,18 @@ impl Ctx<'_> {
                                 }
                             }
                             Callee::Local(tc) => {
+                                let ebp_unclean = a.fp_ebp
+                                    && !self.summary(c, depth + 1).is_some_and(|x| x.ebp_clean);
+                                if ebp_unclean && tc != t {
+                                    return None;
+                                }
                                 let k2 = NcKey {
                                     t: tc,
-                                    regs: a.rm,
-                                    dirty_regs: a.dirty_rm,
+                                    regs: a.rm | if ebp_unclean { 1 << EBP } else { 0 },
+                                    dirty_regs: a.dirty_rm | if ebp_unclean { 1 << EBP } else { 0 },
                                     stack: a.sm,
                                     clean_stack: a.clean_sm,
-                                    fp_ebp: a.fp_ebp,
+                                    fp_ebp: a.fp_ebp && !ebp_unclean,
                                 };
                                 let ns_opt = if tc == t && key.subsumes(k2) {
                                     if a.own {
@@ -3551,8 +3682,9 @@ impl Ctx<'_> {
                                 };
                                 if let Some(ns) = ns_opt {
                                     let pre = s;
-                                    let out_f = (if a.own { SV_OWN } else { 0 })
-                                        | (if a.dirty_rm != 0 || !a.clean_sm || a.own {
+                                    let out_f = (if a.own || ebp_unclean { SV_OWN } else { 0 })
+                                        | (if ebp_unclean || a.dirty_rm != 0 || !a.clean_sm || a.own
+                                        {
                                             SV_DIRTY
                                         } else {
                                             0
@@ -3567,7 +3699,7 @@ impl Ctx<'_> {
                                         }
                                     }
                                     s.esp = own_add(s.esp, ns.pops as i64)?;
-                                    if a.own {
+                                    if a.own || ebp_unclean {
                                         nc_degrade(&mut s, regs, key.dirty_regs);
                                     }
                                 } else {
@@ -3650,6 +3782,13 @@ impl Ctx<'_> {
                             }
                             let a = nc_args(&s_taken, key, regs, 4);
                             let (n, r) = if a.any {
+                                if a.fp_ebp
+                                    && !self
+                                        .summary(Callee::Local(tg), depth + 1)
+                                        .is_some_and(|x| x.ebp_clean)
+                                {
+                                    return None;
+                                }
                                 let k2 = NcKey {
                                     t: tg,
                                     regs: a.rm,
@@ -3678,6 +3817,9 @@ impl Ctx<'_> {
                                 (ns.pops, r)
                             } else {
                                 let sum = self.summary(Callee::Local(tg), depth + 1)?;
+                                if a.fp_ebp && !sum.ebp_clean {
+                                    return None;
+                                }
                                 let mut r = s_taken.r;
                                 for g in [0, 1, 2] {
                                     r[g] = Sv::Top;
@@ -4366,8 +4508,8 @@ fn nc_args(s: &Ns, key: NcKey, regs: u8, base: i32) -> NcArgs {
             .any(|e| e.0 == o && e.1 == Sv::In(EBP as u8))
     };
     let own_tainted = s.slots().iter().any(|e| e.1.tainted(regs)) || key.stack != 0;
-    let fp_ebp = key.fp_ebp
-        && (s.r[EBP] == Sv::In(EBP as u8) || matches!(s.r[EBP], Sv::Own(o) if fp_slot(o)));
+    let fp_ebp = (key.fp_ebp && s.r[EBP] == Sv::In(EBP as u8))
+        || matches!(s.r[EBP], Sv::Own(o) if fp_slot(o));
     let mut rm = 0u8;
     let mut dirty_rm = 0u8;
     let mut own = false;
@@ -4648,11 +4790,25 @@ fn step(ctx: &mut Ctx<'_>, st: &mut St, x: &Ins, pc: u32) -> Result<Flow, Halt> 
                 }
             }
             let mut sum_opt: Option<Option<Sum>> = None;
-            if !nocap && !st.esc && (st.arg_mask != 0 || any_taint(st, true)) {
+            let fp_ebp_live = st.r[EBP] == V::Frame(Anc::Base, -4);
+            // Only exempt live frame-pointer `EBP` across calls whose callee is
+            // proven not to read/escape incoming `EBP` (prevents nested/finally
+            // funclets that access `[ebp - k]` from escaping unseen).
+            let ebp_clean = if !fp_ebp_live {
+                true
+            } else {
+                let s = ctx.summary(c, 0);
+                sum_opt = Some(s);
+                s.is_some_and(|sm| sm.ebp_clean)
+            };
+            if !nocap && !st.esc && (st.arg_mask != 0 || any_taint(st, ebp_clean)) {
                 let mut survived = false;
-                if !any_taint(st, true) && st.arg_mask != 0 && st.arg_mask != ALL {
-                    let s = ctx.summary(c, 0);
-                    sum_opt = Some(s);
+                if !any_taint(st, ebp_clean) && st.arg_mask != 0 && st.arg_mask != ALL {
+                    let s = sum_opt.unwrap_or_else(|| {
+                        let s = ctx.summary(c, 0);
+                        sum_opt = Some(s);
+                        s
+                    });
                     if let Some(Sum {
                         max_arg: Some(ma), ..
                     }) = s

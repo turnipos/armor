@@ -4753,3 +4753,654 @@ fn index_parse_shrinks_all_tables_to_fit() {
     assert_eq!(ix.anch.capacity(), ix.anch.len());
     assert!(ix.heap_bytes() > core::mem::size_of::<Index>());
 }
+
+#[test]
+fn callee_reading_parent_ebp_escapes() {
+    const H: u32 = TEXT + 0x200;
+    let caller = asm(|a| {
+        a.push(ebp).unwrap();
+        a.mov(ebp, esp).unwrap();
+        a.sub(esp, 0x10).unwrap();
+        a.mov(dword_ptr(ebp - 4), 7u32).unwrap(); // 3: pre-call (temporal may prove)
+        a.call(BASE + H as u64).unwrap(); // 4
+        a.mov(dword_ptr(ebp - 8), 1u32).unwrap(); // 5: post-call
+        a.mov(eax, dword_ptr(ebp - 8)).unwrap(); // 6: post-call
+        a.mov(esp, ebp).unwrap();
+        a.pop(ebp).unwrap();
+        a.ret().unwrap();
+    });
+
+    let to_va = |v: &[u32]| -> Vec<u64> { v.iter().map(|&r| BASE + r as u64).collect() };
+
+    // 1. Funclet reading parent's EBP and publishing `&[ebp - 8]` must escape
+    // under both WHOLE_FRAME and temporal default (post-call slots never proven).
+    let funclet_escape = asm_at(H, |a| {
+        a.lea(eax, ptr(ebp - 8)).unwrap();
+        a.mov(dword_ptr(G), eax).unwrap();
+        a.ret().unwrap();
+    });
+    let mut img = image(&caller, &[TEXT, H], |im| {
+        put(im, H as usize, &funclet_escape);
+    });
+    let ix = Index::parse(BASE, &img).unwrap();
+    let r_whole = analyze_fn(&ix, &img, TEXT, None, &Config::WHOLE_FRAME);
+    assert_eq!(r_whole.status, Status::Escaped(Escape::Call));
+    assert!(r_whole.exact.is_empty());
+    let r_temp = analyze_fn(&ix, &img, TEXT, None, &Config::default());
+    assert_eq!(r_temp.status, Status::Escaped(Escape::Call));
+    let pr = proven(&caller, &to_va(&r_temp.exact), &to_va(&r_temp.derived));
+    assert!(pr.contains(&3), "pre-call slot stays proven: {pr:?}");
+    assert!(
+        !pr.contains(&5) && !pr.contains(&6),
+        "post-call slots must NOT be proven after EBP-reading funclet: {pr:?}"
+    );
+
+    // 2. Callee saving EBP then reading its own `[ebp]` chain slot to publish
+    // caller's EBP must also escape.
+    let chain_walk = asm_at(H, |a| {
+        a.push(ebp).unwrap();
+        a.mov(ebp, esp).unwrap();
+        a.mov(eax, dword_ptr(ebp)).unwrap();
+        a.mov(dword_ptr(G), eax).unwrap();
+        a.pop(ebp).unwrap();
+        a.ret().unwrap();
+    });
+    img = image(&caller, &[TEXT, H], |im| {
+        put(im, H as usize, &chain_walk);
+    });
+    let ix = Index::parse(BASE, &img).unwrap();
+    assert_eq!(
+        analyze_fn(&ix, &img, TEXT, None, &Config::WHOLE_FRAME).status,
+        Status::Escaped(Escape::Call)
+    );
+
+    // 3. Unknown indirect call with live EBP frame must escape post-call slots.
+    let indir_caller = asm(|a| {
+        a.push(ebp).unwrap();
+        a.mov(ebp, esp).unwrap();
+        a.sub(esp, 0x10).unwrap();
+        a.mov(dword_ptr(ebp - 4), 7u32).unwrap(); // 3
+        a.call(eax).unwrap(); // 4
+        a.mov(dword_ptr(ebp - 8), 1u32).unwrap(); // 5
+        a.mov(esp, ebp).unwrap();
+        a.pop(ebp).unwrap();
+        a.ret().unwrap();
+    });
+    let img_indir = image(&indir_caller, &[TEXT], |_| {});
+    let ix_indir = Index::parse(BASE, &img_indir).unwrap();
+    let r_indir = analyze_fn(&ix_indir, &img_indir, TEXT, None, &Config::default());
+    assert_eq!(r_indir.status, Status::Escaped(Escape::Call));
+    let pr_indir = proven(
+        &indir_caller,
+        &to_va(&r_indir.exact),
+        &to_va(&r_indir.derived),
+    );
+    assert!(!pr_indir.contains(&5), "post-indirect-call must not prove");
+
+    // 4. Standard EBP-clean local callee (`push ebp; mov ebp, esp; ...; pop ebp; ret`)
+    // still keeps the caller fully `Private`.
+    let clean_callee = asm_at(H, |a| {
+        a.push(ebp).unwrap();
+        a.mov(ebp, esp).unwrap();
+        a.mov(eax, 42u32).unwrap();
+        a.pop(ebp).unwrap();
+        a.ret().unwrap();
+    });
+    img = image(&caller, &[TEXT, H], |im| {
+        put(im, H as usize, &clean_callee);
+    });
+    let ix = Index::parse(BASE, &img).unwrap();
+    let r_clean = analyze_fn(&ix, &img, TEXT, None, &Config::WHOLE_FRAME);
+    assert_eq!(r_clean.status, Status::Private);
+    let pr_clean = proven(&caller, &to_va(&r_clean.exact), &to_va(&r_clean.derived));
+    assert!(pr_clean.contains(&5) && pr_clean.contains(&6));
+
+    // 5. Local helper that reads `[ebp - 8]` without capturing it is still proven
+    // safe via `local_nocap`.
+    let nocap_reader = asm_at(H, |a| {
+        a.mov(eax, dword_ptr(ebp - 8)).unwrap();
+        a.add(eax, 1u32).unwrap();
+        a.ret().unwrap();
+    });
+    img = image(&caller, &[TEXT, H], |im| {
+        put(im, H as usize, &nocap_reader);
+    });
+    let ix = Index::parse(BASE, &img).unwrap();
+    let r_nocap = analyze_fn(&ix, &img, TEXT, None, &Config::WHOLE_FRAME);
+    assert_eq!(r_nocap.status, Status::Private);
+}
+
+#[test]
+fn ebp_clean_adversarial_callees_and_nested_nocap_escape() {
+    const H: u32 = 0x1200;
+    const K: u32 = 0x1300;
+    let to_va = |v: &[u32]| -> Vec<u64> { v.iter().map(|&r| BASE + r as u64).collect() };
+
+    let caller = asm(|a| {
+        a.push(ebp).unwrap();
+        a.mov(ebp, esp).unwrap();
+        a.sub(esp, 0x10).unwrap();
+        a.mov(dword_ptr(ebp - 4), 7u32).unwrap(); // 3
+        a.call(BASE + H as u64).unwrap(); // 4
+        a.mov(dword_ptr(ebp - 8), 1u32).unwrap(); // 5
+        a.mov(eax, dword_ptr(ebp - 8)).unwrap(); // 6
+        a.mov(esp, ebp).unwrap();
+        a.pop(ebp).unwrap();
+        a.ret().unwrap();
+    });
+
+    let assert_escapes = |name: &str, helpers: &[(u32, Vec<u8>)]| {
+        let mut roots = vec![TEXT];
+        roots.extend(helpers.iter().map(|h| h.0));
+        let img = image(&caller, &roots, |im| {
+            for (r, c) in helpers {
+                put(im, *r as usize, c);
+            }
+        });
+        let ix = Index::parse(BASE, &img).unwrap();
+        let r = analyze_fn(&ix, &img, TEXT, None, &Config::default());
+        let pr = proven(&caller, &to_va(&r.exact), &to_va(&r.derived));
+        assert!(
+            !pr.contains(&5) && !pr.contains(&6),
+            "{name}: post-call slots must NOT be proven (status={:?}, proven={pr:?})",
+            r.status
+        );
+    };
+
+    // 1. Alias `ESP` before `push ebp`, then read saved `EBP` through alias.
+    assert_escapes(
+        "sp_alias_before_save",
+        &[(
+            H,
+            asm_at(H, |a| {
+                a.mov(eax, esp).unwrap();
+                a.push(ebp).unwrap();
+                a.mov(ecx, dword_ptr(eax - 4)).unwrap();
+                a.mov(dword_ptr(G), ecx).unwrap();
+                a.pop(ebp).unwrap();
+                a.ret().unwrap();
+            }),
+        )],
+    );
+    // 2. `lea eax, [esp - 4]` before `push ebp`, then read saved `EBP` through alias.
+    assert_escapes(
+        "lea_alias_before_save",
+        &[(
+            H,
+            asm_at(H, |a| {
+                a.lea(eax, ptr(esp - 4)).unwrap();
+                a.push(ebp).unwrap();
+                a.mov(ecx, dword_ptr(eax)).unwrap();
+                a.mov(dword_ptr(G), ecx).unwrap();
+                a.pop(ebp).unwrap();
+                a.ret().unwrap();
+            }),
+        )],
+    );
+    // 3. Double `push ebp` leaves first saved slot untracked.
+    assert_escapes(
+        "double_save",
+        &[(
+            H,
+            asm_at(H, |a| {
+                a.push(ebp).unwrap();
+                a.push(ebp).unwrap();
+                a.mov(eax, dword_ptr(esp + 4)).unwrap();
+                a.mov(dword_ptr(G), eax).unwrap();
+                a.pop(ebp).unwrap();
+                a.pop(ecx).unwrap();
+                a.ret().unwrap();
+            }),
+        )],
+    );
+    // 4. Control-flow merge drops `s.slot` (`push ebp` vs `push 0`), then `pop eax`.
+    assert_escapes(
+        "merge_drops_slot",
+        &[(
+            H,
+            asm_at(H, |a| {
+                let mut l = a.create_label();
+                let mut j = a.create_label();
+                a.test(eax, eax).unwrap();
+                a.je(l).unwrap();
+                a.push(ebp).unwrap();
+                a.jmp(j).unwrap();
+                a.set_label(&mut l).unwrap();
+                a.push(0i32).unwrap();
+                a.set_label(&mut j).unwrap();
+                a.pop(eax).unwrap();
+                a.mov(dword_ptr(G), eax).unwrap();
+                a.ret().unwrap();
+            }),
+        )],
+    );
+    assert_escapes(
+        "merge_drops_slot_swapped",
+        &[(
+            H,
+            asm_at(H, |a| {
+                let mut l = a.create_label();
+                let mut j = a.create_label();
+                a.test(eax, eax).unwrap();
+                a.je(l).unwrap();
+                a.push(0i32).unwrap();
+                a.jmp(j).unwrap();
+                a.set_label(&mut l).unwrap();
+                a.push(ebp).unwrap();
+                a.set_label(&mut j).unwrap();
+                a.pop(eax).unwrap();
+                a.mov(dword_ptr(G), eax).unwrap();
+                a.ret().unwrap();
+            }),
+        )],
+    );
+    // 5. Merge drops `E::Entry` on one arm while keeping `s.slot`, then leaks `ebp`.
+    assert_escapes(
+        "merge_drops_entry_ebp",
+        &[(
+            H,
+            asm_at(H, |a| {
+                let mut l = a.create_label();
+                a.push(ebp).unwrap();
+                a.test(eax, eax).unwrap();
+                a.je(l).unwrap();
+                a.xor(ebp, ebp).unwrap();
+                a.set_label(&mut l).unwrap();
+                a.mov(dword_ptr(G), ebp).unwrap();
+                a.pop(ebp).unwrap();
+                a.ret().unwrap();
+            }),
+        )],
+    );
+    // 6. Indexed stack write clears `s.slot` conservatively without proving overwrite.
+    assert_escapes(
+        "inexact_write_drops_slot",
+        &[(
+            H,
+            asm_at(H, |a| {
+                a.push(ebp).unwrap();
+                a.mov(dword_ptr(esp + ecx * 4 - 0x40), 0u32).unwrap();
+                a.pop(eax).unwrap();
+                a.mov(dword_ptr(G), eax).unwrap();
+                a.ret().unwrap();
+            }),
+        )],
+    );
+    // 7. Passing `EBP` as an argument to cdecl/stdcall imports (`malloc` / `CloseHandle`).
+    assert_escapes(
+        "push_ebp_cdecl_import_arg",
+        &[(
+            H,
+            asm_at(H, |a| {
+                a.push(ebp).unwrap();
+                a.call(dword_ptr(SLOT_MALLOC)).unwrap();
+                a.pop(ecx).unwrap();
+                a.ret().unwrap();
+            }),
+        )],
+    );
+    {
+        let h = asm_at(H, |a| {
+            a.push(ebp).unwrap();
+            a.call(dword_ptr(SLOT_SLEEP)).unwrap();
+            a.ret().unwrap();
+        });
+        let img = image(&caller, &[TEXT, H], |im| {
+            put(im, H as usize, &h);
+            put(im, 0x2320, b"\0\0CloseHandle\0");
+        });
+        let ix = Index::parse(BASE, &img).unwrap();
+        assert_eq!(ix.import(SLOT_SLEEP), Import::Stdcall(4));
+        let r = analyze_fn(&ix, &img, TEXT, None, &Config::default());
+        let pr = proven(&caller, &to_va(&r.exact), &to_va(&r.derived));
+        assert!(
+            !pr.contains(&5) && !pr.contains(&6),
+            "push_ebp_stdcall4_import_arg must escape: {pr:?}"
+        );
+    }
+    // 8. Nested `local_nocap`: `H` calls or tail-jumps `K`, which leaks `[ebp - 8]`.
+    assert_escapes(
+        "nested_direct_k_leaks",
+        &[
+            (
+                H,
+                asm_at(H, |a| {
+                    a.call(BASE + K as u64).unwrap();
+                    a.ret().unwrap();
+                }),
+            ),
+            (
+                K,
+                asm_at(K, |a| {
+                    a.lea(eax, ptr(ebp - 8)).unwrap();
+                    a.mov(dword_ptr(G), eax).unwrap();
+                    a.ret().unwrap();
+                }),
+            ),
+        ],
+    );
+    assert_escapes(
+        "nested_tail_k_leaks",
+        &[
+            (
+                H,
+                asm_at(H, |a| {
+                    a.jmp(BASE + K as u64).unwrap();
+                }),
+            ),
+            (
+                K,
+                asm_at(K, |a| {
+                    a.lea(eax, ptr(ebp - 8)).unwrap();
+                    a.mov(dword_ptr(G), eax).unwrap();
+                    a.ret().unwrap();
+                }),
+            ),
+        ],
+    );
+    // 9. Nested `local_nocap` WITH a tainted register (`ecx = &local`): both direct
+    // call (`call K`) and tail call (`jmp K`) must escape when `K` leaks `[ebp - 8]`.
+    let tainted_caller = asm(|a| {
+        a.push(ebp).unwrap();
+        a.mov(ebp, esp).unwrap();
+        a.sub(esp, 0x10).unwrap();
+        a.lea(ecx, ptr(ebp - 4)).unwrap(); // 3
+        a.call(BASE + H as u64).unwrap(); // 4
+        a.mov(dword_ptr(ebp - 8), 1u32).unwrap(); // 5
+        a.mov(esp, ebp).unwrap();
+        a.pop(ebp).unwrap();
+        a.ret().unwrap();
+    });
+    let k_tainted_leak = asm_at(K, |a| {
+        a.mov(edx, dword_ptr(ecx)).unwrap();
+        a.lea(eax, ptr(ebp - 8)).unwrap();
+        a.mov(dword_ptr(G), eax).unwrap();
+        a.ret().unwrap();
+    });
+    for (name, h_code) in [
+        (
+            "nested_tainted_call_k_leaks",
+            asm_at(H, |a| {
+                a.call(BASE + K as u64).unwrap();
+                a.ret().unwrap();
+            }),
+        ),
+        (
+            "nested_tainted_tail_k_leaks",
+            asm_at(H, |a| {
+                a.jmp(BASE + K as u64).unwrap();
+            }),
+        ),
+    ] {
+        let img = image(&tainted_caller, &[TEXT, H, K], |im| {
+            put(im, H as usize, &h_code);
+            put(im, K as usize, &k_tainted_leak);
+        });
+        let ix = Index::parse(BASE, &img).unwrap();
+        let r = analyze_fn(&ix, &img, TEXT, None, &Config::default());
+        let pr = proven(&tainted_caller, &to_va(&r.exact), &to_va(&r.derived));
+        assert!(
+            !pr.contains(&5),
+            "{name}: post-call slot must NOT be proven (status={:?}, proven={pr:?})",
+            r.status
+        );
+    }
+
+    // 10. `NoCapture` import (`memcpy`) passed `EBP`: return value in `EAX` or
+    // re-reading the pushed argument slot after the call must escape.
+    assert_escapes(
+        "nocap_returns_ebp",
+        &[(
+            H,
+            asm_at(H, |a| {
+                a.push(4i32).unwrap();
+                a.push(G as i32).unwrap();
+                a.push(ebp).unwrap();
+                a.call(dword_ptr(SLOT_MEMCPY)).unwrap();
+                a.add(esp, 12).unwrap();
+                a.mov(dword_ptr(G), eax).unwrap();
+                a.ret().unwrap();
+            }),
+        )],
+    );
+    assert_escapes(
+        "nocap_arg_slot_reread",
+        &[(
+            H,
+            asm_at(H, |a| {
+                a.push(4i32).unwrap();
+                a.push(G as i32).unwrap();
+                a.push(ebp).unwrap();
+                a.call(dword_ptr(SLOT_MEMCPY)).unwrap();
+                a.pop(ecx).unwrap();
+                a.add(esp, 8).unwrap();
+                a.mov(dword_ptr(G), ecx).unwrap();
+                a.ret().unwrap();
+            }),
+        )],
+    );
+    // 11. Partial 16-bit push overwriting only the top half of a discarded saved `EBP` slot.
+    assert_escapes(
+        "push16_partial",
+        &[(
+            H,
+            asm_at(H, |a| {
+                a.push(ebp).unwrap();
+                a.add(esp, 4).unwrap();
+                a.push(ax).unwrap();
+                a.mov(cx, word_ptr(esp - 2)).unwrap();
+                a.mov(word_ptr(G), cx).unwrap();
+                a.add(esp, 2).unwrap();
+                a.ret().unwrap();
+            }),
+        )],
+    );
+    // 12. FPO caller passes `&local` in `ecx` (or on stack); `H` builds its own
+    // `EBP` frame and spills/leaves it there; funclet `K` reads `[ebp - 4]` / `[ebp + 8]`
+    // and publishes it to `G` (must escape in both default and WHOLE_FRAME configs).
+    let fpo_ecx_caller = asm(|a| {
+        a.sub(esp, 0x10).unwrap(); // 0
+        a.lea(ecx, ptr(esp + 4)).unwrap(); // 1
+        a.call(BASE + H as u64).unwrap(); // 2
+        a.mov(dword_ptr(esp + 4), 1u32).unwrap(); // 3
+        a.mov(eax, dword_ptr(esp + 4)).unwrap(); // 4
+        a.add(esp, 0x10).unwrap();
+        a.ret().unwrap();
+    });
+    let fpo_arg_caller = asm(|a| {
+        a.sub(esp, 0x10).unwrap(); // 0
+        a.lea(ecx, ptr(esp + 4)).unwrap(); // 1
+        a.push(ecx).unwrap(); // 2
+        a.call(BASE + H as u64).unwrap(); // 3
+        a.add(esp, 4).unwrap(); // 4
+        a.mov(dword_ptr(esp + 4), 1u32).unwrap(); // 5
+        a.mov(eax, dword_ptr(esp + 4)).unwrap(); // 6
+        a.add(esp, 0x10).unwrap();
+        a.ret().unwrap();
+    });
+    let assert_fpo_escapes = |name: &str,
+                              fpo_caller: &[u8],
+                              posts: &[usize],
+                              helpers: &[(u32, Vec<u8>)]| {
+        let mut roots = vec![TEXT];
+        roots.extend(helpers.iter().map(|h| h.0));
+        let img = image(fpo_caller, &roots, |im| {
+            for (r, c) in helpers {
+                put(im, *r as usize, c);
+            }
+        });
+        let ix = Index::parse(BASE, &img).unwrap();
+        for cfg in [Config::default(), Config::WHOLE_FRAME] {
+            let r = analyze_fn(&ix, &img, TEXT, None, &cfg);
+            let pr = proven(fpo_caller, &to_va(&r.exact), &to_va(&r.derived));
+            assert!(
+                posts.iter().all(|p| !pr.contains(p)),
+                "{name}: post-call slots {posts:?} must NOT be proven (status={:?}, proven={pr:?})",
+                r.status
+            );
+        }
+    };
+    assert_fpo_escapes(
+        "ownframe_funclet_ecx",
+        &fpo_ecx_caller,
+        &[3, 4],
+        &[
+            (
+                H,
+                asm_at(H, |a| {
+                    a.push(ebp).unwrap();
+                    a.mov(ebp, esp).unwrap();
+                    a.push(ecx).unwrap();
+                    a.xor(ecx, ecx).unwrap();
+                    a.call(BASE + K as u64).unwrap();
+                    a.mov(esp, ebp).unwrap();
+                    a.pop(ebp).unwrap();
+                    a.ret().unwrap();
+                }),
+            ),
+            (
+                K,
+                asm_at(K, |a| {
+                    a.mov(eax, dword_ptr(ebp - 4)).unwrap();
+                    a.mov(dword_ptr(G), eax).unwrap();
+                    a.ret().unwrap();
+                }),
+            ),
+        ],
+    );
+    assert_fpo_escapes(
+        "ownframe_funclet_arg",
+        &fpo_arg_caller,
+        &[5, 6],
+        &[
+            (
+                H,
+                asm_at(H, |a| {
+                    a.push(ebp).unwrap();
+                    a.mov(ebp, esp).unwrap();
+                    a.call(BASE + K as u64).unwrap();
+                    a.mov(esp, ebp).unwrap();
+                    a.pop(ebp).unwrap();
+                    a.ret().unwrap();
+                }),
+            ),
+            (
+                K,
+                asm_at(K, |a| {
+                    a.mov(eax, dword_ptr(ebp + 8)).unwrap();
+                    a.mov(dword_ptr(G), eax).unwrap();
+                    a.ret().unwrap();
+                }),
+            ),
+        ],
+    );
+    // 13. Self-recursive helper with own EBP frame that leaks parent's `[ebp - 4]` on base case.
+    assert_fpo_escapes(
+        "ownframe_self_rec_leaks_ebp",
+        &fpo_ecx_caller,
+        &[3, 4],
+        &[(
+            H,
+            asm_at(H, |a| {
+                let mut leak = a.create_label();
+                a.test(edx, edx).unwrap();
+                a.jz(leak).unwrap();
+                a.push(ebp).unwrap();
+                a.mov(ebp, esp).unwrap();
+                a.push(ecx).unwrap();
+                a.xor(ecx, ecx).unwrap();
+                a.dec(edx).unwrap();
+                a.call(BASE + H as u64).unwrap();
+                a.mov(esp, ebp).unwrap();
+                a.pop(ebp).unwrap();
+                a.ret().unwrap();
+                a.set_label(&mut leak).unwrap();
+                a.mov(eax, dword_ptr(ebp - 4)).unwrap();
+                a.mov(dword_ptr(G), eax).unwrap();
+                a.ret().unwrap();
+            }),
+        )],
+    );
+    // 14. Self-recursive helper returning `&parent[ebp - 4]` in `EAX`, which the
+    // parent dereferences to return `&local` and caller publishes to `G`.
+    let pub_eax_caller = asm(|a| {
+        a.sub(esp, 0x10).unwrap(); // 0
+        a.lea(ecx, ptr(esp + 4)).unwrap(); // 1
+        a.call(BASE + H as u64).unwrap(); // 2
+        a.mov(dword_ptr(G), eax).unwrap(); // 3
+        a.mov(dword_ptr(esp + 4), 1u32).unwrap(); // 4
+        a.mov(eax, dword_ptr(esp + 4)).unwrap(); // 5
+        a.add(esp, 0x10).unwrap();
+        a.ret().unwrap();
+    });
+    assert_fpo_escapes(
+        "selfrec_ret_ptr_deref",
+        &pub_eax_caller,
+        &[4, 5],
+        &[(
+            H,
+            asm_at(H, |a| {
+                let mut base = a.create_label();
+                a.test(edx, edx).unwrap();
+                a.jz(base).unwrap();
+                a.push(ebp).unwrap();
+                a.mov(ebp, esp).unwrap();
+                a.push(ecx).unwrap();
+                a.dec(edx).unwrap();
+                a.call(BASE + H as u64).unwrap();
+                a.mov(eax, dword_ptr(eax)).unwrap();
+                a.mov(esp, ebp).unwrap();
+                a.pop(ebp).unwrap();
+                a.ret().unwrap();
+                a.set_label(&mut base).unwrap();
+                a.lea(eax, ptr(ebp - 4)).unwrap();
+                a.ret().unwrap();
+            }),
+        )],
+    );
+    // 15. `K` captures `H`'s own `EBP` globally BEFORE `H` spills `&local` into
+    // `[ebp - 4]`, then `L` reads `[captured_ebp - 4]` and publishes it.
+    const L: u32 = 0x1400;
+    assert_fpo_escapes(
+        "own_ebp_captured_then_spill",
+        &fpo_ecx_caller,
+        &[3, 4],
+        &[
+            (
+                H,
+                asm_at(H, |a| {
+                    a.push(ebp).unwrap();
+                    a.mov(ebp, esp).unwrap();
+                    a.sub(esp, 8).unwrap();
+                    a.push(ebx).unwrap();
+                    a.mov(ebx, ecx).unwrap();
+                    a.xor(ecx, ecx).unwrap();
+                    a.call(BASE + K as u64).unwrap();
+                    a.mov(dword_ptr(ebp - 4), ebx).unwrap();
+                    a.xor(ebx, ebx).unwrap();
+                    a.call(BASE + L as u64).unwrap();
+                    a.pop(ebx).unwrap();
+                    a.mov(esp, ebp).unwrap();
+                    a.pop(ebp).unwrap();
+                    a.ret().unwrap();
+                }),
+            ),
+            (
+                K,
+                asm_at(K, |a| {
+                    a.mov(dword_ptr(G), ebp).unwrap();
+                    a.ret().unwrap();
+                }),
+            ),
+            (
+                L,
+                asm_at(L, |a| {
+                    a.mov(eax, dword_ptr(G)).unwrap();
+                    a.mov(eax, dword_ptr(eax - 4)).unwrap();
+                    a.mov(dword_ptr(G + 4), eax).unwrap();
+                    a.ret().unwrap();
+                }),
+            ),
+        ],
+    );
+}
