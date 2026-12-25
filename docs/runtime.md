@@ -79,7 +79,7 @@ Static `global_asm!` in the DLL, so EC code by image (`SHIM` recipe 4). Each loa
 1. Clear dirty private FPCR bits (§5b).
 2. `InSimulation=0`, then a late check of **only the doorbell's low 32 bits** (`ldr w`) → `brk` (`Module.S:62-66, 99-102`). Pending Armor bits wait for the next entry.
 3. `ldursw [x9,#-4]` vs `blr x16` picks between the entry thunk and a return.
-4. An 8-byte-aligned SP goes through the x64 `ret` page (`Module.cpp:810-813`, not `EC_CODE`).
+4. Both paths pass `x4 = RSP + 8` (above the return address, so entry thunks read stack arguments 5+ at `[x4, #0x20]`): an 8-mod-16 SP pops `lr` and advances `sp` by 8, while a 16-byte-aligned SP keeps the return address at `[sp]` and sets `lr` to the x64 `ret` page (`Module.cpp:810-813`, not `EC_CODE`).
 
 ### 2.2 Function exports (16)
 

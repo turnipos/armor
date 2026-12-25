@@ -2828,6 +2828,48 @@ const _: () = {
     assert!(off(W_IN_SIM) - off(W_POLL) == 40);
 };
 
+/// Shared AArch64 assembly sequence preparing an ARM64EC entry-thunk call or
+/// exit-thunk return (`x9` = EC target, guest `sp` live -> `x16` = target PC,
+/// 16-byte-aligned `sp`, `lr`, and `x4 = orig_sp + 8` for entry thunks).
+///
+/// Used by both `armor-arm64ec`'s `armor_ec_call` and `armor-exec`'s execution
+/// regression test so the production sequence and the test cannot drift.
+/// `$load_x64_ret` is the assembly snippet that loads `ARMOR_X64_RET` into `lr`
+/// when `sp` is already 16-byte aligned (`sp % 16 == 0`).
+#[macro_export]
+macro_rules! ec_call_prepare_asm {
+    ($load_x64_ret:expr) => {
+        concat!(
+            "  ldur w16, [x9, #-4]\n",
+            "  movz w17, #0x0200\n",
+            "  movk w17, #0xd63f, lsl #16\n",
+            "  cmp w16, w17\n",
+            "  b.eq 1f\n",
+            "  sxtw x16, w16\n",
+            "  and x16, x16, #-4\n",
+            "  add x16, x9, x16\n",
+            // Entry thunks read x64 stack arguments through x4 = orig_sp + 8
+            // (`ldr x4, [x4, #0x20]` for the fifth); x4 (R10's home) is volatile.
+            "  mov x4, sp\n",
+            "  tbz x4, #3, 2f\n",
+            // Pop through a copy: SP itself must be 16-byte aligned as a base register.
+            "  ldr lr, [x4], #8\n",
+            "  mov sp, x4\n",
+            "  b 4f\n",
+            "2:\n",
+            // Return address stays at [sp] for `ARMOR_X64_RET`'s `ret`; advance x4 past
+            // it so entry thunks still read stack arguments 5+ at `[x4, #0x20]`.
+            "  add x4, x4, #8\n",
+            $load_x64_ret,
+            "\n",
+            "  b 4f\n",
+            "1:\n",
+            "  mov x16, x9\n",
+            "4:\n",
+        )
+    };
+}
+
 /// Persistent 128-byte (2-cache-line) per-target direct ARM64EC entry-thunk
 /// stub placed in an island's non-discarded EC band (`[ISLAND_HDR, PERSIST_EC_BYTES)`).
 ///
@@ -3869,7 +3911,7 @@ mod tests {
                     fpcr_cleared = true;
                 } else if w == 0xf85f_809e {
                     // ldur lr, [x4, #-8]
-                    assert_eq!(x[4].wrapping_sub(8), STACK_8);
+                    assert_eq!(x[4].wrapping_sub(8), sp_init);
                     x[30] = RET_ON_STACK;
                 } else if w == 0x089f_fe3f {
                     assert_eq!(x[17], AREA_BASE);
@@ -4048,6 +4090,22 @@ mod tests {
                     }
                 }
             }
+
+            // 8. Non-8-byte-aligned SP edge cases (`sp % 16 == 4` and `12`):
+            //    verify `add x4, sp, #8` + `tbnz x4, #3` flips bit 3 identically
+            //    to `tbz orig_sp, #3` with no carry corruption from bits 0..2.
+            let sp_mod4 = STACK_16 + 4;
+            let r4 = run(&stub, 0x1f80, 0, sp_mod4, 0);
+            assert_eq!(r4.exit, "entry_thunk");
+            assert_eq!((r4.x4, r4.sp, r4.lr), (sp_mod4 + 8, sp_mod4, X64_RET_VAL));
+
+            let sp_mod12 = STACK_8 + 4;
+            let r12 = run(&stub, 0x1f80, 0, sp_mod12, 0);
+            assert_eq!(r12.exit, "entry_thunk");
+            assert_eq!(
+                (r12.x4, r12.sp, r12.lr),
+                (sp_mod12 + 8, sp_mod12 + 8, RET_ON_STACK)
+            );
         }
     }
 }

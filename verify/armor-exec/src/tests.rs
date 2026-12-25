@@ -13191,10 +13191,11 @@ struct EcThunkCapture {
     ret_rax: u64,
 }
 
-// Faithful AArch64 execution harness for `armor_ec_call` (`crates/armor-arm64ec/src/ec.rs`)
-// + a real ARM64EC entry thunk with a signed relative offset at `[target - 4]`.
-// Runs on real guest stack memory while preserving the host thread's stack and
-// callee-saved registers.
+// AArch64 execution harness that expands `armor_runtime::ec_call_prepare_asm!`
+// (the exact entry-thunk preparation sequence assembled into `armor_ec_call` in
+// `crates/armor-arm64ec/src/ec.rs`) and branches into a real ARM64EC entry thunk
+// with a signed relative offset at `[target - 4]`. Runs on real guest stack
+// memory while preserving the host thread's stack and callee-saved registers.
 core::arch::global_asm!(
     ".balign 16",
     "_test_armor_ec_call_bridge:",
@@ -13211,27 +13212,7 @@ core::arch::global_asm!(
     "  ldp x0, x1, [x3]",      // RCX, RDX
     "  ldp x2, x3, [x3, #16]", // R8, R9
     "  adr x9, L_test_ec_target",
-    // Exact `armor_ec_call` entry-thunk sequence (`crates/armor-arm64ec/src/ec.rs`):
-    "  ldur w16, [x9, #-4]",
-    "  movz w17, #0x0200",
-    "  movk w17, #0xd63f, lsl #16",
-    "  cmp w16, w17",
-    "  b.eq 1f",
-    "  sxtw x16, w16",
-    "  and x16, x16, #-4",
-    "  add x16, x9, x16",
-    "  mov x4, sp",
-    "  tbz x4, #3, 2f",
-    "  ldr lr, [x4], #8",
-    "  mov sp, x4",
-    "  b 4f",
-    "2:",
-    "  add x4, x4, #8",
-    "  mov lr, x21",
-    "  b 4f",
-    "1:",
-    "  mov x16, x9",
-    "4:",
+    armor_runtime::ec_call_prepare_asm!("  mov lr, x21"),
     "  br x16",
     "",
     ".balign 4",
@@ -13295,7 +13276,8 @@ unsafe extern "C" {
 /// Regression test for misaligned x64→ARM64EC entry-thunk calls (5, 6, and 8
 /// arguments, both aligned `sp % 16 == 8` and misaligned `sp % 16 == 0` at
 /// thunk entry): executes real translated x86-64 callers via `armor-runtime`,
-/// dispatches into a real AArch64 ARM64EC entry thunk through `armor_ec_call`,
+/// dispatches into a real AArch64 ARM64EC entry thunk through the shared
+/// `armor_runtime::ec_call_prepare_asm!` sequence used by `armor_ec_call`,
 /// verifies every stack argument `[x4, #0x20..#0x38]` and 16-byte thunk SP
 /// alignment, and completes misaligned returns through a real translated
 /// `ARMOR_X64_RET` (`0xc3` `ret`) page back into the x86-64 caller.
@@ -13427,7 +13409,7 @@ fn arm64ec_entry_thunk_5_6_8_args_aligned_and_misaligned_rsp() {
                 "SP alignment at thunk entry"
             );
 
-            // Step 2: execute real `armor_ec_call` + real AArch64 ARM64EC entry thunk.
+            // Step 2: execute the shared `ec_call_prepare_asm!` sequence + real AArch64 entry thunk.
             let reg_args = [
                 thread.state.gpr[1], // RCX
                 thread.state.gpr[2], // RDX

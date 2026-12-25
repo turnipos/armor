@@ -10,8 +10,8 @@
 //!   4 bytes before it. A return into EC code lands right after the exit
 //!   thunk's `blr x16` (`0xd63f0200`).
 //! - Entry thunks expect the target in x9, the x64 return address in lr
-//!   (popped off the x64 stack unless that would misalign SP) and x4 = RSP
-//!   after that pop, for stack arguments.
+//!   (popped off the x64 stack unless that would misalign SP) and x4 = RSP + 8
+//!   (above the return address, on both paths), for stack arguments.
 
 use super::{HANDLE, NTSTATUS, PVOID, STATUS_SUCCESS, line, teb, tid};
 use crate::armor::{WineHost, current_process, virt_alloc};
@@ -2124,32 +2124,9 @@ global_asm!(
     // thunk return (x16 = target PC, 16-byte-aligned SP, LR, x4) while still
     // in simulation, then leave simulation and check the doorbell before br.
     "armor_ec_call:",
-    "  ldur w16, [x9, #-4]",
-    "  movz w17, #0x0200",
-    "  movk w17, #0xd63f, lsl #16",
-    "  cmp w16, w17",
-    "  b.eq 1f",
-    "  sxtw x16, w16",
-    "  and x16, x16, #-4",
-    "  add x16, x9, x16",
-    // Entry thunks read x64 stack arguments through x4 = RSP (`ldr x4,
-    // [x4, #0x20]` for the fifth); x4 (R10's home) is volatile in the x64 ABI.
-    "  mov x4, sp",
-    "  tbz x4, #3, 2f",
-    // Pop through a copy: SP itself must be 16-byte aligned as a base register.
-    "  ldr lr, [x4], #8",
-    "  mov sp, x4",
-    "  b 4f",
-    "2:",
-    // Return address stays at [sp] for `ARMOR_X64_RET`'s `ret`; advance x4 past
-    // it so entry thunks still read stack arguments 5+ at `[x4, #0x20]`.
-    "  add x4, x4, #8",
-    "  adrp lr, ARMOR_X64_RET",
-    "  ldr lr, [lr, :lo12:ARMOR_X64_RET]",
-    "  b 4f",
-    "1:",
-    "  mov x16, x9",
-    "4:",
+    armor_runtime::ec_call_prepare_asm!(
+        "  adrp lr, ARMOR_X64_RET\n  ldr lr, [lr, :lo12:ARMOR_X64_RET]"
+    ),
     "  ldr x17, [x18, #{teb_area}]",
     // Sequentially consistent Store-Release (InSimulation=0) -> Load-Acquire (doorbell)
     // enforces the §5.5 late suspend check without a pipeline-draining `dmb ish`.

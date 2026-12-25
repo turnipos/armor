@@ -330,30 +330,6 @@ pub const fn choose_reset_sp(
     Some(top)
 }
 
-/// Reference model of `armor_ec_call` / `direct_ec_stub` entry-thunk ABI
-/// preparation: given guest `sp` right after x64 `CALL` (or misaligned inline
-/// syscall) and the `ARMOR_X64_RET` (`0xc3`) page address, returns
-/// `(ec_sp, x4, lr)` passed into the ARM64EC entry thunk:
-/// - Aligned x64 caller (`sp % 16 == 8`): pops the 8-byte return address from
-///   `[sp]` into `lr` and advances both `ec_sp` and `x4` by 8 (`ec_sp % 16 == 0`).
-/// - Misaligned x64 caller (`sp % 16 == 0`): keeps `ec_sp = sp` (16-byte aligned,
-///   with the return address still at `[ec_sp]`), sets `lr = x64_ret` so the
-///   thunk returns through x64 `ret`, and still advances `x4 = sp + 8` so the
-///   entry thunk reads stack arguments 5+ at `[x4, #0x20]` past the 32-byte home space.
-pub fn prepare_ec_entry_thunk_call(
-    sp: u64,
-    x64_ret: u64,
-    read_u64: impl Fn(u64) -> u64,
-) -> (u64, u64, u64) {
-    let x4 = sp.wrapping_add(8);
-    if (sp & 8) != 0 {
-        let lr = read_u64(sp);
-        (x4, x4, lr)
-    } else {
-        (sp, x4, x64_ret)
-    }
-}
-
 /// True when `sp` lies on this thread's emulator stack `[stack_limit, stack_base]`
 /// (Case 7 / I8 fault detector in `armor_reset_inner`).
 pub const fn is_emulator_stack_fault(sp: u64, stack_limit: u64, stack_base: u64) -> bool {
@@ -978,89 +954,5 @@ mod tests {
         );
         let av = pack_fault_meta(0xC000_0005, 8, 2);
         assert_eq!(unpack_fault_meta(av), (0xC000_0005, 8, true));
-    }
-
-    #[test]
-    fn ec_entry_thunk_call_preserves_5_6_8_stack_args_aligned_and_misaligned() {
-        const X64_RET: u64 = 0x7ff7_9999_0000;
-        const RET_ADDR: u64 = 0x0001_4000_5678;
-        const STACK_BASE: u64 = 0x0010_0000;
-
-        for arity in [5usize, 6, 8] {
-            for misaligned in [false, true] {
-                let mut mem = [0u8; 0x200];
-                // Pre-CALL RSP: 16-byte aligned for standard x64 callers,
-                // 8-mod-16 for misaligned callers (e.g. Denuvo inline syscalls).
-                let pre_call_rsp = STACK_BASE + if misaligned { 0x88 } else { 0x80 };
-                let post_call_rsp = pre_call_rsp - 8;
-                assert_eq!(post_call_rsp & 15, if misaligned { 0 } else { 8 });
-
-                let write64 = |buf: &mut [u8], va: u64, val: u64| {
-                    let off = (va - STACK_BASE) as usize;
-                    buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
-                };
-                let read64 = |buf: &[u8], va: u64| -> u64 {
-                    let off = (va - STACK_BASE) as usize;
-                    u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
-                };
-
-                // Push return address at [post_call_rsp].
-                write64(&mut mem, post_call_rsp, RET_ADDR);
-                // Poison the 32-byte x64 home space [pre_call_rsp + 0x00..0x20)
-                // so an off-by-8 x4 shift immediately reads poison instead of arg 5.
-                for slot in 0..4u64 {
-                    write64(
-                        &mut mem,
-                        pre_call_rsp + slot * 8,
-                        0xdead_beef_0000_0000 | slot,
-                    );
-                }
-                // Populate stack arguments 5..=arity at [pre_call_rsp + 0x20..].
-                for idx in 4..arity {
-                    let arg_val =
-                        0x5000_0000_0000_0000u64 | ((arity as u64) << 8) | (idx as u64 + 1);
-                    write64(
-                        &mut mem,
-                        pre_call_rsp + 0x20 + ((idx - 4) as u64) * 8,
-                        arg_val,
-                    );
-                }
-
-                let (ec_sp, x4, lr) =
-                    prepare_ec_entry_thunk_call(post_call_rsp, X64_RET, |va| read64(&mem, va));
-
-                // ARM64EC entry thunk always receives a 16-byte aligned SP.
-                assert_eq!(ec_sp & 15, 0, "arity={arity} misaligned={misaligned}");
-                // x4 always points to the 32-byte home space above the return address.
-                assert_eq!(x4, pre_call_rsp, "arity={arity} misaligned={misaligned}");
-
-                // Entry thunk reads stack arguments 5..=arity from [x4 + 0x20..].
-                for idx in 4..arity {
-                    let got = read64(&mem, x4 + 0x20 + ((idx - 4) as u64) * 8);
-                    let want = 0x5000_0000_0000_0000u64 | ((arity as u64) << 8) | (idx as u64 + 1);
-                    assert_eq!(
-                        got,
-                        want,
-                        "arg {} shifted (arity={arity} misaligned={misaligned})",
-                        idx + 1
-                    );
-                }
-
-                // Verify clean return: aligned returns directly to RET_ADDR;
-                // misaligned returns via X64_RET (`ret`), popping [ec_sp] -> RET_ADDR
-                // and restoring RSP to pre_call_rsp.
-                if misaligned {
-                    assert_eq!(lr, X64_RET);
-                    assert_eq!(ec_sp, post_call_rsp);
-                    let popped_ret = read64(&mem, ec_sp);
-                    let restored_rsp = ec_sp + 8;
-                    assert_eq!(popped_ret, RET_ADDR);
-                    assert_eq!(restored_rsp, pre_call_rsp);
-                } else {
-                    assert_eq!(lr, RET_ADDR);
-                    assert_eq!(ec_sp, pre_call_rsp);
-                }
-            }
-        }
     }
 }
