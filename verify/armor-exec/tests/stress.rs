@@ -130,8 +130,9 @@ fn eight_threads_share_a_flushing_cache() {
                 st.fuel = u64::MAX / 2;
                 let r = cache.run(&mut t, fetch, Some(DONE));
                 let out = (r, t.state.gpr[0], t.state.gpr[1], t.state.rip);
-                cache.detach(t);
-                (b0, out)
+                // Return `t` still attached so `ringer` never writes to a
+                // detached `CpuState` reclaimed from `limbo_threads` on flush.
+                (b0, t, out)
             }));
         }
         let ptrs: Vec<usize> = runners.iter().map(|r| r.recv().unwrap()).collect();
@@ -159,9 +160,8 @@ fn eight_threads_share_a_flushing_cache() {
             let mut i = 0usize;
             while !stop.load(Ordering::Relaxed) {
                 let p = ptrs[i % ptrs.len()] as *mut CpuState;
-                // SAFETY: runner states stay registered until their thread
-                // detaches; detached memory waits in limbo (never freed
-                // before the cache drops), so a late ring is harmless.
+                // SAFETY: every runner keeps its attached `Thread` alive until
+                // after `ringer.join()`, so every `p` stays valid here.
                 unsafe {
                     armor_runtime::rt::word(p, armor_runtime::rt::W_POLL)
                         .fetch_or(armor_runtime::rt::DOORBELL, Ordering::AcqRel);
@@ -175,7 +175,8 @@ fn eight_threads_share_a_flushing_cache() {
         stop.store(true, Ordering::Relaxed);
         let chaos_rounds = chaos.join().unwrap();
         let rings = ringer.join().unwrap();
-        for (b0, (r, rax, rcx, rip)) in results {
+        for (b0, t, (r, rax, rcx, rip)) in results {
+            cache.detach(t);
             assert_eq!(r, Stop::Done, "thread from block {b0}");
             assert_eq!((rcx, rip), (0, DONE));
             assert_eq!(rax, model(b0, steps).0, "thread from block {b0}");

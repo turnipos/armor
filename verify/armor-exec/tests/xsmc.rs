@@ -178,13 +178,11 @@ fn cross_thread_rounds(cfg: Config, rounds: u32, wait: Duration) -> u32 {
     let cache = Cache::new(host, cfg).unwrap();
     let fetch = fetcher(&m);
     let started = AtomicBool::new(false);
-    let runner_state = AtomicU64::new(0);
     let mut timeouts = 0u32;
     std::thread::scope(|sc| {
         let runner = sc.spawn(|| {
             let _armed = arm(&cache, &m);
             let mut t = cache.attach().unwrap();
-            runner_state.store(&*t.state as *const CpuState as u64, Release);
             let mut stack = vec![0u64; 512];
             let top = stack.len() - 8;
             stack[top] = STOP;
@@ -242,12 +240,7 @@ fn cross_thread_rounds(cfg: Config, rounds: u32, wait: Duration) -> u32 {
         while !runner.is_finished() {
             if t0.elapsed() > wait {
                 stuck.store(true, Release);
-                let p = runner_state.load(Acquire) as *mut CpuState;
-                // SAFETY: the runner's state stays registered until it detaches.
-                unsafe {
-                    armor_runtime::rt::word(p, armor_runtime::rt::W_POLL)
-                        .fetch_or(armor_runtime::rt::DOORBELL, Release);
-                }
+                cache.signal_all(armor_runtime::rt::DOORBELL);
             }
             std::thread::sleep(Duration::from_millis(1));
         }
