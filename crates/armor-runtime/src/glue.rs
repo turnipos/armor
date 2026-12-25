@@ -1448,14 +1448,15 @@ pub fn build_full(
     // from a region's cold `cold_arm_fp_stub` immediately before `slow_stub`, so
     // `lr` points at `b entry` (+4) and `slow_stub` sits at `lr + 4`. Handles
     // both fresh `Int -> SSE` (saving host FPCR and, when `!live_fpsr`, host
-    // FPSR) and bidirectional `!live_fpsr` `x87 -> SSE` (folding x87 FPSR.IOC
-    // into `x87_fsw.IE` and clearing FPSR). Bounces to `slow_stub` (`lr + 4`)
-    // if any MXCSR exception is unmasked (#XM) or if `live_fpsr` transitions
-    // out of x87. Flag-free: preserves NZCV, SP, and all guest homes.
+    // FPSR) and bidirectional `x87 -> SSE` in both `!live_fpsr` and `live_fpsr`
+    // modes (folding x87 FPSR.IOC into `x87_fsw.IE` and clearing/restoring
+    // FPSR from `[HOST_SP, HOST_FP + 8]`). Bounces to `slow_stub` (`lr + 4`)
+    // only if any MXCSR exception is unmasked (#XM). Flag-free: preserves NZCV,
+    // SP, and all guest homes.
     let arm_fp = a.offset();
     let arm_fp_slow = a.label();
     let arm_fp_from_int = a.label();
-    let arm_fp_clear_fpsr = a.label();
+    let arm_fp_after_fsw = a.label();
     let arm_fp_set_fpcr = a.label();
     let arm_fp_have_fpcr = a.label();
     let arm_fp_skip_msr = a.label();
@@ -1496,26 +1497,18 @@ pub fn build_full(
         rt: x(14),
         target: arm_fp_from_int,
     });
+    // Transitioning `x87 (0x0100) -> SSE`: fold x87 `FPSR.IOC` into `x87_fsw.IE`
+    // and isolate hardware `FPSR` so x87 sticky bits never leak into SSE `MXCSR`.
+    a.push(Inst::MrsFp {
+        reg: FpReg::Fpsr,
+        rd: x(9),
+    });
     if live_fpsr {
-        a.push(Inst::B(arm_fp_slow));
-    } else {
-        // Transitioning `x87 -> SSE` in non-live-FPSR mode: fold `FPSR.IOC` into
-        // `x87_fsw.IE`, clear `FPSR`, and preserve saved host `(FPCR, FPSR)`.
-        a.push(Inst::MrsFp {
-            reg: FpReg::Fpsr,
-            rd: x(9),
-        });
-        a.push(Inst::Cbz {
-            nz: false,
-            sz: Sz::X,
-            rt: x(9),
-            target: arm_fp_set_fpcr,
-        });
         a.push(Inst::Tbz {
             nz: false,
             rt: x(9),
             bit: 0,
-            target: arm_fp_clear_fpsr,
+            target: arm_fp_after_fsw,
         });
         a.push(ldr16(x(10), STATE, state::X87_FSW));
         a.push(Inst::LogImm {
@@ -1526,7 +1519,55 @@ pub fn build_full(
             imm: 1,
         });
         a.push(str16(x(10), STATE, state::X87_FSW));
-        a.bind(arm_fp_clear_fpsr);
+        a.bind(arm_fp_after_fsw);
+        // Restore the SSE/EC FPSR saved on `Int/SSE -> x87` entry (`0` in the
+        // common case; non-zero when EC entered with live sticky flags or `IDC`).
+        // Skip the serializing `msr` whenever hardware `FPSR` already matches.
+        a.push(ldr(x(10), STATE, state::HOST_SP));
+        a.push(ldr(x(11), x(10), HOST_FP as u32 + 8));
+        a.push(Inst::Alu {
+            op: AluOp::Eor,
+            sz: Sz::X,
+            rd: x(10),
+            rn: x(9),
+            rm: x(11),
+            shift: Shift::Lsl,
+            amt: 0,
+        });
+        a.push(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x(10),
+            target: arm_fp_set_fpcr,
+        });
+        a.push(Inst::MsrFp {
+            reg: FpReg::Fpsr,
+            rn: x(11),
+        });
+        a.push(Inst::B(arm_fp_set_fpcr));
+    } else {
+        a.push(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: x(9),
+            target: arm_fp_set_fpcr,
+        });
+        a.push(Inst::Tbz {
+            nz: false,
+            rt: x(9),
+            bit: 0,
+            target: arm_fp_after_fsw,
+        });
+        a.push(ldr16(x(10), STATE, state::X87_FSW));
+        a.push(Inst::LogImm {
+            op: LogOp::Orr,
+            sz: Sz::W,
+            rd: x(10),
+            rn: x(10),
+            imm: 1,
+        });
+        a.push(str16(x(10), STATE, state::X87_FSW));
+        a.bind(arm_fp_after_fsw);
         a.push(Inst::MsrFp {
             reg: FpReg::Fpsr,
             rn: PReg::ZR,
@@ -1609,12 +1650,14 @@ pub fn build_full(
 
     // arm_x87 (in-register x87 FPCR/FPSR arming): called via `bl glue.arm_x87`
     // from a pure-x87 region's cold `cold_arm_fp_stub` immediately before
-    // `slow_stub`. Handles both fresh `Int -> x87` (saving host FPCR+FPSR) and
-    // bidirectional `!live_fpsr` `SSE -> x87` (folding SSE FPSR into `MXCSR`,
-    // clearing FPSR, arming x87 FPCR, and writing `OFF_FP_ARMED = 0x0100`).
-    // Zero JIT exits, zero `NZCV` clobber.
+    // `slow_stub`. Handles both fresh `Int -> x87` (saving host/live FPCR+FPSR)
+    // and bidirectional `SSE -> x87` in both `!live_fpsr` and `live_fpsr` modes
+    // (folding SSE FPSR into `MXCSR`, refreshing `[HOST_SP, HOST_FP + 8]` with
+    // `FPSR.IDC` when `w14 & 2 != 0`, clearing FPSR, arming x87 FPCR, and
+    // writing `OFF_FP_ARMED = 0x0100`). Zero JIT exits, zero `NZCV` clobber.
     let arm_x87 = a.offset();
     let arm_x87_from_int = a.label();
+    let arm_x87_after_save = a.label();
     let arm_x87_read_fpcr = a.label();
     let arm_x87_have_fpcr = a.label();
     let arm_x87_skip_msr = a.label();
@@ -1625,16 +1668,33 @@ pub fn build_full(
         rt: x(14),
         target: arm_x87_from_int,
     });
-    a.push(Inst::Tbz {
-        nz: true,
-        rt: x(14),
-        bit: 1,
-        target: arm_fp_slow,
-    });
     a.push(Inst::MrsFp {
         reg: FpReg::Fpsr,
         rd: x(9),
     });
+    if live_fpsr {
+        // In live-FPSR mode (`w14 & 2 != 0`), bits 4:0 are folded into
+        // `CpuState.mxcsr` below; preserve only `FPSR.IDC` (bit 7 = EC `DE`)
+        // in `[HOST_SP, HOST_FP + 8]` so subsequent `x87 -> SSE` and `glue::save`
+        // restore `0` in the common case (0 `msr fpsr` on clean x87 returns)
+        // while never losing EC `IDC` or reviving stale saved flags after `ldmxcsr`.
+        a.push(Inst::Tbz {
+            nz: false,
+            rt: x(14),
+            bit: 1,
+            target: arm_x87_after_save,
+        });
+        a.push(ldr(x(10), STATE, state::HOST_SP));
+        a.push(Inst::LogImm {
+            op: LogOp::And,
+            sz: Sz::W,
+            rd: x(11),
+            rn: x(9),
+            imm: 0x80,
+        });
+        a.push(str(x(11), x(10), HOST_FP as u32 + 8));
+        a.bind(arm_x87_after_save);
+    }
     a.push(Inst::Cbz {
         nz: false,
         sz: Sz::X,
@@ -3461,7 +3521,8 @@ mod tests {
                 - super::build_opts(true, false).unwrap().code.len(),
             48
         );
-        // With `shared_lookup != 0`, asm L2 probe + arm_x87 stay well inside GLUE_AREA (4096 B).
+        // With `shared_lookup != 0`, asm L2 probe + arm_x87 stay well inside GLUE_AREA (4096 B)
+        // in both `!live_fpsr` and `live_fpsr` modes.
         let with_l2 = super::build_full(
             true,
             true,
@@ -3477,6 +3538,22 @@ mod tests {
             with_l2.code.len() <= 2048,
             "glue too large: {}",
             with_l2.code.len()
+        );
+        let with_l2_live = super::build_full(
+            true,
+            true,
+            true,
+            0x0000_1234_5678_9000,
+            true,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(
+            with_l2_live.code.len() <= 2048,
+            "live_fpsr glue too large: {}",
+            with_l2_live.code.len()
         );
         // LRCPC2 folds 3 `add + ldapr` pairs into 3 `ldapur` instructions (-12 B).
         let no_lrcpc2 = super::build_full(

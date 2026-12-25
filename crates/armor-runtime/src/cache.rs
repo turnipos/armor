@@ -1810,6 +1810,12 @@ pub struct Stats {
     /// using countdown live-exit-flag materialization (`result_exit_flags`).
     pub counted_chunks: AtomicU64,
     pub counted_chunk_exit_flags: AtomicU64,
+    /// Total dispatcher entries into translated code (`host.enter` calls).
+    pub dispatches: AtomicU64,
+    /// Slow-path Rust dispatches re-entering an already-compiled non-checked
+    /// FP/x87 region with `site == 0` and no poll pending (`arm_fp_slow` /
+    /// missing `cold_arm_fp_stub` bounces).
+    pub fp_arm_slow: AtomicU64,
 }
 
 impl Stats {
@@ -1829,7 +1835,8 @@ impl Stats {
              disk_files_loaded={} disk_segments_loaded={} disk_load_ms={} disk_saved={} disk_files_saved={} \
              ckpts={} ckpt_ms={} ckpt_max_ms={} disk_appends={} disk_tombstones={} ckpt_fresh={} \
              ckpt_deferred={} disk_rewrites={} disk_verified_loaded={} disk_verified={} disk_verify_miss={} \
-             hot_kb={} cold_kb={} st_compiles={} st_flushes={} st_flushed={} st_flush_ms={}\n",
+             hot_kb={} cold_kb={} st_compiles={} st_flushes={} st_flushed={} st_flush_ms={} \
+             dispatches={} fp_arm_slow={}\n",
             r(&self.compiles),
             r(&self.translations),
             r(&self.discarded),
@@ -1871,6 +1878,8 @@ impl Stats {
             r(&self.st_tso_flushes),
             r(&self.st_tso_flushed_blocks),
             ms(&self.st_tso_flush_ns),
+            r(&self.dispatches),
+            r(&self.fp_arm_slow),
         )
     }
 }
@@ -5748,7 +5757,17 @@ impl<H: Host> Cache<H> {
         fetch: &dyn Fn(u64, &mut [u8]) -> usize,
         stop: Option<u64>,
     ) -> Stop {
+        let mut after_exit = false;
+        let mut prev_unmasked = false;
+        let mut prev_checked = false;
+        let mut prev_reason: Option<Reason> = None;
         loop {
+            // SAFETY: `st` is this thread's registered `CpuState`; `W_XPWL`
+            // points at a valid `AtomicU32`.
+            let poll_pending = unsafe {
+                (*((*st).rt[W_XPWL] as *const AtomicU32)).load(Ordering::Relaxed) != 0
+                    || word(st, W_POLL).load(Ordering::Relaxed) != 0
+            };
             if let Some(s) = self.serve_poll(st, maint_ticks) {
                 return s;
             }
@@ -5796,14 +5815,26 @@ impl<H: Host> Cache<H> {
                     let info = self.region_of_entry(e);
                     let (pub_seq, reused) = info.pub_seq_reused();
                     if !info.checked() {
+                        let uses_fp = info.uses_fp();
+                        let pure_x87 = info.pure_x87();
+                        if after_exit
+                            && prev_reason == Some(Reason::Exit)
+                            && !poll_pending
+                            && !prev_unmasked
+                            && !prev_checked
+                            && site == 0
+                            && (uses_fp || pure_x87)
+                        {
+                            self.stats.fp_arm_slow.fetch_add(1, Ordering::Relaxed);
+                        }
                         Target {
                             entry: e,
                             pub_seq,
                             reused,
                             checked: false,
                             has_call: false,
-                            uses_fp: info.uses_fp(),
-                            pure_x87: info.pure_x87(),
+                            uses_fp,
+                            pure_x87,
                             l1_host: info.l1_host(),
                         }
                     } else {
@@ -5953,6 +5984,7 @@ impl<H: Host> Cache<H> {
                     s.mxcsr &= !armor_core::backend::fpenv::fpsr_to_mxcsr(hw_fpsr);
                 }
             }
+            self.stats.dispatches.fetch_add(1, Ordering::Relaxed);
             // SAFETY: `entry` is a published region; the state holds the glue
             // addresses its exits use.
             unsafe { self.host.enter(self.glue.enter, st) };
@@ -5964,6 +5996,10 @@ impl<H: Host> Cache<H> {
             }
             self.host.trace("exit", s.rip, s.reason);
             let reason = Reason::from_u64(s.reason);
+            after_exit = true;
+            prev_unmasked = unmasked;
+            prev_checked = tgt.checked;
+            prev_reason = reason;
             if let Some(stop) = self.handle_exit(s) {
                 return stop;
             }
