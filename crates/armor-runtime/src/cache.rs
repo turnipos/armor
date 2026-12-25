@@ -171,6 +171,19 @@ fn island_end_overlapping(off: usize, len: usize, arena_size: usize) -> Option<u
     None
 }
 
+/// Max guest bytes read by same-page cold-target dead-flag lookahead
+/// (`quick_entry_flags_live`) and the corresponding lower-bound widening on
+/// exact-range `flag_deps_by_target` invalidations.
+const COLD_FLAG_LOOKAHEAD: usize = 48;
+/// Minimum hot bytes published in the active arena before post-warmup dead-code
+/// arena compaction can trigger (`24 MiB`; smaller games never flush early).
+const COMPACT_MIN_HOT_BYTES: u64 = 24 << 20;
+/// Quiet window after the last Checked page clears before arena compaction may
+/// trigger, avoiding mid-warmup churn while JIT pages are still promoting/demoting.
+const COMPACT_QUIET_AFTER_CHECKED_NS: u64 = 2_000_000_000;
+/// Minimum interval between post-warmup arena compaction flushes (60 s).
+const COMPACT_COOLDOWN_NS: u64 = 60_000_000_000;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub arena_size: usize,
@@ -1347,6 +1360,12 @@ struct Inner {
     teb_blocks: u64,
     /// Max flush epoch that retired an arena containing `teb_blocks > 0`.
     retired_teb_epoch: u64,
+    /// Hot bytes published in the active arena since the last flush.
+    epoch_hot_bytes: u64,
+    /// Hot bytes of regions unlinked (dead) in the active arena since the last flush.
+    epoch_dead_hot_bytes: u64,
+    /// Regions unlinked in the active arena since the last flush.
+    epoch_unlinks: u64,
 }
 
 // SAFETY: raw L2 table and `RegionInfo` pointers are owned by `Inner` / its slabs
@@ -1817,6 +1836,12 @@ pub struct Stats {
     /// `site == 0` and no poll pending (`arm_fp_slow` / missing
     /// `cold_arm_fp_stub` bounces).
     pub fp_arm_slow: AtomicU64,
+    /// Published regions that chained at least one non-contiguous superblock span.
+    pub superblocks: AtomicU64,
+    /// Guest store PCs marked single-instruction via `mark_single` (inline SMC).
+    pub single_marks: AtomicU64,
+    /// Post-warmup dead-code compaction flushes triggered by maintenance.
+    pub compactions: AtomicU64,
 }
 
 impl Stats {
@@ -1837,7 +1862,7 @@ impl Stats {
              ckpts={} ckpt_ms={} ckpt_max_ms={} disk_appends={} disk_tombstones={} ckpt_fresh={} \
              ckpt_deferred={} disk_rewrites={} disk_verified_loaded={} disk_verified={} disk_verify_miss={} \
              hot_kb={} cold_kb={} st_compiles={} st_flushes={} st_flushed={} st_flush_ms={} \
-             dispatches={} fp_arm_slow={}\n",
+             dispatches={} fp_arm_slow={} superblocks={} single_marks={} compactions={}\n",
             r(&self.compiles),
             r(&self.translations),
             r(&self.discarded),
@@ -1881,6 +1906,9 @@ impl Stats {
             ms(&self.st_tso_flush_ns),
             r(&self.dispatches),
             r(&self.fp_arm_slow),
+            r(&self.superblocks),
+            r(&self.single_marks),
+            r(&self.compactions),
         )
     }
 }
@@ -2102,6 +2130,15 @@ pub struct Cache<H: Host> {
     checked_sweep_ns: AtomicU64,
     /// Guest page address cursor for incremental `maybe_sweep_checked_pages` scans.
     checked_sweep_cursor: AtomicU64,
+    /// `host.now_ns()` when `active_checked` last dropped to 0 (0 if never promoted).
+    last_checked_zero_ns: AtomicU64,
+    /// `host.now_ns()` of the last post-warmup arena compaction flush (0 if never).
+    compact_flush_ns: AtomicU64,
+    /// Fast hint set under `CodeLock` when the active arena crosses dead-code
+    /// compaction thresholds; cleared on flush.
+    compact_pending: AtomicBool,
+    /// Hot-byte threshold for post-warmup compaction (`COMPACT_MIN_HOT_BYTES`).
+    compact_min_hot_bytes: u64,
     /// Small pool of reusable `armor_core::Scratch` + fetch buffers so compiles
     /// avoid heap churn and keep `Cache::compile`'s stack frame tiny (`0 __chkstk`).
     #[allow(clippy::vec_box)]
@@ -2938,6 +2975,9 @@ impl<H: Host> Cache<H> {
             retired_st_epoch: 0,
             teb_blocks: 0,
             retired_teb_epoch: 0,
+            epoch_hot_bytes: 0,
+            epoch_dead_hot_bytes: 0,
+            epoch_unlinks: 0,
         };
         let patch_buf = alloc::vec![0u8; 2 * host.page_size()].into_boxed_slice();
         let st_eligible = cfg.st_tso
@@ -3014,6 +3054,10 @@ impl<H: Host> Cache<H> {
             active_checked: AtomicUsize::new(0),
             checked_sweep_ns: AtomicU64::new(0),
             checked_sweep_cursor: AtomicU64::new(0),
+            last_checked_zero_ns: AtomicU64::new(0),
+            compact_flush_ns: AtomicU64::new(0),
+            compact_pending: AtomicBool::new(false),
+            compact_min_hot_bytes: COMPACT_MIN_HOT_BYTES,
             scratch_pool: CachePadded(SpinLock::new(Vec::new())),
             stats: Stats::default(),
         };
@@ -5478,6 +5522,11 @@ impl<H: Host> Cache<H> {
             if self.active_checked.load(Ordering::Relaxed) != 0 {
                 self.maybe_sweep_checked_pages(st);
             }
+            if self.compact_pending.load(Ordering::Relaxed)
+                && self.active_checked.load(Ordering::Relaxed) == 0
+            {
+                self.maybe_compact_arena(Some(st));
+            }
             self.maybe_tick_maintenance(st, maint_ticks, false);
             return None;
         }
@@ -5536,6 +5585,11 @@ impl<H: Host> Cache<H> {
         }
         if self.active_checked.load(Ordering::Relaxed) != 0 {
             self.maybe_sweep_checked_pages(st);
+        }
+        if self.compact_pending.load(Ordering::Relaxed)
+            && self.active_checked.load(Ordering::Relaxed) == 0
+        {
+            self.maybe_compact_arena(Some(st));
         }
         self.maybe_tick_maintenance(st, maint_ticks, true);
         None
@@ -7187,6 +7241,10 @@ impl<H: Host> Cache<H> {
             // SAFETY: freshly allocated arena space not yet visible in L2 or CodeIndex.
             unsafe { self.write_region(block, pro.bytes(), &c.code, hot, place.cold) };
             self.note_bytes(len, cold_len);
+            g.epoch_hot_bytes = g.epoch_hot_bytes.saturating_add(len as u64);
+            if !c.extra_spans.is_empty() {
+                self.stats.superblocks.fetch_add(1, Ordering::Relaxed);
+            }
             g.arenas[k].metas.push(Meta::new(
                 info_ptr,
                 sites_start,
@@ -7704,10 +7762,10 @@ impl<H: Host> Cache<H> {
                 None => {
                     let allow_ext_flags =
                         masks == MXCSR_ALL_MASKED && !pre_checked && opts.max_insts > 1;
-                    let allow_superblocks = masks == MXCSR_ALL_MASKED
-                        && !pre_checked
-                        && opts.max_insts > 1
-                        && !self.has_single.load(Ordering::Acquire);
+                    // Per-span `single` filtering in `fetch_span_cb` keeps superblocks
+                    // active across unrelated pages even after an inline-SMC `mark_single`.
+                    let allow_superblocks =
+                        masks == MXCSR_ALL_MASKED && !pre_checked && opts.max_insts > 1;
                     let rip_guest_page = rip & !0xfff;
                     let rip_guest_page_end = rip_guest_page.saturating_add(0x1000);
                     let allow_cold_flags = allow_ext_flags
@@ -7729,7 +7787,10 @@ impl<H: Host> Cache<H> {
                         }
                         if let Some(e) = self.lookup(target) {
                             let info = self.region_of_entry(e);
-                            if info.immutable()
+                            // Both immutable RX and SMC-protected (`!checked()`) regions
+                            // are write-watched and drain `flag_deps_by_target` on any
+                            // write/patch/unlink (`invalidate_hit_ex` + `unlink_batch`).
+                            if (info.immutable() || self.cfg.smc)
                                 && !info.checked()
                                 && info.mxcsr_masks == MXCSR_ALL_MASKED
                             {
@@ -7739,14 +7800,14 @@ impl<H: Host> Cache<H> {
                         }
                         // Cold-target same-4KiB-page SMC-safe byte lookahead: `rip`'s 4 KiB
                         // guest page is already tracked and generation-checked (and immutable
-                        // when disk-cached), so reading up to 48 bytes within it computes
-                        // conservative `entry_flags_live` with zero locks or syscalls.
+                        // when disk-cached), so reading up to `COLD_FLAG_LOOKAHEAD` bytes
+                        // within it computes conservative `entry_flags_live` with zero locks.
                         if allow_cold_flags
                             && target >= rip_guest_page
                             && target < rip_guest_page_end
                             && !self.host.is_native(target)
                         {
-                            let mut buf = [0u8; 48];
+                            let mut buf = [0u8; COLD_FLAG_LOOKAHEAD];
                             let want = (rip_guest_page_end - target).min(buf.len() as u64) as usize;
                             let got = fetch(target, &mut buf[..want]);
                             if got > 0 {
@@ -7792,7 +7853,9 @@ impl<H: Host> Cache<H> {
                             if self.is_protect_pending(p) {
                                 0
                             } else if let Some(r) = pg.get(&p) {
-                                if r.guest.is_some()
+                                // Accept both write-protected (`guest.is_some()`) and verified
+                                // immutable RX (`known_rx`) pages, matching `prescan`.
+                                if (r.guest.is_some() || r.known_rx)
                                     && !r.busy
                                     && !r.checked
                                     && r.protect_pending == 0
@@ -7852,6 +7915,17 @@ impl<H: Host> Cache<H> {
                             }
                         } else if !no_unwind.is_empty() {
                             return 0;
+                        }
+                        // Per-span inline-SMC `single` guard: stop strictly before any
+                        // single-instruction PC without disabling superblocks elsewhere.
+                        if self.has_single.load(Ordering::Acquire) {
+                            let single = self.cold.single.lock_with(|| {});
+                            if let Some(&s) = single.range(target..safe_end).next() {
+                                if s == target {
+                                    return 0;
+                                }
+                                safe_end = s;
+                            }
                         }
                         let cap = safe_end.saturating_sub(target) as usize;
                         if cap == 0 {
@@ -8163,6 +8237,12 @@ impl<H: Host> Cache<H> {
                 && stageable
                 && !c.writes_gs_base
                 && !checked
+                && (c.flag_dep_targets.is_empty()
+                    || (tracked.immutable
+                        && c.flag_dep_targets.iter().all(|&(t, _)| {
+                            self.lookup(t)
+                                .is_none_or(|e| self.region_of_entry(e).immutable())
+                        })))
                 && Self::bloom_may_hit(&self.module_bloom, rip, rip.saturating_add(1))
             {
                 debug_assert!(
@@ -8217,14 +8297,14 @@ impl<H: Host> Cache<H> {
             let flag_deps_ok = c.flag_dep_targets.iter().all(|&(dep_rip, used_live)| {
                 if let Some(e) = self.lookup(dep_rip) {
                     let info = self.region_of_entry(e);
-                    info.immutable()
+                    (info.immutable() || self.cfg.smc)
                         && !info.checked()
                         && info.mxcsr_masks == MXCSR_ALL_MASKED
                         && (info.entry_flags_live() & !used_live) == 0
                 } else {
                     // Same-4KiB-page cold lookahead is validated by `pages_unchanged` below
-                    // and invalidated whenever `rip`'s page changes.
-                    dep_rip >= rip_guest_page && dep_rip < rip_guest_page_end
+                    // and invalidated whenever `rip`'s Protected/RX page changes.
+                    !checked && dep_rip >= rip_guest_page && dep_rip < rip_guest_page_end
                 }
             });
             if self.epoch() != epoch
@@ -8538,6 +8618,10 @@ impl<H: Host> Cache<H> {
             }
         }
         self.note_bytes(len, c.code.len() - hot);
+        g.epoch_hot_bytes = g.epoch_hot_bytes.saturating_add(len as u64);
+        if !c.extra_spans.is_empty() {
+            self.stats.superblocks.fetch_add(1, Ordering::Relaxed);
+        }
         let slot = g.arenas[k].metas.len() as u32;
         g.arenas[k].metas.push(Meta::new(
             info_ptr,
@@ -9050,8 +9134,55 @@ impl<H: Host> Cache<H> {
         if rec.checked {
             rec.checked = false;
             self.cold.checked_set.lock_with(|| {}).remove(&p);
-            self.active_checked.fetch_sub(1, Ordering::Relaxed);
+            if self.active_checked.fetch_sub(1, Ordering::Relaxed) == 1 {
+                self.last_checked_zero_ns
+                    .store(self.host.now_ns(), Ordering::Relaxed);
+            }
         }
+    }
+
+    /// One-shot post-warmup dead-code compaction flush: when JIT warmup SMC
+    /// churn leaves >= 50% of a large active arena (`>= compact_min_hot_bytes`)
+    /// dead and all Checked pages have finished demoting, perform a clean
+    /// rate-limited `flush_st` so hot steady-state code packs tightly in L1i/L2/iTLB.
+    fn maybe_compact_arena(&self, st: Option<*mut CpuState>) -> bool {
+        if !self.compact_pending.load(Ordering::Relaxed)
+            || self.cfg.arenas < 2
+            || self.active_checked.load(Ordering::Relaxed) != 0
+        {
+            return false;
+        }
+        let now = self.host.now_ns();
+        let cz = self.last_checked_zero_ns.load(Ordering::Relaxed);
+        if cz != 0 && now.saturating_sub(cz) < COMPACT_QUIET_AFTER_CHECKED_NS {
+            return false;
+        }
+        let last = self.compact_flush_ns.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < COMPACT_COOLDOWN_NS {
+            return false;
+        }
+        let seen = {
+            let g = self.lock_code(st);
+            let total_regions = g.arenas[g.active].metas.len() as u64;
+            let ready = g.epoch_hot_bytes >= self.compact_min_hot_bytes
+                && g.epoch_dead_hot_bytes.saturating_mul(2) >= g.epoch_hot_bytes
+                && g.epoch_unlinks.saturating_mul(2) >= total_regions;
+            if !ready {
+                self.compact_pending.store(false, Ordering::Release);
+                return false;
+            }
+            self.epoch()
+        };
+        if self
+            .compact_flush_ns
+            .compare_exchange(last, now.max(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        self.flush_st(st, seen);
+        self.stats.compactions.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// Check cooldown and whole-page CRC-32C for one Checked `PageRec` under
@@ -10185,7 +10316,9 @@ impl<H: Host> Cache<H> {
     /// The guest store at `rip` wrote into its own region: from now on it
     /// runs alone (§4.2 step 4). Unlinks the regions holding it.
     pub fn mark_single(&self, rip: u64) {
-        self.cold.single.lock_with(|| {}).insert(rip);
+        if self.cold.single.lock_with(|| {}).insert(rip) {
+            self.stats.single_marks.fetch_add(1, Ordering::Relaxed);
+        }
         self.has_single.store(true, Ordering::Release);
         if self.cfg.disk_cache {
             let hi = rip.saturating_add(1);
@@ -11119,14 +11252,15 @@ impl<H: Host> Cache<H> {
             }
         }
         if bytes_changed && !g.flag_deps_by_target.is_empty() && lo < hi {
-            // Exact byte range (never page-rounded): catches callers targeting
-            // an address inside `[lo, hi)` even if the target was previously
-            // unlinked; `unlink_batch` also drains `flag_deps_by_target[guest]`
+            // Widen the lower bound by `COLD_FLAG_LOOKAHEAD` so patching mid-way
+            // into an uncompiled same-page cold-lookahead target still unlinks
+            // its callers; `unlink_batch` also drains `flag_deps_by_target[guest]`
             // for every live region unlinked above (covering multi-page /
             // superblock targets whose trailing span overlapped `[lo, hi)`).
+            let scan_lo = lo.saturating_sub(COLD_FLAG_LOOKAHEAD as u64);
             let exact_targets: Vec<u64> = g
                 .flag_deps_by_target
-                .range(lo..hi)
+                .range(scan_lo..hi)
                 .map(|(&rip, _)| rip)
                 .collect();
             for t in exact_targets {
@@ -11242,6 +11376,7 @@ impl<H: Host> Cache<H> {
         let mut clear_l1: Vec<(u64, u64)> = Vec::new();
         let mut bump_ras = false;
         let mut unlinked = 0usize;
+        let mut dead_hot_bytes = 0u64;
         let mut extra: Vec<u32> = Vec::new();
         let mut idx = 0usize;
         while idx < slots.len() + extra.len() {
@@ -11257,7 +11392,7 @@ impl<H: Host> Cache<H> {
             if m.is_dead() {
                 continue;
             }
-            let (guest, entry, l1_host, checked, mxcsr_masks) = {
+            let (guest, entry, l1_host, checked, mxcsr_masks, hot_len) = {
                 let info = m.info();
                 (
                     info.guest,
@@ -11265,8 +11400,10 @@ impl<H: Host> Cache<H> {
                     info.l1_host(),
                     info.checked(),
                     info.mxcsr_masks,
+                    info.end.saturating_sub(info.block()),
                 )
             };
+            dead_hot_bytes = dead_hot_bytes.saturating_add(hot_len);
             m.mark_dead();
             let mut cur = core::mem::replace(&mut m.incoming_head, NO_INCOMING);
             // 1. Restore incoming sites, in dead sources too (their code stays
@@ -11346,6 +11483,15 @@ impl<H: Host> Cache<H> {
             fence(Ordering::SeqCst);
         }
         if unlinked != 0 {
+            g.epoch_dead_hot_bytes = g.epoch_dead_hot_bytes.saturating_add(dead_hot_bytes);
+            g.epoch_unlinks = g.epoch_unlinks.saturating_add(unlinked as u64);
+            if self.cfg.arenas >= 2
+                && g.epoch_hot_bytes >= self.compact_min_hot_bytes
+                && g.epoch_dead_hot_bytes.saturating_mul(2) >= g.epoch_hot_bytes
+                && g.epoch_unlinks.saturating_mul(2) >= g.arenas[k].metas.len() as u64
+            {
+                self.compact_pending.store(true, Ordering::Release);
+            }
             self.stats
                 .unlinks
                 .fetch_add(unlinked as u64, Ordering::Relaxed);
@@ -11410,6 +11556,10 @@ impl<H: Host> Cache<H> {
             g.st_blocks = 0;
             let had_teb_blocks = g.teb_blocks > 0;
             g.teb_blocks = 0;
+            g.epoch_hot_bytes = 0;
+            g.epoch_dead_hot_bytes = 0;
+            g.epoch_unlinks = 0;
+            self.compact_pending.store(false, Ordering::Release);
             let old = g.active;
             g.retired.push(old);
             g.arenas[old].clear_control();
@@ -15322,5 +15472,361 @@ mod tests {
         flusher.join().unwrap();
         assert!(observed_advances > 0, "reader must observe flushes");
         c.detach(t_reader);
+    }
+
+    /// #1: Cross-region dead-flag elision fires on SMC-Protected (`!checked()`,
+    /// `immutable == false`) targets AND unlinks callers on both full-page write
+    /// faults and mid-target cold-lookahead patch faults (`COLD_FLAG_LOOKAHEAD`).
+    #[test]
+    fn protected_rwx_cross_region_dead_flags_and_smc_invalidation() {
+        let c = clock_cache();
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        const P_CALLER: u64 = 0x10_0000;
+        const P_TARGET: u64 = 0x10_1000;
+        {
+            let mut pr = c.host.prots.lock_with(|| {});
+            pr.insert(P_CALLER, Prot::ReadWriteExec);
+            pr.insert(P_TARGET, Prot::ReadWriteExec);
+        }
+        // Target on Protected RWX page P_TARGET: `xor eax, eax; ret` (entry_flags_live == 0).
+        let tgt_dead: &[u8] = &[0x31, 0xc0, 0xc3];
+        // Caller on Protected RWX page P_CALLER: `add eax, 1; call P_TARGET; ret`
+        // (`CallDirect` always exits the region and queries `target_flags_cb(P_TARGET)`).
+        let mut caller = [0u8; 9];
+        caller[0..3].copy_from_slice(&[0x83, 0xc0, 0x01]); // add eax, 1
+        caller[3] = 0xe8; // call rel32 (next ip = P_CALLER + 8)
+        caller[4..8].copy_from_slice(&(0x1000i32 - 8).to_le_bytes());
+        caller[8] = 0xc3;
+
+        let fetch_dead = |pc: u64, dst: &mut [u8]| -> usize {
+            let src = if pc >= P_CALLER && pc < P_CALLER + caller.len() as u64 {
+                &caller[(pc - P_CALLER) as usize..]
+            } else if pc >= P_TARGET && pc < P_TARGET + tgt_dead.len() as u64 {
+                &tgt_dead[(pc - P_TARGET) as usize..]
+            } else {
+                return 0;
+            };
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            n
+        };
+
+        // 1. Compile Protected target (must be non-immutable, non-checked, entry_flags_live == 0).
+        let tgt_t = c
+            .compile(st, P_TARGET, MXCSR_ALL_MASKED, &fetch_dead)
+            .unwrap();
+        let tinfo = c.region_of_entry(tgt_t.entry);
+        assert!(
+            !tinfo.immutable(),
+            "Protected RWX target has immutable == false"
+        );
+        assert!(!tinfo.checked());
+        assert_eq!(tinfo.entry_flags_live(), 0);
+
+        // 2. Compile Protected caller: must narrow flags using `P_TARGET` and record
+        //    `flag_deps_by_target[P_TARGET]`.
+        let caller_t = c
+            .compile(st, P_CALLER, MXCSR_ALL_MASKED, &fetch_dead)
+            .unwrap();
+        let hot_narrow = {
+            let info = c.region_of_entry(caller_t.entry);
+            info.end - info.entry
+        };
+        assert!(
+            c.lock_code(Some(st))
+                .flag_deps_by_target
+                .contains_key(&P_TARGET),
+            "Protected caller must register flag_deps_by_target[P_TARGET]"
+        );
+
+        // 3. SMC write fault on P_TARGET: must immediately unlink BOTH P_TARGET and P_CALLER!
+        assert!(c.on_write_fault(P_TARGET));
+        assert!(
+            c.lookup(P_TARGET).is_none(),
+            "P_TARGET unlinked on write fault"
+        );
+        assert!(
+            c.lookup(P_CALLER).is_none(),
+            "P_CALLER must be unlinked when Protected flag-dep target changes"
+        );
+        assert!(
+            !c.lock_code(Some(st))
+                .flag_deps_by_target
+                .contains_key(&P_TARGET),
+            "flag_deps_by_target[P_TARGET] must be drained"
+        );
+
+        // 4. Recompile target as `sbb eax, eax; ret` (reads CF!) -> caller must NOT elide CF.
+        let tgt_cf: &[u8] = &[0x19, 0xc0, 0xc3];
+        let fetch_cf = |pc: u64, dst: &mut [u8]| -> usize {
+            let src = if pc >= P_CALLER && pc < P_CALLER + caller.len() as u64 {
+                &caller[(pc - P_CALLER) as usize..]
+            } else if pc >= P_TARGET && pc < P_TARGET + tgt_cf.len() as u64 {
+                &tgt_cf[(pc - P_TARGET) as usize..]
+            } else {
+                return 0;
+            };
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            n
+        };
+        let _ = c
+            .compile(st, P_TARGET, MXCSR_ALL_MASKED, &fetch_cf)
+            .unwrap();
+        let caller_cf = c
+            .compile(st, P_CALLER, MXCSR_ALL_MASKED, &fetch_cf)
+            .unwrap();
+        let hot_with_cf = {
+            let info = c.region_of_entry(caller_cf.entry);
+            info.end - info.entry
+        };
+        assert!(
+            hot_narrow <= hot_with_cf,
+            "narrowed caller ({hot_narrow} B) must not be larger than CF-live caller ({hot_with_cf} B)"
+        );
+
+        // 5. Cold same-page 48-byte lookahead: patch mid-target (`+4` bytes after cold target)
+        //    via `invalidate_hit_ex(..., bytes_changed: true)` must unlink the caller!
+        const P_SAME: u64 = 0x10_2000;
+        const COLD_TGT: u64 = P_SAME + 0x400;
+        c.host
+            .prots
+            .lock_with(|| {})
+            .insert(P_SAME, Prot::ReadWriteExec);
+        let mut page = [0x90u8; 0x440];
+        // P_SAME+0: `add eax, 1; call P_SAME+0x400; ret` (rel32 = 0x400 - 8 = 0x3f8)
+        page[0..9].copy_from_slice(&[0x83, 0xc0, 0x01, 0xe8, 0xf8, 0x03, 0x00, 0x00, 0xc3]);
+        // P_SAME+0x400: `nop; nop; nop; nop; xor eax, eax; ret` (dead flags after 4 NOPs!)
+        page[0x400..0x407].copy_from_slice(&[0x90, 0x90, 0x90, 0x90, 0x31, 0xc0, 0xc3]);
+        let fetch_same = |pc: u64, dst: &mut [u8]| -> usize {
+            if pc < P_SAME || pc >= P_SAME + page.len() as u64 {
+                return 0;
+            }
+            let src = &page[(pc - P_SAME) as usize..];
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            n
+        };
+        let _ = c
+            .compile(st, P_SAME, MXCSR_ALL_MASKED, &fetch_same)
+            .unwrap();
+        assert!(
+            c.lock_code(Some(st))
+                .flag_deps_by_target
+                .contains_key(&COLD_TGT),
+            "same-page cold lookahead must record flag_deps_by_target[COLD_TGT]"
+        );
+        // Patch 1 byte at COLD_TGT + 4 (where `xor eax, eax` lives, inside 48 B lookahead).
+        let (unlinked, _) = c.invalidate_hit_ex(Some(st), COLD_TGT + 4, COLD_TGT + 5, None, true);
+        assert!(
+            unlinked >= 1,
+            "mid-target cold-lookahead patch must unlink caller"
+        );
+        assert!(
+            c.lookup(P_SAME).is_none(),
+            "caller P_SAME must be unlinked after mid-target patch at COLD_TGT+4"
+        );
+        c.detach(t);
+    }
+
+    /// #2: Warm PE `.text` (`known_rx: true, guest: None`) pages must build
+    /// superblocks in `fetch_span_cb`, AND `mark_single` on page A must NOT
+    /// disable superblocks on page B while stopping spans at page A's `single` PC.
+    #[test]
+    fn superblocks_work_on_warm_known_rx_pages_and_isolate_single_pcs() {
+        let c = clock_cache();
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        const PAGE_A: u64 = 0x20_0000;
+        const PAGE_B: u64 = 0x20_1000;
+        {
+            let mut pr = c.host.prots.lock_with(|| {});
+            pr.insert(PAGE_A, Prot::ReadExec);
+            pr.insert(PAGE_B, Prot::ReadExec);
+        }
+        // Each page has:
+        //  +0x00:  `mov eax, 1; ret` (warms the page so `PageRec.known_rx = true, guest = None`)
+        //  +0x20:  `add eax, 1; jmp +0x400` (beyond Span 0 `MAX_GUEST` -> calls `fetch_span_cb`!)
+        //  +0x400: `add eax, 2; add eax, 3; ret`
+        let make_page = || {
+            let mut buf = [0x90u8; 0x440];
+            buf[0x00..0x06].copy_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+            // +0x20: add eax, 1 (3 B); jmp rel32 to +0x400 (rel = 0x400 - 0x28 = 0x3d8)
+            buf[0x20..0x28].copy_from_slice(&[0x83, 0xc0, 0x01, 0xe9, 0xd8, 0x03, 0x00, 0x00]);
+            // +0x400: add eax, 2 (3 B); add eax, 3 (3 B); ret (1 B)
+            buf[0x400..0x407].copy_from_slice(&[0x83, 0xc0, 0x02, 0x83, 0xc0, 0x03, 0xc3]);
+            buf
+        };
+        let buf_a = make_page();
+        let buf_b = make_page();
+        let fetch = |pc: u64, dst: &mut [u8]| -> usize {
+            let src = if pc >= PAGE_A && pc < PAGE_A + buf_a.len() as u64 {
+                &buf_a[(pc - PAGE_A) as usize..]
+            } else if pc >= PAGE_B && pc < PAGE_B + buf_b.len() as u64 {
+                &buf_b[(pc - PAGE_B) as usize..]
+            } else {
+                return 0;
+            };
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            n
+        };
+
+        // 1. Warm PAGE_A so `PageRec { known_rx: true, guest: None }` sits in `c.pages`.
+        let _ = c.compile(st, PAGE_A, MXCSR_ALL_MASKED, &fetch).unwrap();
+        {
+            let pg = c.pages.lock_with(|| {});
+            let r = pg.get(&PAGE_A).expect("PAGE_A tracked");
+            assert!(r.known_rx && r.guest.is_none());
+        }
+
+        // 2. Compile PAGE_A + 0x20 on the warm `known_rx` page: MUST form a superblock!
+        let sb_a = c
+            .compile(st, PAGE_A + 0x20, MXCSR_ALL_MASKED, &fetch)
+            .unwrap();
+        let info_a = c.region_of_entry(sb_a.entry);
+        assert!(
+            !info_a.extra_spans().is_empty(),
+            "warm known_rx PE .text page must chain superblock extra_spans"
+        );
+        assert!(c.stats.superblocks.load(Ordering::Relaxed) >= 1);
+
+        // 3. Mark PAGE_A + 0x403 (`add eax, 3` inside PAGE_A's target span) as `single`,
+        //    and also warm PAGE_B.
+        c.mark_single(PAGE_A + 0x403);
+        assert_eq!(c.stats.single_marks.load(Ordering::Relaxed), 1);
+        let _ = c.compile(st, PAGE_B, MXCSR_ALL_MASKED, &fetch).unwrap();
+
+        // 4. PAGE_B + 0x20 MUST still form a full superblock despite `has_single == true`!
+        let sb_b = c
+            .compile(st, PAGE_B + 0x20, MXCSR_ALL_MASKED, &fetch)
+            .unwrap();
+        let info_b = c.region_of_entry(sb_b.entry);
+        assert!(
+            !info_b.extra_spans().is_empty(),
+            "mark_single on PAGE_A must not disable superblocks on PAGE_B"
+        );
+
+        // 5. Recompile PAGE_A + 0x20: its superblock must NOT span across PAGE_A + 0x403!
+        let sb_a2 = c
+            .compile(st, PAGE_A + 0x20, MXCSR_ALL_MASKED, &fetch)
+            .unwrap();
+        let info_a2 = c.region_of_entry(sb_a2.entry);
+        for &(epc, elen) in info_a2.extra_spans() {
+            let eend = epc + elen;
+            assert!(
+                !(epc <= PAGE_A + 0x403 && PAGE_A + 0x403 < eend),
+                "superblock on PAGE_A must stop before single PC ({epc:#x}..{eend:#x})"
+            );
+        }
+        // Marking the exact target start PAGE_A + 0x400 prevents chaining into it at all.
+        c.mark_single(PAGE_A + 0x400);
+        let _ = c.invalidate_hit_ex(Some(st), PAGE_A + 0x20, PAGE_A + 0x28, None, true);
+        let sb_a3 = c
+            .compile(st, PAGE_A + 0x20, MXCSR_ALL_MASKED, &fetch)
+            .unwrap();
+        assert!(
+            c.region_of_entry(sb_a3.entry).extra_spans().is_empty(),
+            "superblock must not chain into a target starting at a single PC"
+        );
+        c.detach(t);
+    }
+
+    /// #3: Post-warmup dead-code arena compaction triggers a single clean flush
+    /// once `active_checked == 0`, the quiet window elapses, and dead hot bytes
+    /// exceed 50% of `compact_min_hot_bytes` — and does NOT thrash afterwards.
+    #[test]
+    fn post_warmup_arena_compaction_flushes_once_and_does_not_thrash() {
+        let mut c = clock_cache();
+        c.compact_min_hot_bytes = 256;
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        const P_CHK: u64 = 0x30_0000;
+        const P_WORK: u64 = 0x30_1000;
+        {
+            let mut pr = c.host.prots.lock_with(|| {});
+            pr.insert(P_CHK, Prot::ReadWriteExec);
+            pr.insert(P_WORK, Prot::ReadWriteExec);
+        }
+        let mut now = 1_000_000_000u64;
+        c.host.now.store(now, Ordering::Relaxed);
+
+        // Mark P_CHK as Checked so `active_checked == 1`.
+        {
+            let mut pg = c.pages.lock_with(|| {});
+            let rec = pg.entry(P_CHK).or_default();
+            c.set_page_checked(P_CHK, rec, now);
+        }
+        assert_eq!(c.active_checked_pages(), 1);
+
+        // Compile 16 regions on P_WORK (>256 hot bytes) and unlink 12 of them (75% dead).
+        let stub: &[u8] = &[0x83, 0xc0, 0x01, 0xc3]; // add eax, 1; ret
+        let fetch = |pc: u64, dst: &mut [u8]| -> usize {
+            if !(P_WORK..P_WORK + 0x200).contains(&pc) {
+                return 0;
+            }
+            let off = ((pc - P_WORK) as usize) % 16;
+            if off >= stub.len() {
+                return 0;
+            }
+            let src = &stub[off..];
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            n
+        };
+        for i in 0..16u64 {
+            let _ = c
+                .compile(st, P_WORK + i * 16, MXCSR_ALL_MASKED, &fetch)
+                .unwrap();
+        }
+        let _ = c.invalidate_hit_ex(Some(st), P_WORK, P_WORK + 12 * 16, None, true);
+        assert!(
+            c.compact_pending.load(Ordering::Acquire),
+            "75% dead hot bytes >= 256 B must arm compact_pending"
+        );
+
+        // 1. While `active_checked == 1`, `serve_poll` MUST NOT compact.
+        assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
+        assert_eq!(c.stats.compactions.load(Ordering::Relaxed), 0);
+        assert_eq!(c.stats.flushes.load(Ordering::Relaxed), 0);
+
+        // 2. Clear the Checked page (`active_checked -> 0`): immediately after,
+        //    quiet window (`COMPACT_QUIET_AFTER_CHECKED_NS`) prevents compaction.
+        now += 100 * MS;
+        c.host.now.store(now, Ordering::Relaxed);
+        {
+            let mut pg = c.pages.lock_with(|| {});
+            let rec = pg.get_mut(&P_CHK).unwrap();
+            c.clear_page_checked(P_CHK, rec);
+        }
+        assert_eq!(c.active_checked_pages(), 0);
+        assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
+        assert_eq!(c.stats.compactions.load(Ordering::Relaxed), 0);
+
+        // 3. Advance past `COMPACT_QUIET_AFTER_CHECKED_NS`: triggers exactly 1 compaction flush!
+        now += COMPACT_QUIET_AFTER_CHECKED_NS;
+        c.host.now.store(now, Ordering::Relaxed);
+        assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
+        assert_eq!(c.stats.compactions.load(Ordering::Relaxed), 1);
+        assert_eq!(c.stats.flushes.load(Ordering::Relaxed), 1);
+        assert!(!c.compact_pending.load(Ordering::Acquire));
+
+        // 4. Recompile & churn again inside `COMPACT_COOLDOWN_NS`: MUST NOT re-trigger!
+        for i in 0..16u64 {
+            let _ = c
+                .compile(st, P_WORK + i * 16, MXCSR_ALL_MASKED, &fetch)
+                .unwrap();
+        }
+        let _ = c.invalidate_hit_ex(Some(st), P_WORK, P_WORK + 12 * 16, None, true);
+        now += 10_000 * MS; // 10 s < 60 s cooldown
+        c.host.now.store(now, Ordering::Relaxed);
+        assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
+        assert_eq!(
+            c.stats.compactions.load(Ordering::Relaxed),
+            1,
+            "compaction must respect 60 s cooldown and not thrash"
+        );
+        c.detach(t);
     }
 }
