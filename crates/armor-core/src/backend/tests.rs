@@ -3113,10 +3113,10 @@ fn x86_wrap_guard_folds_joined_and_loop_carried_pointers() {
 }
 
 /// `Lshr(_, Const(>= 32))` (e.g. `cmpxchg8b` extracting `edx = old64 >> 32`)
-/// stays provably below 2³², so a following `[edx + disp]` load folds its
-/// displacement directly via `guarded32` without a 32-bit W-register add.
-/// (Regression for the actual `below_4g_values` change exercised by `fuzz:cx16:68`,
-/// which failed to fold on base `5bb8473`.)
+/// stays provably below 2³², eliminating the redundant W-register zero-extend
+/// `mov w10, w1` (4 bytes) so a following `[edx + disp]` load uses `edx`'s
+/// register (`x1`) directly. (Regression for the actual `below_4g_values`
+/// win exercised by `fuzz:cx16:68`, which failed `a.0 == 1` on base `5bb8473`.)
 #[test]
 fn x86_wrap_guard_folds_cmpxchg8b_hi_lshr_below4g() {
     use crate::policy::Policy;
@@ -3125,14 +3125,9 @@ fn x86_wrap_guard_folds_cmpxchg8b_hi_lshr_below4g() {
     let on = translate(&code, 0x0040_1000, &guarded(Policy::Strict, 0)).unwrap();
     let off = translate(&code, 0x0040_1000, &x86_opts()).unwrap();
     assert!(
-        guest_accesses(&on).iter().any(|&(_, off, _)| off == 0x40),
-        "post-cmpxchg8b [edx+0x40] should fold displacement directly: {:?}",
+        guest_accesses(&on).iter().any(|a| a.0 == 1 && a.1 == 0x40),
+        "post-cmpxchg8b [edx+0x40] should use edx (x1) directly without mov w,w: {:?}",
         guest_accesses(&on)
-    );
-    assert!(
-        !add_imms(&on).contains(&(true, 0x40)),
-        "should not emit W-register add #0x40: {:?}",
-        add_imms(&on)
     );
     assert!(on.code.len() < off.code.len());
 }

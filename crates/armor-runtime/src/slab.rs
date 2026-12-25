@@ -442,23 +442,24 @@ impl SlabHeap {
             if !hdr.is_null() {
                 // SAFETY: `hdr` is live and locked under `self.bins[idx]`.
                 return unsafe {
-                    let slot = if (*hdr).hot_mask != 0 {
+                    let (slot, was_hot) = if (*hdr).hot_mask != 0 {
                         let k = (*hdr).hot_mask.trailing_zeros();
                         (*hdr).hot_mask &= !(1u16 << k);
                         b.hot_free -= 1;
-                        k as usize
+                        (k as usize, true)
                     } else {
                         debug_assert!((*hdr).cold_mask != 0);
                         let k = (*hdr).cold_mask.trailing_zeros();
                         (*hdr).cold_mask &= !(1u16 << k);
-                        k as usize
+                        (k as usize, false)
                     };
                     (*hdr).live += 1;
                     if (*hdr).hot_mask == 0 && (*hdr).cold_mask == 0 {
                         b.unlink(hdr);
-                    } else if (*hdr).hot_mask == 0 && !(*hdr).next.is_null() {
+                    } else if was_hot && (*hdr).hot_mask == 0 && !(*hdr).next.is_null() {
                         // Keep hot-slot chunks ahead of cold-only chunks so
-                        // `partial_head` stays hot whenever any chunk has hot slots.
+                        // `partial_head` stays hot whenever any chunk has hot
+                        // slots, without round-robinning cold-only chunks.
                         b.unlink(hdr);
                         b.push_back(hdr);
                     }
@@ -1051,6 +1052,48 @@ mod tests {
             for p in [a1, b1, r1, r2, r3, r4] {
                 heap.dealloc(p, l);
             }
+        }
+        assert!(heap.stats().mapped_chunks <= 1);
+    }
+
+    #[test]
+    fn cold_page_allocs_pack_chunks_without_round_robin_fragmentation() {
+        // 4 KiB class: 15 slots per 64 KiB chunk. Create 40 partial chunks
+        // (1 pinned live slot each, rest cold), then allocate 150 cold pages
+        // and release the 40 pins. Packing into `partial_head` keeps those 150
+        // pages in <= 12 chunks instead of spreading across all 40 chunks.
+        let heap = test_heap();
+        let l = Layout::from_size_align(4096, 4096).unwrap();
+        let mut pins = Vec::with_capacity(40);
+        let mut temps = Vec::with_capacity(40 * 14);
+        for _ in 0..40 {
+            let p0 = heap.alloc(l);
+            pins.push(p0);
+            for _ in 0..14 {
+                temps.push(heap.alloc(l));
+            }
+        }
+        assert_eq!(heap.stats().mapped_chunks, 40);
+        for p in temps {
+            // SAFETY: live block from `heap.alloc(l)`.
+            unsafe { heap.dealloc(p, l) };
+        }
+        let mut live150 = Vec::with_capacity(150);
+        for _ in 0..150 {
+            live150.push(heap.alloc(l));
+        }
+        for p in pins {
+            // SAFETY: pinned live block from `heap.alloc(l)`.
+            unsafe { heap.dealloc(p, l) };
+        }
+        let mapped = heap.stats().mapped_chunks;
+        assert!(
+            mapped <= 13,
+            "150 4K pages fragmented across {mapped} chunks (expected <= 13, not 40)"
+        );
+        for p in live150 {
+            // SAFETY: live block from `heap.alloc(l)`.
+            unsafe { heap.dealloc(p, l) };
         }
         assert!(heap.stats().mapped_chunks <= 1);
     }

@@ -4784,6 +4784,9 @@ impl DiskCacheTable {
     /// Collect mapped `Lazy` / `LazyExec` file views that have been idle for
     /// `>= 15 s` since their last demand read (never during active warm-up),
     /// so the caller can invoke `Host::advise_cold_cache` outside `Cache::disk`.
+    /// When `Lazy` and `LazyExec` share one file mapping, uses the later
+    /// (`max`) `last_use_ns` across both so an idle `Lazy` never pages out a
+    /// backing actively read by `LazyExec` (or vice versa).
     pub fn take_cold_advise_backings(&mut self, now_ns: u64) -> Vec<Arc<CacheBuf>> {
         const COLD_ADVISE_IDLE_NS: u64 = 15_000_000_000;
         let mut out: Vec<Arc<CacheBuf>> = Vec::new();
@@ -4792,25 +4795,45 @@ impl DiskCacheTable {
                 out.push(Arc::clone(b));
             }
         };
+        let now = now_ns.max(1);
         for m in self.modules.values_mut() {
-            if let Some(l) = m.lazy.as_mut() {
-                if l.last_use_ns == 0 {
-                    l.last_use_ns = now_ns.max(1);
-                } else if now_ns.saturating_sub(l.last_use_ns) >= COLD_ADVISE_IDLE_NS
-                    && l.last_advise_ns < l.last_use_ns
-                {
-                    l.last_advise_ns = now_ns.max(1);
-                    push_unique(&l.backing);
-                }
+            if let Some(l) = m.lazy.as_mut()
+                && l.last_use_ns == 0
+            {
+                l.last_use_ns = now;
             }
-            if let Some(le) = m.lazy_exec.as_mut() {
-                if le.last_use_ns == 0 {
-                    le.last_use_ns = now_ns.max(1);
-                } else if now_ns.saturating_sub(le.last_use_ns) >= COLD_ADVISE_IDLE_NS
-                    && le.last_advise_ns < le.last_use_ns
-                {
-                    le.last_advise_ns = now_ns.max(1);
-                    push_unique(&le.backing);
+            if let Some(le) = m.lazy_exec.as_mut()
+                && le.last_use_ns == 0
+            {
+                le.last_use_ns = now;
+            }
+            match (m.lazy.as_mut(), m.lazy_exec.as_mut()) {
+                (Some(l), Some(le)) if Arc::ptr_eq(&l.backing, &le.backing) => {
+                    let latest_use = l.last_use_ns.max(le.last_use_ns);
+                    let latest_advise = l.last_advise_ns.max(le.last_advise_ns);
+                    if now_ns.saturating_sub(latest_use) >= COLD_ADVISE_IDLE_NS
+                        && latest_advise < latest_use
+                    {
+                        l.last_advise_ns = now;
+                        le.last_advise_ns = now;
+                        push_unique(&l.backing);
+                    }
+                }
+                (lazy_opt, le_opt) => {
+                    if let Some(l) = lazy_opt
+                        && now_ns.saturating_sub(l.last_use_ns) >= COLD_ADVISE_IDLE_NS
+                        && l.last_advise_ns < l.last_use_ns
+                    {
+                        l.last_advise_ns = now;
+                        push_unique(&l.backing);
+                    }
+                    if let Some(le) = le_opt
+                        && now_ns.saturating_sub(le.last_use_ns) >= COLD_ADVISE_IDLE_NS
+                        && le.last_advise_ns < le.last_use_ns
+                    {
+                        le.last_advise_ns = now;
+                        push_unique(&le.backing);
+                    }
                 }
             }
         }
@@ -7224,5 +7247,58 @@ mod tests {
                 .take_cold_advise_backings(last_read + 30_000_000_000)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn cold_advise_shared_backing_uses_latest_use_across_lazy_and_lazy_exec() {
+        static FAKE_SHARED: [u8; 64] = [0u8; 64];
+        unsafe fn noop_unmap(_: *const u8, _: usize) {}
+        // SAFETY: static slice outlives test and `noop_unmap` is a no-op.
+        let buf =
+            unsafe { CacheBuf::from_mapped(FAKE_SHARED.as_ptr(), FAKE_SHARED.len(), noop_unmap) };
+        let backing = Arc::new(buf);
+
+        let mut table = DiskCacheTable::default();
+        let base = 0x3000_0000u64;
+        let id = PeIdentity {
+            image_base: base,
+            time_date_stamp: 1,
+            size_of_image: 0x10_0000,
+            checksum: 2,
+            header_hash: 3,
+        };
+        table.register_module(
+            id,
+            base + 0x10_0000,
+            alloc::vec![AddrRange {
+                start: base + 0x1000,
+                end: base + 0x8000,
+            }],
+        );
+        let lazy = Lazy::from_backing(Arc::clone(&backing), alloc::vec![(0x2000, 0)]).unwrap();
+        let le = LazyExec::from_backing(backing, alloc::vec![(0x1000, 0)], None).unwrap();
+        table.finish_load_indexed(
+            base,
+            Vec::new(),
+            Vec::new(),
+            0,
+            Some(lazy),
+            Some(le),
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
+        // Initialize timestamps at t = 1 s.
+        assert!(table.take_cold_advise_backings(1_000_000_000).is_empty());
+        // Keep `LazyExec` active at t = 10 s and t = 25 s while `Lazy` stays idle since t = 1 s:
+        // shared backing MUST NOT page out while `LazyExec` is still actively reading!
+        let _ = table.lookup_lazy_exec_cluster(base + 0x1000, 10_000_000_000);
+        assert!(table.take_cold_advise_backings(17_000_000_000).is_empty());
+        let _ = table.lookup_lazy_exec_cluster(base + 0x1000, 25_000_000_000);
+        assert!(table.take_cold_advise_backings(39_000_000_000).is_empty());
+        // Once BOTH `Lazy` and `LazyExec` have been idle >= 15 s (t = 40 s), page out once.
+        let due = table.take_cold_advise_backings(40_000_000_000);
+        assert_eq!(due.len(), 1);
+        assert!(table.take_cold_advise_backings(60_000_000_000).is_empty());
     }
 }

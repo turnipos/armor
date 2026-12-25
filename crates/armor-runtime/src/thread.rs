@@ -83,6 +83,9 @@ pub struct Thread {
     ras_base: u64,
     /// Sentinel host address (`glue.ret_empty_stub`) seeded into RAS slot 0.
     ras_empty_stub: u64,
+    /// Thread-private counter rate-limiting periodic maintenance ticks from
+    /// warm `serve_poll` dispatches (zero cross-thread cache-line sharing).
+    pub(crate) maint_ticks: u32,
 }
 
 /// 2-way L1 set index (`0..L1_SETS`), bit-identical to translated code's
@@ -128,6 +131,7 @@ impl Thread {
             ras_alloc_len: alloc_len,
             ras_base,
             ras_empty_stub: empty_stub,
+            maint_ticks: 0,
         };
         t.state.mxcsr = 0x1f80;
         t.state.rt[W_L1] = t.l1.0.as_ptr() as u64;
