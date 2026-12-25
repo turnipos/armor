@@ -13179,3 +13179,338 @@ fn static_ro_jump_table_exec_x86_x64_mprotect_and_diskcache() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[repr(C)]
+#[derive(Default)]
+struct EcThunkCapture {
+    args: [u64; 8],
+    entry_sp: u64,
+    entry_x4: u64,
+    final_sp: u64,
+    final_lr: u64,
+    ret_rax: u64,
+}
+
+// Faithful AArch64 execution harness for `armor_ec_call` (`crates/armor-arm64ec/src/ec.rs`)
+// + a real ARM64EC entry thunk with a signed relative offset at `[target - 4]`.
+// Runs on real guest stack memory while preserving the host thread's stack and
+// callee-saved registers.
+core::arch::global_asm!(
+    ".balign 16",
+    "_test_armor_ec_call_bridge:",
+    "  stp x29, x30, [sp, #-64]!",
+    "  mov x29, sp",
+    "  stp x19, x20, [sp, #16]",
+    "  stp x21, x22, [sp, #32]",
+    "  stp x23, x24, [sp, #48]",
+    "  mov x19, sp",           // save host SP
+    "  mov x20, x2",           // capture: *mut EcThunkCapture
+    "  mov x21, x1",           // x64_ret: u64 (ARMOR_X64_RET)
+    "  mov x22, x4",           // arity: u64 (5, 6, or 8)
+    "  mov sp, x0",            // switch to guest SP (8-mod-16 or 0-mod-16)
+    "  ldp x0, x1, [x3]",      // RCX, RDX
+    "  ldp x2, x3, [x3, #16]", // R8, R9
+    "  adr x9, L_test_ec_target",
+    // Exact `armor_ec_call` entry-thunk sequence (`crates/armor-arm64ec/src/ec.rs`):
+    "  ldur w16, [x9, #-4]",
+    "  movz w17, #0x0200",
+    "  movk w17, #0xd63f, lsl #16",
+    "  cmp w16, w17",
+    "  b.eq 1f",
+    "  sxtw x16, w16",
+    "  and x16, x16, #-4",
+    "  add x16, x9, x16",
+    "  mov x4, sp",
+    "  tbz x4, #3, 2f",
+    "  ldr lr, [x4], #8",
+    "  mov sp, x4",
+    "  b 4f",
+    "2:",
+    "  add x4, x4, #8",
+    "  mov lr, x21",
+    "  b 4f",
+    "1:",
+    "  mov x16, x9",
+    "4:",
+    "  br x16",
+    "",
+    ".balign 4",
+    ".4byte L_test_ec_entry_thunk - L_test_ec_target",
+    "L_test_ec_target:",
+    "  brk #0",
+    "",
+    ".balign 16",
+    "L_test_ec_entry_thunk:",
+    // Real ARM64EC entry thunk prologue on the guest stack: faults under
+    // hardware SCTLR_EL1.SA0 if `sp` is not 16-byte aligned.
+    "  stp x29, x30, [sp, #-16]!",
+    "  add x10, sp, #16",
+    "  str x10, [x20, #64]", // entry_sp
+    "  str x4,  [x20, #72]", // entry_x4
+    // Capture register args 1..4 (x0..x3) and stack args 5..8 ([x4, #0x20..#0x38]).
+    "  stp x0, x1, [x20, #0]",
+    "  stp x2, x3, [x20, #16]",
+    "  ldr x10, [x4, #0x20]",
+    "  ldr x11, [x4, #0x28]",
+    "  ldr x12, [x4, #0x30]",
+    "  ldr x13, [x4, #0x38]",
+    "  stp x10, x11, [x20, #32]",
+    "  stp x12, x13, [x20, #48]",
+    // Weighted checksum of the first `arity` (x22) args into x8 (RAX).
+    "  mov x8, #0",
+    "  mov x14, #0",
+    "5:",
+    "  cmp x14, x22",
+    "  b.hs 6f",
+    "  ldr x15, [x20, x14, lsl #3]",
+    "  add x10, x14, #1",
+    "  madd x8, x15, x10, x8",
+    "  add x14, x14, #1",
+    "  b 5b",
+    "6:",
+    // Epilogue restores guest SP and LR, then hands off as `RetToEntryThunk`.
+    "  ldp x29, x30, [sp], #16",
+    "  mov x10, sp",
+    "  str x10, [x20, #80]", // final_sp
+    "  str x30, [x20, #88]", // final_lr
+    "  str x8,  [x20, #96]", // ret_rax
+    "  mov sp, x19",         // restore host SP
+    "  ldp x23, x24, [sp, #48]",
+    "  ldp x21, x22, [sp, #32]",
+    "  ldp x19, x20, [sp, #16]",
+    "  ldp x29, x30, [sp], #64",
+    "  ret",
+);
+
+unsafe extern "C" {
+    fn test_armor_ec_call_bridge(
+        guest_sp: u64,
+        x64_ret: u64,
+        capture: *mut EcThunkCapture,
+        reg_args: *const [u64; 4],
+        arity: u64,
+    );
+}
+
+/// Regression test for misaligned x64→ARM64EC entry-thunk calls (5, 6, and 8
+/// arguments, both aligned `sp % 16 == 8` and misaligned `sp % 16 == 0` at
+/// thunk entry): executes real translated x86-64 callers via `armor-runtime`,
+/// dispatches into a real AArch64 ARM64EC entry thunk through `armor_ec_call`,
+/// verifies every stack argument `[x4, #0x20..#0x38]` and 16-byte thunk SP
+/// alignment, and completes misaligned returns through a real translated
+/// `ARMOR_X64_RET` (`0xc3` `ret`) page back into the x86-64 caller.
+#[test]
+fn arm64ec_entry_thunk_5_6_8_args_aligned_and_misaligned_rsp() {
+    use armor_core::Options;
+    use armor_runtime::{Cache, Config, Stop};
+
+    const CODE_VA: u64 = 0x2_0000_0000;
+    const X64_RET_VA: u64 = 0x2_0001_0000;
+    const EC_TARGET_VA: u64 = 0x2_0002_0000;
+
+    fn emit_mov_r64_imm64(code: &mut Vec<u8>, reg: u8, imm: u64) {
+        let rex = 0x48 | ((reg >> 3) & 1);
+        code.push(rex);
+        code.push(0xb8 | (reg & 7));
+        code.extend_from_slice(&imm.to_le_bytes());
+    }
+
+    fn emit_store_rsp_disp8_rax(code: &mut Vec<u8>, disp: u8) {
+        // mov [rsp + disp], rax
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, disp]);
+    }
+
+    let cfg = Config {
+        arena_size: 4 << 20,
+        arenas: 2,
+        l2_log2: 12,
+        max_threads: 4,
+        opts: Options::default(),
+        smc: false,
+        ..Config::default()
+    };
+    let cache = Cache::new(MacHost::new(), cfg).expect("cache");
+    let mut thread = cache.attach().expect("attach");
+    let mut stack = vec![0u8; 0x8000];
+    let stack_top = (stack.as_mut_ptr() as u64 + 0x4000) & !15;
+    let x64_ret_page = [0xc3u8]; // ARMOR_X64_RET: single x64 `ret`
+
+    for arity in [5usize, 6, 8] {
+        for misaligned in [false, true] {
+            let args: [u64; 8] = core::array::from_fn(|i| {
+                0x1100_0000_0000_0000u64
+                    | ((arity as u64) << 40)
+                    | (u64::from(misaligned) << 32)
+                    | ((i as u64 + 1) * 0x0101_0101)
+            });
+
+            let mut code = Vec::new();
+            // Allocate 64 bytes (32B home space + 4 stack arg slots), plus an
+            // extra 8 bytes when `misaligned` so pre-CALL RSP is 8 mod 16 and
+            // post-CALL SP at thunk entry is 16-byte aligned (`sp % 16 == 0`).
+            let frame_sub: u8 = if misaligned { 0x48 } else { 0x40 };
+            code.extend_from_slice(&[0x48, 0x83, 0xec, frame_sub]); // sub rsp, frame_sub
+
+            // Poison the 32-byte x64 home space [rsp+0x00..0x20) so any off-by-8
+            // shift in `x4` reads a poison value instead of stack argument 5.
+            for slot in 0..4u8 {
+                emit_mov_r64_imm64(&mut code, 0, 0xdead_beef_cafe_0000 | u64::from(slot));
+                emit_store_rsp_disp8_rax(&mut code, slot * 8);
+            }
+            // Write stack arguments 5..8 into [rsp+0x20..0x38].
+            for (i, &arg) in args.iter().enumerate().skip(4) {
+                let v = if i < arity {
+                    arg
+                } else {
+                    0xbad0_0000_0000_0000 | i as u64
+                };
+                emit_mov_r64_imm64(&mut code, 0, v);
+                emit_store_rsp_disp8_rax(&mut code, 0x20 + ((i - 4) as u8) * 8);
+            }
+            // Load register arguments 1..4 (RCX=1, RDX=2, R8=8, R9=9).
+            emit_mov_r64_imm64(&mut code, 1, args[0]);
+            emit_mov_r64_imm64(&mut code, 2, args[1]);
+            emit_mov_r64_imm64(&mut code, 8, args[2]);
+            emit_mov_r64_imm64(&mut code, 9, args[3]);
+
+            // call EC_TARGET_VA
+            let call_next_va = CODE_VA + code.len() as u64 + 5;
+            let rel = (EC_TARGET_VA as i64 - call_next_va as i64) as i32;
+            code.push(0xe8);
+            code.extend_from_slice(&rel.to_le_bytes());
+
+            // Post-CALL continuation: capture restored RSP into R12, mix a
+            // post-return marker into RAX, tear down frame, and reach `end_va`.
+            code.extend_from_slice(&[0x49, 0x89, 0xe4]); // mov r12, rsp
+            code.extend_from_slice(&[0x48, 0x83, 0xc0, 0x77]); // add rax, 0x77
+            code.extend_from_slice(&[0x48, 0x83, 0xc4, frame_sub]); // add rsp, frame_sub
+            let end_va = CODE_VA + code.len() as u64;
+
+            cache.invalidate(None, CODE_VA, CODE_VA + 0x1000);
+            let fetch = |pc: u64, dst: &mut [u8]| -> usize {
+                if pc >= CODE_VA && pc < end_va {
+                    let off = (pc - CODE_VA) as usize;
+                    let n = (code.len() - off).min(dst.len());
+                    dst[..n].copy_from_slice(&code[off..off + n]);
+                    n
+                } else if pc == X64_RET_VA {
+                    dst[0] = x64_ret_page[0];
+                    1
+                } else {
+                    0
+                }
+            };
+
+            let pre_call_rsp = stack_top - u64::from(frame_sub);
+            thread.state.gpr = [0; 16];
+            thread.state.gpr[4] = stack_top;
+            thread.state.rip = CODE_VA;
+            thread.state.mxcsr = 0x1f80;
+            thread.state.fuel = 100_000;
+            load_flags(&mut thread.state, 0x202);
+
+            // Step 1: x86-64 caller sets up args and calls EC_TARGET_VA.
+            assert_eq!(
+                cache.run(&mut thread, &fetch, Some(EC_TARGET_VA)),
+                Stop::Done,
+                "caller must reach EC_TARGET_VA (arity={arity} misaligned={misaligned})"
+            );
+            let call_entry_sp = thread.state.gpr[4];
+            assert_eq!(
+                call_entry_sp,
+                pre_call_rsp - 8,
+                "CALL must push 8-byte return address"
+            );
+            assert_eq!(
+                call_entry_sp & 15,
+                if misaligned { 0 } else { 8 },
+                "SP alignment at thunk entry"
+            );
+
+            // Step 2: execute real `armor_ec_call` + real AArch64 ARM64EC entry thunk.
+            let reg_args = [
+                thread.state.gpr[1], // RCX
+                thread.state.gpr[2], // RDX
+                thread.state.gpr[8], // R8
+                thread.state.gpr[9], // R9
+            ];
+            let mut cap = EcThunkCapture::default();
+            // SAFETY: `call_entry_sp` lies inside our aligned `stack` buffer with
+            // plenty of headroom below for the thunk's 16-byte frame; `cap` and
+            // `reg_args` are valid locals.
+            unsafe {
+                test_armor_ec_call_bridge(
+                    call_entry_sp,
+                    X64_RET_VA,
+                    &mut cap,
+                    &reg_args,
+                    arity as u64,
+                );
+            }
+
+            assert_eq!(
+                cap.entry_sp & 15,
+                0,
+                "entry thunk must see 16B-aligned SP (arity={arity} misaligned={misaligned})"
+            );
+            assert_eq!(
+                cap.entry_x4, pre_call_rsp,
+                "x4 must point to 32B home space above return address (arity={arity} misaligned={misaligned})"
+            );
+            for (i, &want) in args[..arity].iter().enumerate() {
+                assert_eq!(
+                    cap.args[i],
+                    want,
+                    "arg {} mismatch (arity={arity} misaligned={misaligned})",
+                    i + 1
+                );
+            }
+            if misaligned {
+                assert_eq!(
+                    cap.final_lr, X64_RET_VA,
+                    "misaligned call must return via ARMOR_X64_RET"
+                );
+                assert_eq!(cap.final_sp, call_entry_sp);
+            } else {
+                assert_eq!(cap.final_lr, call_next_va);
+                assert_eq!(cap.final_sp, pre_call_rsp);
+            }
+
+            // Step 3: resume x86-64 at `final_lr` (direct `call_next_va` when aligned,
+            // or translated `ARMOR_X64_RET` `0xc3` popping `[final_sp]` when misaligned).
+            thread.state.rip = cap.final_lr;
+            thread.state.gpr[4] = cap.final_sp;
+            thread.state.gpr[0] = cap.ret_rax;
+            thread.state.fuel = 100_000;
+            assert_eq!(
+                cache.run(&mut thread, &fetch, Some(end_va)),
+                Stop::Done,
+                "x64 caller must resume cleanly through {} (arity={arity} misaligned={misaligned})",
+                if misaligned {
+                    "ARMOR_X64_RET"
+                } else {
+                    "direct LR"
+                }
+            );
+
+            let expected_sum: u64 = args[..arity].iter().enumerate().fold(0u64, |acc, (i, &v)| {
+                acc.wrapping_add(v.wrapping_mul(i as u64 + 1))
+            });
+            assert_eq!(
+                thread.state.gpr[0],
+                expected_sum.wrapping_add(0x77),
+                "return value + post-CALL continuation (arity={arity} misaligned={misaligned})"
+            );
+            assert_eq!(
+                thread.state.gpr[12], pre_call_rsp,
+                "post-CALL RSP must match pre-CALL RSP (arity={arity} misaligned={misaligned})"
+            );
+            assert_eq!(
+                thread.state.gpr[4], stack_top,
+                "final caller RSP after epilogue (arity={arity} misaligned={misaligned})"
+            );
+        }
+    }
+
+    cache.detach(thread);
+}

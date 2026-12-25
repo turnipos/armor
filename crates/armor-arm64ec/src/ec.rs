@@ -2141,6 +2141,9 @@ global_asm!(
     "  mov sp, x4",
     "  b 4f",
     "2:",
+    // Return address stays at [sp] for `ARMOR_X64_RET`'s `ret`; advance x4 past
+    // it so entry thunks still read stack arguments 5+ at `[x4, #0x20]`.
+    "  add x4, x4, #8",
     "  adrp lr, ARMOR_X64_RET",
     "  ldr lr, [lr, :lo12:ARMOR_X64_RET]",
     "  b 4f",
@@ -3683,7 +3686,7 @@ unsafe extern "C" fn armor_reset_inner(rec: PVOID, x64: PVOID, arm: PVOID) -> NT
         unsafe { try_recover_smc_stack_overflow(a, rec as *const u8, arm, addr, pc, lo, hi) };
     }
     if !(lo..hi).contains(&pc) || cache().is_persistent_ec_stub(pc) {
-        // Persistent direct-EC stub faulting at `+68` (`ldr lr, [x4], #8`) on an
+        // Persistent direct-EC stub faulting at `+68` (`ldur lr, [x4, #-8]`) on an
         // invalid/guard/overflowed guest RSP while `InSimulation == 1`: reconstruct
         // guest `CpuState` from the live ARM64EC homes (including folding `arm.Fpsr`
         // into `st.mxcsr`) and raise the exact guest fault at `guest_rip` instead

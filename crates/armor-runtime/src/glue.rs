@@ -2874,8 +2874,6 @@ pub fn direct_ec_stub(
     let w_ldr_x64_ret =
         ldr_lit64_signed(30, island_x64_ret_addr.wrapping_sub(stub_addr + 60) as i64)?;
     let w_cbnz_late = cbnz_w_signed(17, ec_late_addr.wrapping_sub(stub_addr + 88) as i64)?;
-    // `ldr lr, [x4], #8` (post-index 64-bit load: Rt=30, Rn=4, imm9=+8)
-    const LDR_LR_X4_POST8: u32 = 0xf840_849e;
     // RCsc instructions (`stlrb`/`ldar`, NOT LRCPC2) so `stlrb wzr, [CpuArea]`
     // -> `ldar w17, [W_POLL]` enforces the SC Dekker late suspend check without
     // a `dmb ish`.
@@ -2954,18 +2952,36 @@ pub fn direct_ec_stub(
     a.push(Inst::Nop);
     // +52: spliced `ldr x16, +60` (.Llit_entry_thunk at +112)
     a.push(Inst::Nop);
-    // +56..+72: prepare entry-thunk ABI (x4 = guest RSP, 16B-aligned SP, LR).
-    a.push(mov_sp(x(4), PReg::SP));
+    // +56..+72: prepare entry-thunk ABI (x4 = guest RSP + 8, 16B-aligned SP, LR).
+    // Both aligned (`SP % 16 == 8`, popping `[SP]` into LR and advancing SP) and
+    // misaligned (`SP % 16 == 0`, keeping `[SP]` on the stack and returning via
+    // `ARMOR_X64_RET`) callers need `x4 = orig_sp + 8` so entry thunks read x64
+    // stack arguments 5+ from `[x4, #0x20]` past the 32-byte home space.
+    a.push(Inst::AddImm {
+        op: AddOp::Add,
+        sz: Sz::X,
+        rd: x(4),
+        rn: PReg::SP,
+        imm12: 8,
+        lsl12: false,
+    });
     // +60: spliced `ldr lr, island_x64_ret_addr` (PC-relative ±1 MiB)
     a.push(Inst::Nop);
+    // Bit 3 of `x4 = SP + 8` is 1 iff original SP was 16-byte aligned (bit 3 == 0).
     a.push(Inst::Tbz {
-        nz: false,
+        nz: true,
         rt: x(4),
         bit: 3,
         target: commit_exit,
     });
-    // +68: spliced `ldr lr, [x4], #8` (faultable on invalid/guard guest RSP)
-    a.push(Inst::Nop);
+    // +68: `ldur lr, [x4, #-8]` (faultable on invalid/guard guest RSP)
+    a.push(Inst::Ld {
+        sz: MSz::X,
+        rt: PReg::LR,
+        rn: x(4),
+        off: -8,
+        acq: false,
+    });
     a.push(mov_sp(PReg::SP, x(4)));
     // +76: .Lcommit_exit — CpuArea.InSimulation = 0 (RCsc Release), RCsc Acquire doorbell, br x16
     a.bind(commit_exit);
@@ -2994,7 +3010,6 @@ pub fn direct_ec_stub(
     out[48..52].copy_from_slice(&ldr_lit64_signed(9, 104 - 48)?.to_le_bytes());
     out[52..56].copy_from_slice(&ldr_lit64_signed(16, 112 - 52)?.to_le_bytes());
     out[60..64].copy_from_slice(&w_ldr_x64_ret.to_le_bytes());
-    out[68..72].copy_from_slice(&LDR_LR_X4_POST8.to_le_bytes());
     out[80..84].copy_from_slice(&STLRB_WZR_X17.to_le_bytes());
     out[84..88].copy_from_slice(&LDAR_W17_X15.to_le_bytes());
     out[88..92].copy_from_slice(&w_cbnz_late.to_le_bytes());
@@ -3677,16 +3692,16 @@ mod tests {
             // +48: ldr x9, +56 (+104 = ec_target); +52: ldr x16, +60 (+112 = entry_thunk)
             assert_eq!(w(stub, 48), 0x5800_0000 | ((56 / 4) << 5) | 9);
             assert_eq!(w(stub, 52), 0x5800_0000 | ((60 / 4) << 5) | 16);
-            // +56: mov x4, sp; +60: ldr lr, (x64_ret_slot - (stub_addr + 60))
-            assert_eq!(w(stub, 56), 0x9100_03e4, "mov x4, sp");
+            // +56: add x4, sp, #8; +60: ldr lr, (x64_ret_slot - (stub_addr + 60))
+            assert_eq!(w(stub, 56), 0x9100_23e4, "add x4, sp, #8");
             let ret_delta = (x64_ret_slot as i64 - (stub_addr + 60) as i64) >> 2;
             assert_eq!(
                 w(stub, 60),
                 0x5800_0000 | (((ret_delta as u32) & 0x7_ffff) << 5) | 30
             );
-            // +64: tbz x4, #3, +12 (+76 = .Lcommit_exit); +68: ldr lr, [x4], #8; +72: mov sp, x4
-            assert_eq!(w(stub, 64), 0x3618_0004 | ((12 / 4) << 5));
-            assert_eq!(w(stub, 68), 0xf840_849e, "ldr lr, [x4], #8");
+            // +64: tbnz x4, #3, +12 (+76 = .Lcommit_exit); +68: ldur lr, [x4, #-8]; +72: mov sp, x4
+            assert_eq!(w(stub, 64), 0x3718_0004 | ((12 / 4) << 5));
+            assert_eq!(w(stub, 68), 0xf85f_809e, "ldur lr, [x4, #-8]");
             assert_eq!(w(stub, 72), 0x9100_009f, "mov sp, x4");
             // +76: ldr x17, [x18, #0x1788]; +80: stlrb wzr, [x17]; +84: ldar w17, [x15]
             assert_eq!(
@@ -3766,6 +3781,7 @@ mod tests {
         struct Res {
             exit: &'static str,
             pc: u64,
+            x4: u64,
             x9: u64,
             x16: u64,
             lr: u64,
@@ -3799,6 +3815,7 @@ mod tests {
                     return Res {
                         exit: "fallback",
                         pc,
+                        x4: x[4],
                         x9: x[9],
                         x16: x[16],
                         lr: x[30],
@@ -3814,6 +3831,7 @@ mod tests {
                     return Res {
                         exit: "late",
                         pc,
+                        x4: x[4],
                         x9: x[9],
                         x16: x[16],
                         lr: x[30],
@@ -3829,6 +3847,7 @@ mod tests {
                     return Res {
                         exit: "entry_thunk",
                         pc,
+                        x4: x[4],
                         x9: x[9],
                         x16: x[16],
                         lr: x[30],
@@ -3848,11 +3867,10 @@ mod tests {
                     // nop
                 } else if w == 0xd51b_441f {
                     fpcr_cleared = true;
-                } else if w == 0xf840_849e {
-                    // ldr lr, [x4], #8
-                    assert_eq!(x[4], STACK_8);
+                } else if w == 0xf85f_809e {
+                    // ldur lr, [x4, #-8]
+                    assert_eq!(x[4].wrapping_sub(8), STACK_8);
                     x[30] = RET_ON_STACK;
-                    x[4] += 8;
                 } else if w == 0x089f_fe3f {
                     assert_eq!(x[17], AREA_BASE);
                     area_in_sim = 0;
@@ -3915,9 +3933,10 @@ mod tests {
                         next =
                             pc.wrapping_add((sext(u64::from((w >> 5) & 0x7_ffff), 19) * 4) as u64);
                     }
-                } else if w & 0x7f00_0000 == 0x3600_0000 {
+                } else if w & 0x7e00_0000 == 0x3600_0000 {
                     let bit = (w >> 19) & 31;
-                    if ((x[rt] >> bit) & 1) == 0 {
+                    let nz = (w & (1 << 24)) != 0;
+                    if (((x[rt] >> bit) & 1) != 0) == nz {
                         next = pc.wrapping_add((sext(u64::from((w >> 5) & 0x3fff), 14) * 4) as u64);
                     }
                 } else if w & 0xfc00_0000 == 0x1400_0000 {
@@ -3943,12 +3962,13 @@ mod tests {
             )
             .unwrap();
             // 1. Default mxcsr 0x1f80, armed SSE (`OFF_FP_ARMED = 2`), 8-mod-16 SP:
-            //    pops return addr, clears `fp_armed`, clears `FPCR` iff `+afp`.
+            //    pops return addr, advances both SP and x4 by 8, clears `fp_armed`,
+            //    clears `FPCR` iff `+afp`.
             let r = run(&stub, 0x1f80, 2, STACK_8, 0);
             assert_eq!(r.exit, "entry_thunk");
             assert_eq!(
-                (r.x9, r.x16, r.lr, r.sp),
-                (EC_TARGET, ENTRY_THUNK, RET_ON_STACK, STACK_16)
+                (r.x4, r.x9, r.x16, r.lr, r.sp),
+                (STACK_16, EC_TARGET, ENTRY_THUNK, RET_ON_STACK, STACK_16)
             );
             assert_eq!(
                 (r.fp_armed, r.fpcr_cleared, r.in_sim, r.area_in_sim),
@@ -3956,11 +3976,16 @@ mod tests {
             );
             assert_eq!(r.ras_sp, 0x4000_1230);
 
-            // 2. Default mxcsr 0x1f80, unarmed (`OFF_FP_ARMED = 0`), 16B-aligned SP:
-            //    loads `ARMOR_X64_RET` from `ISLAND_HDR`, skips `msr fpcr` even on `+afp`.
+            // 2. Default mxcsr 0x1f80, unarmed (`OFF_FP_ARMED = 0`), 16B-aligned SP
+            //    (misaligned x64 caller): keeps SP 16B-aligned with return addr at [sp],
+            //    advances x4 by 8 past [sp] so entry thunks read stack args 5+ at
+            //    `[x4, #0x20]`, loads `ARMOR_X64_RET` into LR, skips `msr fpcr`.
             let r = run(&stub, 0x1f80, 0, STACK_16, 0);
             assert_eq!(r.exit, "entry_thunk");
-            assert_eq!((r.lr, r.sp, r.fpcr_cleared), (X64_RET_VAL, STACK_16, false));
+            assert_eq!(
+                (r.x4, r.lr, r.sp, r.fpcr_cleared),
+                (STACK_16 + 8, X64_RET_VAL, STACK_16, false)
+            );
 
             // 3. Explicit `ldmxcsr(0x1fa0)` (non-zero sticky bit): MUST take `.Lfallback`!
             let r = run(&stub, 0x1fa0, 2, STACK_8, 0);
@@ -3979,6 +4004,50 @@ mod tests {
             retired[0..4].copy_from_slice(&super::DIRECT_EC_FALLBACK_PATCH.to_le_bytes());
             let r = run(&retired, 0x1f80, 0, STACK_8, 0);
             assert_eq!((r.exit, r.x16, r.in_sim), ("fallback", GUEST_RIP, 1));
+
+            // 7. 5, 6, and 8 argument calls from both aligned (`SP % 16 == 8`)
+            //    and misaligned (`SP % 16 == 0`) x64 stacks: verify entry-thunk
+            //    `[x4 + 0x20..+0x38]` reads exact stack args (never home-space
+            //    poison) and clean return via `ARMOR_X64_RET` when misaligned.
+            for arity in [5usize, 6, 8] {
+                for misaligned in [false, true] {
+                    let sp_init = if misaligned { STACK_16 } else { STACK_8 };
+                    let pre_call_rsp = sp_init + 8;
+                    let mut stack_mem = [0u64; 16]; // base = STACK_8 (0x7000_0008)
+                    let slot = |va: u64| ((va - STACK_8) / 8) as usize;
+                    stack_mem[slot(sp_init)] = RET_ON_STACK;
+                    for h in 0..4u64 {
+                        stack_mem[slot(pre_call_rsp + h * 8)] = 0xdead_0000_0000_0000 | h;
+                    }
+                    for i in 4..arity {
+                        stack_mem[slot(pre_call_rsp + 0x20 + ((i - 4) as u64) * 8)] =
+                            0x6000_0000_0000_0000 | ((arity as u64) << 8) | (i as u64 + 1);
+                    }
+                    let r = run(&stub, 0x1f80, 0, sp_init, 0);
+                    assert_eq!(r.exit, "entry_thunk");
+                    assert_eq!(r.sp & 15, 0, "thunk SP must be 16B aligned");
+                    assert_eq!(r.x4, pre_call_rsp, "x4 must skip return address");
+                    for i in 4..arity {
+                        let got = stack_mem[slot(r.x4 + 0x20 + ((i - 4) as u64) * 8)];
+                        let want = 0x6000_0000_0000_0000 | ((arity as u64) << 8) | (i as u64 + 1);
+                        assert_eq!(
+                            got,
+                            want,
+                            "direct_ec_stub arg {} shifted (afp={afp} arity={arity} misaligned={misaligned})",
+                            i + 1
+                        );
+                    }
+                    if misaligned {
+                        assert_eq!(r.lr, X64_RET_VAL);
+                        assert_eq!(r.sp, sp_init);
+                        assert_eq!(stack_mem[slot(r.sp)], RET_ON_STACK);
+                        assert_eq!(r.sp + 8, pre_call_rsp);
+                    } else {
+                        assert_eq!(r.lr, RET_ON_STACK);
+                        assert_eq!(r.sp, pre_call_rsp);
+                    }
+                }
+            }
         }
     }
 }
