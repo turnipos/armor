@@ -11,7 +11,7 @@
   <img alt="Rust 1.99.1" src="https://img.shields.io/badge/Rust-1.99.1-b7410e?style=flat-square&logo=rust&logoColor=white" />
   <a href="LICENSE"><img alt="License GPL-3.0-only" src="https://img.shields.io/badge/License-GPL--3.0--only-blue?style=flat-square" /></a>
   <a href="https://github.com/turnipos/armor/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/turnipos/armor/actions/workflows/ci.yml/badge.svg?branch=main" /></a>
-  <img alt="FEX Corpus 2,388 pass" src="https://img.shields.io/badge/FEX_.asm-2%2C388_pass-2da44e?style=flat-square" />
+  <img alt="FEX Corpus 2,404 pass" src="https://img.shields.io/badge/FEX_.asm-2%2C404_pass-2da44e?style=flat-square" />
   <img alt="Rosetta 4,500/4,500" src="https://img.shields.io/badge/Rosetta-4%2C500%2F4%2C500-2da44e?style=flat-square" />
   <img alt="Warm cache 16.9x" src="https://img.shields.io/badge/warm_cache-16.9%C3%97-0969da?style=flat-square" />
 </p>
@@ -106,7 +106,7 @@ ARM64EC · WoW64 · Linux  →  armor-runtime (no_std)  →  armor-core (no_std)
 
 | Crate | Role | Target / Verification |
 |---|---|---|
-| [`armor-core`](crates/armor-core) | Decode, SSA IR, TSO policy, ARM64 lowering | SSE–SSE4.2, AVX/AVX2, FMA3, BMI1/2 · **2,388** FEX `.asm` tests |
+| [`armor-core`](crates/armor-core) | Decode, SSA IR, TSO policy, ARM64 lowering | SSE–SSE4.2, AVX/AVX2, FMA3, BMI1/2 · **2,404** FEX `.asm` tests |
 | [`armor-pdata`](crates/armor-pdata) | `.pdata` stack-escape analysis | **4,500 / 4,500** Rosetta 2 `difffuzz` smoke |
 | [`armor-runtime`](crates/armor-runtime) | Code cache, SMC, exact faults, `.armorcache` | TSO litmus soak + negative controls |
 | [`armor-arm64ec`](crates/armor-arm64ec) | Standalone Wine ARM64EC DLL (`ntdll.dll` only) | Reproducible builds · 30-program [Wine suite](verify/wine/README.md) |
