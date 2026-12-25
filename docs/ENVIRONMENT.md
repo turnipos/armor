@@ -26,7 +26,7 @@ The Wine DLLs read variables at `ProcessInit` through `RtlQueryEnvironmentVariab
 | Inline return-address stack at direct `CALL`/`RET` | `ARMOR_INLINE_RAS=1` on, `=0` off; `ARMOR_WOW64_RAS=1/0` for 32-bit | none | 64-bit on, 32-bit off |
 | Small stores into protected code finished in the fault handler (the page stays protected) | `ARMOR_PATCH_SMC=0` off | none | on |
 | Checked pages verify their bytes in an inline check that links, L1, inline caches and in-region loops enter | `ARMOR_CHECKED_INLINE=0` off | none | on |
-| i386 `[x + d]` without the 32-bit wrap, behind a reserved 64 KiB guard at 4 GiB (WoW64 only; init logs `wrap_guard=1/0`) | `ARMOR_WRAP_GUARD=0` off | none | on when the guard is reserved |
+| i386 `[x + d]` without the 32-bit wrap, behind reserved 64 KiB guards at `4 GiB − 64 KiB` and `4 GiB` (or two-sided `wrap_guard_ends` when `4 GiB` is occupied; WoW64 only; init logs `wrap_guard=1/0 wrap_guard_ends=1/0`) | `ARMOR_WRAP_GUARD=0` off | none | on when guard(s) are reserved |
 | x87 stack slots pinned in `d8`–`d15`; regions compiled for their entry `TOP` (`Mode::X86`) | `ARMOR_X87_PIN=0` off | none | on |
 
 ## Runtime

@@ -1855,6 +1855,7 @@ fn tb_x87_fp64_and_atomic_loops_compile_with_zero_hot_spills_and_back_cbnz() {
                 inline_ras: false,
                 no_ras_push: false,
                 wrap_guard: false,
+                wrap_guard_ends: false,
                 x87_fp_armed: false,
             };
             for &(name, pc, bytes, is_x87) in cases {
@@ -4617,4 +4618,161 @@ fn no_ras_push_lowers_calls_without_ras_or_glue_call() {
             "{mode:?} CallIndirect with no_ras_push emits no cont_stub"
         );
     }
+}
+
+#[test]
+fn x86_wrap_guard_ends_folds_negative_dominated_and_anchors_safely() {
+    let opts = crate::Options {
+        mode: crate::Mode::X86,
+        policy: crate::policy::Policy::Proven,
+        relax_stack_tso: true,
+        in_region_loops: true,
+        wrap_guard: false,
+        wrap_guard_ends: true,
+        ..crate::Options::default()
+    };
+    let opts_off = crate::Options {
+        wrap_guard_ends: false,
+        ..opts
+    };
+
+    // 1. Negative offsets `[ebp - 4]`, `[ebp - 0x10]`, `[ebp - 0x100]` fold directly
+    // into `[x29, #-k]` with ZERO `sub w` ALU, and immediately prove `EBP` safe so
+    // subsequent `[ebp + 8]` folds too! (`ebp` home = `x29`.)
+    #[rustfmt::skip]
+    let neg_then_pos = [
+        0x8b, 0x45, 0xf0,                   // mov eax, [ebp - 0x10]
+        0x03, 0x45, 0xfc,                   // add eax, [ebp - 4]
+        0x89, 0x85, 0x00, 0xff, 0xff, 0xff, // mov [ebp - 0x100], eax
+        0x03, 0x45, 0x08,                   // add eax, [ebp + 8]
+    ];
+    let c_on = translate(&neg_then_pos, 0x1000, &opts).unwrap();
+    let c_off = translate(&neg_then_pos, 0x1000, &opts_off).unwrap();
+    let acc_on = guest_accesses(&c_on);
+    for want in [(29, -0x10), (29, -4), (29, -0x100), (29, 8)] {
+        assert!(
+            acc_on.iter().any(|&(r, o, _)| (r, o) == want),
+            "expected folded {want:?}, got {acc_on:?}"
+        );
+    }
+    assert!(
+        !add_imms(&c_on)
+            .iter()
+            .any(|&(w, i)| w && matches!(i, 0x10 | 4 | 0x100 | 8)),
+        "wrap_guard_ends must emit 0 W add/sub wrap ALU: {:?}",
+        add_imms(&c_on)
+    );
+    assert!(
+        guest_accesses(&c_off).iter().all(|&(_, o, _)| o == 0),
+        "control without wrap_guard_ends must keep 32-bit wrap: {:?}",
+        guest_accesses(&c_off)
+    );
+
+    // 2. Straddling negative 4-byte `[ebp - 2]` (`d + bytes = +2 > 0`) MUST NOT fold on
+    // first access (could touch `4 GiB` if `ebp == 0xFFFF_FFFF`).
+    let straddle = [0x8b, 0x45, 0xfe]; // mov eax, [ebp - 2]
+    let c_straddle = translate(&straddle, 0x1000, &opts).unwrap();
+    assert!(
+        guest_accesses(&c_straddle).iter().all(|&(_, o, _)| o == 0),
+        "straddling negative [ebp - 2] must NOT fold before base is proven safe: {:?}",
+        guest_accesses(&c_straddle)
+    );
+
+    // 3. Unproven positive `[esi + 0x10]` keeps `add w` on access #1, then `[esi + 0x14]`
+    // folds into `[x25, #0x14]`; bare `[esi]` followed by `[esi + 0x14]` also folds! (`esi` = x25.)
+    #[rustfmt::skip]
+    let pos_pair = [
+        0x8b, 0x46, 0x10, // mov eax, [esi + 0x10]
+        0x03, 0x46, 0x14, // add eax, [esi + 0x14]
+    ];
+    let c_pos = translate(&pos_pair, 0x1000, &opts).unwrap();
+    let acc_pos = guest_accesses(&c_pos);
+    assert!(
+        !acc_pos.iter().any(|&(_, o, _)| o == 0x10)
+            && acc_pos.iter().any(|&(r, o, _)| (r, o) == (25, 0x14)),
+        "access #1 must wrap [esi+0x10], access #2 must fold [esi+0x14]: {acc_pos:?}"
+    );
+    #[rustfmt::skip]
+    let bare_then_pos = [
+        0x8b, 0x06,       // mov eax, [esi]
+        0x03, 0x46, 0x14, // add eax, [esi + 0x14]
+    ];
+    let c_bare = translate(&bare_then_pos, 0x1000, &opts).unwrap();
+    assert!(
+        guest_accesses(&c_bare)
+            .iter()
+            .any(|&(r, o, _)| (r, o) == (25, 0x14)),
+        "bare [esi] must prove ESI safe for [esi + 0x14]: {:?}",
+        guest_accesses(&c_bare)
+    );
+
+    // 4. Branch-arm non-leak: `[esi + 0x10]` in taken arm must NOT fold `[esi + 0x14]`
+    // in the skipped/merged block!
+    #[rustfmt::skip]
+    let diamond = [
+        0x85, 0xd2,       // test edx, edx
+        0x74, 0x03,       // jz +3
+        0x8b, 0x46, 0x10, // mov eax, [esi + 0x10]
+        0x8b, 0x4e, 0x14, // mov ecx, [esi + 0x14]
+    ];
+    let c_dia = translate(&diamond, 0x1000, &opts).unwrap();
+    assert!(
+        !guest_accesses(&c_dia).iter().any(|&(_, o, _)| o == 0x14),
+        "arm-only access must NOT leak proven_safe_32 to merge block: {:?}",
+        guest_accesses(&c_dia)
+    );
+
+    // 5. Same-block `anchor_addresses`: `[ebp - 0x200]`, `[ebp - 0x204]`, `[ebp - 0x208]`
+    // emit only 1 `sub w` anchor and fold `-4`, `-8` onto it.
+    #[rustfmt::skip]
+    let anchored = [
+        0x8b, 0x85, 0x00, 0xfe, 0xff, 0xff, // mov eax, [ebp - 0x200]
+        0x03, 0x85, 0xfc, 0xfd, 0xff, 0xff, // add eax, [ebp - 0x204]
+        0x03, 0x85, 0xf8, 0xfd, 0xff, 0xff, // add eax, [ebp - 0x208]
+    ];
+    let c_anch = translate(&anchored, 0x1000, &opts).unwrap();
+    let acc_anch = guest_accesses(&c_anch);
+    assert!(
+        acc_anch.iter().any(|&(_, o, _)| o == -4) && acc_anch.iter().any(|&(_, o, _)| o == -8),
+        "expected anchor deltas -4 and -8: {acc_anch:?}"
+    );
+    let w_adds: Vec<_> = add_imms(&c_anch).into_iter().filter(|&(w, _)| w).collect();
+    assert_eq!(
+        w_adds.len(),
+        1,
+        "expected exactly 1 W anchor arithmetic instruction, got {w_adds:?}"
+    );
+
+    // 6. In-region 32-bit loop with `[ebp - 0x10]`, `[esi + 0x10]`, `[esi + 0x14]`:
+    // `[ebp - 0x10]` folds directly, `[esi + 0x10]` hoists into the preheader, and
+    // `[esi + 0x14]` folds directly via `proven_safe_32` -> strictly fewer hot bytes
+    // than `!wrap_guard_ends`.
+    //   loop:
+    //     add eax, [ebp - 0x10]
+    //     add eax, [esi + 0x10]
+    //     add eax, [esi + 0x14]
+    //     dec ecx
+    //     jnz loop
+    #[rustfmt::skip]
+    let mono_loop = [
+        0x03, 0x45, 0xf0, // add eax, [ebp - 0x10]
+        0x03, 0x46, 0x10, // add eax, [esi + 0x10]
+        0x03, 0x46, 0x14, // add eax, [esi + 0x14]
+        0x49,             // dec ecx
+        0x75, 0xf4,       // jnz -12
+    ];
+    let c_loop_on = translate(&mono_loop, 0x1000, &opts).unwrap();
+    let c_loop_off = translate(&mono_loop, 0x1000, &opts_off).unwrap();
+    let acc_loop = guest_accesses(&c_loop_on);
+    assert!(
+        acc_loop.iter().any(|&(r, o, _)| (r, o) == (29, -0x10))
+            && acc_loop.iter().any(|&(r, o, _)| (r, o) == (25, 0x14)),
+        "expected folded [ebp-0x10] and [esi+0x14] in loop: {acc_loop:?}"
+    );
+    assert!(
+        c_loop_on.hot_len < c_loop_off.hot_len,
+        "wrap_guard_ends loop should shrink hot code ({} vs {})",
+        c_loop_on.hot_len,
+        c_loop_off.hot_len
+    );
 }

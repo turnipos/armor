@@ -3946,6 +3946,10 @@ impl Lower<'_> {
         };
         let mut seen_addr_buf = [(BinOp::Add, 0u8, false, false, 0u64); 16];
         let mut n_seen_addr = 0usize;
+        // Under `wrap_guard_ends && !wrap_guard`, hoist at most one small positive
+        // offset (`1..=255`) per loop-invariant GPR so the first access in the loop
+        // needs no `add w` and later accesses on that GPR fold via `proven_safe_32`.
+        let mut hoisted_small_pos_gprs = 0u16;
         for (bi, b) in f.blocks.iter().enumerate() {
             if !in_loop[bi] {
                 continue;
@@ -3974,13 +3978,24 @@ impl Lower<'_> {
                         } else {
                             c.wrapping_neg()
                         };
-                        if c_eff != 0 && c_eff > 255 && c_neg > 255 {
+                        let small_pos = f.x86
+                            && !self.wrap_guard
+                            && self.wrap_guard_ends
+                            && narrow
+                            && op == BinOp::Add
+                            && c_eff > 0
+                            && c_eff <= 255
+                            && (hoisted_small_pos_gprs >> g) & 1 == 0;
+                        if (c_eff != 0 && c_eff > 255 && c_neg > 255) || small_pos {
                             let key = (op, g, zext32 && !narrow, narrow, c_eff);
                             if !seen_addr_buf[..n_seen_addr].contains(&key)
                                 && n_seen_addr < seen_addr_buf.len()
                             {
                                 seen_addr_buf[n_seen_addr] = key;
                                 n_seen_addr += 1;
+                                if small_pos {
+                                    hoisted_small_pos_gprs |= 1 << g;
+                                }
                                 lb.hosts.push(v);
                             }
                         }

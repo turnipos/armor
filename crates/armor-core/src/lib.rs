@@ -292,6 +292,15 @@ pub struct Options {
     /// `add w` per access): when `x + d` wraps, both accesses fault, and the
     /// host fault address minus `guest_base`, mod 2³², is the x86 one.
     pub wrap_guard: bool,
+    /// [`Mode::X86`] fallback when `[guest_base + 2³², + WRAP_GUARD)` is
+    /// occupied (e.g. Wine ARM64 WoW64 mapping a read-only page at 4 GiB),
+    /// while the host guarantees `[0, WRAP_GUARD)`, `[2³² − WRAP_GUARD, 2³²)`,
+    /// and `[guest_base − 256, guest_base)` are never mapped/accessible.
+    /// Enables 100%-sound folding of negative displacements (`-256 ≤ d`,
+    /// `d + bytes ≤ 0`), dominated positive displacements (`-256 ≤ d`,
+    /// `d + bytes ≤ 0xFE00` after a dominating access on the same base), and
+    /// same-block 32-bit address anchoring without touching `2³²`.
+    pub wrap_guard_ends: bool,
     /// Runtime manages lazy x87 FP mode (`OFF_X87_ARMED`): pure-x87 regions
     /// omit per-region `enter_x87_fp`/`leave_x87_fp` and set `Compiled::pure_x87`
     /// so the runtime arms `FPCR` (with `AH`, no `NEP`) and isolates `FPSR`
@@ -348,6 +357,7 @@ impl Default for Options {
             linux_syscall: false,
             x87_top: None,
             wrap_guard: false,
+            wrap_guard_ends: false,
             x87_fp_armed: false,
             single_thread: false,
             hw_tso: false,
@@ -624,6 +634,7 @@ pub fn translate_probed_with(
             opt::Cfg {
                 tso_forward: opts.tso_forward && opts.policy == policy::Policy::Proven,
                 wrap_guard: opts.wrap_guard && opts.mode == Mode::X86,
+                wrap_guard_ends: opts.wrap_guard_ends && opts.mode == Mode::X86,
             },
         );
         check(&f)?;
@@ -641,6 +652,7 @@ pub fn translate_probed_with(
             inline_ras: opts.inline_ras && opts.mxcsr_masks == MXCSR_ALL_MASKED,
             no_ras_push: opts.no_ras_push,
             wrap_guard: opts.wrap_guard && opts.mode == Mode::X86,
+            wrap_guard_ends: opts.wrap_guard_ends && opts.mode == Mode::X86,
             x87_fp_armed: opts.x87_fp_armed && opts.mxcsr_masks == MXCSR_ALL_MASKED,
         };
         let compiled = match backend::compile_probed(

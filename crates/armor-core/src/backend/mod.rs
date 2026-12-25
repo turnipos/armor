@@ -177,6 +177,8 @@ pub struct CompileOpts {
     pub no_ras_push: bool,
     /// i386 `[x + d]` without the 32-bit wrap (`Options.wrap_guard`).
     pub wrap_guard: bool,
+    /// Two-sided 32-bit ends guard (`Options.wrap_guard_ends`).
+    pub wrap_guard_ends: bool,
     /// Runtime manages lazy x87 FP mode (`Options.x87_fp_armed`).
     pub x87_fp_armed: bool,
 }
@@ -192,6 +194,7 @@ impl Default for CompileOpts {
             inline_ras: false,
             no_ras_push: false,
             wrap_guard: false,
+            wrap_guard_ends: false,
             x87_fp_armed: false,
         }
     }

@@ -310,6 +310,12 @@ const MT_READY: u8 = 2;
 const TEB_IMMUTABLE: u8 = 0;
 const TEB_FLUSHING: u8 = 1;
 const TEB_DYNAMIC: u8 = 2;
+
+/// Monotonic 32-bit wrap-guard state (`Cache::wrap_guard_state`):
+/// `0 = WG_ACTIVE`, `1 = WG_FLUSHING`, `2 = WG_REVOKED` (sticky).
+const WG_ACTIVE: u8 = 0;
+const WG_FLUSHING: u8 = 1;
+const WG_REVOKED: u8 = 2;
 const RI_SETS_MXCSR: u8 = 1 << 3;
 const RI_WIDE_TABLES: u8 = 1 << 4;
 /// Dual-use bit (mutually exclusive on `RI_CHECKED`):
@@ -2065,6 +2071,10 @@ pub struct Cache<H: Host> {
     /// first translated `WRGSBASE` so subsequent `gs:[0x30/0x40/0x48/0x60]`
     /// loads stay `Ordering::Tso`.
     teb_state: core::sync::atomic::AtomicU8,
+    /// Monotonic `Options::wrap_guard` / `Options::wrap_guard_ends` state:
+    /// revoked and flushed if the guest ever maps, protects, or frees memory
+    /// overlapping a 32-bit wrap-guard window.
+    wrap_guard_state: core::sync::atomic::AtomicU8,
     /// Monotonic count of [`Cache::attach`] calls so a 2nd thread always
     /// transitions to `MT_READY` even if the 1st already detached.
     ever_attached: AtomicUsize,
@@ -3029,6 +3039,13 @@ impl<H: Host> Cache<H> {
             } else {
                 TEB_DYNAMIC
             }),
+            wrap_guard_state: core::sync::atomic::AtomicU8::new(
+                if cfg.opts.wrap_guard || cfg.opts.wrap_guard_ends {
+                    WG_ACTIVE
+                } else {
+                    WG_REVOKED
+                },
+            ),
             ever_attached: AtomicUsize::new(0),
             shared,
             has_unaligned: AtomicBool::new(false),
@@ -5334,6 +5351,53 @@ impl<H: Host> Cache<H> {
         }
     }
 
+    /// Permanently disable `Options::wrap_guard` and `Options::wrap_guard_ends`
+    /// for this process and synchronously flush all translations (including
+    /// cached `.armorcache` blocks) if a guest memory operation overlaps a
+    /// 32-bit wrap-guard window.
+    pub fn revoke_wrap_guard(&self, st: Option<*mut CpuState>) {
+        if self.wrap_guard_state.load(Ordering::Acquire) == WG_REVOKED {
+            return;
+        }
+        match self.wrap_guard_state.compare_exchange(
+            WG_ACTIVE,
+            WG_FLUSHING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                let seen_ep = {
+                    let _g = self.lock_code(st);
+                    self.epoch()
+                };
+                self.flush_st(st, seen_ep);
+                let wait_ep = seen_ep + 1;
+                while self.completed_epoch.load(Ordering::Acquire) < wait_ep {
+                    if let Some(st) = st {
+                        // SAFETY: caller's own registered state.
+                        unsafe { self.ack_if_flush(st) };
+                    }
+                    self.host.yield_now();
+                }
+                self.has_lazy_exec.store(false, Ordering::Release);
+                if self.cfg.disk_cache {
+                    self.cold.disk.lock_with(|| {}).reset_loaded_after_flush();
+                }
+                self.wrap_guard_state.store(WG_REVOKED, Ordering::Release);
+            }
+            Err(WG_REVOKED) => {}
+            Err(_) => {
+                while self.wrap_guard_state.load(Ordering::Acquire) != WG_REVOKED {
+                    if let Some(st) = st {
+                        // SAFETY: caller's own registered state.
+                        unsafe { self.ack_if_flush(st) };
+                    }
+                    self.host.yield_now();
+                }
+            }
+        }
+    }
+
     /// Register a new thread (§5.7). Detach it with [`Cache::detach`].
     pub fn attach(&self) -> Result<Thread, Error> {
         if self.cfg.opts.policy == armor_core::policy::Policy::Proven
@@ -7045,6 +7109,8 @@ impl<H: Host> Cache<H> {
         if self.epoch.load(Ordering::Acquire) != ep0
             || (self.cfg.opts.immutable_teb
                 && self.teb_state.load(Ordering::Acquire) != TEB_IMMUTABLE)
+            || ((self.cfg.opts.wrap_guard || self.cfg.opts.wrap_guard_ends)
+                && self.wrap_guard_state.load(Ordering::Acquire) != WG_ACTIVE)
         {
             return (0, 0);
         }
@@ -7523,7 +7589,9 @@ impl<H: Host> Cache<H> {
     ) -> Result<Target, Stop> {
         let disk_teb_ok =
             !self.cfg.opts.immutable_teb || self.teb_state.load(Ordering::Acquire) == TEB_IMMUTABLE;
-        if self.cfg.disk_cache && disk_teb_ok && masks == MXCSR_ALL_MASKED {
+        let disk_wg_ok = !(self.cfg.opts.wrap_guard || self.cfg.opts.wrap_guard_ends)
+            || self.wrap_guard_state.load(Ordering::Acquire) == WG_ACTIVE;
+        if self.cfg.disk_cache && disk_teb_ok && disk_wg_ok && masks == MXCSR_ALL_MASKED {
             if let Some(hit) = self.try_load_module_cache(st, rip) {
                 self.maybe_checkpoint_disk_caches(st);
                 return Ok(hit);
@@ -7592,6 +7660,9 @@ impl<H: Host> Cache<H> {
             opts.single_thread = st_tso;
             let imm_teb = self.teb_state.load(Ordering::Acquire) == TEB_IMMUTABLE;
             opts.immutable_teb = imm_teb;
+            let wg_active = self.wrap_guard_state.load(Ordering::Acquire) == WG_ACTIVE;
+            opts.wrap_guard &= wg_active;
+            opts.wrap_guard_ends &= wg_active;
             if self.has_single.load(Ordering::Acquire) {
                 let single = self.cold.single.lock_with(|| {});
                 if single.contains(&rip) {
@@ -7715,6 +7786,7 @@ impl<H: Host> Cache<H> {
                 && !pre_checked
                 && !opts.single_thread
                 && (!self.cfg.opts.immutable_teb || imm_teb)
+                && (!(self.cfg.opts.wrap_guard || self.cfg.opts.wrap_guard_ends) || wg_active)
                 && masks == MXCSR_ALL_MASKED
                 && opts.max_insts == self.cfg.opts.max_insts;
             // Lock-free verified record check + zero-alloc decode: hold
@@ -8350,6 +8422,8 @@ impl<H: Host> Cache<H> {
             if self.epoch() != epoch
                 || (st_tso && self.mt_state.load(Ordering::Acquire) != ST_ACTIVE)
                 || (imm_teb && self.teb_state.load(Ordering::Acquire) != TEB_IMMUTABLE)
+                || ((opts.wrap_guard || opts.wrap_guard_ends)
+                    && self.wrap_guard_state.load(Ordering::Acquire) != WG_ACTIVE)
                 || self.hints_gen.load(Ordering::Acquire) != hints_gen
                 || !self.pages_unchanged(&tracked.pages[..tracked.len])
                 || !flag_deps_ok
@@ -14782,6 +14856,59 @@ mod tests {
             0,
             "gs:[0x30] must not relax via PROOF_IMMUTABLE_TEB after WRGSBASE"
         );
+        assert_eq!(c.stats.flushes.load(Ordering::Relaxed), 1);
+        c.detach(t);
+    }
+
+    #[test]
+    fn revoke_wrap_guard_flushes_and_disables_future_folding() {
+        let mut cfg = Config {
+            arena_size: 256 << 10,
+            arenas: 2,
+            l2_log2: 8,
+            max_threads: 2,
+            smc: false,
+            check_fuel: false,
+            ..Config::default()
+        };
+        cfg.opts.mode = Mode::X86;
+        cfg.opts.policy = armor_core::policy::Policy::Proven;
+        cfg.opts.wrap_guard_ends = true;
+        let c = Cache::new(ClockHost::new(), cfg).unwrap();
+        assert_eq!(c.wrap_guard_state.load(Ordering::Acquire), WG_ACTIVE);
+
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        const PC: u64 = 0x10_0000;
+        // `mov eax, [ebp - 0x10]; mov [ebp - 4], eax; ret`
+        const CODE: &[u8] = &[0x8b, 0x45, 0xf0, 0x89, 0x45, 0xfc, 0xc3];
+        let fetch = |rip: u64, buf: &mut [u8]| -> usize {
+            if rip != PC {
+                return 0;
+            }
+            let n = CODE.len().min(buf.len());
+            buf[..n].copy_from_slice(&CODE[..n]);
+            n
+        };
+
+        assert!(c.compile(st, PC, MXCSR_ALL_MASKED, &fetch).is_ok());
+        assert!(c.lookup(PC).is_some());
+        let len_with_ends = c.lock_code(None).epoch_hot_bytes;
+
+        c.revoke_wrap_guard(Some(st));
+        assert_eq!(c.wrap_guard_state.load(Ordering::Acquire), WG_REVOKED);
+        assert_eq!(c.stats.flushes.load(Ordering::Relaxed), 1);
+        assert!(c.lookup(PC).is_none());
+
+        // Recompiling after revocation must keep full 32-bit wrap ALU (`sub w` per access).
+        assert!(c.compile(st, PC, MXCSR_ALL_MASKED, &fetch).is_ok());
+        let len_after_revoke = c.lock_code(None).epoch_hot_bytes;
+        assert!(
+            len_after_revoke > len_with_ends,
+            "recompiled block after revoke must emit 32-bit wrap ALU ({len_after_revoke} vs {len_with_ends})"
+        );
+        // Second call is an idempotent no-op (no second flush).
+        c.revoke_wrap_guard(Some(st));
         assert_eq!(c.stats.flushes.load(Ordering::Relaxed), 1);
         c.detach(t);
     }

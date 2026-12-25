@@ -18,6 +18,7 @@ pub const GRANULARITY: u64 = 0x1_0000;
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
 pub const MEM_RELEASE: u32 = 0x8000;
+pub const MEM_FREE: u32 = 0x1_0000;
 pub const MEM_TOP_DOWN: u32 = 0x10_0000;
 pub const PAGE_NOACCESS: u32 = 0x01;
 pub const PAGE_READONLY: u32 = 0x02;
@@ -82,6 +83,26 @@ pub fn wine_accepts(r: &MemAddressRequirements) -> bool {
 /// `[base, base + len)` sits entirely at or above 4 GiB.
 pub fn is_high(base: u64, len: u64) -> bool {
     base >= LIMIT_4G && base.checked_add(len).is_some()
+}
+
+/// True iff a guest memory notification `[addr, addr + len.max(1))` threatens an
+/// active 32-bit wrap-guard window (`mode`: `1 = Ends`, `2 = Full`, `0 = off`).
+///
+/// For `NtFreeVirtualMemory` (`is_free == true`), freeing `[0, WRAP_GUARD)` only
+/// leaves the low null guard unmapped and preserves the wrap-guard invariant;
+/// only overlapping our high `PAGE_NOACCESS` reservation (`[4 GiB - WRAP_GUARD,
+/// hi_end)`) can drop a guard page and must revoke. For allocations, protects,
+/// and section views (`is_free == false`), either window revokes.
+pub fn wrap_guard_overlap_revokes(mode: u8, addr: u64, len: u64, is_free: bool) -> bool {
+    if mode == 0 {
+        return false;
+    }
+    let g = armor_core::WRAP_GUARD;
+    let hi_end = if mode == 2 { LIMIT_4G + g } else { LIMIT_4G };
+    let end = addr.saturating_add(len.max(1));
+    let hits_lo = !is_free && addr < g;
+    let hits_hi = addr < hi_end && end > LIMIT_4G - g;
+    hits_lo || hits_hi
 }
 
 /// The part of `[addr, addr + len)` a 32-bit guest can execute or write
@@ -361,5 +382,34 @@ mod tests {
         for i in 0..4u64 {
             assert!(tc.lookup(0x30_0000 + i * 0x1_0000, 1).is_some());
         }
+    }
+
+    #[test]
+    fn wrap_guard_overlap_ignores_low_free_and_revokes_high_or_alloc() {
+        let g = armor_core::WRAP_GUARD;
+        // Wine's boot `NtFreeVirtualMemory(0x1, 0xffff)` leaves [0, 64 KiB) unmapped.
+        assert!(!wrap_guard_overlap_revokes(1, 0x1, 0xffff, true));
+        assert!(!wrap_guard_overlap_revokes(2, 0x1, 0xffff, true));
+        assert!(!wrap_guard_overlap_revokes(1, 0, g, true));
+        // Alloc/protect/map in [0, 64 KiB) MUST still revoke.
+        assert!(wrap_guard_overlap_revokes(1, 0x1, 0xffff, false));
+        assert!(wrap_guard_overlap_revokes(2, 0, 0x1000, false));
+        // Freeing any byte of [4 GiB - 64 KiB, 4 GiB) MUST revoke (both Ends and Full).
+        assert!(wrap_guard_overlap_revokes(1, LIMIT_4G - g, 0x1000, true));
+        assert!(wrap_guard_overlap_revokes(
+            2,
+            LIMIT_4G - 0x1000,
+            0x1000,
+            true
+        ));
+        // Freeing [4 GiB, 4 GiB + 64 KiB) revokes Full (2), not Ends (1).
+        assert!(!wrap_guard_overlap_revokes(1, LIMIT_4G, 0x1000, true));
+        assert!(wrap_guard_overlap_revokes(2, LIMIT_4G, 0x1000, true));
+        // Normal guest range in the middle never revokes.
+        assert!(!wrap_guard_overlap_revokes(1, 0x10_0000, 0x10_0000, false));
+        assert!(!wrap_guard_overlap_revokes(2, 0x10_0000, 0x10_0000, true));
+        // Mode 0 (inactive/revoked) never revokes.
+        assert!(!wrap_guard_overlap_revokes(0, 0, g, false));
+        assert!(!wrap_guard_overlap_revokes(0, LIMIT_4G - g, g, true));
     }
 }

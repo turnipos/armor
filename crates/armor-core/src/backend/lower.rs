@@ -62,6 +62,7 @@ pub(super) struct UndoMark {
     bits_len: usize,
     a16_len: usize,
     a32_len: usize,
+    safe32_len: usize,
     a16_keys_len: usize,
     a32_keys_len: usize,
     nzcv: Option<(Value, Form)>,
@@ -114,6 +115,7 @@ pub(super) struct LowerBufs {
     aligned16_keys: Vec<AlignKey>,
     aligned32: Vec<bool>,
     aligned32_keys: Vec<AlignKey>,
+    proven_safe_32: Vec<bool>,
     uz_s: Vec<bool>,
     uz_d: Vec<bool>,
     br_if_only: Vec<bool>,
@@ -130,6 +132,7 @@ pub(super) struct LowerBufs {
     undo_stored: Vec<(u32, bool)>,
     undo_a16: Vec<u32>,
     undo_a32: Vec<u32>,
+    undo_safe32: Vec<u32>,
     dag_idom: Vec<usize>,
     dag_param_vreg: Vec<Option<Reg>>,
     dag_block_out: Vec<Option<PathState>>,
@@ -329,6 +332,7 @@ pub(super) struct PathState {
     aligned16_keys: Vec<AlignKey>,
     aligned32: Vec<bool>,
     aligned32_keys: Vec<AlignKey>,
+    proven_safe_32: Vec<bool>,
     x87_dreg: Vec<Option<Reg>>,
     fp_status: Option<Reg>,
 }
@@ -420,7 +424,9 @@ pub(super) struct Lower<'a> {
     /// Suppress RAS pushes at `CallDirect`/`CallIndirect` (`Options.no_ras_push`).
     no_ras_push: bool,
     /// [`CompileOpts::wrap_guard`].
-    wrap_guard: bool,
+    pub(super) wrap_guard: bool,
+    /// [`CompileOpts::wrap_guard_ends`].
+    pub(super) wrap_guard_ends: bool,
     /// Guest pc of the instruction being lowered (for `Unsupported`).
     pc: u64,
     reserved: Vec<(PReg, usize)>,
@@ -445,6 +451,11 @@ pub(super) struct Lower<'a> {
     aligned32: Vec<bool>,
     /// Canonical mod-32 additive keys proven 0 mod 32 on the current path.
     pub(super) aligned32_keys: Vec<AlignKey>,
+    /// `Mode::X86` + `wrap_guard_ends`: `below_4g` SSA bases proven in
+    /// `[0x8000, 0xFFFF_0100)` by a dominating unconditional memory access on
+    /// the current path (so `[x + d]` for `-256 <= d && d + bytes <= 0xFE00`
+    /// cannot wrap 32 bits in either direction).
+    proven_safe_32: Vec<bool>,
     /// Pinned vreg per loop-carried `GetYmmHi(n)` in `Block(0)`.
     loop_ymm_pinned: [Option<Reg>; 16],
     /// Pinned vreg per loop-carried x87 `ST(s)` home in `Block(0)`.
@@ -526,6 +537,7 @@ pub(super) struct Lower<'a> {
     undo_stored: Vec<(u32, bool)>,
     undo_a16: Vec<u32>,
     undo_a32: Vec<u32>,
+    undo_safe32: Vec<u32>,
     dag_idom: Vec<usize>,
     dag_param_vreg: Vec<Option<Reg>>,
     dag_block_out: Vec<Option<PathState>>,
@@ -645,6 +657,7 @@ impl<'a> Lower<'a> {
             inline_ras: opts.inline_ras,
             no_ras_push: opts.no_ras_push,
             wrap_guard: opts.wrap_guard,
+            wrap_guard_ends: opts.wrap_guard_ends,
             pc: 0,
             reserved: empty(&mut bufs.reserved),
             reserved_at: [u8::MAX; 128],
@@ -656,6 +669,7 @@ impl<'a> Lower<'a> {
             aligned16_keys: empty(&mut bufs.aligned16_keys),
             aligned32: filled(&mut bufs.aligned32, n, false),
             aligned32_keys: empty(&mut bufs.aligned32_keys),
+            proven_safe_32: filled(&mut bufs.proven_safe_32, n, false),
             loop_ymm_pinned: [None; 16],
             loop_x87_pinned: [None; 8],
             uz_s: filled(&mut bufs.uz_s, n, false),
@@ -705,6 +719,7 @@ impl<'a> Lower<'a> {
             undo_stored: empty(&mut bufs.undo_stored),
             undo_a16: empty(&mut bufs.undo_a16),
             undo_a32: empty(&mut bufs.undo_a32),
+            undo_safe32: empty(&mut bufs.undo_safe32),
             dag_idom: empty(&mut bufs.dag_idom),
             dag_param_vreg: empty(&mut bufs.dag_param_vreg),
             dag_block_out,
@@ -811,6 +826,7 @@ pub(super) fn lower(
     bufs.aligned16_keys = l.aligned16_keys;
     bufs.aligned32 = l.aligned32;
     bufs.aligned32_keys = l.aligned32_keys;
+    bufs.proven_safe_32 = l.proven_safe_32;
     bufs.uz_s = l.uz_s;
     bufs.uz_d = l.uz_d;
     bufs.br_if_only = l.br_if_only;
@@ -833,6 +849,7 @@ pub(super) fn lower(
     bufs.undo_stored = l.undo_stored;
     bufs.undo_a16 = l.undo_a16;
     bufs.undo_a32 = l.undo_a32;
+    bufs.undo_safe32 = l.undo_safe32;
     bufs.dag_idom = l.dag_idom;
     bufs.dag_param_vreg = l.dag_param_vreg;
     bufs.dag_block_out = l.dag_block_out;
@@ -3300,6 +3317,7 @@ impl<'a> Lower<'a> {
         s.aligned16_keys.clone_from(&self.aligned16_keys);
         s.aligned32.clone_from(&self.aligned32);
         s.aligned32_keys.clone_from(&self.aligned32_keys);
+        s.proven_safe_32.clone_from(&self.proven_safe_32);
         s.x87_dreg.clone_from(&self.x87_dreg);
         s.fp_status = self.fp_status;
         s
@@ -3318,6 +3336,7 @@ impl<'a> Lower<'a> {
         self.aligned16_keys.clone_from(&s.aligned16_keys);
         self.aligned32.clone_from(&s.aligned32);
         self.aligned32_keys.clone_from(&s.aligned32_keys);
+        self.proven_safe_32.clone_from(&s.proven_safe_32);
         self.x87_dreg.clone_from(&s.x87_dreg);
         self.fp_status = s.fp_status;
     }
@@ -3337,6 +3356,7 @@ impl<'a> Lower<'a> {
         core::mem::swap(&mut self.aligned16_keys, &mut s.aligned16_keys);
         core::mem::swap(&mut self.aligned32, &mut s.aligned32);
         core::mem::swap(&mut self.aligned32_keys, &mut s.aligned32_keys);
+        core::mem::swap(&mut self.proven_safe_32, &mut s.proven_safe_32);
         core::mem::swap(&mut self.x87_dreg, &mut s.x87_dreg);
         self.fp_status = s.fp_status;
         self.path_pool.push(s);
@@ -3447,6 +3467,7 @@ impl<'a> Lower<'a> {
                     self.aligned16_keys.clear();
                     self.aligned32.fill(false);
                     self.aligned32_keys.clear();
+                    self.proven_safe_32.fill(false);
                     if self.is_in_loop(bi) {
                         self.restore_preheader_align_keys();
                     }
@@ -4017,6 +4038,7 @@ impl<'a> Lower<'a> {
             bits_len: self.bits.len(),
             a16_len: self.undo_a16.len(),
             a32_len: self.undo_a32.len(),
+            safe32_len: self.undo_safe32.len(),
             a16_keys_len: self.aligned16_keys.len(),
             a32_keys_len: self.aligned32_keys.len(),
             nzcv: self.nzcv,
@@ -4044,6 +4066,9 @@ impl<'a> Lower<'a> {
         }
         for i in self.undo_a32.drain(m.a32_len..).rev() {
             self.aligned32[i as usize] = false;
+        }
+        for i in self.undo_safe32.drain(m.safe32_len..).rev() {
+            self.proven_safe_32[i as usize] = false;
         }
         self.aligned16_keys.truncate(m.a16_keys_len);
         self.aligned32_keys.truncate(m.a32_keys_len);
@@ -4766,7 +4791,11 @@ impl<'a> Lower<'a> {
             }
             Op::Store256 { addr, lo, hi, ord } => {
                 self.sync_sp_for_snap(snap)?;
-                self.store256(addr, lo, hi, ord, snap)
+                self.store256(addr, lo, hi, ord, snap)?;
+                if self.f.x86 && self.wrap_guard_ends && !self.wrap_guard {
+                    self.note_safe_32(addr);
+                }
+                Ok(())
             }
             Op::CondLoad {
                 cond,
@@ -4807,6 +4836,9 @@ impl<'a> Lower<'a> {
                 && !self.is_aligned16(addr)
                 && self.try_store_v128_group(v, addr, x, snap, rest)? =>
             {
+                if self.f.x86 && self.wrap_guard_ends && !self.wrap_guard {
+                    self.note_safe_32(addr);
+                }
                 Ok(())
             }
             Op::Load { addr, ord, .. } if self.f.ty(v) == Ty::V128 => {
@@ -4838,6 +4870,9 @@ impl<'a> Lower<'a> {
                         }
                         self.set(v, d1, false);
                         self.set(u, d2, false);
+                        if self.f.x86 && self.wrap_guard_ends && !self.wrap_guard {
+                            self.note_safe_32(addr);
+                        }
                         return Ok(());
                     }
                 }
@@ -4849,6 +4884,9 @@ impl<'a> Lower<'a> {
                     };
                 let d = self.load_v128(addr, eff_ord, snap)?;
                 self.set(v, d, false);
+                if self.f.x86 && self.wrap_guard_ends && !self.wrap_guard {
+                    self.note_safe_32(addr);
+                }
                 Ok(())
             }
             Op::Load {
@@ -4857,7 +4895,11 @@ impl<'a> Lower<'a> {
                 ..
             } if snap.is_some() => {
                 self.sync_sp_for_snap(snap)?;
-                self.load_checked(v, addr, snap)
+                self.load_checked(v, addr, snap)?;
+                if self.f.x86 && self.wrap_guard_ends && !self.wrap_guard {
+                    self.note_safe_32(addr);
+                }
+                Ok(())
             }
             _ if op.is_access() && snap.is_some() => {
                 // Invariant I2 (`docs/runtime.md` §1): host SP <= guest RSP
@@ -6609,6 +6651,16 @@ impl<'a> Lower<'a> {
             } => {
                 let d = self.cas128(addr, expected, new)?;
                 self.set(v, d, false);
+            }
+        }
+        if self.f.x86 && self.wrap_guard_ends && !self.wrap_guard {
+            match op {
+                Op::Load { addr, .. } if ty != Ty::V128 => self.note_safe_32(addr),
+                Op::Store { addr, .. }
+                | Op::Rmw { addr, .. }
+                | Op::Cas { addr, .. }
+                | Op::Cas128 { addr, .. } => self.note_safe_32(addr),
+                _ => {}
             }
         }
         Ok(())
@@ -11364,85 +11416,160 @@ impl<'a> Lower<'a> {
         Ok((self.not_zr(r), off as i32))
     }
 
+    /// Decompose a `Mode::X86` guest address into `(base, signed_disp, guest_base_val)`
+    /// where `base` is an `I64` SSA value whose 32-bit wrapped offset is `signed_disp`.
+    /// When `allow_bare` is true, also accepts an unwrapped `below_4g` base with `d = 0`
+    /// (plus optional 64-bit constant `Add`/`Sub` delta from `anchor_addresses`).
+    fn decompose_32(&self, addr: Value, allow_bare: bool) -> Option<(Value, i64, Option<Value>)> {
+        let gb = self.f.guest_base;
+        let (inner, gb_val) = match self.f.op(addr) {
+            _ if gb == 0 => (addr, None),
+            Op::Bin(BinOp::Add, z, c) if self.konst(c) == Some(gb) => (z, Some(c)),
+            _ => return None,
+        };
+        if let Op::Cast(Cast::Zext, t) = self.f.op(inner)
+            && self.f.ty(t) == Ty::I32
+        {
+            // `d` = the 32-bit displacement, signed. Peel chained constant Add/Sub
+            // steps both outside (`I32`) and inside (`I64`) `Trunc`, keeping any
+            // intermediate `below_4g` anchor if peeling further would lose it.
+            let mut cur = t;
+            let mut d_u32 = 0u32;
+            for _ in 0..4 {
+                match self.f.op(cur) {
+                    Op::Bin(BinOp::Add, a, c) if let Some(k) = self.konst(c) => {
+                        d_u32 = d_u32.wrapping_add(k as u32);
+                        cur = a;
+                    }
+                    Op::Bin(BinOp::Add, c, a) if let Some(k) = self.konst(c) => {
+                        d_u32 = d_u32.wrapping_add(k as u32);
+                        cur = a;
+                    }
+                    Op::Bin(BinOp::Sub, a, c) if let Some(k) = self.konst(c) => {
+                        d_u32 = d_u32.wrapping_sub(k as u32);
+                        cur = a;
+                    }
+                    _ => break,
+                }
+            }
+            if let Op::Cast(Cast::Trunc, mut x) = self.f.op(cur)
+                && self.f.ty(x) == Ty::I64
+            {
+                for _ in 0..4 {
+                    let (next, delta) = match self.f.op(x) {
+                        Op::Bin(BinOp::Add, a, c) if let Some(k) = self.konst(c) => (a, k as u32),
+                        Op::Bin(BinOp::Add, c, a) if let Some(k) = self.konst(c) => (a, k as u32),
+                        Op::Bin(BinOp::Sub, a, c) if let Some(k) = self.konst(c) => {
+                            (a, (k as u32).wrapping_neg())
+                        }
+                        _ => break,
+                    };
+                    let cur_ok = self.narrow32[x.0 as usize] || self.below4g[x.0 as usize];
+                    let next_ok = self.narrow32[next.0 as usize] || self.below4g[next.0 as usize];
+                    if cur_ok && !next_ok {
+                        break;
+                    }
+                    d_u32 = d_u32.wrapping_add(delta);
+                    x = next;
+                }
+                return Some((x, i64::from(d_u32 as i32), gb_val));
+            }
+        }
+        if allow_bare && self.f.ty(inner) == Ty::I64 {
+            let mut x = inner;
+            let mut d = 0i64;
+            for _ in 0..4 {
+                if self.narrow32[x.0 as usize] || self.below4g[x.0 as usize] {
+                    return Some((x, d, gb_val));
+                }
+                match self.f.op(x) {
+                    Op::Bin(BinOp::Add, a, c) if let Some(k) = self.konst(c) => {
+                        d = d.wrapping_add(k as i64);
+                        x = a;
+                    }
+                    Op::Bin(BinOp::Add, c, a) if let Some(k) = self.konst(c) => {
+                        d = d.wrapping_add(k as i64);
+                        x = a;
+                    }
+                    Op::Bin(BinOp::Sub, a, c) if let Some(k) = self.konst(c) => {
+                        d = d.wrapping_sub(k as i64);
+                        x = a;
+                    }
+                    _ => break,
+                }
+            }
+            if self.narrow32[x.0 as usize] || self.below4g[x.0 as usize] {
+                return Some((x, d, gb_val));
+            }
+        }
+        None
+    }
+
+    /// Record that an unconditional guest access at `addr` just succeeded on the
+    /// current path under `wrap_guard_ends`: since `[0, WRAP_GUARD)` and
+    /// `[2³² − WRAP_GUARD, 2³²)` are unmapped, a non-faulting access at
+    /// `zext32(x + d0)` with `-256 <= d0 <= 0x7FFF` proves
+    /// `0x8000 <= x <= 0xFFFF_00FF`, so later dominated `[x + d]` accesses with
+    /// `-256 <= d` and `d + bytes <= 0xFE00` cannot wrap 32 bits in either direction.
+    fn note_safe_32(&mut self, addr: Value) {
+        let Some((x, d0, _)) = self.decompose_32(addr, true) else {
+            return;
+        };
+        if !(-256..=0x7fff).contains(&d0) {
+            return;
+        }
+        let idx = x.0 as usize;
+        if !(self.narrow32[idx] || self.below4g[idx]) || self.proven_safe_32[idx] {
+            return;
+        }
+        if self.undo_active {
+            self.undo_safe32.push(x.0);
+        }
+        self.proven_safe_32[idx] = true;
+    }
+
     /// i386 `[x + d]` without the 32-bit wrap: the address is
     /// `zext32(x + d)` (+ `guest_base`) and `x`'s register is below 2³², so
     /// the access can take `[x, #d]` (`[x + guest_base, #d]`), the 64-bit
-    /// sum. The two differ only when `x + d` wraps 32 bits, and then both
-    /// fault ([`crate::WRAP_GUARD`]): with `-256 ≤ d` and `d + bytes ≤
-    /// WRAP_GUARD`, the x86 access lands in `[0, WRAP_GUARD)` or `[2³² − 256,
-    /// 2³²)`, which the guest never maps, and the host one in the host's guard
-    /// at `guest_base + 2³²` or below `guest_base`. A host fault address
-    /// minus `guest_base`, mod 2³², is the x86 one.
+    /// sum. Under `wrap_guard` (`[guest_base + 2³², + WRAP_GUARD)` guarded),
+    /// `-256 ≤ d` and `d + bytes ≤ WRAP_GUARD` both fault on wrap with identical
+    /// mod-2³² fault address. Under `wrap_guard_ends` (`2³²` occupied, both
+    /// ends `[0, WRAP_GUARD)` and `[2³² − WRAP_GUARD, 2³²)` unmapped/guarded),
+    /// negative displacements (`-256 ≤ d`, `d + bytes ≤ 0`) and dominated
+    /// displacements (`proven_safe_32[x]`, `-256 ≤ d`, `d + bytes ≤ 0xFE00`)
+    /// fold without ever touching `2³²`.
     fn guarded32(
         &mut self,
         addr: Value,
         bytes: u32,
         plain: bool,
     ) -> Result<Option<(Reg, i32)>, Error> {
-        if !(self.wrap_guard && self.f.x86) {
+        if !(self.f.x86 && (self.wrap_guard || self.wrap_guard_ends)) {
             return Ok(None);
         }
-        let gb = self.f.guest_base;
-        let (inner, gb_val) = match self.f.op(addr) {
-            _ if gb == 0 => (addr, None),
-            Op::Bin(BinOp::Add, z, c) if self.konst(c) == Some(gb) => (z, Some(c)),
-            _ => return Ok(None),
-        };
-        let Op::Cast(Cast::Zext, t) = self.f.op(inner) else {
+        let Some((x, d, gb_val)) = self.decompose_32(addr, false) else {
             return Ok(None);
         };
-        if self.f.ty(t) != Ty::I32 {
+        if !off_fits(d, bytes, plain) {
             return Ok(None);
         }
-        // `d` = the 32-bit displacement, signed. Peel chained constant Add/Sub
-        // steps both outside (`I32`) and inside (`I64`) `Trunc`, keeping any
-        // intermediate `below_4g` anchor if peeling further would lose it.
-        let mut cur = t;
-        let mut d_u32 = 0u32;
-        for _ in 0..4 {
-            match self.f.op(cur) {
-                Op::Bin(BinOp::Add, a, c) if let Some(k) = self.konst(c) => {
-                    d_u32 = d_u32.wrapping_add(k as u32);
-                    cur = a;
-                }
-                Op::Bin(BinOp::Add, c, a) if let Some(k) = self.konst(c) => {
-                    d_u32 = d_u32.wrapping_add(k as u32);
-                    cur = a;
-                }
-                Op::Bin(BinOp::Sub, a, c) if let Some(k) = self.konst(c) => {
-                    d_u32 = d_u32.wrapping_sub(k as u32);
-                    cur = a;
-                }
-                _ => break,
+        if self.wrap_guard {
+            if d < -256 || d + i64::from(bytes) > crate::WRAP_GUARD as i64 {
+                return Ok(None);
             }
-        }
-        let Op::Cast(Cast::Trunc, mut x) = self.f.op(cur) else {
-            return Ok(None);
-        };
-        if self.f.ty(x) != Ty::I64 {
-            return Ok(None);
-        }
-        for _ in 0..4 {
-            let (next, delta) = match self.f.op(x) {
-                Op::Bin(BinOp::Add, a, c) if let Some(k) = self.konst(c) => (a, k as u32),
-                Op::Bin(BinOp::Add, c, a) if let Some(k) = self.konst(c) => (a, k as u32),
-                Op::Bin(BinOp::Sub, a, c) if let Some(k) = self.konst(c) => {
-                    (a, (k as u32).wrapping_neg())
-                }
-                _ => break,
-            };
-            let cur_ok = self.narrow32[x.0 as usize] || self.below4g[x.0 as usize];
-            let next_ok = self.narrow32[next.0 as usize] || self.below4g[next.0 as usize];
-            if cur_ok && !next_ok {
-                break;
+        } else {
+            // `wrap_guard_ends`: `[0, WRAP_GUARD)` and `[2³² − WRAP_GUARD, 2³²)`
+            // are unmapped (and `[guest_base − 256, guest_base)` is inaccessible),
+            // while `2³²` itself may be occupied (Wine ARM64 WoW64).
+            // - Negative offsets (`-256 <= d`, `d + bytes <= 0`) never reach `2³²`.
+            // - Dominated bases (`proven_safe_32[x]`) lie in `[0x8000, 0xFFFF_00FF]`,
+            //   so `-256 <= d && d + bytes <= 0xFE00` never wraps in either direction.
+            let neg_ok = d >= -256 && d + i64::from(bytes) <= 0;
+            let dom_ok =
+                self.proven_safe_32[x.0 as usize] && d >= -256 && d + i64::from(bytes) <= 0xfe00;
+            if !(neg_ok || dom_ok) {
+                return Ok(None);
             }
-            d_u32 = d_u32.wrapping_add(delta);
-            x = next;
-        }
-        let d = i64::from(d_u32 as i32);
-        if d < -256 || d + i64::from(bytes) > crate::WRAP_GUARD as i64 || !off_fits(d, bytes, plain)
-        {
-            return Ok(None);
         }
         let Some(rx) = self.below_4g(x)? else {
             return Ok(None);

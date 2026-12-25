@@ -263,6 +263,9 @@ pub extern "system" fn BTCpuNotifyMemoryAlloc(
     if sim::active() {
         const MEM_COMMIT: u32 = 0x1000;
         const MEM_RESET: u32 = 0x8_0000;
+        if !a.is_null() && (after == 0 || st >= 0) {
+            sim::check_wrap_guard_overlap(a as u64, s as u64, false);
+        }
         // Pure MEM_RESERVE cannot alter any committed `vm_cacheable` mapping.
         // Skip before the kernel chooses an address (`after == 0 && a == null`)
         // and on failed allocations (`after != 0 && st < 0`).
@@ -303,15 +306,18 @@ pub extern "system" fn BTCpuNotifyMemoryFree(
 ) {
     if sim::active() {
         let addr = a as u64;
-        if addr >= mem::LIMIT_4G {
-            return;
-        }
         // Size 0 with MEM_RELEASE means the whole allocation: measure it before it goes.
         let len = if s == 0 && after == 0 {
             sim::view_extent(addr)
         } else {
             s as u64
         };
+        if !a.is_null() && (after == 0 || st >= 0) {
+            sim::check_wrap_guard_overlap(addr, len, true);
+        }
+        if addr >= mem::LIMIT_4G {
+            return;
+        }
         if after == 0 {
             if len > 0 {
                 host::vm_invalidate(addr, len);
@@ -348,6 +354,9 @@ pub extern "system" fn BTCpuNotifyMemoryProtect(
 ) {
     if sim::active() {
         if after == 0 || st >= 0 {
+            if !a.is_null() {
+                sim::check_wrap_guard_overlap(a as u64, s as u64, false);
+            }
             host::vm_invalidate_range_or_all(a as u64, s as u64);
         }
         if after == 0 {
@@ -404,6 +413,9 @@ pub extern "system" fn BTCpuNotifyMapViewOfSection(
     prot: u32,
 ) -> NTSTATUS {
     if sim::active() {
+        if !a.is_null() {
+            sim::check_wrap_guard_overlap(a as u64, s as u64, false);
+        }
         if matches!(prot & 0xff, 0x04 | 0x08 | 0x40 | 0x80) {
             sim::force_multi_thread();
         }

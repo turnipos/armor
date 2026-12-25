@@ -130,6 +130,13 @@ pub struct Cfg {
     /// allows single-block SSA address anchoring of `zext32(X + C_i)` when
     /// `-256 <= delta && delta + bytes <= WRAP_GUARD`.
     pub wrap_guard: bool,
+    /// Two-sided 32-bit ends guard (`Options::wrap_guard_ends && Mode::X86`):
+    /// `[0, WRAP_GUARD)` and `[2³² − WRAP_GUARD, 2³²)` are unmapped, so any
+    /// executed anchor `a = zext32(X + C_0)` in the same block satisfies
+    /// `WRAP_GUARD <= a < 2³² − WRAP_GUARD`, making `a + delta` strictly
+    /// non-wrapping in `[0xFF00, 2³² − 1]` for `-256 <= delta` and
+    /// `delta + bytes <= WRAP_GUARD`.
+    pub wrap_guard_ends: bool,
 }
 
 /// Run the Tier 0.5 IR optimization pipeline.
@@ -217,7 +224,7 @@ fn parse_anchor_addr(f: &Func, addr: Value, cfg: Cfg) -> Option<(Option<Value>, 
     if let Some(k) = konst(f, addr) {
         return Some((None, k as i64, false));
     }
-    if !cfg.wrap_guard {
+    if !(cfg.wrap_guard || cfg.wrap_guard_ends) {
         return None;
     }
     let gb = f.guest_base;
@@ -296,7 +303,8 @@ fn parse_anchor_addr(f: &Func, addr: Value, cfg: Cfg) -> Option<(Option<Value>, 
 /// already fold into the access and `delta = C_i - C_0` fits immediate
 /// displacement, rewrite `addr_i` to `anchor + delta` so `addr_mode` folds it
 /// into `[xAnchor, #delta]`. In `Mode::X86`, variable-base anchoring is strictly
-/// gated on `cfg.wrap_guard` and `-256 <= delta && delta + bytes <= WRAP_GUARD`.
+/// gated on `cfg.wrap_guard || cfg.wrap_guard_ends` and
+/// `-256 <= delta && delta + bytes <= WRAP_GUARD`.
 fn anchor_addresses(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> bool {
     #[derive(Clone, Copy)]
     struct Anchor {

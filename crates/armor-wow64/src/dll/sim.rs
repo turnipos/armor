@@ -20,6 +20,8 @@ use armor_runtime::{BarrierMode, Cache, Config, Stop, Thread};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering::*};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Active 32-bit wrap-guard mode: `0 = None/revoked`, `1 = Ends`, `2 = Full`.
+static WRAP_GUARD_ACTIVE: AtomicU8 = AtomicU8::new(0);
 static AVX_ENABLED: AtomicBool = AtomicBool::new(false);
 static NTDLL_HINTED: AtomicBool = AtomicBool::new(false);
 static CACHE: AtomicPtr<Cache<Wow64Host>> = AtomicPtr::new(core::ptr::null_mut());
@@ -330,11 +332,27 @@ pub fn process_init() -> Result<(), &'static str> {
     if !features.meets_baseline() {
         return log_fail("host below Armor's baseline (LSE, LSE2, LRCPC2, FlagM, FRINTTS)");
     }
-    // Before any of Armor's own memory: the guard must be ours, at 4 GiB.
+    // Before any of Armor's own memory: the guard must be ours, at 4 GiB (or its ends).
     let want_guard = engine::wrap_guard_wanted(&rt::env_raw);
-    let guard = want_guard && host::reserve_wrap_guard();
-    if want_guard && !guard {
-        line("armor: no 4 GiB wrap guard: 32-bit addresses keep the wrap").out();
+    let probe = if want_guard {
+        host::reserve_wrap_guard()
+    } else {
+        host::WrapGuardProbe {
+            kind: host::WrapGuardKind::None,
+            st_hi: 0,
+            st_4g: 0,
+        }
+    };
+    let guard_kind = probe.kind;
+    match guard_kind {
+        host::WrapGuardKind::Full => {}
+        host::WrapGuardKind::Ends => {
+            line("armor: 4 GiB occupied; using two-sided 32-bit wrap-guard ends").out();
+        }
+        host::WrapGuardKind::None if want_guard => {
+            line("armor: no 4 GiB wrap guard: 32-bit addresses keep the wrap").out();
+        }
+        host::WrapGuardKind::None => {}
     }
     match HEAP.init() {
         Ok(h) => line("armor: heap ").x(h).s(" (above 4 GiB)").out(),
@@ -356,8 +374,21 @@ pub fn process_init() -> Result<(), &'static str> {
     let Some(mut opts) = engine::x86_options(base, knobs) else {
         return log_fail("no 32-bit translator options");
     };
-    opts.wrap_guard &= guard;
+    opts.wrap_guard = opts.wrap_guard && guard_kind == host::WrapGuardKind::Full;
+    opts.wrap_guard_ends =
+        want_guard && knobs.wrap_guard && guard_kind == host::WrapGuardKind::Ends;
     let wrap_guard = opts.wrap_guard;
+    let wrap_guard_ends = opts.wrap_guard_ends;
+    WRAP_GUARD_ACTIVE.store(
+        if wrap_guard {
+            2
+        } else if wrap_guard_ends {
+            1
+        } else {
+            0
+        },
+        Release,
+    );
     let xstate_ok = opts.avx && wow64_xstate_available();
     if opts.avx && !xstate_ok {
         line("armor: WoW64 AVX disabled (no WOW64_CONTEXT_XSTATE)").out();
@@ -480,6 +511,12 @@ pub fn process_init() -> Result<(), &'static str> {
         .x(lo)
         .s(" wrap_guard=")
         .d(wrap_guard as u64)
+        .s(" wrap_guard_ends=")
+        .d(wrap_guard_ends as u64)
+        .s(" wg_hi=")
+        .x(probe.st_hi as u32 as u64)
+        .s(" wg_4g=")
+        .x(probe.st_4g as u32 as u64)
         .out();
     Ok(())
 }
@@ -2209,6 +2246,36 @@ pub fn flush_all() {
     };
     // SAFETY: `st` is the calling thread's registered state, or None.
     unsafe { cache().flush_state(st) };
+}
+
+/// If a guest allocation, free, protection change, or section mapping overlaps
+/// an active 32-bit wrap-guard window (`[0, WRAP_GUARD)`,
+/// `[4 GiB − WRAP_GUARD, 4 GiB)`, or `[4 GiB, 4 GiB + WRAP_GUARD)` in `Full`
+/// mode), permanently revoke `wrap_guard` / `wrap_guard_ends` and flush the
+/// code cache before any wrapped translation can execute against it.
+///
+/// `is_free` is `true` only for `BTCpuNotifyMemoryFree`, where freeing
+/// `[0, WRAP_GUARD)` leaves the null-guard window unmapped and does not break
+/// the wrap-guard invariant.
+pub fn check_wrap_guard_overlap(addr: u64, len: u64, is_free: bool) {
+    let mode = WRAP_GUARD_ACTIVE.load(Relaxed);
+    if mem::wrap_guard_overlap_revokes(mode, addr, len, is_free) {
+        let p = this_thread();
+        let st = if p.is_null() {
+            None
+        } else {
+            // SAFETY: this thread's registered state.
+            Some(unsafe { &mut *(*p).thread.state as *mut CpuState })
+        };
+        cache().revoke_wrap_guard(st);
+        if WRAP_GUARD_ACTIVE.swap(0, AcqRel) != 0 {
+            line("armor: wrap_guard revoked at ")
+                .x(addr)
+                .s(" len=")
+                .x(len)
+                .out();
+        }
+    }
 }
 
 /// The extent of the view mapped at `base` (every region of its allocation).

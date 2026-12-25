@@ -100,24 +100,91 @@ pub fn virt_alloc_high(len: usize, ty: u32, prot: u32) -> Result<u64, NTSTATUS> 
     Ok(a)
 }
 
-/// Reserve `[4 GiB, 4 GiB + WRAP_GUARD)` no-access for good, so an i386
-/// access whose 32-bit address wraps lands there and faults instead of
-/// reaching 64-bit memory (`armor_core::Options::wrap_guard`). Also checks
-/// the guest's ends of the window: nothing committed in `[0, WRAP_GUARD)`
+/// Result of probing / reserving 32-bit address wrap guards at `process_init`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WrapGuardKind {
+    /// No wrap-guard guarantees available; keep every 32-bit wrap.
+    None,
+    /// `[0, WRAP_GUARD)` is unmapped and `[4 GiB − WRAP_GUARD, 4 GiB)` is
+    /// reserved `PAGE_NOACCESS`, while `4 GiB` itself is occupied (e.g. Wine
+    /// ARM64 WoW64 read-only page).
+    Ends,
+    /// Both `[4 GiB − WRAP_GUARD, 4 GiB)` and `[4 GiB, 4 GiB + WRAP_GUARD)`
+    /// are reserved `PAGE_NOACCESS` (with `[0, WRAP_GUARD)` unmapped).
+    Full,
+}
+
+/// Outcome of [`reserve_wrap_guard`], including raw reservation statuses for
+/// the startup log.
+#[derive(Clone, Copy, Debug)]
+pub struct WrapGuardProbe {
+    pub kind: WrapGuardKind,
+    pub st_hi: NTSTATUS,
+    pub st_4g: NTSTATUS,
+}
+
+/// Reserve `[4 GiB − WRAP_GUARD, 4 GiB)` and `[4 GiB, 4 GiB + WRAP_GUARD)`
+/// `PAGE_NOACCESS` for good, so an i386 access whose 32-bit address wraps
+/// faults instead of reaching mapped memory (`armor_core::Options::wrap_guard`
+/// / `Options::wrap_guard_ends`). Requires `[0, WRAP_GUARD)` unmapped/no-access
 /// (Wine refuses allocations below 64 KiB, `dlls/ntdll/unix/virtual.c:5025-5031`)
-/// or in `[4 GiB − WRAP_GUARD, 4 GiB)` (Wine blocks `0xfffe0000` up for
-/// large-address-aware WoW64, `:3893-3895`; Windows ends WoW64 user space
-/// at `0xfffeffff`). `false`: keep the 32-bit wrap.
-pub fn reserve_wrap_guard() -> bool {
+/// and an actual `PAGE_NOACCESS` reservation covering `[4 GiB − WRAP_GUARD, 4 GiB)`.
+pub fn reserve_wrap_guard() -> WrapGuardProbe {
     let g = armor_core::WRAP_GUARD;
-    let committed = |a: u64| query_raw(a).is_some_and(|m| m.state == mem::MEM_COMMIT);
-    if committed(0) || committed(mem::LIMIT_4G - g) {
-        return false;
+    let free_span =
+        |a: u64| query_raw(a).is_some_and(|m| m.state == mem::MEM_FREE && m.region_size >= g);
+    let reserved_noaccess_span = |a: u64| {
+        query_raw(a).is_some_and(|m| {
+            m.state == mem::MEM_RESERVE
+                && m.region_size >= g
+                && (m.protect == 0 || m.protect == mem::PAGE_NOACCESS)
+                && m.allocation_protect == mem::PAGE_NOACCESS
+        })
+    };
+    if !(free_span(0) || reserved_noaccess_span(0)) {
+        return WrapGuardProbe {
+            kind: WrapGuardKind::None,
+            st_hi: 0,
+            st_4g: 0,
+        };
+    }
+    if !(free_span(mem::LIMIT_4G - g) || reserved_noaccess_span(mem::LIMIT_4G - g)) {
+        return WrapGuardProbe {
+            kind: WrapGuardKind::None,
+            st_hi: 0,
+            st_4g: 0,
+        };
+    }
+    // Always lock `[4 GiB - WRAP_GUARD, 4 GiB)` as `PAGE_NOACCESS` (for both
+    // `Full` and `Ends` modes) so neither Wine nor guest `MEM_TOP_DOWN`
+    // allocations can ever claim the top 64 KiB of the 32-bit space.
+    let mut hi_addr = (mem::LIMIT_4G - g) as PVOID;
+    let mut hi_size = g as usize;
+    // SAFETY: out-pointers to locals; fixed-address reservation, no extended parameters.
+    let st_hi = unsafe {
+        NtAllocateVirtualMemoryEx(
+            current_process(),
+            &mut hi_addr,
+            &mut hi_size,
+            mem::MEM_RESERVE,
+            mem::PAGE_NOACCESS,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    let hi_ok = (st_hi >= 0 && hi_addr as u64 == mem::LIMIT_4G - g && hi_size as u64 >= g)
+        || reserved_noaccess_span(mem::LIMIT_4G - g);
+    if !hi_ok {
+        return WrapGuardProbe {
+            kind: WrapGuardKind::None,
+            st_hi,
+            st_4g: 0,
+        };
     }
     let mut addr = mem::LIMIT_4G as PVOID;
     let mut size = g as usize;
     // SAFETY: out-pointers to locals; a fixed-address reservation, no extended parameters.
-    let st = unsafe {
+    let st_4g = unsafe {
         NtAllocateVirtualMemoryEx(
             current_process(),
             &mut addr,
@@ -128,7 +195,16 @@ pub fn reserve_wrap_guard() -> bool {
             0,
         )
     };
-    st >= 0 && addr as u64 == mem::LIMIT_4G && size as u64 >= g
+    let full_ok = st_4g >= 0 && addr as u64 == mem::LIMIT_4G && size as u64 >= g;
+    WrapGuardProbe {
+        kind: if full_ok {
+            WrapGuardKind::Full
+        } else {
+            WrapGuardKind::Ends
+        },
+        st_hi,
+        st_4g,
+    }
 }
 
 /// The bridge page: below 2 GiB, top-down, filled, then execute-read.

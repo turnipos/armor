@@ -2739,6 +2739,112 @@ fn i386_wrap_guard_matches_the_wrap_and_faults_at_the_x86_address() {
     }
 }
 
+/// [`Options::wrap_guard_ends`] when `GB + 4 GiB` IS mapped read-only (matching
+/// Wine ARM64 WoW64's `PAGE_READONLY` page at `0x1_0000_0000` on RP6):
+/// negative displacements, dominated positive displacements, and anchored large
+/// offsets execute bit-identically to exact 32-bit wrapping, while wrapping
+/// loads (positive wrap, straddling negative, underflow, branch-arm non-leak)
+/// still fault at the exact 32-bit x86 address and NEVER silently read the
+/// mapped page at `GB + 4 GiB`.
+#[test]
+fn i386_wrap_guard_ends_with_readonly_4g_page_matches_exact_wrap_and_faults() {
+    const GB: u64 = 0xa0_0000_0000;
+    const STACK: u64 = 0xa8_0000_0000;
+    let g = armor_core::WRAP_GUARD as usize;
+    #[rustfmt::skip]
+    let body = [
+        0x8b, 0x45, 0xf0,                   // mov eax, [ebp - 0x10]
+        0x89, 0x45, 0xf8,                   // mov [ebp - 8], eax
+        0x03, 0x45, 0x08,                   // add eax, [ebp + 8]
+        0x03, 0x85, 0x00, 0xfe, 0xff, 0xff, // add eax, [ebp - 0x200]
+        0x03, 0x85, 0xfc, 0xfd, 0xff, 0xff, // add eax, [ebp - 0x204]
+        0x8b, 0x4e, 0x10,                   // mov ecx, [esi + 0x10]
+        0x03, 0x4e, 0x14,                   // add ecx, [esi + 0x14]
+        0x89, 0x4e, 0x18,                   // mov [esi + 0x18], ecx
+        0x8b, 0x54, 0x24, 0x04,             // mov edx, [esp + 4]
+        0x03, 0x54, 0x24, 0x08,             // add edx, [esp + 8]
+    ];
+    let base = MEM + 0x400;
+    let fill = |x: &mut X86| {
+        for k in (0..0x800).step_by(4) {
+            x.put32(MEM + k, 0x2000_0000 + k);
+        }
+    };
+    let init = |st: &mut CpuState| {
+        st.gpr[ESI] = u64::from(base);
+        st.gpr[EBP] = u64::from(base + 0x240);
+        st.set_esp(base + 0x300);
+    };
+    let mut want = None;
+    for ends in [false, true] {
+        let opts = Options {
+            policy: armor_core::policy::Policy::Proven,
+            relax_stack_tso: true,
+            wrap_guard: false,
+            wrap_guard_ends: ends,
+            ..Options::default()
+        };
+        let (_g, mut x) = x86_at(opts, GB, STACK);
+        // Simulate Wine ARM64 WoW64: `GB + 4 GiB` is MAPPED READABLE/WRITABLE (non-faulting!),
+        // while `[GB - 64K, GB)` is guarded and guest `[0, 64K)` / `[4G - 64K, 4G)` unmapped.
+        let mut live_4g = Mapping::new(GB + (1 << 32), g).unwrap();
+        live_4g.bytes_mut().fill(0x5a);
+        let _lo = Mapping::guard(GB - g as u64, g).unwrap();
+        fill(&mut x);
+        let (stop, st) = x.run(&body, &init);
+        done(&stop);
+        let got = (
+            [st.gpr[EAX], st.gpr[ECX], st.gpr[EDX]],
+            x.mem.bytes()[..0x800].to_vec(),
+        );
+        match &want {
+            None => want = Some(got),
+            Some(w) => assert_eq!(&got, w, "wrap_guard_ends run differs"),
+        }
+
+        // Wrapping loads MUST fault at the exact 32-bit x86 address even with
+        // `ro_4g` mapped readable at `GB + 4 GiB`!
+        #[rustfmt::skip]
+        let wraps: [(&[u8], u32, u32, u32, u32); 5] = [
+            // Positive wrap load: `0xffff_fff0 + 0x20` wraps to `0x10` (must NOT read `ro_4g`).
+            (&[0x8b, 0x46, 0x20], 0xffff_fff0, 0, ESP0, 0x10),
+            // Straddling negative 4-byte load: `0xffff_ffff - 2` -> `0xffff_fffd` (must NOT touch `ro_4g`).
+            (&[0x8b, 0x46, 0xfe], 0xffff_ffff, 0, ESP0, 0xffff_fffd),
+            // Negative underflow load: `8 - 0x10` -> `0xffff_fff8`.
+            (&[0x8b, 0x46, 0xf0], 8, 0, ESP0, 0xffff_fff8),
+            // Positive wrap on ESP: `0xffff_fffc + 8` -> `4`.
+            (&[0x8b, 0x44, 0x24, 0x08], 0, 0, 0xffff_fffc, 4),
+            // Branch-arm non-leak: skipped `then` arm must NOT mark `esi` safe for merge `[esi + 0x20]`.
+            (&[0x85, 0xd2, 0x74, 0x03, 0x8b, 0x46, 0x04, 0x8b, 0x46, 0x20], 0xffff_fff0, 0, ESP0, 0x10),
+        ];
+        for (code, esi, edx, esp, addr) in wraps {
+            let (stop, st) = x.run(code, &|st| {
+                st.gpr[EAX] = 0x1111;
+                st.gpr[EDX] = u64::from(edx);
+                st.gpr[ESI] = u64::from(esi);
+                st.set_esp(esp);
+            });
+            assert!(
+                matches!(
+                    stop,
+                    Stop::Fault {
+                        reason: Reason::Access,
+                        ..
+                    }
+                ),
+                "ends={ends} {code:02x?}: expected Access fault, got {stop:?} (eax={:#x})",
+                st.gpr[EAX]
+            );
+            assert_eq!(
+                st.rt[rt::W_FAULT_ADDR].wrapping_sub(GB) as u32,
+                addr,
+                "ends={ends} {code:02x?}"
+            );
+            assert_eq!(st.gpr[EAX], 0x1111);
+        }
+    }
+}
+
 /// x86 status flags of `a - b` (32-bit): CF PF AF ZF SF OF in RFLAGS layout.
 fn sub32_flags(a: u32, b: u32) -> u64 {
     let r = a.wrapping_sub(b);
@@ -3199,4 +3305,94 @@ fn i386_in_register_arm_x87_sse_ping_pong_and_pinned_fs() {
     assert_eq!(st.gpr[EDX], u64::from(PEB));
     assert_eq!(st.gpr[ECX], 0);
     assert_eq!(f64::from_bits(x.get64(mem + 16)), 5.5);
+}
+
+/// Differential matrix near both 32-bit ends: `wrap_guard_ends=false` vs `true`
+/// with `[guest_base + 4 GiB, +64 KiB)` mapped writable, verifying identical
+/// stop reason, mod-2³² fault address, registers, memory checksum, and zero
+/// touches to the 4 GiB page across dominated two-access sequences.
+#[test]
+fn i386_wrap_guard_ends_differential_matrix() {
+    const GB: u64 = 0xa0_0000_0000;
+    const STACK: u64 = 0xa8_0000_0000;
+    let g = armor_core::WRAP_GUARD as usize;
+    let xs: [u32; 17] = [
+        0,
+        4,
+        8,
+        15,
+        16,
+        0xff,
+        0x100,
+        0xffff_0000,
+        0xffff_00ff,
+        0xffff_0100,
+        0xffff_ff00,
+        0xffff_fff0,
+        0xffff_fff8,
+        0xffff_fffc,
+        0xffff_ffff,
+        MEM + 0x400,
+        MEM + 0x401,
+    ];
+    let ds: [i32; 10] = [-256, -32, -16, -8, -4, -2, 4, 0x20, 0x7f, 0xfc];
+    let ops: [(&str, &[u8]); 7] = [
+        ("mov r32", &[0x8b, 0x86]),
+        ("mov m32", &[0x89, 0x86]),
+        ("mov r8", &[0x8a, 0x86]),
+        ("movups r", &[0x0f, 0x10, 0x86]),
+        ("movups m", &[0x0f, 0x11, 0x86]),
+        ("movsd r", &[0xf2, 0x0f, 0x10, 0x86]),
+        ("lock xadd", &[0xf0, 0x0f, 0xc1, 0x86]),
+    ];
+    type Outcome = (bool, u32, u64, u64, u64);
+    let mut results: [Vec<Outcome>; 2] = [Vec::new(), Vec::new()];
+    for (idx, ends) in [false, true].into_iter().enumerate() {
+        let opts = Options {
+            policy: armor_core::policy::Policy::Proven,
+            relax_stack_tso: true,
+            wrap_guard: false,
+            wrap_guard_ends: ends,
+            ..Options::default()
+        };
+        let (_g, mut x) = x86_at(opts, GB, STACK);
+        let mut live = Mapping::new(GB + (1 << 32), g).unwrap();
+        live.bytes_mut().fill(0x5a);
+        let _lo = Mapping::guard(GB - g as u64, g).unwrap();
+        for (_name, op) in ops {
+            for d in ds {
+                for d2 in [d.wrapping_add(4), -256, 0xf0] {
+                    let mut code = op.to_vec();
+                    code.extend_from_slice(&d.to_le_bytes());
+                    code.extend_from_slice(&[0x8b, 0x8e]);
+                    code.extend_from_slice(&d2.to_le_bytes());
+                    for b in xs {
+                        for k in (0..0x800).step_by(4) {
+                            x.put32(MEM + k, 0x2000_0000 + k);
+                        }
+                        let (stop, st) = x.run(&code, &|st| {
+                            st.gpr[ESI] = b.into();
+                            st.gpr[EAX] = 0x11;
+                            st.gpr[ECX] = 0x22;
+                        });
+                        let fault = matches!(stop, Stop::Fault { .. });
+                        let fa = if fault {
+                            st.rt[rt::W_FAULT_ADDR].wrapping_sub(GB) as u32
+                        } else {
+                            0
+                        };
+                        let sum = x.mem.bytes()[..0x800]
+                            .iter()
+                            .fold(0u64, |h, &v| h.wrapping_mul(31).wrapping_add(v.into()));
+                        results[idx].push((fault, fa, st.gpr[EAX], st.gpr[ECX], sum));
+                    }
+                }
+            }
+        }
+        assert!(
+            live.bytes_mut().iter().all(|&v| v == 0x5a),
+            "4 GiB page was modified (ends={ends})"
+        );
+    }
+    assert_eq!(results[0], results[1]);
 }

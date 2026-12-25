@@ -187,7 +187,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// Monotonic codegen / policy revision mixed into [`DEFAULT_BUILD_TAG`].
 /// Bump whenever codegen or `.pdata` analysis changes invalidate old cached
 /// machine code without changing ABI offsets or [`FORMAT_VERSION`].
-pub const CODEGEN_REV: u64 = 19;
+pub const CODEGEN_REV: u64 = 20;
 
 /// Default build tag mixing crate version, format version, [`CODEGEN_REV`],
 /// optional `ARMOR_BUILD_TAG`, and runtime/core ABI layout constants.
@@ -273,7 +273,9 @@ impl CacheKey {
             | (u32::from(cfg.opts.tso_forward && cfg.opts.policy == Policy::Proven) << 20)
             | (u32::from(rpres) << 21)
             // Bits 22..=29: guest-visible logical CPU count (1..=255) for CPUID.
-            | (u32::from(cfg.opts.cpu_count.max(1)) << 22);
+            | (u32::from(cfg.opts.cpu_count.max(1)) << 22)
+            // Bit 30: two-sided 32-bit ends guard (`Options::wrap_guard_ends`).
+            | (u32::from(cfg.opts.wrap_guard_ends && cfg.opts.mode == armor_core::Mode::X86) << 30);
         let policy_bits: u32 = match cfg.opts.policy {
             Policy::Strict => 0,
             Policy::Proven => 1,
@@ -7300,5 +7302,34 @@ mod tests {
         let due = table.take_cold_advise_backings(40_000_000_000);
         assert_eq!(due.len(), 1);
         assert!(table.take_cold_advise_backings(60_000_000_000).is_empty());
+    }
+
+    #[test]
+    fn cache_key_distinguishes_wrap_guard_ends() {
+        let id = PeIdentity {
+            image_base: 0x0040_0000,
+            time_date_stamp: 1,
+            size_of_image: 0x10000,
+            checksum: 2,
+            header_hash: 3,
+        };
+        let hf = HostFeatures::default();
+        let mut cfg_none = Config::default();
+        cfg_none.opts.mode = armor_core::Mode::X86;
+        cfg_none.opts.wrap_guard = false;
+        cfg_none.opts.wrap_guard_ends = false;
+        let mut cfg_ends = cfg_none;
+        cfg_ends.opts.wrap_guard_ends = true;
+        let mut cfg_full = cfg_none;
+        cfg_full.opts.wrap_guard = true;
+
+        let k_none = CacheKey::for_module(1, &cfg_none, hf, id);
+        let k_ends = CacheKey::for_module(1, &cfg_ends, hf, id);
+        let k_full = CacheKey::for_module(1, &cfg_full, hf, id);
+        assert_ne!(k_none.host_features, k_ends.host_features);
+        assert_ne!(k_ends.host_features, k_full.host_features);
+        assert_ne!(k_none.host_features, k_full.host_features);
+        assert_eq!(k_ends.host_features & (1 << 30), 1 << 30);
+        assert_eq!(k_none.host_features & (1 << 30), 0);
     }
 }
