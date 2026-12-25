@@ -26,7 +26,7 @@ The Wine DLLs read variables at `ProcessInit` through `RtlQueryEnvironmentVariab
 | Inline return-address stack at direct `CALL`/`RET` | `ARMOR_INLINE_RAS=1` on, `=0` off; `ARMOR_WOW64_RAS=1/0` for 32-bit | none | 64-bit on, 32-bit off |
 | Small stores into protected code finished in the fault handler (the page stays protected) | `ARMOR_PATCH_SMC=0` off | none | on |
 | Checked pages verify their bytes in an inline check that links, L1, inline caches and in-region loops enter | `ARMOR_CHECKED_INLINE=0` off | none | on |
-| i386 `[x + d]` without the 32-bit wrap, behind a reserved 64 KiB guard at 4 GiB (WoW64 only) | `ARMOR_WRAP_GUARD=0` off | none | on when the guard is reserved |
+| i386 `[x + d]` without the 32-bit wrap, behind a reserved 64 KiB guard at 4 GiB (WoW64 only; init logs `wrap_guard=1/0`) | `ARMOR_WRAP_GUARD=0` off | none | on when the guard is reserved |
 | x87 stack slots pinned in `d8`–`d15`; regions compiled for their entry `TOP` (`Mode::X86`) | `ARMOR_X87_PIN=0` off | none | on |
 
 ## Runtime
@@ -60,13 +60,13 @@ The Wine DLLs read variables at `ProcessInit` through `RtlQueryEnvironmentVariab
 
 | Variable | Frontend | Output |
 |---|---|---|
-| `ARMOR_STATS=1` | all | One `armor: stats proc=… pid=…` line every 5 s while compiling and at exit: compiles and compile time, cache load and checkpoint times, misses, flushes, SMC counters, `.armorcache` hits and verified-record hits/misses. Wine DLLs write through Wine's Unix stderr, so GUI games' lines reach the log |
-| `ARMOR_SAMPLE_RIP=1` | Wine DLLs | Guest-RIP sampler: about every 1 ms every thread running guest code records its RIP's 4 KiB page at its next poll. Every 10 s and at exit one `armor: rip_samples=N dropped=D … top_modules: game.exe=41.0% d3d9.dll=34.2% … other=…` line. Off adds no instruction to translated code ([`sampler.rs`](../crates/armor-runtime/src/sampler.rs)) |
+| `ARMOR_STATS=1` | all | One `armor: stats proc=… pid=…` line every 5 s while compiling and at exit: compiles and compile time, cache load and checkpoint times, misses, flushes, SMC counters, `.armorcache` hits/verified misses, `dispatches`, `fp_arm_slow`, `superblocks`, `single_marks`, and `compactions`. Wine DLLs write through Wine's Unix stderr, so GUI games' lines reach the log |
+| `ARMOR_SAMPLE_RIP=1` | Wine DLLs | Guest-RIP sampler: about every 1 ms every thread running guest code records its RIP's 4 KiB page at its next poll. Every 10 s and at exit (in both ARM64EC and WoW64) one `armor: rip_samples=N dropped=D … top_modules: game.exe=41.0% d3d9.dll=34.2% … other=…` line plus `rip_top` hot addresses. Off adds no instruction to translated code ([`sampler.rs`](../crates/armor-runtime/src/sampler.rs)) |
 | `ARMOR_SAMPLE=SECS` | `armor-linux` | Every `SECS` seconds each guest thread logs its RIP and each host thread its PC/LR (finds threads stuck in translated code or in Armor) |
 | `ARMOR_TRACE=N` | `libarm64ecarmor.dll` | Log the first `N` dispatcher entries and EC exits |
 | `ARMOR_TRACE=1` | `armor-linux` | Syscall trace |
 | `ARMOR_FAULT_DUMP=1` | `libarm64ecarmor.dll` | The first guest access violations of a process with the surrounding guest code |
-| `ARMOR_WOW64_DUMP=1` | `libwow64armor.dll` | Runtime counters at exit |
+| `ARMOR_WOW64_DUMP=1` | `libwow64armor.dll` | Runtime counters at exit (including `disp` total dispatches and `fps` slow FP-arm bounces) |
 | `ARMOR_SHIM_DUMP=SECS` | proxy builds | Export-call counter table every `SECS` seconds |
 | `ARMOR_MAPS_CHECK=1` | `armor-linux` | Re-read `/proc/self/maps` after every mapping change and check Armor's guest map against it |
 

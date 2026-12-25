@@ -168,3 +168,23 @@ Measured on a physical 8 GB Snapdragon 8 Gen 2 handheld (1280×720, 60 FPS cap, 
 |---|---|---|---|
 | **Skyrim Special Edition** (ARM64EC 64-bit, matched 538 MHz GPU clocks) | 60.0 FPS · 93% on 16.7 ms grid · 6.01 W · 2,604 MB game cgroup · 3,615 MB peak | **60.0 FPS** · **37.8 1% low** · **96%** on 16.7 ms grid · **5.79 W** · **2,378 MB** game cgroup · **2,628 MB** peak · 0 stalls | **−0.22 W (−3.7%) · −226 MB game (−8.7%) · −987 MB peak (−27.3%)** |
 | **Black Ops II Zombies** (WoW64 32-bit, two independent passes) | 60.0 FPS · 1,136 MiB `memory.stat anon` · 2,818 MB peak | **60.0 FPS** · **44.9 1% low** · **99%** on-time · **1,051–1,054 MiB** `memory.stat anon` · **2,305–2,601 MB** peak · 0 stalls | **−81 to −85 MiB anon RSS (−7.2% to −7.5%) · −217 to −513 MB peak (mean −365 MB) · +68 to +92 MB min `MemAvailable`** |
+
+### Paired Snapdragon 8 Gen 2 A/B: `v0.3.1` vs. `v0.3.0`
+
+Measured on a physical 8 GB Snapdragon 8 Gen 2 handheld (Balanced 60 FPS cap, warm `.armorcache`, zero regressions across all four titles).
+
+| Game (Arch / Setup) | `v0.3.0` | `v0.3.1` | Delta |
+|---|---|---|---|
+| **Terraria** (`1080p`, 32-bit Mono/XNA) | 35.7 FPS · 4.14 W · 65.0 °C · 1,816 MB | **40.2 FPS** · **3.97 W** · **58.6 °C** · **1,581 MB** (`20,636` superblocks, `1` compaction) | **+4.5 FPS (+12.6%) · −0.17 W · −6.4 °C · −235 MB** |
+| **Stardew Valley** (`1080p`, 64-bit .NET 6) | 57.1 FPS · 11 stalls · 2.28 W · 2,602 MB | 56.5 FPS · **8 stalls** · **2.16 W** · **2,535 MB** | **−3 stalls · −0.12 W · −67 MB** |
+| **Skyrim Special Edition** (`720p`, 64-bit ARM64EC) | 60.0 FPS · 26 ms p99 · 75.3 °C · 2,881 MB | **59.7 FPS (100% @ 60)** · **17 ms p99** · **70.1 °C** · **2,533 MB** | **−9 ms p99 · −5.2 °C · −348 MB** |
+| **Black Ops II Zombies** (`720p`, 32-bit WoW64) | 60.0 FPS · 52.1 1% low · 0 stalls · 4.45 W · 64.2 °C | **60.0 FPS** · **52.9 1% low** · **0 stalls** · **4.14 W** · **58.2 °C** | **+0.8 1% low · −0.31 W · −6.0 °C** |
+
+## In-register `live_fpsr` SSE ↔ x87 arming
+
+100,000 tight `SSE → x87 → SSE` transitions (200,000 FP-mode boundary crossings) on Apple M4 Pro (`cargo test --release -p armor-exec --test live_fpsr_x87 -- --nocapture --test-threads=1`). Exact IEEE-754 sticky exception bits (`MXCSR[5:0]`, `x87_fsw.IE`, `IDC`), `FPCR` rounding/FTZ/DAZ, and `NZCV` are preserved across every crossing.
+
+| Mode | Before (`arm_fp_slow` Rust dispatch) | After (in-register `arm_fp` / `arm_x87`) | Speedup | Rust dispatches | `fp_arm_slow` |
+|---|---:|---:|---:|---:|---:|
+| `+afp` (Apple M4 Pro) | 104.0 ns/iter | **37.3 ns/iter** | **2.79×** | 200,000 → **1** | 199,999 → **0** |
+| `!afp` (Cortex-X3 lowering) | 104.0 ns/iter | **14.6 ns/iter** | **7.12×** | 200,000 → **1** | 199,999 → **0** |

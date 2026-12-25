@@ -2,6 +2,36 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-25
+
+### Performance & Runtime (`armor-core`, `armor-runtime`)
+
+- Added inline-checked `CALL` (`no_ras_push`) and `cold_arm_fp_stub` support on Checked pages plus an O(`active_checked`) quiet-page demotion sweep (2 s idle window with CRC-32C co-located data guard and bounded sweep cap). On `.NET`/Mono workloads with hundreds of JIT-populated RWX pages, steady-state `checked_dispatches` dropped from **12,230/s → 0.25/s** (**48,920×** reduction) with 100% of quiet Checked pages cleanly demoted back to Protected.
+- Handled bidirectional `SSE ↔ x87` FP arming (`FP_ARMED_LIVE ↔ FP_ARMED_X87` and `FP_ARMED_OFF → LIVE/X87`) in-register inside `glue::arm_fp` and `glue::arm_x87` when `live_fpsr` is active, preserving exact IEEE-754 sticky flags (`MXCSR[5:0]`, `x87_fsw.IE`, `IDC`), `FPCR` rounding/FTZ/DAZ, and `NZCV` without bouncing through Rust `Cache::dispatch()`. On Apple M4 Pro (`live_fpsr_x87` ping-pong microbenchmark), per-transition latency improved **2.79×** with `FEAT_AFP` (`104.0 → 37.3 ns/iter`) and **7.12×** without `FEAT_AFP` (`104.0 → 14.6 ns/iter`, matching Snapdragon 8 Gen 2 / Cortex-X3), reducing Rust dispatches from `200,000 → 1` and `fp_arm_slow` from `199,999 → 0`.
+- Enabled cross-region dead-flag elision on `Protected` non-Checked pages (with full SMC safety across both compiled targets and 48-byte same-page cold lookaheads: `code_lines` marking, `on_patch_fault` lookup, post-`track_spans` re-verification, and non-immutable `.armorcache` staging skip).
+- Fixed `fetch_span_cb` to accept warm `known_rx` PE `.text` pages (matching `prescan`), restoring multi-block superblocks on warm PE code, and replaced the process-wide sticky `has_single` superblock kill-switch with a per-span `cold.single` range check so one inline-SMC PC no longer disables superblocks on unrelated pages.
+- Added one-shot post-warmup dead-code arena compaction (`hot_bytes >= 24 MiB`, `>= 50%` dead regions, `active_checked == 0` for a 2 s quiet window) reusing the existing epoch-bumped quiesce flush path.
+
+### ISA, Compatibility & SMC Safety (`armor-runtime`, `armor-arm64ec`, `armor-wow64`)
+
+- Fixed `armor_ec_call` on misaligned x64 `CALL` entries (`sp % 16 == 0`, e.g. Denuvo inline calls) so `x4` advances past the 8-byte return address before entering the ARM64EC entry thunk, and shared the preparation sequence via `ec_call_prepare_asm!`.
+- Evicted `PAGE_GUARD` protection transitions (`prot & 0x100 != 0`) out of Checked in both `armor-wow64` and `armor-arm64ec` so the quiet-page sweep never touches a one-shot guard page under `PageLock`.
+- Included `checked_set` in `ForkGuard` (preserving strict lock order after `pages`) and discarded stale `pre_checked` compiles that raced with page demotion.
+
+### Observability (`armor-runtime`, `armor-wow64`)
+
+- Added `dispatches`, `fp_arm_slow`, `superblocks`, `single_marks`, and `compactions` counters to `armor: stats`, plus `disp` and `fps` to `ARMOR_WOW64_DUMP=1`.
+- Wired periodic 10 s `rip_top` reporting into `armor-wow64` under `ARMOR_SAMPLE_RIP=1` (using non-blocking `try_lock` on `BTCpuProcessTerm`) and logged `wrap_guard=1/0` at WoW64 init.
+
+### Verified Hardware Benchmarks (Snapdragon 8 Gen 2, 8 GB)
+
+Paired 4-game A/B (`v0.3.1` vs. `v0.3.0`, Balanced 60 FPS cap, warm `.armorcache`, zero regressions across all 4 titles):
+
+- **Terraria** (`1080p`, 32-bit Mono/XNA): **`40.2 FPS`** vs. `35.7 FPS` (**`+4.5 FPS` / `+12.6%`**), **`3.97 W`** vs. `4.14 W` (`−0.17 W`), **`58.6 °C`** vs. `65.0 °C` (**`−6.4 °C`**), **`1,581 MB`** vs. `1,816 MB` (**`−235 MB`**), `20,636` superblocks, `1` compaction, `0` steady-state `fp_arm_slow`.
+- **Stardew Valley** (`1080p`, 64-bit .NET 6): `56.5` vs. `57.1 FPS`, **`8` vs. `11` stalls (`−3`)**, **`2.16 W`** vs. `2.28 W` (`−0.12 W`), **`2,535 MB`** vs. `2,602 MB` (`−67 MB`).
+- **Skyrim Special Edition** (`720p`, 64-bit ARM64EC): **`59.7 FPS` (`100% @ 60`)** vs. `60.0 FPS`, **`p99 17 ms`** vs. `26 ms` (**`−9 ms`**), **`70.1 °C`** vs. `75.3 °C` (**`−5.2 °C`**), **`2,533 MB`** vs. `2,881 MB` (**`−348 MB`**).
+- **Black Ops II Zombies** (`720p`, 32-bit WoW64): **`60.0 FPS`**, **`52.9`** vs. `52.1` 1% low (`+0.8`), `0` stalls, **`4.14 W`** vs. `4.45 W` (**`−0.31 W`**), **`58.2 °C`** vs. `64.2 °C` (**`−6.0 °C`**).
+
 ## [0.3.0] - 2026-12-24
 
 ### Performance & Codegen (`armor-core`, `armor-pdata`)

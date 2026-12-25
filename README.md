@@ -86,8 +86,10 @@ Measured on the same 8 GB RP6 (Snapdragon 8 Gen 2, 720p, Balanced, Smart fan, ba
 
 | Game | Arch / API | ARMOR result | Comparison |
 |---|---|---|---|
-| **Black Ops II Zombies** | x86-32 · DX11 | **60.0 FPS** · 44.9 1% low · 1,051–1,054 MiB anon RSS · 0 stalls | **−81 to −85 MiB anon RSS (−7.2% to −7.5%), −217 to −513 MB peak (mean −365 MB), +68 to +92 MB min `MemAvailable`** vs. `5bb8473` (paired Snapdragon 8 Gen 2, 2 passes); **−5.7% power** vs. same-build FEX (`4.93` vs. `5.23 W`, Town map) |
-| **Skyrim SE** | x64 · DX11 | **60.0 FPS** · 37.8 1% low · 5.79 W · 2,378 MB game / 2,628 MB peak · 0 stalls | **−0.22 W (−3.7%), −226 MB game (−8.7%), −987 MB peak (−27.3%), 96% vs. 93% on 16.7 ms grid** vs. `5bb8473` (paired Snapdragon 8 Gen 2, matched 538 MHz GPU) |
+| **Terraria** (`v0.3.1`, 1080p) | x86-32 · Mono/XNA | **40.2 FPS** · 3.97 W · 58.6 °C · 1,581 MB | **+4.5 FPS (+12.6%), −0.17 W, −6.4 °C, −235 MB** vs. `v0.3.0` (paired Snapdragon 8 Gen 2, 8 GB; `20,636` superblocks, `1` compaction) |
+| **Black Ops II Zombies** (`v0.3.1`) | x86-32 · DX11 | **60.0 FPS** · 52.9 1% low · 4.14 W · 58.2 °C · 0 stalls | **+0.8 1% low, −0.31 W, −6.0 °C** vs. `v0.3.0` (paired Snapdragon 8 Gen 2, 8 GB); **−5.7% power** vs. same-build FEX (`4.93` vs. `5.23 W`, Town map) |
+| **Skyrim SE** (`v0.3.1`) | x64 · DX11 | **59.7 FPS (100% @ 60)** · 17 ms p99 · 70.1 °C · 2,533 MB | **−9 ms p99, −5.2 °C, −348 MB** vs. `v0.3.0` (paired Snapdragon 8 Gen 2, 8 GB) |
+| **Stardew Valley** (`v0.3.1`, 1080p) | x64 · .NET 6 | **56.5 FPS** · 8 stalls · 2.16 W · 2,535 MB | **−3 stalls, −0.12 W, −67 MB** vs. `v0.3.0` (paired Snapdragon 8 Gen 2, 8 GB) |
 | **Muck** | x64 · Unity DX11 | **36 FPS** · 6.81 W | **−7.3% power** at identical FPS vs. same-build FEX (`7.35 W`) |
 | **Fallout 3 GOTY** | x86-32 · DX9 | **60 FPS** · 53.3 1% low · 49 °C · 1.89 W | **+18% 1% low, −3.6 °C** vs. same-build FEX (`45.2` · `52 °C`) |
 | **Tails Noir** | x64 · UE4 DX11 | **60 FPS** · 0 stalls · 1,448 MB RAM · 289 warm compiles | **−92.5% warm compiles, 4.6× lower max compile hitch, −23.6% hot code** vs. `v0.2.0` (`4737b95`) |
