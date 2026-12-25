@@ -181,8 +181,6 @@ const COMPACT_MIN_HOT_BYTES: u64 = 24 << 20;
 /// Quiet window after the last Checked page clears before arena compaction may
 /// trigger, avoiding mid-warmup churn while JIT pages are still promoting/demoting.
 const COMPACT_QUIET_AFTER_CHECKED_NS: u64 = 2_000_000_000;
-/// Minimum interval between post-warmup arena compaction flushes (60 s).
-const COMPACT_COOLDOWN_NS: u64 = 60_000_000_000;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -2130,10 +2128,10 @@ pub struct Cache<H: Host> {
     checked_sweep_ns: AtomicU64,
     /// Guest page address cursor for incremental `maybe_sweep_checked_pages` scans.
     checked_sweep_cursor: AtomicU64,
-    /// `host.now_ns()` when `active_checked` last dropped to 0 (0 if never promoted).
-    last_checked_zero_ns: AtomicU64,
-    /// `host.now_ns()` of the last post-warmup arena compaction flush (0 if never).
-    compact_flush_ns: AtomicU64,
+    /// `host.now_ns()` stored with Release BEFORE `active_checked` drops to 0.
+    checked_zero_since: AtomicU64,
+    /// True once the one-shot post-warmup arena compaction flush has fired.
+    compacted: AtomicBool,
     /// Fast hint set under `CodeLock` when the active arena crosses dead-code
     /// compaction thresholds; cleared on flush.
     compact_pending: AtomicBool,
@@ -3054,8 +3052,8 @@ impl<H: Host> Cache<H> {
             active_checked: AtomicUsize::new(0),
             checked_sweep_ns: AtomicU64::new(0),
             checked_sweep_cursor: AtomicU64::new(0),
-            last_checked_zero_ns: AtomicU64::new(0),
-            compact_flush_ns: AtomicU64::new(0),
+            checked_zero_since: AtomicU64::new(0),
+            compacted: AtomicBool::new(false),
             compact_pending: AtomicBool::new(false),
             compact_min_hot_bytes: COMPACT_MIN_HOT_BYTES,
             scratch_pool: CachePadded(SpinLock::new(Vec::new())),
@@ -4773,6 +4771,17 @@ impl<H: Host> Cache<H> {
         (g.arenas[g.active].metas[slot].info().entry == entry).then_some(slot)
     }
 
+    /// Whether `info` may supply cross-region `entry_flags_live` to callers:
+    /// immutable RX or SMC-protected (`!checked()`) with all-masked MXCSR.
+    /// Shared by `target_flags_cb`, fetch-#2 lookahead re-check, and `flag_deps_ok`
+    /// so eligibility can never drift.
+    #[inline]
+    fn flag_target_eligible(&self, info: &RegionInfo) -> bool {
+        (info.immutable() || self.cfg.smc)
+            && !info.checked()
+            && info.mxcsr_masks == MXCSR_ALL_MASKED
+    }
+
     /// Look up the immutable [`RegionInfo`] of a live published `entry` in O(1)
     /// (zero hot-header bytes, zero binary search).
     #[inline]
@@ -5522,8 +5531,9 @@ impl<H: Host> Cache<H> {
             if self.active_checked.load(Ordering::Relaxed) != 0 {
                 self.maybe_sweep_checked_pages(st);
             }
-            if self.compact_pending.load(Ordering::Relaxed)
-                && self.active_checked.load(Ordering::Relaxed) == 0
+            if !self.compacted.load(Ordering::Relaxed)
+                && self.compact_pending.load(Ordering::Relaxed)
+                && self.active_checked.load(Ordering::Acquire) == 0
             {
                 self.maybe_compact_arena(Some(st));
             }
@@ -5586,8 +5596,9 @@ impl<H: Host> Cache<H> {
         if self.active_checked.load(Ordering::Relaxed) != 0 {
             self.maybe_sweep_checked_pages(st);
         }
-        if self.compact_pending.load(Ordering::Relaxed)
-            && self.active_checked.load(Ordering::Relaxed) == 0
+        if !self.compacted.load(Ordering::Relaxed)
+            && self.compact_pending.load(Ordering::Relaxed)
+            && self.active_checked.load(Ordering::Acquire) == 0
         {
             self.maybe_compact_arena(Some(st));
         }
@@ -7790,10 +7801,7 @@ impl<H: Host> Cache<H> {
                             // Both immutable RX and SMC-protected (`!checked()`) regions
                             // are write-watched and drain `flag_deps_by_target` on any
                             // write/patch/unlink (`invalidate_hit_ex` + `unlink_batch`).
-                            if (info.immutable() || self.cfg.smc)
-                                && !info.checked()
-                                && info.mxcsr_masks == MXCSR_ALL_MASKED
-                            {
+                            if self.flag_target_eligible(info) {
                                 return armor_core::ir::FlagSet(info.entry_flags_live());
                             }
                             return armor_core::ir::FlagSet::ALL;
@@ -8151,6 +8159,41 @@ impl<H: Host> Cache<H> {
                             }
                         }
                     }
+                    // Lookahead bytes were read before the page was held: redo
+                    // them now that it is, like fetch #2 does for the spans.
+                    let gp = rip & !0xfff;
+                    if !changed && !from_disk_hit {
+                        let bitness = if self.cfg.opts.mode == Mode::X86 {
+                            32
+                        } else {
+                            64
+                        };
+                        changed = c.flag_dep_targets.iter().any(|&(t, used)| {
+                            if t & !0xfff != gp {
+                                return false;
+                            }
+                            let live = if let Some(e) = self.lookup(t) {
+                                let info = self.region_of_entry(e);
+                                if self.flag_target_eligible(info) {
+                                    info.entry_flags_live()
+                                } else {
+                                    armor_core::ir::FlagSet::ALL.0
+                                }
+                            } else {
+                                let mut b = [0u8; COLD_FLAG_LOOKAHEAD];
+                                let want = (gp + 0x1000 - t).min(b.len() as u64) as usize;
+                                let got = fetch(t, &mut b[..want]);
+                                armor_core::frontend::quick_entry_flags_live(
+                                    &b[..got],
+                                    t,
+                                    bitness,
+                                    opts.avx,
+                                )
+                                .0
+                            };
+                            live & !used != 0
+                        });
+                    }
                     if changed {
                         if from_disk_hit {
                             slot.decode.reclaim(c);
@@ -8297,10 +8340,7 @@ impl<H: Host> Cache<H> {
             let flag_deps_ok = c.flag_dep_targets.iter().all(|&(dep_rip, used_live)| {
                 if let Some(e) = self.lookup(dep_rip) {
                     let info = self.region_of_entry(e);
-                    (info.immutable() || self.cfg.smc)
-                        && !info.checked()
-                        && info.mxcsr_masks == MXCSR_ALL_MASKED
-                        && (info.entry_flags_live() & !used_live) == 0
+                    self.flag_target_eligible(info) && (info.entry_flags_live() & !used_live) == 0
                 } else {
                     // Same-4KiB-page cold lookahead is validated by `pages_unchanged` below
                     // and invalidated whenever `rip`'s Protected/RX page changes.
@@ -8647,6 +8687,15 @@ impl<H: Host> Cache<H> {
             mark_span(rip, rip.saturating_add(c.guest_len.max(1)));
             for &(epc, elen) in c.extra_spans.as_slice() {
                 mark_span(epc, epc.saturating_add(u64::from(elen).max(1)));
+            }
+            // Cold dead-flag lookahead bytes are dependencies too: a patch
+            // store there must not take the zero-invalidation path.
+            for &(t, _) in &c.flag_dep_targets {
+                let page_end = (t & !0xfff).saturating_add(0x1000);
+                mark_span(
+                    t,
+                    t.saturating_add(COLD_FLAG_LOOKAHEAD as u64).min(page_end),
+                );
             }
         }
         if used_ro_hint {
@@ -9134,31 +9183,30 @@ impl<H: Host> Cache<H> {
         if rec.checked {
             rec.checked = false;
             self.cold.checked_set.lock_with(|| {}).remove(&p);
-            if self.active_checked.fetch_sub(1, Ordering::Relaxed) == 1 {
-                self.last_checked_zero_ns
-                    .store(self.host.now_ns(), Ordering::Relaxed);
-            }
+            // Store quiet timestamp BEFORE `active_checked` drops to 0 (both
+            // Release) so readers observing `active_checked == 0` (Acquire)
+            // never miss the quiet window.
+            self.checked_zero_since
+                .store(self.host.now_ns(), Ordering::Release);
+            self.active_checked.fetch_sub(1, Ordering::Release);
         }
     }
 
     /// One-shot post-warmup dead-code compaction flush: when JIT warmup SMC
     /// churn leaves >= 50% of a large active arena (`>= compact_min_hot_bytes`)
-    /// dead and all Checked pages have finished demoting, perform a clean
-    /// rate-limited `flush_st` so hot steady-state code packs tightly in L1i/L2/iTLB.
+    /// dead and all Checked pages have finished demoting, perform a single
+    /// clean `flush_st` so hot steady-state code packs tightly in L1i/L2/iTLB.
     fn maybe_compact_arena(&self, st: Option<*mut CpuState>) -> bool {
-        if !self.compact_pending.load(Ordering::Relaxed)
+        if self.compacted.load(Ordering::Relaxed)
+            || !self.compact_pending.load(Ordering::Relaxed)
             || self.cfg.arenas < 2
-            || self.active_checked.load(Ordering::Relaxed) != 0
+            || self.active_checked.load(Ordering::Acquire) != 0
         {
             return false;
         }
         let now = self.host.now_ns();
-        let cz = self.last_checked_zero_ns.load(Ordering::Relaxed);
+        let cz = self.checked_zero_since.load(Ordering::Acquire);
         if cz != 0 && now.saturating_sub(cz) < COMPACT_QUIET_AFTER_CHECKED_NS {
-            return false;
-        }
-        let last = self.compact_flush_ns.load(Ordering::Relaxed);
-        if last != 0 && now.saturating_sub(last) < COMPACT_COOLDOWN_NS {
             return false;
         }
         let seen = {
@@ -9174,8 +9222,8 @@ impl<H: Host> Cache<H> {
             self.epoch()
         };
         if self
-            .compact_flush_ns
-            .compare_exchange(last, now.max(1), Ordering::AcqRel, Ordering::Relaxed)
+            .compacted
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
             return false;
@@ -9871,13 +9919,17 @@ impl<H: Host> Cache<H> {
                         .is_some_and(|m| !m.is_dead() && m.info().overlaps_guest(ea, end))
                 })
             };
-            if first_gp == last_gp {
-                g.by_guest.get(&first_gp).is_some_and(|&h| check_bucket(h))
-            } else {
-                g.by_guest
-                    .range(first_gp..=last_gp)
-                    .any(|(_, &h)| check_bucket(h))
-            }
+            g.flag_deps_by_target
+                .range(ea.saturating_sub(COLD_FLAG_LOOKAHEAD as u64)..end)
+                .next()
+                .is_some()
+                || if first_gp == last_gp {
+                    g.by_guest.get(&first_gp).is_some_and(|&h| check_bucket(h))
+                } else {
+                    g.by_guest
+                        .range(first_gp..=last_gp)
+                        .any(|(_, &h)| check_bucket(h))
+                }
         };
         let generation = {
             let mut g = self.lock_pages_quiet(p, p.saturating_add(ps));
@@ -11485,7 +11537,8 @@ impl<H: Host> Cache<H> {
         if unlinked != 0 {
             g.epoch_dead_hot_bytes = g.epoch_dead_hot_bytes.saturating_add(dead_hot_bytes);
             g.epoch_unlinks = g.epoch_unlinks.saturating_add(unlinked as u64);
-            if self.cfg.arenas >= 2
+            if !self.compacted.load(Ordering::Relaxed)
+                && self.cfg.arenas >= 2
                 && g.epoch_hot_bytes >= self.compact_min_hot_bytes
                 && g.epoch_dead_hot_bytes.saturating_mul(2) >= g.epoch_hot_bytes
                 && g.epoch_unlinks.saturating_mul(2) >= g.arenas[k].metas.len() as u64
@@ -15557,13 +15610,14 @@ mod tests {
             "flag_deps_by_target[P_TARGET] must be drained"
         );
 
-        // 4. Recompile target as `sbb eax, eax; ret` (reads CF!) -> caller must NOT elide CF.
-        let tgt_cf: &[u8] = &[0x19, 0xc0, 0xc3];
-        let fetch_cf = |pc: u64, dst: &mut [u8]| -> usize {
+        // 4. Recompile target as `pushfq; pop rdx; sbb eax, eax; ret` (reads ALL flags)
+        //    -> caller must materialize full flags, strictly larger than `hot_narrow`.
+        let tgt_all: &[u8] = &[0x9c, 0x5a, 0x19, 0xc0, 0xc3];
+        let fetch_all = |pc: u64, dst: &mut [u8]| -> usize {
             let src = if pc >= P_CALLER && pc < P_CALLER + caller.len() as u64 {
                 &caller[(pc - P_CALLER) as usize..]
-            } else if pc >= P_TARGET && pc < P_TARGET + tgt_cf.len() as u64 {
-                &tgt_cf[(pc - P_TARGET) as usize..]
+            } else if pc >= P_TARGET && pc < P_TARGET + tgt_all.len() as u64 {
+                &tgt_all[(pc - P_TARGET) as usize..]
             } else {
                 return 0;
             };
@@ -15572,18 +15626,18 @@ mod tests {
             n
         };
         let _ = c
-            .compile(st, P_TARGET, MXCSR_ALL_MASKED, &fetch_cf)
+            .compile(st, P_TARGET, MXCSR_ALL_MASKED, &fetch_all)
             .unwrap();
-        let caller_cf = c
-            .compile(st, P_CALLER, MXCSR_ALL_MASKED, &fetch_cf)
+        let caller_all = c
+            .compile(st, P_CALLER, MXCSR_ALL_MASKED, &fetch_all)
             .unwrap();
-        let hot_with_cf = {
-            let info = c.region_of_entry(caller_cf.entry);
+        let hot_with_flags = {
+            let info = c.region_of_entry(caller_all.entry);
             info.end - info.entry
         };
         assert!(
-            hot_narrow <= hot_with_cf,
-            "narrowed caller ({hot_narrow} B) must not be larger than CF-live caller ({hot_with_cf} B)"
+            hot_narrow < hot_with_flags,
+            "narrowed caller ({hot_narrow} B) must be strictly smaller than flag-live caller ({hot_with_flags} B)"
         );
 
         // 5. Cold same-page 48-byte lookahead: patch mid-target (`+4` bytes after cold target)
@@ -15804,29 +15858,429 @@ mod tests {
         assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
         assert_eq!(c.stats.compactions.load(Ordering::Relaxed), 0);
 
-        // 3. Advance past `COMPACT_QUIET_AFTER_CHECKED_NS`: triggers exactly 1 compaction flush!
+        // 3. Advance past `COMPACT_QUIET_AFTER_CHECKED_NS`: triggers exactly 1 compaction flush
+        //    and resets per-epoch hot/dead/unlink counters to 0.
         now += COMPACT_QUIET_AFTER_CHECKED_NS;
         c.host.now.store(now, Ordering::Relaxed);
         assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
         assert_eq!(c.stats.compactions.load(Ordering::Relaxed), 1);
         assert_eq!(c.stats.flushes.load(Ordering::Relaxed), 1);
         assert!(!c.compact_pending.load(Ordering::Acquire));
+        {
+            let g = c.lock_code(Some(st));
+            assert_eq!(g.epoch_hot_bytes, 0, "flush_st must reset epoch_hot_bytes");
+            assert_eq!(
+                g.epoch_dead_hot_bytes, 0,
+                "flush_st must reset epoch_dead_hot_bytes"
+            );
+            assert_eq!(g.epoch_unlinks, 0, "flush_st must reset epoch_unlinks");
+        }
 
-        // 4. Recompile & churn again inside `COMPACT_COOLDOWN_NS`: MUST NOT re-trigger!
+        // 4. Recompile & churn again even AFTER a long interval (120 s): one-shot
+        //    compaction must NEVER re-trigger mid-game!
         for i in 0..16u64 {
             let _ = c
                 .compile(st, P_WORK + i * 16, MXCSR_ALL_MASKED, &fetch)
                 .unwrap();
         }
         let _ = c.invalidate_hit_ex(Some(st), P_WORK, P_WORK + 12 * 16, None, true);
-        now += 10_000 * MS; // 10 s < 60 s cooldown
+        assert!(
+            !c.compact_pending.load(Ordering::Acquire),
+            "one-shot compaction must not re-arm compact_pending after firing"
+        );
+        now += 120_000 * MS;
         c.host.now.store(now, Ordering::Relaxed);
         assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
         assert_eq!(
             c.stats.compactions.load(Ordering::Relaxed),
             1,
-            "compaction must respect 60 s cooldown and not thrash"
+            "compaction must be strictly one-shot"
         );
+        c.detach(t);
+    }
+
+    /// Mutant killer #1: `unlink_batch` directly drains `flag_deps_by_target`
+    /// (without `invalidate_hit_ex`'s range scan) and cascades unlink to callers.
+    #[test]
+    fn unlink_batch_drains_flag_deps_by_target_and_unlinks_callers() {
+        let c = clock_cache();
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        const P_CALLER: u64 = 0x40_0000;
+        const P_TARGET: u64 = 0x40_1000;
+        {
+            let mut pr = c.host.prots.lock_with(|| {});
+            pr.insert(P_CALLER, Prot::ReadWriteExec);
+            pr.insert(P_TARGET, Prot::ReadWriteExec);
+        }
+        let tgt: &[u8] = &[0x31, 0xc0, 0xc3]; // xor eax, eax; ret
+        let mut caller = [0u8; 9];
+        caller[0..3].copy_from_slice(&[0x83, 0xc0, 0x01]);
+        caller[3] = 0xe8;
+        caller[4..8].copy_from_slice(&(0x1000i32 - 8).to_le_bytes());
+        caller[8] = 0xc3;
+        let fetch = |pc: u64, dst: &mut [u8]| -> usize {
+            let src = if pc >= P_CALLER && pc < P_CALLER + caller.len() as u64 {
+                &caller[(pc - P_CALLER) as usize..]
+            } else if pc >= P_TARGET && pc < P_TARGET + tgt.len() as u64 {
+                &tgt[(pc - P_TARGET) as usize..]
+            } else {
+                return 0;
+            };
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            n
+        };
+        let tgt_t = c.compile(st, P_TARGET, MXCSR_ALL_MASKED, &fetch).unwrap();
+        let _ = c.compile(st, P_CALLER, MXCSR_ALL_MASKED, &fetch).unwrap();
+        assert!(
+            c.lock_code(Some(st))
+                .flag_deps_by_target
+                .contains_key(&P_TARGET)
+        );
+        // Unlink ONLY `P_TARGET` via `unlink_block` (no `invalidate_hit_ex` range scan!).
+        let blk = c.region_of_entry(tgt_t.entry).block();
+        c.unlink_block(Some(st), c.epoch(), blk);
+        assert!(c.lookup(P_TARGET).is_none());
+        assert!(
+            c.lookup(P_CALLER).is_none(),
+            "unlink_batch must transitively unlink flag-dependent callers"
+        );
+        assert!(
+            !c.lock_code(Some(st))
+                .flag_deps_by_target
+                .contains_key(&P_TARGET),
+            "unlink_batch must drain flag_deps_by_target"
+        );
+        c.detach(t);
+    }
+
+    /// Mutant killer #2: `flag_deps_ok` rejects a target whose `entry_flags_live`
+    /// grew concurrently between `target_flags_cb` and `CodeLock`, and rejects
+    /// cold same-page lookahead when the page promotes to Checked mid-compile.
+    #[test]
+    fn flag_deps_ok_rejects_widened_live_flags_and_checked_cold_targets() {
+        let c = clock_cache();
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        const P_CALLER: u64 = 0x41_0000;
+        const P_TARGET: u64 = 0x41_1000;
+        {
+            let mut pr = c.host.prots.lock_with(|| {});
+            pr.insert(P_CALLER, Prot::ReadWriteExec);
+            pr.insert(P_TARGET, Prot::ReadWriteExec);
+        }
+        let tgt_dead: &[u8] = &[0x31, 0xc0, 0xc3];
+        let tgt_all: &[u8] = &[0x9c, 0x5a, 0xc3]; // pushfq; pop rdx; ret
+        let mut caller = [0u8; 9];
+        caller[0..3].copy_from_slice(&[0x83, 0xc0, 0x01]);
+        caller[3] = 0xe8;
+        caller[4..8].copy_from_slice(&(0x1000i32 - 8).to_le_bytes());
+        caller[8] = 0xc3;
+
+        // Compile target with dead flags first (`entry_flags_live == 0`).
+        let fetch_dead = |pc: u64, dst: &mut [u8]| -> usize {
+            let src = if pc >= P_TARGET && pc < P_TARGET + tgt_dead.len() as u64 {
+                &tgt_dead[(pc - P_TARGET) as usize..]
+            } else {
+                return 0;
+            };
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            n
+        };
+        let _ = c
+            .compile(st, P_TARGET, MXCSR_ALL_MASKED, &fetch_dead)
+            .unwrap();
+
+        // While compiling `P_CALLER`, inject a concurrent swap of `P_TARGET` to
+        // `tgt_all` right after `P_CALLER`'s first fetch (so `target_flags_cb` sees
+        // `dead`, then `P_TARGET` is replaced before `flag_deps_ok` under `CodeLock`!).
+        // Specifically: call `on_write_fault(P_TARGET)` + recompile `P_TARGET` as `tgt_all`
+        // during `fetch` #2 of `P_CALLER` (when `P_CALLER` wasn't held yet).
+        let swapped = core::cell::Cell::new(false);
+        let fetch_swap = |pc: u64, dst: &mut [u8]| -> usize {
+            if pc >= P_CALLER && pc < P_CALLER + caller.len() as u64 {
+                let src = &caller[(pc - P_CALLER) as usize..];
+                let n = src.len().min(dst.len());
+                dst[..n].copy_from_slice(&src[..n]);
+                // Second fetch of P_CALLER happens AFTER `translate` (`target_flags_cb`)
+                // and BEFORE `CodeLock` (`flag_deps_ok`)!
+                if !swapped.get() && c.pages.lock_with(|| {}).contains_key(&P_CALLER) {
+                    swapped.set(true);
+                    assert!(c.on_write_fault(P_TARGET));
+                    let fetch_all = |q: u64, d: &mut [u8]| -> usize {
+                        if q >= P_TARGET && q < P_TARGET + tgt_all.len() as u64 {
+                            let s = &tgt_all[(q - P_TARGET) as usize..];
+                            let m = s.len().min(d.len());
+                            d[..m].copy_from_slice(&s[..m]);
+                            m
+                        } else {
+                            0
+                        }
+                    };
+                    let _ = c
+                        .compile(st, P_TARGET, MXCSR_ALL_MASKED, &fetch_all)
+                        .unwrap();
+                }
+                return n;
+            }
+            0
+        };
+        let disc0 = c.stats.discarded.load(Ordering::Relaxed);
+        let _ = c
+            .compile(st, P_CALLER, MXCSR_ALL_MASKED, &fetch_swap)
+            .unwrap();
+        assert!(swapped.get(), "concurrent target swap must have fired");
+        assert!(
+            c.stats.discarded.load(Ordering::Relaxed) > disc0,
+            "flag_deps_ok must discard caller when target entry_flags_live widened"
+        );
+
+        // Part B: cross-page target promotes to Checked mid-compile (between
+        // `target_flags_cb` and `CodeLock`): `flag_deps_ok` must reject the
+        // Checked target via `!info.checked()` and discard the stale compile!
+        const P_C2: u64 = 0x41_2000;
+        const P_T2: u64 = 0x41_3000;
+        {
+            let mut pr = c.host.prots.lock_with(|| {});
+            pr.insert(P_C2, Prot::ReadWriteExec);
+            pr.insert(P_T2, Prot::ReadWriteExec);
+        }
+        let mut c2 = [0u8; 9];
+        c2[0..3].copy_from_slice(&[0x83, 0xc0, 0x01]);
+        c2[3] = 0xe8;
+        c2[4..8].copy_from_slice(&(0x1000i32 - 8).to_le_bytes());
+        c2[8] = 0xc3;
+        let fetch_t2 = |pc: u64, dst: &mut [u8]| -> usize {
+            if pc >= P_T2 && pc < P_T2 + tgt_dead.len() as u64 {
+                let s = &tgt_dead[(pc - P_T2) as usize..];
+                let n = s.len().min(dst.len());
+                dst[..n].copy_from_slice(&s[..n]);
+                n
+            } else {
+                0
+            }
+        };
+        // Publish P_T2 as Protected first (`entry_flags_live == 0`).
+        let _ = c.compile(st, P_T2, MXCSR_ALL_MASKED, &fetch_t2).unwrap();
+        let promoted_t2 = core::cell::Cell::new(false);
+        let fetch_c2 = |pc: u64, dst: &mut [u8]| -> usize {
+            if pc >= P_C2 && pc < P_C2 + c2.len() as u64 {
+                let s = &c2[(pc - P_C2) as usize..];
+                let n = s.len().min(dst.len());
+                dst[..n].copy_from_slice(&s[..n]);
+                // Second fetch of P_C2 runs after `target_flags_cb(P_T2)` and before
+                // `flag_deps_ok`: promote P_T2 to Checked and republish it as Checked!
+                if !promoted_t2.get() && c.pages.lock_with(|| {}).contains_key(&P_C2) {
+                    promoted_t2.set(true);
+                    let _ = c.invalidate_hit_ex(Some(st), P_T2, P_T2 + 0x1000, None, true);
+                    {
+                        let mut pg = c.pages.lock_with(|| {});
+                        let rec = pg.entry(P_T2).or_default();
+                        c.set_page_checked(P_T2, rec, 1);
+                    }
+                    let chk_t2 = c.compile(st, P_T2, MXCSR_ALL_MASKED, &fetch_t2).unwrap();
+                    assert!(chk_t2.checked);
+                }
+                n
+            } else {
+                0
+            }
+        };
+        let disc1 = c.stats.discarded.load(Ordering::Relaxed);
+        let _ = c.compile(st, P_C2, MXCSR_ALL_MASKED, &fetch_c2).unwrap();
+        assert!(promoted_t2.get());
+        assert!(
+            c.stats.discarded.load(Ordering::Relaxed) > disc1,
+            "flag_deps_ok must reject a target that became Checked mid-compile"
+        );
+        assert!(
+            !c.lock_code(Some(st))
+                .flag_deps_by_target
+                .contains_key(&P_T2),
+            "recompiled caller must not depend on Checked P_T2"
+        );
+
+        // Part C: same-page cold target where page promotes to Checked mid-compile:
+        // `t.checked` retranslates without `flag_dep_targets` (0 cold deps recorded).
+        const P_RACE: u64 = 0x41_4000;
+        c.host
+            .prots
+            .lock_with(|| {})
+            .insert(P_RACE, Prot::ReadWriteExec);
+        let mut page = [0x90u8; 0x440];
+        page[0..9].copy_from_slice(&[0x83, 0xc0, 0x01, 0xe8, 0xf8, 0x03, 0x00, 0x00, 0xc3]);
+        page[0x400..0x403].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+        let promoted = core::cell::Cell::new(false);
+        let fetch_promote = |pc: u64, dst: &mut [u8]| -> usize {
+            if !(P_RACE..P_RACE + page.len() as u64).contains(&pc) {
+                return 0;
+            }
+            let src = &page[(pc - P_RACE) as usize..];
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            if pc == P_RACE + 0x400 && !promoted.replace(true) {
+                let mut pg = c.pages.lock_with(|| {});
+                let rec = pg.entry(P_RACE).or_default();
+                c.set_page_checked(P_RACE, rec, 1);
+            }
+            n
+        };
+        let tr1 = c.stats.translations.load(Ordering::Relaxed);
+        let res = c
+            .compile(st, P_RACE, MXCSR_ALL_MASKED, &fetch_promote)
+            .unwrap();
+        assert!(promoted.get());
+        assert!(res.checked, "recompiled region must be Checked");
+        assert!(
+            c.stats.translations.load(Ordering::Relaxed) >= tr1 + 2,
+            "Checked promotion mid-compile must retranslate without cold flag deps"
+        );
+        assert!(
+            !c.lock_code(Some(st))
+                .flag_deps_by_target
+                .contains_key(&(P_RACE + 0x400)),
+            "Checked region must never retain cold same-page flag deps"
+        );
+        c.detach(t);
+    }
+
+    /// Mutant killer #3: `.armorcache` staging skips regions whose `flag_dep_targets`
+    /// include a non-immutable (Protected RWX) target so dynamic assumptions are
+    /// never persisted to disk.
+    #[test]
+    fn disk_cache_staging_skips_non_immutable_flag_dep_targets() {
+        let cfg = Config {
+            arena_size: 64 << 10,
+            arenas: 2,
+            l2_log2: 8,
+            max_threads: 4,
+            opts: Options::default(),
+            live_fpsr: false,
+            disk_cache: true,
+            ..Config::default()
+        };
+        let c = Cache::new(ClockHost::new(), cfg).unwrap();
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        const MOD_BASE: u64 = 0x5000_0000;
+        const P_CALLER: u64 = MOD_BASE + 0x1000; // RX (immutable)
+        const P_TARGET: u64 = MOD_BASE + 0x2000; // RWX (Protected, non-immutable!)
+        {
+            let mut pr = c.host.prots.lock_with(|| {});
+            pr.insert(P_CALLER, Prot::ReadExec);
+            pr.insert(P_TARGET, Prot::ReadWriteExec);
+        }
+        let id = crate::hints::PeIdentity {
+            image_base: MOD_BASE,
+            time_date_stamp: 11,
+            size_of_image: 0x1_0000,
+            checksum: 22,
+            header_hash: 33,
+        };
+        c.cold.disk.lock_with(|| {}).register_module(
+            id,
+            MOD_BASE + 0x1_0000,
+            alloc::vec![armor_core::policy::AddrRange {
+                start: P_CALLER,
+                end: P_TARGET + 0x1000,
+            }],
+        );
+        Cache::<ClockHost>::bloom_mark(&c.module_bloom, MOD_BASE, MOD_BASE + 0x1_0000);
+
+        let tgt: &[u8] = &[0x31, 0xc0, 0xc3]; // xor eax, eax; ret
+        let mut caller = [0u8; 9];
+        caller[0..3].copy_from_slice(&[0x83, 0xc0, 0x01]);
+        caller[3] = 0xe8;
+        caller[4..8].copy_from_slice(&(0x1000i32 - 8).to_le_bytes());
+        caller[8] = 0xc3;
+        let fetch = |pc: u64, dst: &mut [u8]| -> usize {
+            let src = if pc >= P_CALLER && pc < P_CALLER + caller.len() as u64 {
+                &caller[(pc - P_CALLER) as usize..]
+            } else if pc >= P_TARGET && pc < P_TARGET + tgt.len() as u64 {
+                &tgt[(pc - P_TARGET) as usize..]
+            } else {
+                return 0;
+            };
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            n
+        };
+
+        // Compile Protected RWX target (`immutable == false`) and drain any staged
+        // record for it first, then compile RX caller (`immutable == true`) depending
+        // on the non-immutable `P_TARGET`.
+        let t_tgt = c.compile(st, P_TARGET, MXCSR_ALL_MASKED, &fetch).unwrap();
+        assert!(!c.region_of_entry(t_tgt.entry).immutable());
+        let _ = c.save_disk_caches();
+
+        let t_call = c.compile(st, P_CALLER, MXCSR_ALL_MASKED, &fetch).unwrap();
+        assert!(c.region_of_entry(t_call.entry).immutable());
+        assert!(
+            c.lock_code(Some(st))
+                .flag_deps_by_target
+                .contains_key(&P_TARGET),
+            "caller narrowed flags against Protected P_TARGET"
+        );
+
+        // Save disk caches: the RX caller with a non-immutable `flag_dep_target`
+        // must NOT be staged into `.armorcache`!
+        let saved = c.save_disk_caches();
+        assert_eq!(
+            saved, 0,
+            "region with non-immutable flag_dep_target must not stage into .armorcache"
+        );
+        c.detach(t);
+    }
+
+    /// Mutant killer #4: arena compaction enforces the >= 50% dead-byte ratio
+    /// (both <50% dead stays uncompacted and >=50% dead triggers via `serve_poll`)
+    /// and accounts for `epoch_hot_bytes` accurately.
+    #[test]
+    fn arena_compaction_enforces_dead_byte_ratio_and_epoch_hot_accounting() {
+        let mut c = clock_cache();
+        c.compact_min_hot_bytes = 256;
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        const P_WORK: u64 = 0x42_0000;
+        c.host
+            .prots
+            .lock_with(|| {})
+            .insert(P_WORK, Prot::ReadWriteExec);
+        let stub: &[u8] = &[0x83, 0xc0, 0x01, 0xc3];
+        let fetch = |pc: u64, dst: &mut [u8]| -> usize {
+            if !(P_WORK..P_WORK + 0x200).contains(&pc) {
+                return 0;
+            }
+            let off = ((pc - P_WORK) as usize) % 16;
+            if off >= stub.len() {
+                return 0;
+            }
+            let src = &stub[off..];
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            n
+        };
+        for i in 0..10u64 {
+            let _ = c
+                .compile(st, P_WORK + i * 16, MXCSR_ALL_MASKED, &fetch)
+                .unwrap();
+        }
+        // Unlink only 4 of 10 (40% dead < 50%): MUST NOT arm compact_pending or flush!
+        let _ = c.invalidate_hit_ex(Some(st), P_WORK, P_WORK + 4 * 16, None, true);
+        assert!(
+            !c.compact_pending.load(Ordering::Acquire),
+            "40% dead hot bytes must not arm compaction"
+        );
+        assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
+        assert_eq!(c.stats.compactions.load(Ordering::Relaxed), 0);
+
+        // Unlink 2 more (6 of 10 = 60% dead >= 50%): arms and triggers compaction via `serve_poll`.
+        let _ = c.invalidate_hit_ex(Some(st), P_WORK + 4 * 16, P_WORK + 6 * 16, None, true);
+        assert!(c.compact_pending.load(Ordering::Acquire));
+        assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
+        assert_eq!(c.stats.compactions.load(Ordering::Relaxed), 1);
         c.detach(t);
     }
 }

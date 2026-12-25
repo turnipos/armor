@@ -1,7 +1,7 @@
-//! End-to-end execution tests for:
-//! 1. Protected RWX cross-region dead-flag elision + live SMC invalidation when
-//!    the target's entry flag demand changes (`xor eax, eax` -> `sbb eax, eax`).
-//! 2. Warm `known_rx` superblocks and per-span `mark_single` isolation.
+//! End-to-end execution tests for Protected RWX cross-region dead-flag elision
+//! and live SMC invalidation across warm targets, cold same-page lookahead
+//! targets, patch-SMC (`on_patch_fault`), syscall `patch_bytes`, and concurrent
+//! pre-hold write races.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 use armor_core::Options;
@@ -213,4 +213,153 @@ fn protected_rwx_dead_flag_elision_survives_live_smc_patch() {
         "Protected RWX dead-flag elision must shrink hot code ({hot_before} B vs {hot_after} B)"
     );
     cache.detach(t);
+}
+
+/// Shared harness for cold same-page dead-flag lookahead SMC cases:
+/// `caller` (`cmp eax, ecx; je target; ret`) compiles with `je` not taken so
+/// `target` (`xor edx, edx; ret`, all flags dead) stays cold (uncompiled).
+/// Then `target` is patched to `pushfq; pop rdx; ret` via page fault, patch-SMC,
+/// `patch_bytes`, or a concurrent pre-hold write race, and `caller` is re-run
+/// with `eax == ecx` (`ZF=1, PF=1 -> 0x44`), asserting `pushfq` observes exact flags.
+fn run_cold_flag_patch_case(
+    patch_smc: bool,
+    call_off: u64,
+    tgt_off: u64,
+    race: bool,
+    via_bytes: bool,
+) -> u64 {
+    let m = Mem::new(2 * PS);
+    let stack = Mem::new(4 * PS);
+    const STOP: u64 = 0x7_0000;
+    let (caller, target, patcher) = (m.base + call_off, m.base + tgt_off, m.base + PS as u64);
+
+    // caller: `cmp eax, ecx; je target; ret`
+    let mut c = vec![0x39, 0xc8, 0x0f, 0x84];
+    c.extend_from_slice(&((target as i64 - (caller as i64 + 8)) as i32).to_le_bytes());
+    c.push(0xc3);
+    m.put(call_off, &c);
+    // cold target: `xor edx, edx; ret` (all flags dead)
+    m.put(tgt_off, &[0x31, 0xd2, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90]);
+    // patcher: rewrites target to `pushfq; pop rdx; ret`
+    let mut p = vec![0x48, 0xb8, 0x9c, 0x5a, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90];
+    p.extend_from_slice(&[0x48, 0x89, 0x07, 0xc3]);
+    m.put(PS as u64, &p);
+
+    let cfg = Config {
+        arena_size: 1 << 20,
+        arenas: 2,
+        l2_log2: 10,
+        max_threads: 2,
+        opts: Options {
+            fuel_poll: false,
+            in_region_loops: false,
+            ..Options::default()
+        },
+        smc: true,
+        patch_smc,
+        check_fuel: false,
+        ..Config::default()
+    };
+    let cache = Cache::new(MacHost::new(), cfg).unwrap();
+    fault::install().unwrap();
+    let (jit_lo, jit_hi) = cache.code_range();
+    let _f = fault::arm(fault::Ctx {
+        jit_lo,
+        jit_hi,
+        trap_glue: cache.glue().trap,
+        index: cache.index(),
+        mem_lo: m.base,
+        mem_hi: m.base + m.len as u64,
+        smc: &cache,
+    });
+    let mut t = cache.attach().unwrap();
+    let raced = std::cell::Cell::new(false);
+    let fetch = |pc: u64, dst: &mut [u8]| -> usize {
+        if pc < m.base || pc >= m.base + m.len as u64 {
+            return 0;
+        }
+        let n = ((m.base + m.len as u64 - pc) as usize).min(dst.len());
+        // SAFETY: readable slice inside `m`.
+        unsafe { core::ptr::copy_nonoverlapping(pc as *const u8, dst.as_mut_ptr(), n) };
+        if race && pc == target && !raced.replace(true) {
+            // Concurrent guest write before `track_spans` protects the page.
+            m.put(tgt_off, &[0x9c, 0x5a, 0xc3, 0x90]);
+        }
+        n
+    };
+    let sp = stack.base + (4 * PS) as u64 - 64;
+    let mut go = |rip: u64, rax: u64, rcx: u64, rdi: u64| -> u64 {
+        stack.put64((4 * PS - 64) as u64, STOP);
+        t.state.rip = rip;
+        t.state.gpr[RAX] = rax;
+        t.state.gpr[RCX] = rcx;
+        t.state.gpr[2] = 0xdead;
+        t.state.gpr[RSP] = sp;
+        t.state.gpr[RDI] = rdi;
+        assert_eq!(cache.run(&mut t, &fetch, Some(STOP)), Stop::Done);
+        t.state.gpr[2]
+    };
+
+    // 1. Compile caller with `je` not taken: target stays cold (uncompiled).
+    go(caller, 1, 2, 0);
+    assert!(cache.lookup(caller).is_some());
+    assert!(cache.lookup(target).is_none(), "target must stay cold");
+    // 2. Patch the cold target.
+    if via_bytes {
+        assert!(cache.patch_bytes(target, &[0x9c, 0x5a, 0xc3]));
+    } else if !race {
+        go(patcher, 0, 0, target);
+    }
+    // 3. `je` taken with `cmp 5, 5` -> `ZF|PF` (`0x44`), `CF=AF=OF=SF=0`.
+    let fl = go(caller, 5, 5, 0);
+    cache.detach(t);
+    fl
+}
+
+#[test]
+fn cold_flag_patch_a_page_path() {
+    assert_eq!(
+        run_cold_flag_patch_case(false, 0, 0x400, false, false) & 0x8d5,
+        0x44
+    );
+}
+
+#[test]
+fn cold_flag_patch_b_patch_path_other_bucket() {
+    assert_eq!(
+        run_cold_flag_patch_case(true, 0, 0x400, false, false) & 0x8d5,
+        0x44
+    );
+}
+
+#[test]
+fn cold_flag_patch_c_patch_path_same_bucket() {
+    assert_eq!(
+        run_cold_flag_patch_case(true, 0, 0xe0, false, false) & 0x8d5,
+        0x44
+    );
+}
+
+#[test]
+fn cold_flag_patch_d_lookahead_race() {
+    assert_eq!(
+        run_cold_flag_patch_case(true, 0, 0x400, true, false) & 0x8d5,
+        0x44
+    );
+}
+
+#[test]
+fn cold_flag_patch_e_patch_path_backward_same_bucket() {
+    assert_eq!(
+        run_cold_flag_patch_case(true, 0x80, 0x10, false, false) & 0x8d5,
+        0x44
+    );
+}
+
+#[test]
+fn cold_flag_patch_f_patch_bytes_syscall_path() {
+    assert_eq!(
+        run_cold_flag_patch_case(true, 0, 0x400, false, true) & 0x8d5,
+        0x44
+    );
 }
