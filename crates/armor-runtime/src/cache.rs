@@ -2277,9 +2277,10 @@ const CHECKED_DEMOTE_HITS: u32 = 64;
 /// (e.g. hundreds of .NET/JVM JIT pages after warmup) in hitch-free batches.
 const CHECKED_SWEEP_INTERVAL_NS: u64 = CHECKED_COOLDOWN_NS;
 const CHECKED_SWEEP_CONT_NS: u64 = 25_000_000;
-/// Per-tick caps for `maybe_sweep_checked_pages`: keep `PageLock` short
-/// (~60 us max CRC) and spread recompile work smoothly across frames.
-const CHECKED_SWEEP_MAX_HASH: usize = 256;
+/// Per-tick caps for `maybe_sweep_checked_pages`: bound `PageLock` hold time
+/// (~50 us max CRC on Apple Silicon) and spread recompile work smoothly across
+/// frames without hitches.
+const CHECKED_SWEEP_MAX_HASH: usize = 128;
 const CHECKED_SWEEP_MAX_DEMOTE: usize = 64;
 /// A demoted page that then stays clean in `Protected` this long forgets its
 /// demotion history at its next write fault (see [`PageRec::demotions`]).
@@ -3103,6 +3104,7 @@ impl<H: Host> Cache<H> {
         let thread_lock = self.thread_lock.lock_with(|| {});
         let code = self.code.lock_with(|| {});
         let pages = self.lock_pages_quiet(0, u64::MAX);
+        let checked_set = self.cold.checked_set.lock_with(|| {});
         let disk = self.cold.disk.lock_with(|| {});
         ForkGuard {
             cache: self,
@@ -3110,6 +3112,7 @@ impl<H: Host> Cache<H> {
             _thread_lock: thread_lock,
             _code: code,
             _pages: pages,
+            _checked_set: checked_set,
             disk,
         }
     }
@@ -8043,6 +8046,16 @@ impl<H: Host> Cache<H> {
                 }
             };
             let checked = tracked.checked;
+            if pre_checked && !checked {
+                // Page demoted between `prescan` and `track_spans`: discard this
+                // `pre_checked` translation (`no_ras_push`, no IC/L1/frame proofs)
+                // and retry so the newly Protected page compiles at full speed.
+                if from_disk_hit {
+                    slot.decode.reclaim(c);
+                }
+                self.stats.discarded.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             let sets_mxcsr = c.sets_mxcsr;
             let pure_x87 = c.pure_x87;
             let ic_eligible =
@@ -9062,7 +9075,7 @@ impl<H: Host> Cache<H> {
     /// only visits one page per 16,384 backward/L1 entries and never visits
     /// forward-linked pages). Runs in O(active_checked) via `cold.checked_set`,
     /// caps CRC work and demotions per tick, and unlinks all demoted pages in
-    /// one batched `CodeLock` + `membarrier`.
+    /// one batched `CodeLock` + `SeqCst` fence (`unlink_batch`).
     fn maybe_sweep_checked_pages(&self, st: *mut CpuState) -> usize {
         if self.active_checked.load(Ordering::Relaxed) == 0 {
             return 0;
@@ -9128,8 +9141,11 @@ impl<H: Host> Cache<H> {
         }
         self.checked_sweep_cursor
             .store(next_cursor.unwrap_or(0), Ordering::Relaxed);
-        if next_cursor.is_some() {
-            // More Checked pages remain: continue draining after `CHECKED_SWEEP_CONT_NS`.
+        if next_cursor.is_some() && demoted_len > 0 {
+            // More ready Checked pages remain and this slice made demotion
+            // progress: continue draining after `CHECKED_SWEEP_CONT_NS`. When
+            // `> CHECKED_SWEEP_MAX_HASH` pages are actively mutating
+            // (`demoted_len == 0`), back off to `CHECKED_SWEEP_INTERVAL_NS`.
             let resume_ts = now.saturating_sub(CHECKED_SWEEP_INTERVAL_NS - CHECKED_SWEEP_CONT_NS);
             let _ = self.checked_sweep_ns.compare_exchange(
                 now,
@@ -10945,10 +10961,8 @@ impl<H: Host> Cache<H> {
         self.invalidate_hit(st, lo, hi, None).0
     }
 
-    /// `invalidate_st`, also reporting whether a live region covered byte
-    /// `hit` (a faulting store overwrote translated code, not fresh bytes).
     /// Unlink every live region overlapping any page in `pages` under a single
-    /// `CodeLock` + `unlink_batch` (one `inval_seq` bump and one `membarrier`),
+    /// `CodeLock` + `unlink_batch` (one `inval_seq` bump and one `SeqCst` fence),
     /// used by `demote_checked` and `maybe_sweep_checked_pages` (`bytes_changed = false`).
     fn invalidate_pages_batch(&self, st: Option<*mut CpuState>, pages: &[u64], ps: u64) -> usize {
         if pages.is_empty() {
@@ -11544,15 +11558,16 @@ fn disk_load_fits(used: usize, need: usize, arena_size: usize) -> bool {
 /// RAII lock guard returned by [`Cache::quiesce_for_fork`].
 ///
 /// Holds all cache spinlocks across `fork()` in canonical lock order
-/// (`disk_io` -> `thread_lock` -> `code` -> `pages` -> `disk`). Drop in the
-/// parent to release; call [`Self::after_fork_child`] in the child to prune
-/// dead parent threads and reset inherited `.armorcache` staging state.
+/// (`disk_io` -> `thread_lock` -> `code` -> `pages` -> `checked_set` -> `disk`).
+/// Drop in the parent to release; call [`Self::after_fork_child`] in the child
+/// to prune dead parent threads and reset inherited `.armorcache` staging state.
 pub struct ForkGuard<'a, H: Host> {
     cache: &'a Cache<H>,
     _disk_io: Guard<'a, ()>,
     _thread_lock: Guard<'a, ()>,
     _code: Guard<'a, Box<Inner>>,
     _pages: Guard<'a, BTreeMap<u64, PageRec>>,
+    _checked_set: Guard<'a, BTreeSet<u64>>,
     disk: Guard<'a, crate::diskcache::DiskCacheTable>,
 }
 
@@ -12140,7 +12155,7 @@ mod tests {
         use crate::host::{BarrierMode, CodeMem, Host, HostError, HostFeatures};
         struct DummyHost;
         impl Host for DummyHost {
-            fn features(&self) -> HostFeatures {
+            fn features(&self) -> crate::HostFeatures {
                 HostFeatures::default()
             }
             fn code_mem(&self, len: usize) -> Result<CodeMem, HostError> {
@@ -13149,6 +13164,314 @@ mod tests {
             word(target) & 0xfc00_0000,
             0x9400_0000,
             "Checked FP region must branch to cold_arm_fp_stub (`bl glue.arm_fp`), not slow_stub"
+        );
+        c.detach(t);
+    }
+
+    /// Host backed by real byte pages for `read_checked` + controllable clock,
+    /// with an optional guard flag that panics if `read_checked` touches a guarded page.
+    struct MemClockHost {
+        inner: ClockHost,
+        pages: SpinLock<BTreeMap<u64, alloc::vec::Vec<u8>>>,
+        guarded: SpinLock<BTreeSet<u64>>,
+        reads: AtomicUsize,
+    }
+
+    impl MemClockHost {
+        fn new() -> Self {
+            MemClockHost {
+                inner: ClockHost::new(),
+                pages: SpinLock::new(BTreeMap::new()),
+                guarded: SpinLock::new(BTreeSet::new()),
+                reads: AtomicUsize::new(0),
+            }
+        }
+        fn alloc_page(&self, p: u64, fill: u8) {
+            self.pages
+                .lock_with(|| {})
+                .insert(p, alloc::vec![fill; 4096]);
+        }
+        fn write_byte(&self, p: u64, off: usize, val: u8) {
+            self.pages.lock_with(|| {}).get_mut(&p).unwrap()[off] = val;
+        }
+        fn set_guarded(&self, p: u64, on: bool) {
+            let mut g = self.guarded.lock_with(|| {});
+            if on {
+                g.insert(p);
+            } else {
+                g.remove(&p);
+            }
+        }
+    }
+
+    impl Host for MemClockHost {
+        fn features(&self) -> crate::HostFeatures {
+            self.inner.features()
+        }
+        fn code_mem(&self, len: usize) -> Result<CodeMem, HostError> {
+            self.inner.code_mem(len)
+        }
+        unsafe fn write_code(&self, exec: *const u8, bytes: &[u8]) {
+            // SAFETY: delegates to `ClockHost`.
+            unsafe { self.inner.write_code(exec, bytes) }
+        }
+        unsafe fn flush_icache(&self, exec: *const u8, len: usize) {
+            // SAFETY: delegates to `ClockHost`.
+            unsafe { self.inner.flush_icache(exec, len) }
+        }
+        fn barrier_mode(&self) -> BarrierMode {
+            self.inner.barrier_mode()
+        }
+        fn process_barrier(&self) {
+            self.inner.process_barrier()
+        }
+        fn alloc(&self, len: usize, prot: Prot) -> Result<*mut u8, HostError> {
+            self.inner.alloc(len, prot)
+        }
+        unsafe fn dealloc(&self, addr: *mut u8, len: usize) {
+            // SAFETY: delegates to `ClockHost`.
+            unsafe { self.inner.dealloc(addr, len) }
+        }
+        fn protect(&self, addr: u64, len: usize, prot: Prot) -> Result<Prot, HostError> {
+            self.inner.protect(addr, len, prot)
+        }
+        fn query(&self, addr: u64) -> Option<MemInfo> {
+            self.inner.query(addr)
+        }
+        fn page_size(&self) -> usize {
+            self.inner.page_size()
+        }
+        fn yield_now(&self) {
+            self.inner.yield_now()
+        }
+        fn now_ns(&self) -> u64 {
+            self.inner.now_ns()
+        }
+        fn log(&self, bytes: &[u8]) {
+            self.inner.log(bytes)
+        }
+        fn env(&self, name: &str, buf: &mut [u8]) -> Option<usize> {
+            self.inner.env(name, buf)
+        }
+        unsafe fn read_checked(&self, addr: u64, dst: &mut [u8]) -> bool {
+            let p = addr & !0xfff;
+            assert!(
+                !self.guarded.lock_with(|| {}).contains(&p),
+                "read_checked touched PAGE_GUARD page {p:#x} under PageLock"
+            );
+            let pages = self.pages.lock_with(|| {});
+            let Some(buf) = pages.get(&p) else {
+                return false;
+            };
+            let off = (addr - p) as usize;
+            if off + dst.len() > buf.len() {
+                return false;
+            }
+            dst.copy_from_slice(&buf[off..off + dst.len()]);
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    }
+
+    fn promote_mem(c: &Cache<MemClockHost>, st: *mut CpuState, p: u64, t: u64) -> u64 {
+        for dt in 0..u64::from(CHECKED_FAULTS) {
+            c.host.inner.now.store(t + dt, Ordering::Relaxed);
+            assert!(c.track_pages(st, p, p + 16).is_some());
+            assert!(c.on_write_fault(p + 8));
+        }
+        t + u64::from(CHECKED_FAULTS) - 1
+    }
+
+    /// P1: Transitioning a Checked page to `RWX | PAGE_GUARD` (`writable_new = false`)
+    /// via `end_protect` or `end_commit` clears Checked and removes it from
+    /// `checked_set` so `maybe_sweep_checked_pages` never reads a guard page.
+    #[test]
+    fn page_guard_transition_clears_checked_so_sweep_never_reads_it() {
+        let c = Cache::new(
+            MemClockHost::new(),
+            Config {
+                arena_size: 1 << 20,
+                arenas: 2,
+                l2_log2: 6,
+                max_threads: 4,
+                smc: true,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let mut t = c.attach().unwrap();
+        let st = &mut *t.state as *mut CpuState;
+        let p1 = 0x50_0000u64;
+        let p2 = 0x51_0000u64;
+        c.host.alloc_page(p1, 0x90);
+        c.host.alloc_page(p2, 0x90);
+        let t0 = promote_mem(&c, st, p1, 0);
+        let t1 = promote_mem(&c, st, p2, t0 + 10);
+        assert_eq!(c.active_checked_pages(), 2);
+
+        // `RWX -> RWX | PAGE_GUARD` passes `writable_new = false` on both paths.
+        c.begin_protect(p1, p1 + 0x1000, false);
+        c.host.set_guarded(p1, true);
+        c.end_protect(p1, p1 + 0x1000, true, false, false);
+        assert_eq!(c.active_checked_pages(), 1);
+        assert!(!c.cold.checked_set.lock_with(|| {}).contains(&p1));
+
+        c.begin_commit(p2, p2 + 0x1000);
+        c.host.set_guarded(p2, true);
+        c.end_commit(p2, p2 + 0x1000, true, false, false);
+        assert_eq!(c.active_checked_pages(), 0);
+        assert!(c.cold.checked_set.lock_with(|| {}).is_empty());
+
+        // Advancing past cooldown and running the sweep must never touch `p1` or `p2`.
+        let reads0 = c.host.reads.load(Ordering::Relaxed);
+        c.host
+            .inner
+            .now
+            .store(t1 + 2 * CHECKED_COOLDOWN_NS, Ordering::Relaxed);
+        assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
+        assert_eq!(c.host.reads.load(Ordering::Relaxed), reads0);
+        c.detach(t);
+    }
+
+    /// P2: `ForkGuard` holds `cold.checked_set` in canonical lock order so a
+    /// Linux `fork()` never leaves `checked_set` permanently locked in the child.
+    #[test]
+    fn fork_guard_holds_checked_set_in_lock_order() {
+        let c = clock_cache();
+        assert!(c.cold.checked_set.try_lock().is_some());
+        let guard = c.quiesce_for_fork();
+        assert!(
+            c.cold.checked_set.try_lock().is_none(),
+            "ForkGuard must hold checked_set across fork()"
+        );
+        drop(guard);
+        assert!(
+            c.cold.checked_set.try_lock().is_some(),
+            "checked_set must be released when ForkGuard drops"
+        );
+    }
+
+    /// P2: If a Checked page demotes between `prescan` and `track_spans`,
+    /// `compile` must discard the `pre_checked` (`no_ras_push`) translation
+    /// and retry so the newly Protected region emits full CALL RAS push.
+    #[test]
+    fn compile_discards_pre_checked_translation_when_page_demotes_mid_compile() {
+        let c = jit_cache();
+        let mut t = c.attach().unwrap();
+        let st = &mut *t.state as *mut CpuState;
+        let p = 0x60_0000u64;
+        let rip = p + 0x40;
+        let since = promote(&c, st, p, 0);
+        set_now(&c, since + CHECKED_COOLDOWN_NS);
+        // `call +0; ret`
+        let code = [0xe8u8, 0, 0, 0, 0, 0xc3];
+        let demoted_once = core::cell::Cell::new(false);
+        let fetch = |pc: u64, buf: &mut [u8]| -> usize {
+            if !demoted_once.replace(true) {
+                // Runs right after `prescan` saw `pre.checked == true`, before `track_spans`.
+                c.demote_checked(st, p, p + 1);
+                assert!(!page_checked(&c, p));
+            }
+            if pc < rip || pc >= rip + code.len() as u64 {
+                return 0;
+            }
+            let off = (pc - rip) as usize;
+            let n = (code.len() - off).min(buf.len());
+            buf[..n].copy_from_slice(&code[off..off + n]);
+            n
+        };
+        let disc0 = c.stats.discarded.load(Ordering::Relaxed);
+        let tgt = c.compile(st, rip, MXCSR_ALL_MASKED, &fetch).unwrap();
+        assert!(!tgt.checked, "final published region must be Protected");
+        assert!(
+            c.stats.discarded.load(Ordering::Relaxed) > disc0,
+            "stale pre_checked translation must be discarded"
+        );
+        // Verify the published Protected CALL region did NOT keep `no_ras_push`:
+        // it must contain `W_GLUE_RAS_PUSH` (in its cold stub) or `bl glue.ras_push`.
+        let info = c.region_of_entry(tgt.entry);
+        // SAFETY: `info.entry..info.end` and `info.cold()..info.cold_end()` lie inside the published arena.
+        let hot_bytes = unsafe {
+            core::slice::from_raw_parts(info.entry as *const u8, (info.end - info.entry) as usize)
+        };
+        // SAFETY: as above.
+        let cold_bytes = unsafe {
+            core::slice::from_raw_parts(info.cold() as *const u8, info.cold_len as usize)
+        };
+        let has_bl_ras = hot_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|&&b| (u32::from_le_bytes(b) & 0xfc00_0000) == 0x9400_0000)
+            .count()
+            >= 2;
+        assert!(
+            has_bl_ras || has_call_glue(hot_bytes) || has_call_glue(cold_bytes),
+            "Protected CALL region must retain RAS push (not no_ras_push)"
+        );
+        c.detach(t);
+    }
+
+    /// P3: Mutating co-located data on a Checked page triggers the CRC-32C
+    /// mismatch branch and keeps the page Checked without demoting; once
+    /// writes stop for a full cooldown, the sweep demotes it cleanly. Also
+    /// verifies >`CHECKED_SWEEP_MAX_HASH` actively-mutating pages back off to
+    /// `CHECKED_SWEEP_INTERVAL_NS` rather than ticking every `CHECKED_SWEEP_CONT_NS`.
+    #[test]
+    fn checked_sweep_keeps_page_checked_when_colocated_data_mutates() {
+        let c = Cache::new(
+            MemClockHost::new(),
+            Config {
+                arena_size: 1 << 20,
+                arenas: 2,
+                l2_log2: 6,
+                max_threads: 4,
+                smc: true,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let mut t = c.attach().unwrap();
+        let st = &mut *t.state as *mut CpuState;
+        let p = 0x70_0000u64;
+        c.host.alloc_page(p, 0x90);
+        let mut now = promote_mem(&c, st, p, 0);
+        assert_eq!(c.active_checked_pages(), 1);
+
+        // Mutate a co-located data byte before each cooldown check: must stay Checked.
+        for round in 1u8..=4 {
+            c.host.write_byte(p, 0xf80, round);
+            now += CHECKED_COOLDOWN_NS;
+            c.host.inner.now.store(now, Ordering::Relaxed);
+            assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
+            assert_eq!(c.active_checked_pages(), 1, "round {round} demoted early");
+            assert_eq!(c.stats.checked_demotes.load(Ordering::Relaxed), 0);
+        }
+
+        // Stop mutating: after one full quiet cooldown, CRC matches and page demotes.
+        now += CHECKED_COOLDOWN_NS;
+        c.host.inner.now.store(now, Ordering::Relaxed);
+        assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
+        assert_eq!(c.active_checked_pages(), 0);
+        assert_eq!(c.stats.checked_demotes.load(Ordering::Relaxed), 1);
+
+        // >CHECKED_SWEEP_MAX_HASH actively-mutating pages: `demoted_len == 0`
+        // must NOT backdate `checked_sweep_ns` for 25 ms fast-continuation.
+        let n_mut = CHECKED_SWEEP_MAX_HASH + 16;
+        for i in 0..n_mut {
+            let q = 0x80_0000u64 + (i as u64) * 0x1000;
+            c.host.alloc_page(q, 0x90);
+            now = promote_mem(&c, st, q, now + 1);
+            c.host.write_byte(q, 0xf80, 1); // dirty relative to promotion CRC
+        }
+        now += CHECKED_COOLDOWN_NS;
+        c.host.inner.now.store(now, Ordering::Relaxed);
+        assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
+        assert_eq!(c.active_checked_pages(), n_mut);
+        assert_eq!(
+            c.checked_sweep_ns.load(Ordering::Relaxed),
+            now,
+            "mutating-only sweep slice must wait full CHECKED_SWEEP_INTERVAL_NS"
         );
         c.detach(t);
     }

@@ -2122,7 +2122,7 @@ pub fn end_protect(addr: u64, len: u64, ok: bool, prot: u32) {
         if ok && breaks_ro(prot) {
             c.invalidate_readonly_hints(lo, hi);
         }
-        c.end_protect(lo, hi, ok, writable(prot), false);
+        c.end_protect(lo, hi, ok, mem::writable_non_guard(prot), false);
     }
 }
 
@@ -2153,7 +2153,7 @@ pub fn end_commit(addr: u64, len: u64, ok: bool, prot: u32) {
         if ok && breaks_ro(prot) {
             c.invalidate_readonly_hints(lo, hi);
         }
-        c.end_commit(lo, hi, ok, writable(prot), false);
+        c.end_commit(lo, hi, ok, mem::writable_non_guard(prot), false);
     }
 }
 

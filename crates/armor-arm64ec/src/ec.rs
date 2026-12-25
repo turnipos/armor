@@ -2910,7 +2910,7 @@ pub fn end_protect(a: u64, len: usize, ok: bool, prot: u32) {
     if a < end && hi > lo {
         return;
     }
-    let writable_new = matches!(prot & 0xff, 0x04 | 0x08 | 0x40 | 0x80);
+    let writable_new = armor_arm64ec_pure::access::is_writable_non_guard_prot(prot);
     let breaks_ro = !matches!(prot & 0xff, 0x02 | 0x20) || (prot & 0x100) != 0;
     if ok {
         ntdll_redir_clear_if_overlaps(a, hi);
@@ -2959,7 +2959,7 @@ pub fn end_commit(a: u64, len: usize, ok: bool, prot: u32) {
     if a < end && hi > lo {
         return;
     }
-    let writable_new = matches!(prot & 0xff, 0x04 | 0x08 | 0x40 | 0x80);
+    let writable_new = armor_arm64ec_pure::access::is_writable_non_guard_prot(prot);
     let breaks_ro = !matches!(prot & 0xff, 0x02 | 0x20) || (prot & 0x100) != 0;
     if ok {
         ntdll_redir_clear_if_overlaps(a, hi);

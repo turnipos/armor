@@ -94,6 +94,18 @@ pub fn guest_range(addr: u64, len: u64) -> Option<(u64, u64)> {
     Some((addr, addr.saturating_add(len).min(LIMIT_4G)))
 }
 
+/// True iff `protect` allows writing and is not a `PAGE_GUARD`: used as
+/// `writable_new` for `Cache::end_protect` / `end_commit` so transitioning a
+/// Checked page to `RWX | PAGE_GUARD` clears Checked and prevents the sweep
+/// from reading a guard page under `PageLock`.
+pub fn writable_non_guard(protect: u32) -> bool {
+    (protect & PAGE_GUARD) == 0
+        && matches!(
+            protect & 0xff,
+            PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+        )
+}
+
 /// Guest-visible protection that allows instruction fetch. With DEP off
 /// (`MEM_EXECUTE_OPTION_ENABLE`) any readable page does.
 pub fn fetchable(protect: u32, dep_off: bool) -> bool {
@@ -192,6 +204,11 @@ mod tests {
         assert!(fetchable(PAGE_READWRITE, true));
         assert!(!fetchable(PAGE_EXECUTE_READ | PAGE_GUARD, true));
         assert!(!fetchable(PAGE_NOACCESS, true));
+        assert!(writable_non_guard(PAGE_READWRITE));
+        assert!(writable_non_guard(PAGE_EXECUTE_READWRITE));
+        assert!(!writable_non_guard(PAGE_EXECUTE_READWRITE | PAGE_GUARD));
+        assert!(!writable_non_guard(PAGE_READWRITE | PAGE_GUARD));
+        assert!(!writable_non_guard(PAGE_EXECUTE_READ));
         assert!(dep_off(MEM_EXECUTE_OPTION_ENABLE));
         assert!(!dep_off(MEM_EXECUTE_OPTION_DISABLE));
         assert_eq!(fetch_len(0x1000, 0x2000, 64), 64);

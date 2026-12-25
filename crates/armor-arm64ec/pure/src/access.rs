@@ -50,6 +50,13 @@ pub fn is_writable_prot(protect: u32) -> bool {
     )
 }
 
+/// True iff `protect` allows writing and is not a `PAGE_GUARD`: used as
+/// `writable_new` for `Cache::end_protect` / `end_commit` so `RWX | PAGE_GUARD`
+/// clears Checked and prevents the sweep from reading a guard page under `PageLock`.
+pub fn is_writable_non_guard_prot(protect: u32) -> bool {
+    (protect & PAGE_GUARD) == 0 && is_writable_prot(protect)
+}
+
 /// True iff `protect` allows instruction execution and is not a `PAGE_GUARD`.
 pub fn is_exec_prot(protect: u32) -> bool {
     (protect & PAGE_GUARD) == 0
@@ -228,6 +235,11 @@ mod tests {
         assert!(is_writable_prot(PAGE_EXECUTE_WRITECOPY));
         assert!(!is_writable_prot(PAGE_READONLY));
         assert!(!is_writable_prot(PAGE_EXECUTE_READ));
+        assert!(is_writable_non_guard_prot(PAGE_EXECUTE_READWRITE));
+        assert!(!is_writable_non_guard_prot(
+            PAGE_EXECUTE_READWRITE | PAGE_GUARD
+        ));
+        assert!(!is_writable_non_guard_prot(PAGE_READWRITE | PAGE_GUARD));
 
         assert!(is_exec_prot(PAGE_EXECUTE));
         assert!(is_exec_prot(PAGE_EXECUTE_READ));

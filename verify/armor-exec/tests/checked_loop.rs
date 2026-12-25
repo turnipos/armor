@@ -1083,8 +1083,19 @@ fn run_dotnet_600_page_workload(iters: u64, hot_pages: usize) -> (f64, f64, u64,
         TOTAL_PAGES as u64
     );
 
-    // Warm the newly Protected translations once, then measure steady-state hot loop.
+    // Warm the newly Protected translations once, verify zero Checked regions
+    // remain across all hot pages, then measure steady-state hot loop.
     let _ = run_hot(16);
+    for p in 0..hot_pages {
+        let entry = cache
+            .lookup(m.base + (p as u64) * (PS as u64) + 0x40)
+            .expect("hot page compiled");
+        let info = cache.index().region_at(entry).expect("region info");
+        assert!(
+            !info.checked(),
+            "hot page {p} still has a Checked region after demotion"
+        );
+    }
     let (ns_protected, disp_protected) = run_hot(iters);
     assert_eq!(
         disp_protected, 0,
@@ -1128,8 +1139,10 @@ fn run_dotnet_600_page_workload(iters: u64, hot_pages: usize) -> (f64, f64, u64,
 
 #[test]
 fn dotnet_600_page_jit_warmup_demotes_to_protected_and_stays_smc_safe() {
+    // 600 * 32 = 19,200 calls > CHECK_BUDGET (16,384), so `disp_protected == 0`
+    // genuinely catches any remaining Checked region even without the lookup check.
     let (ns_checked, ns_protected, disp_checked, disp_protected) =
-        run_dotnet_600_page_workload(400, 32);
+        run_dotnet_600_page_workload(600, 32);
     eprintln!(
         "dotnet_600_page: Checked={ns_checked:.1} ns/call ({disp_checked} disp) -> Protected={ns_protected:.1} ns/call ({disp_protected} disp)"
     );
