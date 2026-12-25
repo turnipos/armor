@@ -417,6 +417,8 @@ pub(super) struct Lower<'a> {
     inline_l1: bool,
     /// Inline RAS push/pop at `CallDirect`/`Ret` exits (`Options.inline_ras`).
     inline_ras: bool,
+    /// Suppress RAS pushes at `CallDirect`/`CallIndirect` (`Options.no_ras_push`).
+    no_ras_push: bool,
     /// [`CompileOpts::wrap_guard`].
     wrap_guard: bool,
     /// Guest pc of the instruction being lowered (for `Unsupported`).
@@ -641,6 +643,7 @@ impl<'a> Lower<'a> {
             indirect_ic: opts.indirect_ic,
             inline_l1: opts.inline_l1,
             inline_ras: opts.inline_ras,
+            no_ras_push: opts.no_ras_push,
             wrap_guard: opts.wrap_guard,
             pc: 0,
             reserved: empty(&mut bufs.reserved),
@@ -13080,8 +13083,13 @@ impl<'a> Lower<'a> {
         let (target, ret) = match kind {
             ExitKind::Indirect(t) => (Some((ic_reg, t)), None),
             ExitKind::Ret(t) => (Some((SCRATCH0, t)), None),
-            ExitKind::CallDirect { ret, .. } => (None, Some(ret)),
-            ExitKind::CallIndirect { target, ret, .. } => (Some((ic_reg, target)), Some(ret)),
+            ExitKind::CallDirect { ret, .. } => {
+                (None, if self.no_ras_push { None } else { Some(ret) })
+            }
+            ExitKind::CallIndirect { target, ret, .. } => (
+                Some((if self.no_ras_push { SCRATCH0 } else { ic_reg }, target)),
+                if self.no_ras_push { None } else { Some(ret) },
+            ),
             ExitKind::Direct { .. } | ExitKind::Trap { .. } | ExitKind::RepString { .. } => {
                 (None, None)
             }
@@ -14096,45 +14104,68 @@ impl<'a> Lower<'a> {
                         Reason::Timeout,
                     );
                 }
-                let site = self.label();
-                let cont = self.label();
-                let stub = self.label();
-                let cont_stub = self.label();
-                // Push `{x15 ^ (ras_epoch << 48), &cont}` onto the thread's RAS:
-                // inline (10 flag-free instructions, no `blr`/`ret` pair), or
-                // through `GLUE_RAS_PUSH`, which the dispatcher points at a
-                // no-op for Checked regions (§4.1, §3.4).
-                if self.inline_ras {
-                    self.inline_ras_push(cont);
-                } else if self.indirect_ic {
-                    // Compact 1-insn hot `bl .Lras_push_stub` (`16 -> 12 B` hot):
-                    // cold tail-call preserves `lr = &site` for Checked/unpatched
-                    // fallback, and `cache.rs::patch_direct_ras` retargets `bl`
-                    // directly to `glue.ras_push`/island.
-                    let lbl = self.ras_push_glue();
-                    self.emit(Inst::Bl(lbl));
+                if self.no_ras_push {
+                    let site = self.label();
+                    let stub = self.label();
+                    self.out.push(MInst::Label(site));
+                    self.emit(Inst::B(stub));
+                    self.exits.push((site, target));
+                    self.direct_stubs.push((stub, site, target, false));
                 } else {
-                    self.emit(Inst::Ld {
-                        sz: MSz::X,
-                        rt: Reg::P(SCRATCH0),
-                        rn: Reg::P(STATE),
-                        off: state::GLUE_RAS_PUSH as i32,
-                        acq: false,
-                    });
-                    self.emit(Inst::Blr(Reg::P(SCRATCH0)));
+                    let site = self.label();
+                    let cont = self.label();
+                    let stub = self.label();
+                    let cont_stub = self.label();
+                    // Push `{x15 ^ (ras_epoch << 48), &cont}` onto the thread's RAS:
+                    // inline (10 flag-free instructions, no `blr`/`ret` pair), or
+                    // through `GLUE_RAS_PUSH`, which the dispatcher points at a
+                    // no-op for Checked regions (§4.1, §3.4).
+                    if self.inline_ras {
+                        self.inline_ras_push(cont);
+                    } else if self.indirect_ic {
+                        // Compact 1-insn hot `bl .Lras_push_stub` (`16 -> 12 B` hot):
+                        // cold tail-call preserves `lr = &site` for Checked/unpatched
+                        // fallback, and `cache.rs::patch_direct_ras` retargets `bl`
+                        // directly to `glue.ras_push`/island.
+                        let lbl = self.ras_push_glue();
+                        self.emit(Inst::Bl(lbl));
+                    } else {
+                        self.emit(Inst::Ld {
+                            sz: MSz::X,
+                            rt: Reg::P(SCRATCH0),
+                            rn: Reg::P(STATE),
+                            off: state::GLUE_RAS_PUSH as i32,
+                            acq: false,
+                        });
+                        self.emit(Inst::Blr(Reg::P(SCRATCH0)));
+                    }
+                    self.out.push(MInst::Label(site));
+                    self.emit(Inst::Bl(stub));
+                    self.exits.push((site, target));
+                    self.out.push(MInst::Label(cont));
+                    self.emit(Inst::B(cont_stub));
+                    self.exits.push((cont, ret_pc));
+                    self.direct_stubs.push((stub, site, target, false));
+                    // `glue_ret` only lands at `cont` with `x16 == ret_pc`.
+                    self.cont_stubs.push((cont_stub, cont));
                 }
-                self.out.push(MInst::Label(site));
-                self.emit(Inst::Bl(stub));
-                self.exits.push((site, target));
-                self.out.push(MInst::Label(cont));
-                self.emit(Inst::B(cont_stub));
-                self.exits.push((cont, ret_pc));
-                self.direct_stubs.push((stub, site, target, false));
-                // `glue_ret` only lands at `cont` with `x16 == ret_pc`.
-                self.cont_stubs.push((cont_stub, cont));
             }
             ExitKind::CallIndirect { ret_pc, .. } => {
-                if self.indirect_ic && self.inline_l1 {
+                if self.no_ras_push {
+                    self.out.push(MInst::I(Inst::MovWide {
+                        op: MovOp::Z,
+                        sz: Sz::X,
+                        rd: Reg::P(SCRATCH1),
+                        imm16: 0,
+                        hw: 0,
+                    }));
+                    if self.has_stub_exits {
+                        let lbl = self.exit_glue();
+                        self.emit(Inst::B(lbl));
+                    } else {
+                        push_glue(&mut self.out, state::GLUE_EXIT);
+                    }
+                } else if self.indirect_ic && self.inline_l1 {
                     // `x17 = target`, `x15 = ret_pc`: push to pinned `x23 = RAS_SP`
                     // with post-indexed `stp` (guard-page protected), keep `lit` in
                     // `x10` for the hot inline 2-way L1 probe (pinned `x24 = L1_PTR`).

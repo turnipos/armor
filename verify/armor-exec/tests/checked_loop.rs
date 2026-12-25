@@ -649,3 +649,502 @@ fn neon_checked_stub_verifies_wide_region_preserves_xmm_and_nzcv() {
         cache.release_pages(m.base, m.base + m.len as u64);
     }
 }
+
+/// Checked `CallDirect`, `CallIndirect`, and `Int -> SSE FP` regions now stay
+/// in translated code via `checked_stub` + `cold_arm_fp_stub` (instead of
+/// trapping to Rust on every call), while still catching same-thread SMC
+/// writes to both callee and caller continuation bytes (never pushing RAS).
+#[test]
+fn checked_call_inline_direct_and_indirect_smc_correctness() {
+    let m = Mem::new(3 * PS);
+    // Page 0 layout:
+    //   +0x000: SUM (used to promote page 0 to Checked)
+    //   +0x100: CALLEE_FP: `addss xmm0, xmm1; mov eax, imm32(1); ret`
+    //   +0x140: CALLER_DIRECT: `call CALLEE_FP; add eax, imm32(2); ret`
+    //   +0x180: CALLER_INDIRECT: `call r10; add eax, imm32(3); ret`
+    //   +0x1c0: HOT_CALL_LOOP:
+    //             `xor r11d, r11d; loop: call CALLER_DIRECT; add r11, rax;
+    //              call CALLER_INDIRECT; add r11, rax; dec rcx; jnz loop; mov rax, r11; ret`
+    //   +0x280: SMC_CALLEE: `mov dword ptr [rdi], esi; ret` (patches caller's continuation!)
+    //   +0x2c0: SMC_CALLER: `call SMC_CALLEE; mov eax, imm32(0); ret`
+    const CALLEE_FP: u64 = 0x100;
+    const CALLER_DIRECT: u64 = 0x140;
+    const CALLER_INDIRECT: u64 = 0x180;
+    const HOT_CALL_LOOP: u64 = 0x1c0;
+    const SMC_CALLEE: u64 = 0x280;
+    const SMC_CALLER: u64 = 0x2c0;
+
+    let callee_fp = [0xf3u8, 0x0f, 0x58, 0xc1, 0xb8, 1, 0, 0, 0, 0xc3];
+    let mut caller_direct = Vec::new();
+    caller_direct.push(0xe8);
+    caller_direct
+        .extend_from_slice(&((CALLEE_FP as i32) - (CALLER_DIRECT as i32 + 5)).to_le_bytes());
+    caller_direct.extend_from_slice(&[0x05, 2, 0, 0, 0, 0xc3]); // add eax, 2; ret
+
+    let caller_indirect = [0x41u8, 0xff, 0xd2, 0x05, 3, 0, 0, 0, 0xc3]; // call r10; add eax, 3; ret
+
+    let mut hot_loop = Vec::new();
+    hot_loop.extend_from_slice(&[0x45, 0x31, 0xdb]); // xor r11d, r11d
+    let l_head = hot_loop.len();
+    let call_d_off = HOT_CALL_LOOP as i32 + hot_loop.len() as i32 + 5;
+    hot_loop.push(0xe8);
+    hot_loop.extend_from_slice(&((CALLER_DIRECT as i32) - call_d_off).to_le_bytes());
+    hot_loop.extend_from_slice(&[0x49, 0x01, 0xc3]); // add r11, rax
+    let call_i_off = HOT_CALL_LOOP as i32 + hot_loop.len() as i32 + 5;
+    hot_loop.push(0xe8);
+    hot_loop.extend_from_slice(&((CALLER_INDIRECT as i32) - call_i_off).to_le_bytes());
+    hot_loop.extend_from_slice(&[0x49, 0x01, 0xc3]); // add r11, rax
+    hot_loop.extend_from_slice(&[0x48, 0xff, 0xc9]); // dec rcx
+    let jnz_rel = (l_head as i32 - (hot_loop.len() as i32 + 2)) as i8;
+    hot_loop.extend_from_slice(&[0x75, jnz_rel as u8]); // jnz l_head
+    hot_loop.extend_from_slice(&[0x4c, 0x89, 0xd8, 0xc3]); // mov rax, r11; ret
+
+    let smc_callee = [0x89u8, 0x37, 0xc3]; // mov [rdi], esi; ret
+    let mut smc_caller = Vec::new();
+    smc_caller.push(0xe8);
+    smc_caller.extend_from_slice(&((SMC_CALLEE as i32) - (SMC_CALLER as i32 + 5)).to_le_bytes());
+    smc_caller.extend_from_slice(&[0xb8, 0, 0, 0, 0, 0xc3]); // mov eax, imm32; ret
+
+    m.put(SUM, &LOOP);
+    m.put(DRIVER, &DRIVE);
+    m.put(CALLEE_FP, &callee_fp);
+    m.put(CALLER_DIRECT, &caller_direct);
+    m.put(CALLER_INDIRECT, &caller_indirect);
+    m.put(HOT_CALL_LOOP, &hot_loop);
+    m.put(SMC_CALLEE, &smc_callee);
+    m.put(SMC_CALLER, &smc_caller);
+
+    let run_case = |checked_inline: bool| -> (u64, f64) {
+        let cache = Cache::new(MacHost::with_read_checked(), config(checked_inline)).unwrap();
+        let fetch = fetcher(&m);
+        let _armed = arm(&cache, &m);
+        let mut t = cache.attach().unwrap();
+        let mut stack = vec![0u64; 512];
+        let top = stack.len() - 8;
+
+        // 1) Promote page 0 to Checked via DRIVE over SUM.
+        stack[top] = STOP;
+        t.state.rip = m.base + DRIVER;
+        t.state.gpr[4] = &stack[top] as *const u64 as u64;
+        t.state.gpr[6] = 10;
+        t.state.gpr[7] = m.base + SUM;
+        t.state.gpr[8] = 0;
+        t.state.gpr[9] = 12;
+        t.state.fuel = u64::MAX / 2;
+        t.state.mxcsr = 0x1f80;
+        assert_eq!(cache.run(&mut t, &fetch, Some(STOP)), Stop::Done);
+        assert_eq!(cache.active_checked_pages(), 1);
+
+        // 2) Run 5,000 iterations (20,000 nested direct + indirect CALLs + SSE FP!)
+        //    while page 0 is Checked (before 100 ms cooldown elapses).
+        let disp0 = cache.stats.checked_dispatches.load(Relaxed);
+        let iters = 5_000u64;
+        stack[top] = STOP;
+        t.state.rip = m.base + HOT_CALL_LOOP;
+        t.state.gpr[4] = &stack[top] as *const u64 as u64;
+        t.state.gpr[1] = iters; // rcx
+        t.state.gpr[10] = m.base + CALLEE_FP; // r10
+        t.state.xmm[0] = 0;
+        t.state.xmm[1] = f32::to_bits(1.0) as u128;
+        t.state.fuel = u64::MAX / 2;
+        t.state.mxcsr = 0x1f80;
+        let t0 = Instant::now();
+        assert_eq!(cache.run(&mut t, &fetch, Some(STOP)), Stop::Done);
+        let ns_per_iter = t0.elapsed().as_nanos() as f64 / iters as f64;
+        let disp = cache.stats.checked_dispatches.load(Relaxed) - disp0;
+        // Each iter: CALLER_DIRECT (1+2=3) + CALLER_INDIRECT (1+3=4) = 7.
+        assert_eq!(t.state.gpr[0], 7 * iters);
+        assert_eq!(f32::from_bits(t.state.xmm[0] as u32), (2 * iters) as f32);
+
+        // 3) Same-thread continuation SMC on Checked CALL: callee rewrites
+        //    caller's `mov eax, imm32` right after `call` on every iteration!
+        for k in 1u32..=32 {
+            stack[top] = STOP;
+            t.state.rip = m.base + SMC_CALLER;
+            t.state.gpr[4] = &stack[top] as *const u64 as u64;
+            t.state.gpr[7] = m.base + SMC_CALLER + 6; // &imm32
+            t.state.gpr[6] = u64::from(k * 0x1111);
+            t.state.fuel = u64::MAX / 2;
+            t.state.mxcsr = 0x1f80;
+            assert_eq!(cache.run(&mut t, &fetch, Some(STOP)), Stop::Done);
+            assert_eq!(t.state.gpr[0], u64::from(k * 0x1111), "stale cont at {k}");
+        }
+
+        cache.detach(t);
+        cache.release_pages(m.base, m.base + m.len as u64);
+        (disp, ns_per_iter)
+    };
+
+    let (disp_fast, ns_fast) = run_case(true);
+    let (disp_slow, ns_slow) = run_case(false);
+    eprintln!(
+        "checked_call_inline: checked_dispatches {disp_slow} -> {disp_fast} ({:.1}x fewer), {ns_slow:.1} -> {ns_fast:.1} ns/iter",
+        disp_slow as f64 / disp_fast.max(1) as f64
+    );
+    // 5,000 iters × 4 calls = 20,000 CALLs: old path traps on every single one
+    // (>20,000 dispatches); inline-checked CALL stays in JIT (<50 dispatches).
+    assert!(
+        disp_slow > 20_000,
+        "expected >20k old dispatches, got {disp_slow}"
+    );
+    assert!(
+        disp_fast < 200,
+        "expected <200 inline Checked CALL dispatches, got {disp_fast}"
+    );
+}
+
+/// Cross-thread SMC safety across the full lifecycle:
+/// 1) Checked CALL page rewritten concurrently by a writer thread -> reader
+///    never executes stale code after the write and converges cleanly;
+/// 2) Writer stops -> quiet sweep demotes page back to Protected;
+/// 3) Writer modifies the demoted Protected page -> hardware write fault
+///    triggers cleanly and reader observes the updated guest bytes!
+#[test]
+fn cross_thread_smc_on_checked_call_and_demoted_page() {
+    let m = Mem::new(3 * PS);
+    const CALLEE: u64 = 0x100;
+    const CALLER: u64 = 0x140;
+    // CALLEE: `mov eax, imm32(1); ret`
+    // CALLER: `call CALLEE; cmp eax, edx; je CALLER; ret` (spins until CALLEE returns != edx)
+    let callee = [0xb8u8, 1, 0, 0, 0, 0xc3];
+    let mut caller = Vec::new();
+    caller.push(0xe8);
+    caller.extend_from_slice(&((CALLEE as i32) - (CALLER as i32 + 5)).to_le_bytes());
+    caller.extend_from_slice(&[0x39, 0xd0]); // cmp eax, edx
+    let je_rel = -(caller.len() as i32 + 2) as i8;
+    caller.extend_from_slice(&[0x74, je_rel as u8]); // je CALLER
+    caller.push(0xc3); // ret
+
+    m.put(SUM, &LOOP);
+    m.put(DRIVER, &DRIVE);
+    m.put(PATCHER, &[0x89, 0x37, 0xc3]); // mov dword ptr [rdi], esi; ret
+    m.put(CALLEE, &callee);
+    m.put(CALLER, &caller);
+
+    let cache = Cache::new(MacHost::with_read_checked(), config(true)).unwrap();
+    let fetch = fetcher(&m);
+    let _armed = arm(&cache, &m);
+    let mut t = cache.attach().unwrap();
+    let mut stack = vec![0u64; 512];
+    let top = stack.len() - 8;
+
+    // 1) Promote page 0 to Checked.
+    stack[top] = STOP;
+    t.state.rip = m.base + DRIVER;
+    t.state.gpr[4] = &stack[top] as *const u64 as u64;
+    t.state.gpr[6] = 10;
+    t.state.gpr[7] = m.base + SUM;
+    t.state.gpr[8] = 0;
+    t.state.gpr[9] = 12;
+    t.state.fuel = u64::MAX / 2;
+    t.state.mxcsr = 0x1f80;
+    assert_eq!(cache.run(&mut t, &fetch, Some(STOP)), Stop::Done);
+    assert_eq!(cache.active_checked_pages(), 1);
+
+    // 2) Cross-thread write while spinning on Checked CALLER -> CALLEE.
+    let imm_ptr = (m.base + CALLEE + 1) as usize;
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        // SAFETY: `CALLEE + 1` is mapped RW inside `m` (Checked page); atomic byte store is aligned and race-free.
+        unsafe {
+            core::sync::atomic::AtomicU8::from_ptr(imm_ptr as *mut u8)
+                .store(2, core::sync::atomic::Ordering::Release)
+        };
+    });
+    stack[top] = STOP;
+    t.state.rip = m.base + CALLER;
+    t.state.gpr[4] = &stack[top] as *const u64 as u64;
+    t.state.gpr[2] = 1; // edx: spin while eax == 1
+    t.state.fuel = u64::MAX / 2;
+    t.state.mxcsr = 0x1f80;
+    assert_eq!(cache.run(&mut t, &fetch, Some(STOP)), Stop::Done);
+    assert_eq!(t.state.gpr[0], 2);
+    writer.join().unwrap();
+
+    // 3) Quiet period (> 2 × 100 ms for CRC refresh + clean cooldown) -> sweep
+    //    demotes page 0 back to Protected!
+    let deadline = Instant::now() + std::time::Duration::from_millis(600);
+    while cache.active_checked_pages() > 0 && Instant::now() < deadline {
+        stack[top] = STOP;
+        t.state.rip = m.base + CALLER;
+        t.state.gpr[4] = &stack[top] as *const u64 as u64;
+        t.state.gpr[2] = 999; // returns immediately with eax == 2
+        t.state.fuel = u64::MAX / 2;
+        t.state.mxcsr = 0x1f80;
+        assert_eq!(cache.run(&mut t, &fetch, Some(STOP)), Stop::Done);
+        assert_eq!(t.state.gpr[0], 2);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(
+        cache.active_checked_pages(),
+        0,
+        "quiet Checked page must demote back to Protected"
+    );
+
+    // Recompile CALLER/CALLEE as Protected (arms RO write-watch on page 0).
+    stack[top] = STOP;
+    t.state.rip = m.base + CALLER;
+    t.state.gpr[4] = &stack[top] as *const u64 as u64;
+    t.state.gpr[2] = 999;
+    t.state.fuel = u64::MAX / 2;
+    t.state.mxcsr = 0x1f80;
+    assert_eq!(cache.run(&mut t, &fetch, Some(STOP)), Stop::Done);
+    assert_eq!(t.state.gpr[0], 2);
+
+    // 4) Cross-thread guest write to the now-Protected page must trigger a real
+    //    SMC write fault and wake the spinning reader with the new immediate `3`!
+    let faults0 = cache.stats.smc_faults.load(Relaxed);
+    std::thread::scope(|sc| {
+        let writer2 = sc.spawn(|| {
+            let _armed = arm(&cache, &m);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let mut wt = cache.attach().unwrap();
+            let mut wstack = vec![0u64; 512];
+            let wtop = wstack.len() - 8;
+            wstack[wtop] = STOP;
+            wt.state.rip = m.base + PATCHER;
+            wt.state.gpr[4] = &wstack[wtop] as *const u64 as u64;
+            wt.state.gpr[7] = m.base + CALLEE + 1; // rdi
+            wt.state.gpr[6] = 3; // esi
+            wt.state.fuel = u64::MAX / 2;
+            wt.state.mxcsr = 0x1f80;
+            assert_eq!(cache.run(&mut wt, &fetch, Some(STOP)), Stop::Done);
+            cache.detach(wt);
+        });
+        stack[top] = STOP;
+        t.state.rip = m.base + CALLER;
+        t.state.gpr[4] = &stack[top] as *const u64 as u64;
+        t.state.gpr[2] = 2; // spin while eax == 2
+        t.state.fuel = u64::MAX / 2;
+        t.state.mxcsr = 0x1f80;
+        assert_eq!(cache.run(&mut t, &fetch, Some(STOP)), Stop::Done);
+        assert_eq!(t.state.gpr[0], 3);
+        writer2.join().unwrap();
+    });
+    assert!(
+        cache.stats.smc_faults.load(Relaxed) > faults0,
+        "cross-thread write to demoted Protected page must fault"
+    );
+
+    cache.detach(t);
+    cache.release_pages(m.base, m.base + m.len as u64);
+}
+
+/// Realistic .NET/XNA (Terraria-style) 600-page JIT warmup -> hot-loop test:
+/// - Warmup promotes 600 RWX pages to Checked (real `ReadCheckedMacHost` with
+///   whole-page CRC-32C enabled);
+/// - Hot loop runs CALLs + memory stores + loops across the 600 pages;
+/// - Quiet sweep demotes all 600 pages back to Protected (`active_checked == 0`,
+///   `checked_dispatches == 0` in steady state);
+/// - Writing to a demoted page afterward still faults and updates guest code.
+fn run_dotnet_600_page_workload(iters: u64, hot_pages: usize) -> (f64, f64, u64, u64) {
+    const TOTAL_PAGES: usize = 600;
+    let m = Mem::new((TOTAL_PAGES + 2) * PS);
+    let driver_off = (TOTAL_PAGES as u64) * (PS as u64);
+    let bench_loop_off = driver_off + 0x100;
+    let scratch_off = ((TOTAL_PAGES + 1) as u64) * (PS as u64);
+
+    // Driver to promote any page `rdi` (runs 8 overwrites of a tiny stub at `rdi`).
+    // `1: mov dword ptr [rdi+1], 1; call rdi; dec r9; jnz 1b; ret`
+    let promote_drv = [
+        0xc7u8, 0x47, 0x01, 0x01, 0x00, 0x00, 0x00, // mov dword [rdi+1], 1
+        0xff, 0xd7, // call rdi
+        0x49, 0xff, 0xc9, // dec r9
+        0x75, 0xf2, // jnz -14
+        0xc3, // ret
+    ];
+    let patch_byte_off = driver_off + 0x40;
+    m.put(driver_off, &promote_drv);
+    m.put(patch_byte_off, &[0x40, 0x88, 0x37, 0xc3]); // mov byte ptr [rdi], sil; ret
+
+    // Populate all 600 pages:
+    //   +0x00: `mov eax, 1; ret` (overwrite target for warmup promotion)
+    //   +0x40: realistic .NET method with stack spill + store-bearing inner loop + FP + CALL:
+    //          `push rbx; mov [rsi], eax; mov ebx, 8;
+    //           1: add eax, 1; mov [rsi+8], eax; addss xmm0, xmm1; dec ebx; jnz 1b;
+    //           pop rbx; ret`
+    let tiny_stub = [0xb8u8, 1, 0, 0, 0, 0xc3];
+    #[rustfmt::skip]
+    let method_body: [u8; 30] = [
+        0x53,                               // push rbx
+        0x89, 0x06,                         // mov [rsi], eax
+        0xbb, 8, 0, 0, 0,                   // mov ebx, 8
+        // loop:
+        0x83, 0xc0, 1,                      // add eax, 1
+        0x89, 0x46, 8,                      // mov [rsi+8], eax
+        0xf3, 0x0f, 0x58, 0xc1,             // addss xmm0, xmm1
+        0xff, 0xcb,                         // dec ebx
+        0x75, 0xf2,                         // jnz loop (-14)
+        0x5b,                               // pop rbx
+        0xc3,                               // ret
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, // pad
+    ];
+    for p in 0..TOTAL_PAGES {
+        let p_off = (p as u64) * (PS as u64);
+        m.put(p_off, &tiny_stub);
+        m.put(p_off + 0x40, &method_body);
+    }
+
+    // Hot driver loop calling `hot_pages` distinct JIT pages per outer iteration:
+    // `1: call page[0]+0x40; call page[1]+0x40; ...; dec rcx; jnz 1b; ret`
+    let mut loop_code = Vec::new();
+    for p in 0..hot_pages {
+        let target = (p as i64) * (PS as i64) + 0x40;
+        let from = bench_loop_off as i64 + loop_code.len() as i64 + 5;
+        let rel = i32::try_from(target - from).expect("rel32");
+        loop_code.push(0xe8);
+        loop_code.extend_from_slice(&rel.to_le_bytes());
+    }
+    loop_code.extend_from_slice(&[0x48, 0xff, 0xc9]); // dec rcx
+    let jnz_rel = -(loop_code.len() as i32 + 6);
+    loop_code.extend_from_slice(&[0x0f, 0x85]);
+    loop_code.extend_from_slice(&jnz_rel.to_le_bytes());
+    loop_code.push(0xc3);
+    m.put(bench_loop_off, &loop_code);
+
+    let mut cfg = config(true);
+    cfg.arena_size = 16 << 20;
+    cfg.l2_log2 = 13;
+    let cache = Cache::new(MacHost::with_read_checked(), cfg).unwrap();
+    let code_hi = m.base + ((TOTAL_PAGES + 1) * PS) as u64;
+    let fetch = |pc: u64, buf: &mut [u8]| -> usize {
+        if pc < m.base || pc >= code_hi {
+            return 0;
+        }
+        let n = (code_hi - pc).min(buf.len() as u64) as usize;
+        // SAFETY: [pc, pc + n) lies inside the readable mapping `m`.
+        unsafe { core::ptr::copy_nonoverlapping(pc as *const u8, buf.as_mut_ptr(), n) };
+        n
+    };
+    let _armed = arm(&cache, &m);
+    let mut t = cache.attach().unwrap();
+    let mut stack = vec![0u64; 512];
+    let top = stack.len() - 8;
+
+    // Phase 1: Warmup promotes all 600 RWX pages to Checked! Promote cold pages
+    //          first and hot pages `0..hot_pages` last so the hot pages are still
+    //          freshly Checked entering Phase 2 even in unoptimized debug builds.
+    for p in (hot_pages..TOTAL_PAGES).chain(0..hot_pages) {
+        let p_addr = m.base + (p as u64) * (PS as u64);
+        stack[top] = STOP;
+        t.state.rip = m.base + driver_off;
+        t.state.gpr[4] = &stack[top] as *const u64 as u64;
+        t.state.gpr[7] = p_addr;
+        t.state.gpr[9] = 5; // 4 overwrites -> promotes page `p` to Checked
+        t.state.fuel = u64::MAX / 2;
+        t.state.mxcsr = 0x1f80;
+        assert_eq!(cache.run(&mut t, &fetch, Some(STOP)), Stop::Done);
+    }
+    assert_eq!(cache.stats.checked_pages.load(Relaxed), TOTAL_PAGES as u64);
+    assert_eq!(
+        cache.active_checked_pages() + cache.stats.checked_demotes.load(Relaxed) as usize,
+        TOTAL_PAGES
+    );
+    assert!(cache.active_checked_pages() >= hot_pages);
+
+    let mut run_hot = |n: u64| -> (f64, u64) {
+        let disp0 = cache.stats.checked_dispatches.load(Relaxed);
+        stack[top] = STOP;
+        t.state.rip = m.base + bench_loop_off;
+        t.state.gpr[4] = &stack[top] as *const u64 as u64;
+        t.state.gpr[0] = 0; // eax
+        t.state.gpr[1] = n; // rcx
+        t.state.gpr[6] = m.base + scratch_off; // rsi (data scratch page)
+        t.state.xmm[0] = 0;
+        t.state.xmm[1] = f32::to_bits(1.0) as u128;
+        t.state.fuel = u64::MAX / 2;
+        t.state.mxcsr = 0x1f80;
+        let t0 = Instant::now();
+        assert_eq!(cache.run(&mut t, &fetch, Some(STOP)), Stop::Done);
+        let ns = t0.elapsed().as_nanos() as f64 / (n * hot_pages as u64) as f64;
+        assert_eq!(t.state.gpr[0], 8 * n * hot_pages as u64);
+        let disp = cache.stats.checked_dispatches.load(Relaxed) - disp0;
+        (ns, disp)
+    };
+
+    // Phase 2: Measure immediately while all 600 pages are still Checked.
+    let (ns_checked, disp_checked) = run_hot(iters);
+
+    // Phase 3: Wait for quiet sweep to drain all 600 pages back to Protected
+    //          (with real whole-page CRC-32C refresh + 25 ms continuation slices).
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    while cache.active_checked_pages() > 0 && Instant::now() < deadline {
+        let _ = run_hot(64);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(
+        cache.active_checked_pages(),
+        0,
+        "all 600 quiet Checked pages must demote back to Protected (left={})",
+        cache.active_checked_pages()
+    );
+    assert_eq!(
+        cache.stats.checked_demotes.load(Relaxed),
+        TOTAL_PAGES as u64
+    );
+
+    // Warm the newly Protected translations once, then measure steady-state hot loop.
+    let _ = run_hot(16);
+    let (ns_protected, disp_protected) = run_hot(iters);
+    assert_eq!(
+        disp_protected, 0,
+        "steady-state Protected hot loop must have 0 checked_dispatches"
+    );
+
+    // Phase 4: Prove SMC correctness after demotion — a guest store rewriting
+    //          page 0's method triggers a real write fault and updates execution.
+    let faults0 = cache.stats.smc_faults.load(Relaxed);
+    stack[top] = STOP;
+    t.state.rip = m.base + patch_byte_off;
+    t.state.gpr[4] = &stack[top] as *const u64 as u64;
+    t.state.gpr[7] = m.base + 0x40 + 10; // &imm8 of `add eax, 1`
+    t.state.gpr[6] = 2; // new imm8 -> `add eax, 2`
+    t.state.fuel = u64::MAX / 2;
+    t.state.mxcsr = 0x1f80;
+    assert_eq!(cache.run(&mut t, &fetch, Some(STOP)), Stop::Done);
+    assert!(
+        cache.stats.smc_faults.load(Relaxed) > faults0,
+        "writing to demoted Protected page 0 must fault"
+    );
+    stack[top] = STOP;
+    t.state.rip = m.base + 0x40;
+    t.state.gpr[4] = &stack[top] as *const u64 as u64;
+    t.state.gpr[0] = 0;
+    t.state.gpr[6] = m.base + scratch_off;
+    t.state.xmm[0] = 0;
+    t.state.xmm[1] = f32::to_bits(1.0) as u128;
+    t.state.fuel = u64::MAX / 2;
+    t.state.mxcsr = 0x1f80;
+    assert_eq!(cache.run(&mut t, &fetch, Some(STOP)), Stop::Done);
+    assert_eq!(
+        t.state.gpr[0], 16,
+        "patched demoted page must run new immediate"
+    );
+
+    cache.detach(t);
+    cache.release_pages(m.base, m.base + m.len as u64);
+    (ns_checked, ns_protected, disp_checked, disp_protected)
+}
+
+#[test]
+fn dotnet_600_page_jit_warmup_demotes_to_protected_and_stays_smc_safe() {
+    let (ns_checked, ns_protected, disp_checked, disp_protected) =
+        run_dotnet_600_page_workload(400, 32);
+    eprintln!(
+        "dotnet_600_page: Checked={ns_checked:.1} ns/call ({disp_checked} disp) -> Protected={ns_protected:.1} ns/call ({disp_protected} disp)"
+    );
+}
+
+#[test]
+#[ignore]
+fn dotnet_600_page_bench() {
+    let (ns_checked, ns_protected, disp_checked, disp_protected) =
+        run_dotnet_600_page_workload(10_000, 64);
+    println!(
+        "dotnet_600_page_bench (600 warmed pages, 64 hot pages × 10k calls): \
+         Checked(inline CALL+FP)={ns_checked:.2} ns/call ({disp_checked} disp) -> \
+         Demoted Protected={ns_protected:.2} ns/call ({disp_protected} disp), \
+         speedup={:.2}x",
+        ns_checked / ns_protected.max(0.01)
+    );
+}

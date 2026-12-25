@@ -160,6 +160,10 @@ pub struct MacHost {
     /// Optional `[lo, hi)` guest range reported as host-native (`Host::is_native`),
     /// modeling ARM64EC native pages inside hybrid PE `.text` sections.
     pub native_range: Option<(u64, u64)>,
+    /// Opt-in direct Checked-page reads (`Host::read_checked`), matching
+    /// production hosts (`Wow64Host`, `Arm64EcHost`, `LinuxHost`) to exercise
+    /// whole-page CRC-32C demotion checks.
+    pub enable_read_checked: bool,
 }
 
 impl std::fmt::Debug for MacHost {
@@ -201,6 +205,13 @@ impl MacHost {
     pub fn with_os_threads(n: Arc<std::sync::atomic::AtomicUsize>) -> MacHost {
         let mut h = MacHost::default();
         h.os_threads = Some(n);
+        h
+    }
+
+    /// Host with direct Checked-page reads (`Host::read_checked`) enabled.
+    pub fn with_read_checked() -> MacHost {
+        let mut h = MacHost::default();
+        h.enable_read_checked = true;
         h
     }
 
@@ -544,6 +555,19 @@ impl Host for MacHost {
             // SAFETY: advice-only on a read-only file mapping owned by this process.
             unsafe { libc::madvise(ptr.cast_mut().cast(), len, libc::MADV_DONTNEED) };
         }
+    }
+
+    unsafe fn read_checked(&self, addr: u64, dst: &mut [u8]) -> bool {
+        if !self.enable_read_checked {
+            return false;
+        }
+        if dst.is_empty() {
+            return true;
+        }
+        // SAFETY: caller holds `PageLock` and verified every page in `[addr, addr + dst.len())`
+        // is Checked (committed, readable, non-guard) with no pending protect/free.
+        unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, dst.as_mut_ptr(), dst.len()) };
+        true
     }
 
     fn cache_append(&self, name: &str, expected_len: usize, data: &[u8]) -> bool {

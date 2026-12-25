@@ -249,6 +249,13 @@ pub struct Options {
     /// through the redirected glue); the runtime must also disable it for
     /// `Checked` SMC regions, whose CALLs must not push (§4.1). Default `false`.
     pub inline_ras: bool,
+    /// Suppress return-address-stack pushes on `CallDirect` and `CallIndirect`
+    /// exits (for `Checked` SMC regions, §4.1): `CallDirect` lowers to a plain
+    /// linkable direct branch (`b stub`, no `GLUE_RAS_PUSH` or continuation
+    /// stub) and `CallIndirect` lowers to a plain indirect L1/L2 exit
+    /// (`x17 = 0`, `GLUE_EXIT`, no `GLUE_CALL`), while guest stack pushes stay
+    /// intact. Default `false`.
+    pub no_ras_push: bool,
     /// Enable AVX, AVX2, FMA3, F16C, BMI1, and BMI2 translation and CPUID/XGETBV
     /// advertisement (default: `false`: the base CPUID table, and VEX
     /// instructions raise `#UD`). The 64-bit frontends turn it on (`ARMOR_AVX`).
@@ -334,6 +341,7 @@ impl Default for Options {
             indirect_ic: false,
             inline_l1_indirect: false,
             inline_ras: false,
+            no_ras_push: false,
             avx: false,
             mode: Mode::X64,
             guest_base: 0,
@@ -631,6 +639,7 @@ pub fn translate_probed_with(
             indirect_ic: opts.indirect_ic,
             inline_l1: opts.inline_l1_indirect && opts.mxcsr_masks == MXCSR_ALL_MASKED,
             inline_ras: opts.inline_ras && opts.mxcsr_masks == MXCSR_ALL_MASKED,
+            no_ras_push: opts.no_ras_push,
             wrap_guard: opts.wrap_guard && opts.mode == Mode::X86,
             x87_fp_armed: opts.x87_fp_armed && opts.mxcsr_masks == MXCSR_ALL_MASKED,
         };

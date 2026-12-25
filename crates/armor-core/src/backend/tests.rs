@@ -1853,6 +1853,7 @@ fn tb_x87_fp64_and_atomic_loops_compile_with_zero_hot_spills_and_back_cbnz() {
                 indirect_ic: false,
                 inline_l1: false,
                 inline_ras: false,
+                no_ras_push: false,
                 wrap_guard: false,
                 x87_fp_armed: false,
             };
@@ -4561,4 +4562,59 @@ fn wave6_counted_chunk_countdown_with_live_exit_flags() {
         !asm_add_m1.contains("cbnz w") && asm_add_m1.contains("#16"),
         "add ecx, -1; jne; ret must use CountedChunk with AF=0x10:\n{asm_add_m1}"
     );
+}
+
+#[test]
+fn no_ras_push_lowers_calls_without_ras_or_glue_call() {
+    use crate::state;
+    let ldr_x28 = |off: usize| 0xf940_0000u32 | (28 << 5) | (((off / 8) as u32) << 10);
+    let w_ras_push = ldr_x28(state::GLUE_RAS_PUSH as usize);
+    let w_call = ldr_x28(state::GLUE_CALL as usize);
+    let has_ras_or_call_glue = |code: &[u8]| {
+        code.as_chunks::<4>().0.iter().any(|&b| {
+            let w = u32::from_le_bytes(b) & !0x1f;
+            w == w_ras_push || w == w_call
+        })
+    };
+    let has_ras_sp_store = |code: &[u8]| {
+        // `stp x9, x30, [x23], #16` (post-index StpX on RAS_SP_REG = x23).
+        code.as_chunks::<4>()
+            .0
+            .iter()
+            .any(|&b| (u32::from_le_bytes(b) & 0xffc0_03e0) == 0xa880_02e0)
+    };
+    for mode in [crate::Mode::X64, crate::Mode::X86] {
+        let opts = crate::Options {
+            mode,
+            no_ras_push: true,
+            inline_ras: true,
+            indirect_ic: true,
+            inline_l1_indirect: true,
+            ..crate::Options::default()
+        };
+        // Direct call (`call +0x100`)
+        let direct = crate::translate(&[0xe8, 0x00, 0x01, 0x00, 0x00], 0x1000, &opts).unwrap();
+        assert!(!has_ras_or_call_glue(&direct.code), "{mode:?} CallDirect");
+        assert!(!has_ras_sp_store(&direct.code), "{mode:?} CallDirect RAS");
+        assert_eq!(
+            direct.exits.len(),
+            1,
+            "{mode:?} CallDirect should emit 1 direct exit (no cont_stub)"
+        );
+        assert_eq!(direct.exits[0].target, 0x1105);
+        // Indirect call (`call rax` / `call eax`)
+        let indirect = crate::translate(&[0xff, 0xd0], 0x2000, &opts).unwrap();
+        assert!(
+            !has_ras_or_call_glue(&indirect.code),
+            "{mode:?} CallIndirect"
+        );
+        assert!(
+            !has_ras_sp_store(&indirect.code),
+            "{mode:?} CallIndirect RAS"
+        );
+        assert!(
+            indirect.exits.is_empty(),
+            "{mode:?} CallIndirect with no_ras_push emits no cont_stub"
+        );
+    }
 }

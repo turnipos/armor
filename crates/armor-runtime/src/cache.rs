@@ -1976,6 +1976,10 @@ struct ColdTables {
     /// Guest stores that rewrote their own region (inline SMC, §4.2 step
     /// 4): each runs as a one-instruction region, and no region runs past it.
     single: SpinLock<BTreeSet<u64>>,
+    /// Exact set of guest page addresses currently in `Checked` state
+    /// (leaf lock strictly below `PageLock`), so `maybe_sweep_checked_pages`
+    /// runs in O(active_checked) instead of scanning all tracked pages.
+    checked_set: SpinLock<BTreeSet<u64>>,
     /// Per-module PE64 `.rdata` and `/volatileMetadata` hints for `Policy::Proven`.
     hints: SpinLock<crate::hints::PolicyHintTable>,
     /// Per-PE-module persistent `.armorcache` staging and load state (leaf lock).
@@ -2082,6 +2086,12 @@ pub struct Cache<H: Host> {
     /// Boxed cold leaf tables (`free_threads`, `pending_protects`, `unaligned`,
     /// `x87_top_misses`, `patch_buf`, `single`, `hints`, `disk`, `disk_io`).
     cold: Box<ColdTables>,
+    /// Live count of `PageRec`s currently in `Checked` state (0 on fast path).
+    active_checked: AtomicUsize,
+    /// Last `host.now_ns()` when `maybe_sweep_checked_pages` scanned `pages`.
+    checked_sweep_ns: AtomicU64,
+    /// Guest page address cursor for incremental `maybe_sweep_checked_pages` scans.
+    checked_sweep_cursor: AtomicU64,
     /// Small pool of reusable `armor_core::Scratch` + fetch buffers so compiles
     /// avoid heap churn and keep `Cache::compile`'s stack frame tiny (`0 __chkstk`).
     #[allow(clippy::vec_box)]
@@ -2262,6 +2272,15 @@ const CHECKED_WINDOW_NS: u64 = 250_000_000;
 /// Doubles per prior demotion of the page (see [`PageRec::cooldown_ns`]).
 const CHECKED_COOLDOWN_NS: u64 = 100_000_000;
 const CHECKED_DEMOTE_HITS: u32 = 64;
+/// Minimum interval between periodic quiet-Checked sweeps once a full pass
+/// completes; drops to `CHECKED_SWEEP_CONT_NS` while draining a large burst
+/// (e.g. hundreds of .NET/JVM JIT pages after warmup) in hitch-free batches.
+const CHECKED_SWEEP_INTERVAL_NS: u64 = CHECKED_COOLDOWN_NS;
+const CHECKED_SWEEP_CONT_NS: u64 = 25_000_000;
+/// Per-tick caps for `maybe_sweep_checked_pages`: keep `PageLock` short
+/// (~60 us max CRC) and spread recompile work smoothly across frames.
+const CHECKED_SWEEP_MAX_HASH: usize = 256;
+const CHECKED_SWEEP_MAX_DEMOTE: usize = 64;
 /// A demoted page that then stays clean in `Protected` this long forgets its
 /// demotion history at its next write fault (see [`PageRec::demotions`]).
 const DEMOTION_DECAY_NS: u64 = 30_000_000_000;
@@ -2923,6 +2942,7 @@ impl<H: Host> Cache<H> {
             x87_top_misses: SpinLock::new(BTreeMap::new()),
             patch_buf: SpinLock::new(patch_buf),
             single: SpinLock::new(BTreeSet::new()),
+            checked_set: SpinLock::new(BTreeSet::new()),
             hints: SpinLock::new(crate::hints::PolicyHintTable::new()),
             disk: SpinLock::new(crate::diskcache::DiskCacheTable::new(disk_config)),
             disk_io: SpinLock::new(()),
@@ -2980,6 +3000,9 @@ impl<H: Host> Cache<H> {
             l2_reclaim_owner: AtomicBool::new(false),
             disk_inval_seq: AtomicU64::new(0),
             cold,
+            active_checked: AtomicUsize::new(0),
+            checked_sweep_ns: AtomicU64::new(0),
+            checked_sweep_cursor: AtomicU64::new(0),
             scratch_pool: CachePadded(SpinLock::new(Vec::new())),
             stats: Stats::default(),
         };
@@ -5439,6 +5462,9 @@ impl<H: Host> Cache<H> {
         let poll = unsafe { word(st, W_POLL) };
         let p = poll.load(Ordering::Acquire);
         if p == 0 {
+            if self.active_checked.load(Ordering::Relaxed) != 0 {
+                self.maybe_sweep_checked_pages(st);
+            }
             self.maybe_tick_maintenance(st, maint_ticks, false);
             return None;
         }
@@ -5494,6 +5520,9 @@ impl<H: Host> Cache<H> {
                 reason: Reason::Timeout,
                 rip,
             });
+        }
+        if self.active_checked.load(Ordering::Relaxed) != 0 {
+            self.maybe_sweep_checked_pages(st);
         }
         self.maybe_tick_maintenance(st, maint_ticks, true);
         None
@@ -7459,10 +7488,15 @@ impl<H: Host> Cache<H> {
                 } else {
                     opts.in_region_loops = false;
                 }
+                if pre_checked && checked_inline && masks == MXCSR_ALL_MASKED {
+                    // Emit CALLs without RAS pushes so Checked CALL regions
+                    // stay inline-checked, linkable, and L1-cached (no Rust trap).
+                    opts.no_ras_push = true;
+                }
                 opts.indirect_ic = false;
                 opts.inline_l1_indirect = false;
-                // Checked CALLs must not push (`GLUE_RAS_PUSH` → `noop_ret`)
-                // and unmasked RETs leave through `glue.poll`: both need the glue.
+                // Checked CALLs must not push (`no_ras_push` or `GLUE_RAS_PUSH`
+                // → `noop_ret`) and unmasked RETs leave through `glue.poll`.
                 opts.inline_ras = false;
             }
             if n == 0 {
@@ -7894,9 +7928,11 @@ impl<H: Host> Cache<H> {
                     // Inline SMC on a writable Checked page does not fault:
                     // disable indirect ICs, superblocks, cross-region flag deps,
                     // and in-region loops unless the region gets an inline check.
-                    let loops = opts.in_region_loops && checked_inline;
+                    let loops = opts.in_region_loops && checked_inline && masks == MXCSR_ALL_MASKED;
+                    let no_ras = checked_inline && masks == MXCSR_ALL_MASKED;
                     let mut retranslate = opts.in_region_loops != loops
                         || (loops && !opts.checked_loop)
+                        || opts.no_ras_push != no_ras
                         || opts.indirect_ic
                         || opts.inline_l1_indirect
                         || opts.inline_ras
@@ -7905,6 +7941,7 @@ impl<H: Host> Cache<H> {
                         || c.has_jump_table;
                     opts.in_region_loops = loops;
                     opts.checked_loop = loops;
+                    opts.no_ras_push = no_ras;
                     opts.indirect_ic = false;
                     opts.inline_l1_indirect = false;
                     opts.inline_ras = false;
@@ -8021,7 +8058,7 @@ impl<H: Host> Cache<H> {
                 && masks == MXCSR_ALL_MASKED
                 && len <= glue::CHECK_MAX_BYTES;
             let has_xpwl = self.host.has_xpwl();
-            let has_arm_fp = uses_fp && !checked && masks == MXCSR_ALL_MASKED;
+            let has_arm_fp = uses_fp && masks == MXCSR_ALL_MASKED;
             let mut need = region_bytes(&c, ic_eligible, uses_fp, has_xpwl, has_arm_fp);
             if inline_check {
                 need.2 += glue::checked_stub_max_len(len, has_xpwl);
@@ -8346,7 +8383,7 @@ impl<H: Host> Cache<H> {
             ic,
             pro_len,
             |call_site| {
-                if !checked && mxcsr_masks == MXCSR_ALL_MASKED {
+                if mxcsr_masks == MXCSR_ALL_MASKED {
                     match fp_mode {
                         FpPrologue::Sse => Some(self.arm_fp_for(k, call_site)),
                         FpPrologue::X87 => Some(self.arm_x87_for(k, call_site)),
@@ -8930,6 +8967,65 @@ impl<H: Host> Cache<H> {
         Some(!crc)
     }
 
+    /// Live count of pages currently in Checked (T2) state.
+    pub fn active_checked_pages(&self) -> usize {
+        self.active_checked.load(Ordering::Relaxed)
+    }
+
+    fn set_page_checked(&self, p: u64, rec: &mut PageRec, now: u64) {
+        if !rec.checked {
+            self.cold.checked_set.lock_with(|| {}).insert(p);
+            let prev = self.active_checked.fetch_add(1, Ordering::Relaxed);
+            if prev == 0 {
+                // Seed sweep timestamp so the first sweep fires after one cooldown.
+                let _ = self.checked_sweep_ns.fetch_max(now, Ordering::Relaxed);
+            }
+        }
+        rec.promote(now);
+    }
+
+    fn clear_page_checked(&self, p: u64, rec: &mut PageRec) {
+        if rec.checked {
+            rec.checked = false;
+            self.cold.checked_set.lock_with(|| {}).remove(&p);
+            self.active_checked.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Check cooldown and whole-page CRC-32C for one Checked `PageRec` under
+    /// `PageLock`, demoting it back to Untracked when quiet. Returns `true`
+    /// iff `rec` was demoted.
+    fn try_demote_page_rec(&self, p: u64, ps: u64, now: u64, rec: &mut PageRec) -> bool {
+        if !rec.checked
+            || rec.busy
+            || rec.protect_pending != 0
+            || now < rec.xproc_write_until
+            || now.saturating_sub(rec.checked_last_change_ns) < rec.cooldown_ns()
+        {
+            return false;
+        }
+        let cur_crc = self.hash_checked_page(p, ps);
+        if let (Some(cur), Some(prev)) = (cur_crc, rec.checked_page_crc)
+            && cur != prev
+        {
+            rec.checked_page_crc = Some(cur);
+            rec.checked_last_change_ns = now;
+            rec.checked_hits = 0;
+            return false;
+        }
+        self.clear_page_checked(p, rec);
+        rec.known_rx = false;
+        rec.checked_page_crc = None;
+        rec.fault_count = 0;
+        rec.recompiles_heat = 0;
+        rec.checked_hits = 0;
+        rec.demotions = rec.demotions.saturating_add(1);
+        rec.checked_last_change_ns = now;
+        rec.generation += 1;
+        self.stats.checked_demotes.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
     /// Demote quiet Checked page(s) covering `[lo, hi)` back to Untracked and
     /// unlink their Checked regions so the next compile re-protects them and
     /// restores direct links, L1, and RAS (e.g. CoreCLR/Mono JIT code pages
@@ -8946,42 +9042,106 @@ impl<H: Host> Cache<H> {
             let mut p = first;
             while p < hi {
                 if let Some(rec) = g.get_mut(&p)
-                    && rec.checked
-                    && rec.protect_pending == 0
-                    && now >= rec.xproc_write_until
-                    && now.saturating_sub(rec.checked_last_change_ns) >= rec.cooldown_ns()
+                    && self.try_demote_page_rec(p, ps, now, rec)
+                    && len < demoted.len()
                 {
-                    let cur_crc = self.hash_checked_page(p, ps);
-                    if let (Some(cur), Some(prev)) = (cur_crc, rec.checked_page_crc)
-                        && cur != prev
-                    {
-                        rec.checked_page_crc = Some(cur);
-                        rec.checked_last_change_ns = now;
-                        rec.checked_hits = 0;
-                        p += ps;
-                        continue;
-                    }
-                    rec.checked = false;
-                    rec.known_rx = false;
-                    rec.checked_page_crc = None;
-                    rec.fault_count = 0;
-                    rec.recompiles_heat = 0;
-                    rec.checked_hits = 0;
-                    rec.demotions = rec.demotions.saturating_add(1);
-                    rec.checked_last_change_ns = now;
-                    rec.generation += 1;
-                    self.stats.checked_demotes.fetch_add(1, Ordering::Relaxed);
-                    if len < demoted.len() {
-                        demoted[len] = p;
-                        len += 1;
-                    }
+                    demoted[len] = p;
+                    len += 1;
                 }
                 p += ps;
             }
         }
-        for &p in &demoted[..len] {
-            self.invalidate_hit_ex(Some(st), p, p + ps, None, false);
+        if len > 0 {
+            self.invalidate_pages_batch(Some(st), &demoted[..len], ps);
         }
+    }
+
+    /// Periodic hitch-free sweep of quiet Checked pages: prevents hundreds of
+    /// post-warmup .NET/JVM JIT pages from staying Checked indefinitely while
+    /// executing via inline `checked_stub` (where a single `chk_count` lottery
+    /// only visits one page per 16,384 backward/L1 entries and never visits
+    /// forward-linked pages). Runs in O(active_checked) via `cold.checked_set`,
+    /// caps CRC work and demotions per tick, and unlinks all demoted pages in
+    /// one batched `CodeLock` + `membarrier`.
+    fn maybe_sweep_checked_pages(&self, st: *mut CpuState) -> usize {
+        if self.active_checked.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        let now = self.host.now_ns();
+        let prev = self.checked_sweep_ns.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < CHECKED_SWEEP_INTERVAL_NS {
+            return 0;
+        }
+        if self
+            .checked_sweep_ns
+            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return 0;
+        }
+        let ps = self.host.page_size() as u64;
+        let cursor = self.checked_sweep_cursor.load(Ordering::Relaxed);
+        let mut cands = [0u64; CHECKED_SWEEP_MAX_HASH];
+        let mut cand_len = 0usize;
+        let mut next_cursor: Option<u64> = None;
+        {
+            let cs = self.cold.checked_set.lock_with(|| {});
+            for &p in cs.range(cursor..) {
+                if cand_len >= cands.len() {
+                    next_cursor = Some(p);
+                    break;
+                }
+                cands[cand_len] = p;
+                cand_len += 1;
+            }
+            if next_cursor.is_none() && cursor != 0 {
+                for &p in cs.range(..cursor) {
+                    if cand_len >= cands.len() {
+                        next_cursor = Some(p);
+                        break;
+                    }
+                    cands[cand_len] = p;
+                    cand_len += 1;
+                }
+            }
+        }
+        if cand_len == 0 {
+            self.checked_sweep_cursor.store(0, Ordering::Relaxed);
+            return 0;
+        }
+        let mut demoted = [0u64; CHECKED_SWEEP_MAX_DEMOTE];
+        let mut demoted_len = 0usize;
+        {
+            let mut g = self.pages.lock_with(|| {});
+            for &p in &cands[..cand_len] {
+                if demoted_len >= CHECKED_SWEEP_MAX_DEMOTE {
+                    next_cursor = Some(p);
+                    break;
+                }
+                if let Some(rec) = g.get_mut(&p)
+                    && self.try_demote_page_rec(p, ps, now, rec)
+                {
+                    demoted[demoted_len] = p;
+                    demoted_len += 1;
+                }
+            }
+        }
+        self.checked_sweep_cursor
+            .store(next_cursor.unwrap_or(0), Ordering::Relaxed);
+        if next_cursor.is_some() {
+            // More Checked pages remain: continue draining after `CHECKED_SWEEP_CONT_NS`.
+            let resume_ts = now.saturating_sub(CHECKED_SWEEP_INTERVAL_NS - CHECKED_SWEEP_CONT_NS);
+            let _ = self.checked_sweep_ns.compare_exchange(
+                now,
+                resume_ts,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+        if demoted_len > 0 {
+            self.invalidate_pages_batch(Some(st), &demoted[..demoted_len], ps);
+        }
+        demoted_len
     }
 
     /// Compile step 0, under one `PageLock` before fetch #1: sample the state
@@ -9380,7 +9540,7 @@ impl<H: Host> Cache<H> {
                         rec.demotions = 0;
                     }
                     if rec.score_fault(now, 1) && !rec.checked {
-                        rec.promote(now);
+                        self.set_page_checked(p, rec, now);
                         rec.checked_page_crc = self.hash_checked_page(p, ps);
                         self.stats.checked_pages.fetch_add(1, Ordering::Relaxed);
                     }
@@ -9917,7 +10077,7 @@ impl<H: Host> Cache<H> {
         }
         // Discard compiles whose `track_pages` saw the page unChecked.
         rec.generation += 1;
-        rec.promote(now);
+        self.set_page_checked(p, rec, now);
         rec.checked_page_crc = self.hash_checked_page(p, ps);
         self.stats.checked_pages.fetch_add(1, Ordering::Relaxed);
         true
@@ -10014,7 +10174,7 @@ impl<H: Host> Cache<H> {
                     rec.busy = true;
                     restore.push((p, prot));
                 }
-                rec.checked = false;
+                self.clear_page_checked(p, rec);
                 rec.known_rx = false;
                 rec.checked_page_crc = None;
                 rec.fault_count = 0;
@@ -10354,7 +10514,7 @@ impl<H: Host> Cache<H> {
                     if ok {
                         rec.guest = None;
                         rec.known_rx = false;
-                        rec.checked = false;
+                        self.clear_page_checked(p, rec);
                         rec.checked_page_crc = None;
                         rec.fault_count = 0;
                         rec.recompiles_heat = 0;
@@ -10434,7 +10594,7 @@ impl<H: Host> Cache<H> {
                     rec.guest.take();
                     rec.known_rx = false;
                     rec.xproc_write_until = rec.xproc_write_until.max(hold);
-                    rec.checked = false;
+                    self.clear_page_checked(p, rec);
                     rec.fault_count = 0;
                     rec.generation += 1;
                     p += ps;
@@ -10452,7 +10612,7 @@ impl<H: Host> Cache<H> {
                     rec.known_rx = false;
                     if from_xproc {
                         rec.xproc_write_until = rec.xproc_write_until.max(hold);
-                        rec.checked = false;
+                        self.clear_page_checked(p, rec);
                         rec.fault_count = 0;
                     } else {
                         rec.protect_pending = rec.protect_pending.saturating_add(1);
@@ -10529,7 +10689,7 @@ impl<H: Host> Cache<H> {
                 }
                 had_tracked = true;
             } else {
-                for (_, rec) in g.range_mut(first..hi) {
+                for (&p, rec) in g.range_mut(first..hi) {
                     had_tracked = true;
                     rec.known_rx = false;
                     if !from_xproc {
@@ -10539,7 +10699,7 @@ impl<H: Host> Cache<H> {
                         rec.xproc_write_until = rec.xproc_write_until.max(hold);
                     } else if ok && !writable_new {
                         rec.xproc_write_until = 0;
-                        rec.checked = false;
+                        self.clear_page_checked(p, rec);
                         rec.fault_count = 0;
                     }
                     if ok {
@@ -10640,7 +10800,7 @@ impl<H: Host> Cache<H> {
         let mut tracked = false;
         {
             let mut g = self.lock_pages_quiet(first, hi);
-            for (_, rec) in g.range_mut(first..hi) {
+            for (&p, rec) in g.range_mut(first..hi) {
                 tracked = true;
                 rec.known_rx = false;
                 rec.protect_pending = rec.protect_pending.saturating_sub(1);
@@ -10652,7 +10812,7 @@ impl<H: Host> Cache<H> {
                     rec.xproc_write_until = rec.xproc_write_until.max(hold);
                 } else if !writable_new {
                     rec.xproc_write_until = 0;
-                    rec.checked = false;
+                    self.clear_page_checked(p, rec);
                     rec.fault_count = 0;
                 }
                 rec.generation += 1;
@@ -10727,7 +10887,7 @@ impl<H: Host> Cache<H> {
                 rec.guest = None;
                 rec.known_rx = false;
                 rec.xproc_write_until = 0;
-                rec.checked = false;
+                self.clear_page_checked(p, rec);
                 rec.checked_page_crc = None;
                 rec.fault_count = 0;
                 rec.recompiles_heat = 0;
@@ -10787,6 +10947,55 @@ impl<H: Host> Cache<H> {
 
     /// `invalidate_st`, also reporting whether a live region covered byte
     /// `hit` (a faulting store overwrote translated code, not fresh bytes).
+    /// Unlink every live region overlapping any page in `pages` under a single
+    /// `CodeLock` + `unlink_batch` (one `inval_seq` bump and one `membarrier`),
+    /// used by `demote_checked` and `maybe_sweep_checked_pages` (`bytes_changed = false`).
+    fn invalidate_pages_batch(&self, st: Option<*mut CpuState>, pages: &[u64], ps: u64) -> usize {
+        if pages.is_empty() {
+            return 0;
+        }
+        let mut g = self.lock_code(st);
+        let k = g.active;
+        let mut slots: Vec<u32> = Vec::new();
+        for &p in pages {
+            let lo = p;
+            let hi = p.saturating_add(ps);
+            if lo >= hi {
+                continue;
+            }
+            let first_gp = lo & GUEST_PAGE_MASK;
+            let last_gp = hi.saturating_sub(1) & GUEST_PAGE_MASK;
+            let mut scan = |head: u32| {
+                for slot in g.by_guest_iter(head) {
+                    if g.arenas[k]
+                        .metas
+                        .get(slot as usize)
+                        .is_some_and(|m| m.info().overlaps_guest(lo, hi))
+                    {
+                        slots.push(slot);
+                    }
+                }
+            };
+            if first_gp == last_gp {
+                if let Some(&head) = g.by_guest.get(&first_gp) {
+                    scan(head);
+                }
+            } else {
+                for (_, &head) in g.by_guest.range(first_gp..=last_gp) {
+                    scan(head);
+                }
+            }
+        }
+        if slots.is_empty() {
+            return 0;
+        }
+        if slots.len() > 1 {
+            slots.sort_unstable();
+            slots.dedup();
+        }
+        self.unlink_batch(&mut g, &slots)
+    }
+
     fn invalidate_hit(
         &self,
         st: Option<*mut CpuState>,
@@ -12858,6 +13067,92 @@ mod tests {
         c.detach(t);
     }
 
+    /// 600 quiet Checked pages (e.g. .NET/JVM JIT pages after warmup) drain
+    /// back to Protected via `serve_poll` in bounded hitch-free batches
+    /// (`<= CHECKED_SWEEP_MAX_DEMOTE` per tick, `CHECKED_SWEEP_CONT_NS` apart).
+    #[test]
+    fn checked_sweep_drains_600_quiet_pages_in_bounded_batches() {
+        let c = clock_cache();
+        let mut t = c.attach().unwrap();
+        let st = &mut *t.state as *mut CpuState;
+        let base = 0x100_0000u64;
+        const N: usize = 600;
+        let mut last_promote = 0u64;
+        for i in 0..N {
+            let p = base + (i as u64) * 0x1000;
+            last_promote = promote(&c, st, p, 0);
+        }
+        assert_eq!(c.active_checked_pages(), N);
+        assert_eq!(c.cold.checked_set.lock_with(|| {}).len(), N);
+        assert_eq!(c.stats.checked_demotes.load(Ordering::Relaxed), 0);
+
+        // Before `CHECKED_COOLDOWN_NS`: sweep demotes nothing.
+        set_now(&c, last_promote + CHECKED_COOLDOWN_NS - 1);
+        assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
+        assert_eq!(c.active_checked_pages(), N);
+
+        // Past cooldown: each continuation tick demotes <= CHECKED_SWEEP_MAX_DEMOTE
+        // pages until all 600 are cleanly back to Protected.
+        let mut now = last_promote + CHECKED_COOLDOWN_NS;
+        let mut ticks = 0usize;
+        while c.active_checked_pages() > 0 {
+            let before = c.active_checked_pages();
+            set_now(&c, now);
+            assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
+            let delta = before - c.active_checked_pages();
+            assert!(
+                delta > 0 && delta <= CHECKED_SWEEP_MAX_DEMOTE,
+                "tick {ticks}: expected 1..={CHECKED_SWEEP_MAX_DEMOTE} demotes, got {delta}"
+            );
+            ticks += 1;
+            assert!(ticks <= 20, "sweep did not converge in 20 ticks");
+            now += CHECKED_SWEEP_CONT_NS;
+        }
+        assert_eq!(c.active_checked_pages(), 0);
+        assert!(c.cold.checked_set.lock_with(|| {}).is_empty());
+        assert_eq!(c.stats.checked_demotes.load(Ordering::Relaxed), N as u64);
+        c.detach(t);
+    }
+
+    /// Checked FP/x87 regions with all-masked MXCSR emit `cold_arm_fp_stub`
+    /// so `Int -> SSE/x87` transitions arm FPCR/FPSR in-register instead of
+    /// bouncing to Rust `dispatch`.
+    #[test]
+    fn checked_fp_region_gets_cold_arm_fp_stub() {
+        let c = jit_cache();
+        let mut t = c.attach().unwrap();
+        let st = &mut *t.state as *mut CpuState;
+        let p = 0x38_0000u64;
+        promote(&c, st, p, 0);
+        let fp = core::cell::RefCell::new(alloc::vec![0xf3, 0x0f, 0x58, 0xc1, 0xc3]); // addss xmm0, xmm1; ret
+        let calls = core::cell::Cell::new(0);
+        let rip = p + 0x40;
+        let tgt = c
+            .compile(st, rip, MXCSR_ALL_MASKED, &fetch_from(rip, &fp, &calls))
+            .unwrap();
+        assert!(tgt.checked && tgt.uses_fp);
+        let info = c.region_of_entry(tgt.entry);
+        assert!(info.check_entry().is_some());
+        // `fp_entry` (`entry - 8`) is `ldrb w16, [x28, OFF_FP_ARMED]; cbz w16, cold_arm_fp_stub`,
+        // where `cold_arm_fp_stub` starts with `bl glue.arm_fp` (0x9400_0000), NOT `slow_stub`.
+        // SAFETY: inside published region.
+        let word = |a: u64| unsafe { *(a as *const u32) };
+        let cbz = word(info.entry - 4);
+        assert_eq!(cbz & 0xff00_001f, 0x3400_0010, "cbz w16");
+        let rel = ((((cbz >> 5) & 0x7_ffff) as i32) << 13 >> 13) as i64 * 4;
+        let target = (info.entry - 4).wrapping_add(rel as u64);
+        assert!(
+            (info.cold()..info.cold_end()).contains(&target),
+            "target must live in cold part"
+        );
+        assert_eq!(
+            word(target) & 0xfc00_0000,
+            0x9400_0000,
+            "Checked FP region must branch to cold_arm_fp_stub (`bl glue.arm_fp`), not slow_stub"
+        );
+        c.detach(t);
+    }
+
     /// `clock_cache` with the optimizations the Wine DLLs turn on, which a
     /// Checked compile must turn off.
     fn jit_cache() -> Cache<ClockHost> {
@@ -12960,13 +13255,19 @@ mod tests {
             let tgt2 = c
                 .compile(st, rip2, MXCSR_ALL_MASKED, &fetch_from(rip2, &call, &calls))
                 .unwrap();
-            assert!(tgt.checked && tgt2.checked && tgt2.has_call);
+            assert!(tgt.checked && tgt2.checked);
             let (info, info2) = (c.region_of_entry(tgt.entry), c.region_of_entry(tgt2.entry));
-            assert_eq!((info2.check_entry(), tgt2.l1_host), (None, None), "CALL");
             if !inline {
+                assert!(tgt2.has_call);
+                assert_eq!((info2.check_entry(), tgt2.l1_host), (None, None), "CALL");
                 assert_eq!((info.check_entry(), tgt.l1_host), (None, None));
                 continue;
             }
+            // With `checked_inline` on, Checked CALL regions lower with `no_ras_push`
+            // so they get `checked_stub`, enter L1, and link without pushing RAS.
+            assert!(!tgt2.has_call, "inline Checked CALL must suppress RAS push");
+            let s2 = info2.check_entry().expect("inline check on CALL");
+            assert_eq!((tgt2.l1_host, info2.l1_host()), (Some(s2), Some(s2)));
             let s = info.check_entry().expect("inline check");
             let fwd = info.check_fwd_entry().expect("inline fwd check");
             assert_eq!(

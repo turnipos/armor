@@ -173,6 +173,8 @@ pub struct CompileOpts {
     pub inline_l1: bool,
     /// Inline RAS push/pop at `CallDirect`/`Ret` exits (`Options.inline_ras`).
     pub inline_ras: bool,
+    /// Suppress RAS pushes at `CallDirect`/`CallIndirect` (`Options.no_ras_push`).
+    pub no_ras_push: bool,
     /// i386 `[x + d]` without the 32-bit wrap (`Options.wrap_guard`).
     pub wrap_guard: bool,
     /// Runtime manages lazy x87 FP mode (`Options.x87_fp_armed`).
@@ -188,6 +190,7 @@ impl Default for CompileOpts {
             indirect_ic: false,
             inline_l1: false,
             inline_ras: false,
+            no_ras_push: false,
             wrap_guard: false,
             x87_fp_armed: false,
         }
