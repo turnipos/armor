@@ -159,3 +159,12 @@ Measured on the same 8 GB RP6 (Snapdragon 8 Gen 2, Balanced / F60 / Smart fan, b
 | **Tails Noir** (x64, `office`, 720p, UE4 DX11) | 60.0 FPS · 37.7 / 40.0 1% low · 174% game CPU · 1,453 / 1,981 MB RAM | **60.0 FPS** · 39.1 1% low · **170% game CPU** · **1,448 MB RAM** · 0 stalls | **−4% CPU · −24.9 MiB code arena · 0 stalls** |
 
 On `Detective-Win64-Shipping.exe` (`Tails Noir`, warm `ARMOR_STATS=1` capture on RP6), `LazyExec` + per-module invalidation (`d081895`) reduced warm compiles from **3,878 → 289 (−92.5%)**, warm compile CPU from **2,408 → 1,670 ms (−30.6%)**, max single-compile hitch from **956 → 208 ms (4.6× lower)**, disk load time from **1,236 → 522 ms (2.37× faster)**, and hot/cold code arena from **65.7 / 98.9 MiB → 50.2 / 89.6 MiB (−23.6% hot, −24.9 MiB total)** while demand-loading 297,318 regions on miss.
+
+### Paired Snapdragon 8 Gen 2 A/B: `v0.3.0` (`7494403`) vs. baseline (`5bb8473`)
+
+Measured on a physical 8 GB Snapdragon 8 Gen 2 handheld (1280×720, 60 FPS cap, warm `.armorcache`, matched cool start temperatures, 2-minute steady-state windows). Zero crashes, zero GPU hangs, and zero stalls across every run.
+
+| Game (Arch / Setup) | Baseline (`5bb8473`) | `v0.3.0` (`7494403`) | Delta |
+|---|---|---|---|
+| **Skyrim Special Edition** (ARM64EC 64-bit, matched 538 MHz GPU clocks) | 60.0 FPS · 93% on 16.7 ms grid · 6.01 W · 2,604 MB game cgroup · 3,615 MB peak | **60.0 FPS** · **37.8 1% low** · **96%** on 16.7 ms grid · **5.79 W** · **2,378 MB** game cgroup · **2,628 MB** peak · 0 stalls | **−0.22 W (−3.7%) · −226 MB game (−8.7%) · −987 MB peak (−27.3%)** |
+| **Black Ops II Zombies** (WoW64 32-bit, two independent passes) | 60.0 FPS · 1,136 MiB `memory.stat anon` · 2,818 MB peak | **60.0 FPS** · **44.9 1% low** · **99%** on-time · **1,051–1,054 MiB** `memory.stat anon` · **2,305–2,601 MB** peak · 0 stalls | **−81 to −85 MiB anon RSS (−7.2% to −7.5%) · −217 to −513 MB peak (mean −365 MB) · +68 to +92 MB min `MemAvailable`** |

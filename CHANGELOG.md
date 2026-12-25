@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-24
 
 ### Performance & Codegen (`armor-core`, `armor-pdata`)
 
@@ -32,6 +32,13 @@ All notable changes to this project are documented here. The format follows [Kee
 - Scoped `.armorcache` `ro_tainted`, `ro_blocks_by_mod`, and `exec_flushed` per module and decoupled `LazyExec` from bounded process-wide `inval_log` overflow so unrelated DLL unloads and `.data`/`.bss`/IAT `VirtualProtect` calls never invalidate warm caches.
 - Replaced `armor-wow64`'s 256 MiB `RtlCreateHeap` subheap and `armor-arm64ec`'s bounded-cold-cap allocator with a shared `no_std` chunk-reclaiming slab allocator (`armor_runtime::slab`) that unmaps empty 64 KiB chunks (retaining ≤ 640 KiB warm), prefers hot slots (including warm empty chunks) before cold slots, discards free page-class slots beyond the hot cap outside the lock via `MADV_DONTNEED`, and opts in to `MADV_NOHUGEPAGE` on metadata slabs (`slab_spike_reclamation_bench` mapped chunks + large bytes: **−94.3%** contiguous / **−50.4%** scattered survivors, plus 4,072 / 4,483 discarded partial page slots; 0 `Rtl*Heap` imports).
 - Reduced steady-state `.armorcache` and runtime memory: replaced per-region `BTreeMap<DiskRegion>` staging with packed `PendingStore` (**−25.0%** staging RAM, **−37.8%** checkpoint encode time), added `Host::advise_cold_cache` (`MADV_PAGEOUT` only on Linux, triggered after 15 s idle across shared `Lazy`/`LazyExec` backings plus before dropping finished eager non-verified/snapshot views), capped `LazyExec` initial L2 pre-sizing at 32,768 slots, added non-flushing `L2_QUIESCE` limbo L2 reclamation with per-thread `Thread::maint_ticks` warm `serve_poll` ticks and `after_fork_child` owner reset, trimmed scratch/decode pools, and switched code-arena `MADV_HUGEPAGE` to one-band-ahead 2 MiB lookahead.
+
+### Verified Hardware Benchmarks (Snapdragon 8 Gen 2, 8 GB)
+
+Paired A/B (`7494403` vs. `5bb8473`, 1280×720, 60 FPS cap, warm cache, matched cool start temperatures, 2-minute steady-state windows; 0 crashes, 0 GPU hangs, 0 stalls):
+
+- **Skyrim Special Edition** (ARM64EC 64-bit, matched 538 MHz GPU clocks): `60.0 FPS` / `37.8` 1% low (`96%` on 16.7 ms grid vs. `93%` baseline, 0 stalls), power **`5.79 W` vs. `6.01 W` (`−0.22 W` / `−3.7%`)**, game cgroup memory **`2,378 MB` vs. `2,604 MB` (`−226 MB` / `−8.7%`)**, session peak memory **`2,628 MB` vs. `3,615 MB` (`−987 MB` / `−27.3%`)**.
+- **Black Ops II Zombies** (WoW64 32-bit, two independent passes): `60.0 FPS` / `44.9` 1% low (`99%` on-time, 0 stalls), process/JIT anonymous RSS (`memory.stat anon`) **`1,051–1,054 MiB` vs. `1,136 MiB` (`−81` to `−85 MiB` / `−7.2%` to `−7.5%`)**, session peak memory **`2,305–2,601 MB` vs. `2,818 MB` (`−217` to `−513 MB`, mean `−365 MB`)**, minimum `MemAvailable` **`+68` to `+92 MB`**.
 
 ## [0.2.0] - 2026-12-23
 

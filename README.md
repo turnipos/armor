@@ -86,7 +86,8 @@ Measured on the same 8 GB RP6 (Snapdragon 8 Gen 2, 720p, Balanced, Smart fan, ba
 
 | Game | Arch / API | ARMOR result | Comparison |
 |---|---|---|---|
-| **Black Ops II Zombies** | x86-32 · DX11 | **60 FPS** · 4.93 W · 71 °C | **−5.7% power** vs. same-build FEX (`5.23 W`, Town map) |
+| **Black Ops II Zombies** | x86-32 · DX11 | **60.0 FPS** · 44.9 1% low · 1,051–1,054 MiB anon RSS · 0 stalls | **−81 to −85 MiB anon RSS (−7.2% to −7.5%), −217 to −513 MB peak (mean −365 MB), +68 to +92 MB min `MemAvailable`** vs. `5bb8473` (paired Snapdragon 8 Gen 2, 2 passes); **−5.7% power** vs. same-build FEX (`4.93` vs. `5.23 W`, Town map) |
+| **Skyrim SE** | x64 · DX11 | **60.0 FPS** · 37.8 1% low · 5.79 W · 2,378 MB game / 2,628 MB peak · 0 stalls | **−0.22 W (−3.7%), −226 MB game (−8.7%), −987 MB peak (−27.3%), 96% vs. 93% on 16.7 ms grid** vs. `5bb8473` (paired Snapdragon 8 Gen 2, matched 538 MHz GPU) |
 | **Muck** | x64 · Unity DX11 | **36 FPS** · 6.81 W | **−7.3% power** at identical FPS vs. same-build FEX (`7.35 W`) |
 | **Fallout 3 GOTY** | x86-32 · DX9 | **60 FPS** · 53.3 1% low · 49 °C · 1.89 W | **+18% 1% low, −3.6 °C** vs. same-build FEX (`45.2` · `52 °C`) |
 | **Tails Noir** | x64 · UE4 DX11 | **60 FPS** · 0 stalls · 1,448 MB RAM · 289 warm compiles | **−92.5% warm compiles, 4.6× lower max compile hitch, −23.6% hot code** vs. `v0.2.0` (`4737b95`) |
@@ -94,7 +95,6 @@ Measured on the same 8 GB RP6 (Snapdragon 8 Gen 2, 720p, Balanced, Smart fan, ba
 | **LEGO Star Wars III** | x86-32 · DX9 | **57.2 FPS** · 29.3 1% low · 5.1 s warm start | **−32.7% warm start (`7.6 → 5.1 s`), +1.0 1% low** vs. `v0.2.0` (`4737b95`) |
 | **Aperture Desk Job** | x64 · Source 2 DX11 | **55 FPS** · 6.92 W · 73 °C | **+6 FPS, −0.58 W, −8.3 °C** vs. prior ARMOR |
 | **DOGWALK** (`.armorcache`) | x64 · Godot Vulkan | **5.2 s warm start** · 98.7% cached | **5.4× faster warm start** (`28.2 s → 5.2 s`), −99.9% warm compiles |
-| **Skyrim SE** | x64 · DX11 | **60 FPS** · 7.07 W · 73 °C · 9.2 s warm start | Wave 2 steady 60 FPS on RP6 (same-build FEX re-test pending) |
 
 <sub>Full tables, cold/warm cache counts, and methodology: <a href="docs/BENCHMARKS.md#handheld-hardware-benchmarks-retroid-pocket-6-8-gb">docs/BENCHMARKS.md</a></sub>
 
