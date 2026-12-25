@@ -616,7 +616,11 @@ pub fn print_samples() {
     if !armor_runtime::sampler::on() {
         return;
     }
-    let _g = SAMPLE_LOG_LOCK.lock_with(|| {});
+    // Non-blocking: if another thread died while holding the lock at
+    // `BTCpuProcessTerm`, skip instead of spinning forever on process exit.
+    let Some(_g) = SAMPLE_LOG_LOCK.try_lock() else {
+        return;
+    };
     let s = armor_runtime::sampler::summary(host::sample_region, host::mapped_name);
     let (pid, name) = rt::process();
     rt::log_bytes(armor_runtime::sampler::line(&s, Some((pid, &name))).as_bytes());
@@ -1219,6 +1223,9 @@ extern "C" fn armor_wow64_unixcall_slow_return(
     unsafe {
         (*st).reason = Reason::Exit as u64;
         (*st).exit_site = 0;
+        // Clear `entry` so `Cache::dispatch` knows this return came from the
+        // unixcall slow-return path rather than a JIT `arm_fp_slow` exit.
+        (*st).entry = 0;
         (*st).rt[W_INEXACT] = 0;
         armor_runtime::rt::word(st, W_IN_SIM).store(1, Relaxed);
         if WOW64_FAST.flags.load(Relaxed) & FAST_FLAG_FENCE != 0 {
@@ -1336,16 +1343,15 @@ core::arch::global_asm!(
     "  stp  d12, d13, [x10, #32]",
     "  stp  d14, d15, [x10, #48]",
 
-    // Disarm lazy FP if armed: SSE folds non-zero FPSR (including IDC->DE) into
-    // MXCSR; pure-x87 (bit 8) folds FPSR.IOC into x87_fsw.IE only. Clear
-    // hardware FPSR so Wine unixlibs never see dirty guest flags; restore FPCR.
+    // Disarm lazy SSE FP if armed (x87-armed calls already bailed at `:1281`
+    // via `off_x87_armed`; fold non-zero FPSR including IDC->DE into MXCSR,
+    // clear hardware FPSR so Wine unixlibs never see dirty guest flags, restore host FPCR).
     "  ldr  x24, [x28, #{host_sp}]",
     "  ldr  w10, [x28, #{off_fp_armed}]",
     "  cbz  w10, 1f",
     "  str  wzr, [x28, #{off_fp_armed}]",
     "  mrs  x3,  fpsr",
     "  cbz  x3,  2f",
-    "  tbnz w10, #8, 20f",
     "  ldr  w4,  [x28, #{mxcsr}]",
     "  and  w5,  w3,  #1",
     "  orr  w4,  w4,  w5",
@@ -1354,13 +1360,6 @@ core::arch::global_asm!(
     "  and  w5,  w3,  #0x1e",
     "  orr  w4,  w4,  w5, lsl #1",
     "  str  w4,  [x28, #{mxcsr}]",
-    "  b    21f",
-    "20:",
-    "  tbz  w3,  #0,  21f",
-    "  ldrh w4,  [x28, #{x87_fsw}]",
-    "  orr  w4,  w4,  #1",
-    "  strh w4,  [x28, #{x87_fsw}]",
-    "21:",
     "  msr  fpsr, xzr",
     "2:",
     "  ldr  x3,  [x24, #{host_fp}]",
@@ -1622,7 +1621,6 @@ core::arch::global_asm!(
     xmm_64 = const state::XMM + 64,
     xmm_96 = const state::XMM + 96,
     x87_st = const state::X87_ST,
-    x87_fsw = const state::X87_FSW,
     host_fp = const 160usize,
     teb_armor_thread = const rt::TEB_TLS_SLOTS + 8 * rt::TLS_ARMOR_THREAD,
     fast_flags = const core::mem::offset_of!(Wow64Fast, flags),

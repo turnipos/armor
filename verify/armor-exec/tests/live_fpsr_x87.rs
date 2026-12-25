@@ -635,12 +635,19 @@ fn live_fpsr_checked_page_sse_x87_ping_pong() {
     // Patcher at p_drv + 0x100: writes byte [p_code + 0x200] = al, then `ret` to STOP.
     let patcher_pc = p_drv + 0x100;
     let patcher: &[u8] = &[0x88, 0x07, 0xc3]; // mov [rdi], al; ret
+    // Non-FP entry stub at p_drv + 0x140: `add eax, 1; jmp p_code + 0x40` (direct link
+    // into Checked SSE region to test unmasked #XM `arm_fp_slow` accounting).
+    let xm_drv_pc = p_drv + 0x140;
+    let rel_xm = ((p_code + 0x40) as i64 - (xm_drv_pc as i64 + 8)) as i32;
+    let mut xm_drv = vec![0x83, 0xc0, 0x01, 0xe9]; // add eax, 1; jmp rel32
+    xm_drv.extend_from_slice(&rel_xm.to_le_bytes());
     const STOP_PC: u64 = 0x7_0000;
 
     m.put(0x00, x87_fn);
     m.put(0x40, sse_fn);
     m.put(PS as u64, &drv);
     m.put(PS as u64 + 0x100, patcher);
+    m.put(PS as u64 + 0x140, &xm_drv);
     m.put64(2 * PS as u64, 1.5f64.to_bits());
     m.put64(2 * PS as u64 + 8, 2.5f64.to_bits());
     m.put64(2 * PS as u64 + 24, 3.0f64.to_bits());
@@ -745,7 +752,304 @@ fn live_fpsr_checked_page_sse_x87_ping_pong() {
         cache.stats.checked_dispatches.load(Relaxed) - chk_disp_before <= 4,
         "Checked-page SSE <-> x87 must not bounce to Rust per iteration"
     );
+    // Verify `fp_arm_slow` is non-vacuous for Checked regions: link non-FP `xm_drv`
+    // directly to the Checked SSE region (`p_code + 0x40`), then run twice with
+    // unmasked PE so `xm_drv -> checked_stub -> cold_arm_fp_stub -> arm_fp_slow`
+    // hits the compiled Checked region with `chk_count > 0` and increments `fp_arm_slow`.
+    set_hw_fpsr(0);
+    stack.put64((4 * PS - 64) as u64, STOP_PC);
+    t.state.rip = xm_drv_pc;
+    t.state.gpr[RBX] = p_data;
+    t.state.gpr[RSP] = sp0;
+    t.state.mxcsr = 0x1f80;
+    assert_eq!(cache.run(&mut t, &fetch, Some(STOP_PC)), Stop::Done);
+
+    let fp_slow_xm = cache.stats.fp_arm_slow.load(Relaxed);
+    for _ in 0..2 {
+        set_hw_fpsr(0);
+        stack.put64((4 * PS - 64) as u64, STOP_PC);
+        t.state.rip = xm_drv_pc;
+        t.state.gpr[RBX] = p_data;
+        t.state.gpr[RSP] = sp0;
+        t.state.mxcsr = 0x1f80 & !(1 << 12); // unmask PE
+        assert_eq!(
+            cache.run(&mut t, &fetch, Some(STOP_PC)),
+            Stop::Fault {
+                reason: Reason::SimdFp,
+                rip: p_code + 0x45, // divsd inside Checked sse_fn
+            }
+        );
+    }
+    assert!(
+        cache.stats.fp_arm_slow.load(Relaxed) > fp_slow_xm,
+        "Checked-page arm_fp_slow bounce must be counted in fp_arm_slow"
+    );
     cache.detach(t);
+}
+
+/// Guest `NZCV` flags must survive both in-register `SSE -> x87` (`glue::arm_x87`)
+/// and `x87 -> SSE` (`glue::arm_fp`) under `live_fpsr: true`, for both `+afp` and
+/// `!afp`, and both with clean `FPSR == 0` and dirty `FPSR != 0` (IOC/IXC fold paths).
+#[test]
+fn live_fpsr_nzcv_preserved_across_arm_fp_and_arm_x87() {
+    let data = Mem::new(PS);
+    let stack = Mem::new(4 * PS);
+    const BASE: u64 = 0x3_0000;
+    let mut code = vec![0x90u8; 0x100];
+    let emit_call = |c: &mut [u8], at: usize, to: usize| {
+        c[at] = 0xe8;
+        c[at + 1..at + 5].copy_from_slice(&(to as i32 - at as i32 - 5).to_le_bytes());
+    };
+    // +0x00: call SSE (+0x60) -> cmp eax, ecx (CF=1, SF=1) -> call x87 (+0x40) ->
+    //        setb [rbx+64]; sets [rbx+65] -> cmp eax, ecx -> call SSE (+0x60) ->
+    //        setb [rbx+66]; sets [rbx+67] -> jmp +0x100 (end)
+    emit_call(&mut code, 0, 0x60);
+    code[5..7].copy_from_slice(&[0x39, 0xc8]); // cmp eax, ecx
+    emit_call(&mut code, 7, 0x40);
+    code[12..20].copy_from_slice(&[
+        0x0f, 0x92, 0x43, 0x40, // setb [rbx+64]
+        0x0f, 0x98, 0x43, 0x41, // sets [rbx+65]
+    ]);
+    code[20..22].copy_from_slice(&[0x39, 0xc8]); // cmp eax, ecx
+    emit_call(&mut code, 22, 0x60);
+    code[27..35].copy_from_slice(&[
+        0x0f, 0x92, 0x43, 0x42, // setb [rbx+66]
+        0x0f, 0x98, 0x43, 0x43, // sets [rbx+67]
+    ]);
+    code[35] = 0xe9;
+    code[36..40].copy_from_slice(&(0x100i32 - 40).to_le_bytes());
+    // +0x40: pure x87 (fld [rbx]; fdiv [rbx+8]; fstp [rbx+16]; ret) — flag-free!
+    code[0x40..0x49].copy_from_slice(&[0xdd, 0x03, 0xdc, 0x73, 0x08, 0xdd, 0x5b, 0x10, 0xc3]);
+    // +0x60: SSE2 (movsd [rbx]; divsd [rbx+8]; movsd [rbx+24]; ret) — flag-free!
+    code[0x60..0x70].copy_from_slice(&[
+        0xf2, 0x0f, 0x10, 0x43, 0x00, 0xf2, 0x0f, 0x5e, 0x43, 0x08, 0xf2, 0x0f, 0x11, 0x43, 0x18,
+        0xc3,
+    ]);
+    let fetch = slice_fetch(BASE, &code);
+    let end = BASE + 0x100;
+    let sp0 = stack.base + (4 * PS) as u64 - 64;
+
+    for afp in [true, false] {
+        let cfg = Config {
+            arena_size: 1 << 20,
+            arenas: 2,
+            l2_log2: 10,
+            max_threads: 2,
+            opts: Options {
+                features: armor_core::Features {
+                    afp,
+                    ..armor_core::Features::default()
+                },
+                x87_fp_armed: true,
+                in_region_loops: false,
+                fuel_poll: false,
+                ..Options::default()
+            },
+            smc: false,
+            live_fpsr: true,
+            check_fuel: false,
+            ..Config::default()
+        };
+        let cache = Cache::new(MacHost::new(), cfg).unwrap();
+        let mut t = cache.attach().unwrap();
+        // Test clean (4.0/2.0 -> FPSR=0), inexact (1.0/3.0 -> IXC), and invalid (0.0/0.0 -> IOC).
+        for (a, b) in [(4.0f64, 2.0f64), (1.0, 3.0), (0.0, 0.0)] {
+            for pass in 0..3 {
+                set_hw_fpsr(0);
+                data.put64(0, a.to_bits());
+                data.put64(8, b.to_bits());
+                data.put64(64, 0);
+                t.state.rip = BASE;
+                t.state.gpr[RAX] = 0;
+                t.state.gpr[RCX] = 1;
+                t.state.gpr[RBX] = data.base;
+                t.state.gpr[RSP] = sp0;
+                t.state.mxcsr = 0x1f80;
+                t.state.x87_fcw = 0x037f;
+                t.state.x87_fsw = 0;
+                t.state.x87_ftw = 0xffff;
+                assert_eq!(cache.run(&mut t, &fetch, Some(end)), Stop::Done);
+                assert_eq!(
+                    data.get32(64),
+                    0x0101_0101,
+                    "afp={afp} a={a} b={b} pass={pass}: CF/SF must survive SSE->x87 and x87->SSE"
+                );
+            }
+        }
+        assert_eq!(
+            cache.stats.fp_arm_slow.load(Relaxed),
+            0,
+            "afp={afp}: NZCV test must stay in-register"
+        );
+        cache.detach(t);
+    }
+}
+
+/// 1. `ldmxcsr` clearing sticky flags between `Int -> x87 -> SSE` and a second
+///    `SSE -> x87 -> SSE` must NOT revive stale saved `FPSR` from `[HOST_SP, HOST_FP + 8]`.
+/// 2. `live_fpsr_ec: true` (ARM64EC config) preserves sticky flags and `IDC` across
+///    `SSE <-> x87` transitions and `Cache::dispatch` stripping with `fp_arm_slow == 0`.
+#[test]
+fn live_fpsr_ldmxcsr_clears_flags_and_live_fpsr_ec_mode() {
+    let data = Mem::new(PS);
+    let stack = Mem::new(4 * PS);
+    const BASE: u64 = 0x4_0000;
+    let mut code = vec![0x90u8; 0x100];
+    let emit_call = |c: &mut [u8], at: usize, to: usize| {
+        c[at] = 0xe8;
+        c[at + 1..at + 5].copy_from_slice(&(to as i32 - at as i32 - 5).to_le_bytes());
+    };
+    // +0x00: Int -> x87 (+0x40) -> SSE ldmxcsr [rbx+32] (+0x60) -> x87 (+0x40) ->
+    //        SSE stmxcsr [rbx+36] (+0x80) -> end (+0x100)
+    code[0..3].copy_from_slice(&[0x83, 0xc0, 0x01]); // add eax, 1 (Int)
+    emit_call(&mut code, 3, 0x40); // Int -> x87 (saves pre-seeded FPSR to HOST_FP+8)
+    emit_call(&mut code, 8, 0x60); // x87 -> SSE (restores pre-seeded FPSR, then ldmxcsr clears!)
+    emit_call(&mut code, 13, 0x40); // SSE -> x87 (must overwrite HOST_FP+8 with 0!)
+    emit_call(&mut code, 18, 0x80); // x87 -> SSE (must restore 0, NOT stale pre-seeded FPSR!)
+    code[23] = 0xe9;
+    code[24..28].copy_from_slice(&(0x100i32 - 28).to_le_bytes());
+
+    // +0x20 (for live_fpsr_ec test): SSE divsd (+0xa0) -> x87 (+0x40) -> SSE stmxcsr (+0x80) -> end
+    emit_call(&mut code, 0x20, 0xa0);
+    emit_call(&mut code, 0x25, 0x40);
+    emit_call(&mut code, 0x2a, 0x80);
+    code[0x2f] = 0xe9;
+    code[0x30..0x34].copy_from_slice(&(0x100i32 - 0x34).to_le_bytes());
+
+    // +0x40: pure x87 exact (fld [rbx]; fdiv [rbx+8]; fstp [rbx+16]; ret)
+    code[0x40..0x49].copy_from_slice(&[0xdd, 0x03, 0xdc, 0x73, 0x08, 0xdd, 0x5b, 0x10, 0xc3]);
+    // +0x60: ldmxcsr [rbx+32]; ret
+    code[0x60..0x65].copy_from_slice(&[0x0f, 0xae, 0x53, 0x20, 0xc3]);
+    // +0x80: stmxcsr [rbx+36]; ret
+    code[0x80..0x85].copy_from_slice(&[0x0f, 0xae, 0x5b, 0x24, 0xc3]);
+    // +0xa0: movsd xmm0, [rbx+40]; divsd xmm0, [rbx+48]; movsd [rbx+56], xmm0; ret
+    code[0xa0..0xb0].copy_from_slice(&[
+        0xf2, 0x0f, 0x10, 0x43, 0x28, 0xf2, 0x0f, 0x5e, 0x43, 0x30, 0xf2, 0x0f, 0x11, 0x43, 0x38,
+        0xc3,
+    ]);
+
+    let fetch = slice_fetch(BASE, &code);
+    let end = BASE + 0x100;
+    let sp0 = stack.base + (4 * PS) as u64 - 64;
+
+    for live_fpsr_ec in [false, true] {
+        let cfg = Config {
+            arena_size: 1 << 20,
+            arenas: 2,
+            l2_log2: 10,
+            max_threads: 2,
+            opts: Options {
+                x87_fp_armed: true,
+                in_region_loops: false,
+                fuel_poll: false,
+                ..Options::default()
+            },
+            smc: false,
+            live_fpsr: true,
+            live_fpsr_ec,
+            check_fuel: false,
+            ..Config::default()
+        };
+        let cache = Cache::new(MacHost::new(), cfg).unwrap();
+        let mut t = cache.attach().unwrap();
+
+        // Part A: `ldmxcsr 0x1f80` clears pre-seeded `FPSR = 0x90` (IXC|IDC) and stays
+        // clear across the subsequent `SSE -> x87 -> SSE` transition.
+        for pass in 0..3 {
+            data.put64(0, 4.0f64.to_bits());
+            data.put64(8, 2.0f64.to_bits());
+            data.put32(32, 0x1f80); // new clean MXCSR for ldmxcsr
+            data.put32(36, 0xffff_ffff);
+            t.state.rip = BASE;
+            t.state.gpr[RAX] = 0;
+            t.state.gpr[RBX] = data.base;
+            t.state.gpr[RSP] = sp0;
+            t.state.mxcsr = 0x1f80 | 0x20;
+            t.state.x87_fcw = 0x037f;
+            t.state.x87_fsw = 0;
+            t.state.x87_ftw = 0xffff;
+            set_hw_fpsr(0x90); // IXC | IDC
+            assert_eq!(
+                cache.run(&mut t, &fetch, Some(end)),
+                Stop::Done,
+                "ec={live_fpsr_ec} ldmxcsr pass {pass}"
+            );
+            assert_eq!(
+                data.get32(36),
+                0x1f80,
+                "ec={live_fpsr_ec} pass {pass}: ldmxcsr-cleared sticky flags must not revive after SSE->x87->SSE"
+            );
+            assert_eq!(
+                t.state.mxcsr, 0x1f80,
+                "ec={live_fpsr_ec} pass {pass}: final mxcsr must stay 0x1f80"
+            );
+            assert_eq!(
+                read_hw_fpsr() & 0x9f,
+                0,
+                "ec={live_fpsr_ec} pass {pass}: hw FPSR must stay clear"
+            );
+        }
+
+        // Part B: `live_fpsr_ec` SSE (1.0/3.0 -> PE) -> x87 (0.0/0.0 -> IOC) -> SSE (stmxcsr)
+        // with pre-seeded IDC (0x80) in hardware FPSR.
+        for pass in 0..3 {
+            data.put64(0, 0.0f64.to_bits());
+            data.put64(8, 0.0f64.to_bits());
+            data.put32(36, 0);
+            data.put64(40, 1.0f64.to_bits());
+            data.put64(48, 3.0f64.to_bits());
+            t.state.rip = BASE + 0x20;
+            t.state.gpr[RBX] = data.base;
+            t.state.gpr[RSP] = sp0;
+            t.state.mxcsr = 0x1f80;
+            t.state.x87_fcw = 0x037f;
+            t.state.x87_fsw = 0;
+            t.state.x87_ftw = 0xffff;
+            set_hw_fpsr(0x80); // IDC (EC DE)
+            assert_eq!(
+                cache.run(&mut t, &fetch, Some(end)),
+                Stop::Done,
+                "ec={live_fpsr_ec} ec-ping pass {pass}"
+            );
+            assert_eq!(
+                data.get32(36),
+                0x1f80 | 0x20 | 0x02,
+                "ec={live_fpsr_ec} pass {pass}: stmxcsr must observe PE and preserved IDC->DE, without x87 IOC"
+            );
+            let hw = read_hw_fpsr();
+            // In `live_fpsr_ec` mode, `Cache::dispatch` strips bits already mirrored
+            // in live hardware `FPSR` from `s.mxcsr[5:0]`; the effective guest MXCSR
+            // is `t.state.mxcsr | fpsr_to_mxcsr(hw)`.
+            let eff_mxcsr = if live_fpsr_ec {
+                t.state.mxcsr | armor_core::backend::fpenv::fpsr_to_mxcsr(hw)
+            } else {
+                t.state.mxcsr
+            };
+            assert_eq!(
+                eff_mxcsr,
+                0x1f80 | 0x20,
+                "ec={live_fpsr_ec} pass {pass}: effective mxcsr (state={:#x}, hw={hw:#x})",
+                t.state.mxcsr
+            );
+            assert_eq!(
+                t.state.x87_fsw & 1,
+                1,
+                "ec={live_fpsr_ec} pass {pass}: x87 IE"
+            );
+            assert_eq!(
+                hw & 0x80,
+                0x80,
+                "ec={live_fpsr_ec} pass {pass}: IDC preserved"
+            );
+        }
+
+        assert_eq!(
+            cache.stats.fp_arm_slow.load(Relaxed),
+            0,
+            "ec={live_fpsr_ec}: all masked transitions must stay in-register"
+        );
+        cache.detach(t);
+    }
 }
 
 /// Tight 32-bit `Mode::X86` `SSE <-> x87` ping-pong microbenchmark (`live_fpsr: true`):

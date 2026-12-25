@@ -1812,9 +1812,10 @@ pub struct Stats {
     pub counted_chunk_exit_flags: AtomicU64,
     /// Total dispatcher entries into translated code (`host.enter` calls).
     pub dispatches: AtomicU64,
-    /// Slow-path Rust dispatches re-entering an already-compiled non-checked
-    /// FP/x87 region with `site == 0` and no poll pending (`arm_fp_slow` /
-    /// missing `cold_arm_fp_stub` bounces).
+    /// Slow-path Rust dispatches re-entering an already-compiled FP/x87 region
+    /// (Protected or inline-Checked with `chk_count > 0`) from JIT with
+    /// `site == 0` and no poll pending (`arm_fp_slow` / missing
+    /// `cold_arm_fp_stub` bounces).
     pub fp_arm_slow: AtomicU64,
 }
 
@@ -5757,9 +5758,9 @@ impl<H: Host> Cache<H> {
         fetch: &dyn Fn(u64, &mut [u8]) -> usize,
         stop: Option<u64>,
     ) -> Stop {
-        let mut after_exit = false;
-        let mut prev_unmasked = false;
-        let mut prev_checked = false;
+        let mut prev_from_jit = false;
+        let mut prev_unmasked_fp = false;
+        let mut prev_checked_call = false;
         let mut prev_reason: Option<Reason> = None;
         loop {
             // SAFETY: `st` is this thread's registered `CpuState`; `W_XPWL`
@@ -5817,11 +5818,11 @@ impl<H: Host> Cache<H> {
                     if !info.checked() {
                         let uses_fp = info.uses_fp();
                         let pure_x87 = info.pure_x87();
-                        if after_exit
+                        if prev_from_jit
                             && prev_reason == Some(Reason::Exit)
                             && !poll_pending
-                            && !prev_unmasked
-                            && !prev_checked
+                            && !prev_unmasked_fp
+                            && !prev_checked_call
                             && site == 0
                             && (uses_fp || pure_x87)
                         {
@@ -5860,6 +5861,18 @@ impl<H: Host> Cache<H> {
                             fetch(rip, &mut live[..len]) == len && live[..len] == *guest_bytes
                         };
                         if ok {
+                            if prev_from_jit
+                                && prev_reason == Some(Reason::Exit)
+                                && !poll_pending
+                                && !prev_unmasked_fp
+                                && !prev_checked_call
+                                && site == 0
+                                && (info.check_entry().is_some() || unmasked)
+                                && s.chk_count > 0
+                                && (info.uses_fp() || info.pure_x87())
+                            {
+                                self.stats.fp_arm_slow.fetch_add(1, Ordering::Relaxed);
+                            }
                             if demote {
                                 self.demote_checked(st, rip, rip + len as u64);
                                 match self.compile(st, rip, masks, fetch) {
@@ -5996,9 +6009,9 @@ impl<H: Host> Cache<H> {
             }
             self.host.trace("exit", s.rip, s.reason);
             let reason = Reason::from_u64(s.reason);
-            after_exit = true;
-            prev_unmasked = unmasked;
-            prev_checked = tgt.checked;
+            prev_from_jit = s.entry != 0;
+            prev_unmasked_fp = unmasked && (tgt.uses_fp || tgt.pure_x87);
+            prev_checked_call = tgt.checked && tgt.has_call;
             prev_reason = reason;
             if let Some(stop) = self.handle_exit(s) {
                 return stop;
