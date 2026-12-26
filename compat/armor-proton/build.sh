@@ -69,6 +69,10 @@ grep -qF "${PROTON_SDK_IMAGE%@*}:${PROTON_SDK_VERSION}" "${src}/Makefile.in"
 git -C "${src}" submodule update -q --init --recursive --filter=tree:0 --jobs 8
 
 {
+    echo "# Armor on Armada OS is still experimental"
+    echo
+    echo "Armor Proton is experimental on Armada OS. Keep Armada Proton (FEX) for games that break, or switch a game back per title in Steam."
+    echo
     echo "Armor Proton ${VERSION}: Proton ${PROTON_TAG} at https://github.com/ValveSoftware/Proton/commit/${PROTON_COMMIT}"
     echo "with armada-proton's patches and game fixes from ${ARMADA_REPO} at ${ARMADA_COMMIT}."
     echo

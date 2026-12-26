@@ -1,5 +1,8 @@
 # Armor Proton
 
+**Armor on Armada OS is still experimental.** Keep Armada Proton (FEX) for games
+that break, or switch a game back per title in Steam.
+
 A Steam compatibility tool for Armada OS: **Armada Proton's Proton Experimental**
 (the pins in `BASE.env`, the patches and game fixes taken from `armada-os/armada`
 at the commit pinned there) with **Armor's** Wine CPU DLLs in place of FEX's:
