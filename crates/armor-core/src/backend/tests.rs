@@ -4334,6 +4334,7 @@ fn static_ro_jump_table_lowers_x86_abs32_x64_abs64_and_rel32() {
         target_flags: &|_| crate::ir::FlagSet::ALL,
         fetch_span: None,
         read_ro: Some(&read32),
+        is_compiled: None,
     };
     let c32 = translate_probed_with(
         &mut scratch,
@@ -4396,6 +4397,7 @@ fn static_ro_jump_table_lowers_x86_abs32_x64_abs64_and_rel32() {
         target_flags: &|_| crate::ir::FlagSet::ALL,
         fetch_span: None,
         read_ro: Some(&read64),
+        is_compiled: None,
     };
     let c64 = translate_probed_with(
         &mut scratch,
@@ -4444,6 +4446,7 @@ fn static_ro_jump_table_lowers_x86_abs32_x64_abs64_and_rel32() {
         target_flags: &|_| crate::ir::FlagSet::ALL,
         fetch_span: None,
         read_ro: Some(&read_rel),
+        is_compiled: None,
     };
     let c_rel = translate_probed_with(
         &mut scratch,
@@ -4473,6 +4476,7 @@ fn static_ro_jump_table_lowers_x86_abs32_x64_abs64_and_rel32() {
         target_flags: &|_| crate::ir::FlagSet::ALL,
         fetch_span: None,
         read_ro: Some(&read_bad),
+        is_compiled: None,
     };
     let c_bad = translate_probed_with(
         &mut scratch,

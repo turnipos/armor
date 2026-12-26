@@ -480,6 +480,9 @@ pub struct CompileCtx<'a> {
     /// (`guest_addr` before `Options::guest_base`, returns `true` iff `[guest_addr, +len)`
     /// is mapped, readable, non-guard, and copied into `dst`).
     pub read_ro: Option<ReadRoFn<'a>>,
+    /// Optional lookup reporting whether a guest PC already has a linkable
+    /// compiled region, used to deduplicate overlapping non-loop CFG tails.
+    pub is_compiled: Option<frontend::IsCompiledFn<'a>>,
 }
 
 impl core::fmt::Debug for CompileCtx<'_> {
@@ -487,6 +490,7 @@ impl core::fmt::Debug for CompileCtx<'_> {
         f.debug_struct("CompileCtx")
             .field("has_fetch_span", &self.fetch_span.is_some())
             .field("has_read_ro", &self.read_ro.is_some())
+            .field("has_is_compiled", &self.is_compiled.is_some())
             .finish()
     }
 }
@@ -497,6 +501,7 @@ impl Default for CompileCtx<'static> {
             target_flags: &|_| ir::FlagSet::ALL,
             fetch_span: None,
             read_ro: None,
+            is_compiled: None,
         }
     }
 }
@@ -580,6 +585,7 @@ pub fn translate_probed_with(
             } else {
                 None
             },
+            is_compiled: ctx.is_compiled,
         };
         let built = frontend::build_cfg_with_in(
             &mut s.0.frontend,

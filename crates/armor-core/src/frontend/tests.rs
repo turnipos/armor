@@ -1698,6 +1698,7 @@ fn entry_flags_live_is_one_hop_and_fault_safe() {
     let ctx = super::BuildCtx {
         target_flags: &|_| FlagSet(0),
         fetch_span: None,
+        is_compiled: None,
     };
     // mov eax, 1; jmp +0x2000
     let code = [0xb8, 0x01, 0x00, 0x00, 0x00, 0xe9, 0x00, 0x20, 0x00, 0x00];
@@ -1744,6 +1745,7 @@ fn superblock_chains_forward_and_backward_jmps_with_guardrails() {
         target_flags: &|_| FlagSet::ALL,
         fetch_span: Some(&fetch),
         read_ro: None,
+        is_compiled: None,
     };
     let opts_no_fuel = crate::Options {
         fuel_poll: false,
@@ -1821,6 +1823,7 @@ fn superblock_hot_bytes_cap_falls_back_to_span0() {
         target_flags: &|_| FlagSet::ALL,
         fetch_span: Some(&fetch),
         read_ro: None,
+        is_compiled: None,
     };
     let opts = crate::Options {
         fuel_poll: false,
@@ -2000,4 +2003,164 @@ fn non_first_invalid_opcode_and_rip_rel_self_mod_store_end_region() {
             backedge: false,
         }
     );
+}
+
+#[test]
+fn tail_dedup_prunes_non_loop_tails_without_breaking_loops_or_tiny_fallthroughs() {
+    use crate::ir::FlagSet;
+    let cfg32 = super::Cfg {
+        mxcsr_masks: crate::MXCSR_ALL_MASKED,
+        x86: true,
+        ..Default::default()
+    };
+    let mut s = super::Scratch::default();
+
+    // (a) Non-loop diamond targeting an already-compiled shared tail `tail_pc`:
+    //  0: 85 c0       test eax, eax
+    //  2: 74 08       jz 12 (tail_pc)
+    //  4: 83 c0 01    add eax, 1
+    //  7: 83 c3 02    add ebx, 2
+    // 10: 83 c2 03    add edx, 3
+    // 13: ... (tail_pc = PC + 13): 8x `add eax, 7` + `ret`
+    let mut diamond = alloc::vec![
+        0x85, 0xc0, // test eax, eax
+        0x74, 0x09, // jz +9 -> 4 + 9 = 13
+        0x83, 0xc0, 0x01, // add eax, 1
+        0x83, 0xc3, 0x02, // add ebx, 2
+        0x83, 0xc2, 0x03, // add edx, 3
+    ];
+    let tail_off = diamond.len() as u64;
+    let tail_pc = PC + tail_off;
+    for _ in 0..8 {
+        diamond.extend_from_slice(&[0x83, 0xc0, 0x07]);
+    }
+    diamond.push(0xc3);
+
+    let full =
+        super::build_cfg_with_in(&mut s, &diamond, PC, 64, cfg32, &super::BuildCtx::default())
+            .unwrap();
+    let is_tail = |p: u64| p == tail_pc;
+    let ctx = super::BuildCtx {
+        target_flags: &|_| FlagSet::ALL,
+        fetch_span: None,
+        is_compiled: Some(&is_tail),
+    };
+    let dedup = super::build_cfg_with_in(&mut s, &diamond, PC, 64, cfg32, &ctx).unwrap();
+    assert!(
+        dedup.guest_insts < full.guest_insts,
+        "dedup should drop compiled tail: dedup={} vs full={}",
+        dedup.guest_insts,
+        full.guest_insts
+    );
+    assert_eq!(
+        dedup.guest_len, tail_off,
+        "dedup region must stop right at compiled tail_pc"
+    );
+    assert!(
+        dedup.blocks.iter().any(|b| matches!(
+            b.term,
+            Some(crate::ir::Term::Exit {
+                kind: ExitKind::Direct { target, .. },
+                ..
+            }) if target == tail_pc
+        )),
+        "dedup region must emit Direct exit to compiled tail_pc"
+    );
+
+    // (b) In-region loop whose interior block `mid_pc` is already compiled:
+    // MUST NOT split or break the loop back-edge!
+    //  0: 85 c0       test eax, eax
+    //  2: 74 03       jz 7 (mid_pc)
+    //  4: 83 c0 01    add eax, 1
+    //  7: 49          dec ecx      ; mid_pc (already in L2!)
+    //  8: 75 f6       jnz 0        ; back-edge to PC!
+    // 10: c3          ret
+    let loop_code: [u8; 11] = [
+        0x85, 0xc0, 0x74, 0x03, 0x83, 0xc0, 0x01, 0x49, 0x75, 0xf6, 0xc3,
+    ];
+    let mid_pc = PC + 7;
+    let is_mid = |p: u64| p == mid_pc;
+    let loop_full = super::build_cfg_with_in(
+        &mut s,
+        &loop_code,
+        PC,
+        64,
+        cfg32,
+        &super::BuildCtx::default(),
+    )
+    .unwrap();
+    let loop_dedup = super::build_cfg_with_in(
+        &mut s,
+        &loop_code,
+        PC,
+        64,
+        cfg32,
+        &super::BuildCtx {
+            target_flags: &|_| FlagSet::ALL,
+            fetch_span: None,
+            is_compiled: Some(&is_mid),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        loop_dedup.guest_insts, loop_full.guest_insts,
+        "in-region loop must never be split by compiled interior block"
+    );
+    assert_eq!(loop_dedup.guest_len, loop_full.guest_len);
+
+    // (c) Tiny (< 4 insn) straight-line fallthrough is NOT split; >= 4 insn IS split.
+    let mut straight = alloc::vec![
+        0x83, 0xc0, 0x01, // #1
+        0x83, 0xc0, 0x02, // #2
+        0x83, 0xc0, 0x03, // #3
+        0x83, 0xc0, 0x04, // #4
+        0x83, 0xc0, 0x05, // #5 (PC + 12)
+        0x83, 0xc0, 0x06, // #6
+        0xc3,
+    ];
+    // Compiled at insn #4 (offset 9, only 3 insns before it): must NOT split.
+    let is_3 = |p: u64| p == PC + 9;
+    let f_tiny = super::build_cfg_with_in(
+        &mut s,
+        &straight,
+        PC,
+        64,
+        cfg32,
+        &super::BuildCtx {
+            target_flags: &|_| FlagSet::ALL,
+            fetch_span: None,
+            is_compiled: Some(&is_3),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        f_tiny.guest_insts, 7,
+        "tiny < 4-insn fallthrough must not be split"
+    );
+
+    // Compiled at insn #5 (offset 12, 4 insns before it): MUST split and link.
+    let is_4 = |p: u64| p == PC + 12;
+    let f_split = super::build_cfg_with_in(
+        &mut s,
+        &straight,
+        PC,
+        64,
+        cfg32,
+        &super::BuildCtx {
+            target_flags: &|_| FlagSet::ALL,
+            fetch_span: None,
+            is_compiled: Some(&is_4),
+        },
+    )
+    .unwrap();
+    assert_eq!(f_split.guest_insts, 4);
+    assert_eq!(f_split.guest_len, 12);
+    assert_eq!(
+        last_exit(&f_split),
+        ExitKind::Direct {
+            target: PC + 12,
+            backedge: false,
+        }
+    );
+    straight.clear();
 }

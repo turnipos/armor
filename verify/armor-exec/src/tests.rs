@@ -13496,3 +13496,188 @@ fn arm64ec_entry_thunk_5_6_8_args_aligned_and_misaligned_rsp() {
 
     cache.detach(thread);
 }
+
+/// Swing #3: deduplicating overlapping non-loop CFG tails against compiled L2
+/// entries shrinks emitted hot code on overlapping prefixes, preserves in-region
+/// loops whose interior is already in L2, and round-trips cleanly via `.armorcache`.
+#[test]
+fn tail_dedup_runtime_links_shrinks_icache_preserves_loops_and_diskcache() {
+    use armor_core::policy::AddrRange;
+    use armor_runtime::hints::{ModuleHints, PeIdentity};
+    use core::sync::atomic::Ordering::Relaxed;
+    let _g = lock();
+
+    let mut mem = vec![0u8; 0x8000];
+    let guest_base = mem.as_mut_ptr() as u64;
+    let stack_esp: u32 = 0x7000;
+    let mut host_stack = vec![0u8; 0x4000];
+    let host_sp = host_stack.as_mut_ptr() as u64 + 0x3800;
+
+    // Guest layout at 0x40_1000:
+    //   Prefix P (0x00..0x0d): test eax, eax; jz tail; add eax, 1; add ebx, 2; add edx, 3
+    //   Shared Tail T (0x0d..0x29): 9x `add eax, 5`; `jmp end` (0x40)
+    //   Loop L (0x2c..0x38): test eax, eax; jz mid; add eax, 1; mid: dec ecx; jnz L; jmp end
+    //   end (0x40): nop
+    let mut code = vec![0x90u8; 0x40];
+    let p_bytes: [u8; 13] = [
+        0x85, 0xc0, // test eax, eax
+        0x74, 0x09, // jz 0x0d
+        0x83, 0xc0, 0x01, // add eax, 1
+        0x83, 0xc3, 0x02, // add ebx, 2
+        0x83, 0xc2, 0x03, // add edx, 3
+    ];
+    code[0x00..0x0d].copy_from_slice(&p_bytes);
+    let mut off = 0x0d;
+    for _ in 0..9 {
+        code[off..off + 3].copy_from_slice(&[0x83, 0xc0, 0x05]);
+        off += 3;
+    }
+    let rel_end = (0x40isize - (off as isize + 2)) as i8;
+    code[off..off + 2].copy_from_slice(&[0xeb, rel_end as u8]);
+    let l_bytes: [u8; 12] = [
+        0x85, 0xc0, 0x74, 0x03, 0x83, 0xc0, 0x01, 0x49, 0x75, 0xf6, 0xeb, 0x08,
+    ];
+    code[0x2c..0x38].copy_from_slice(&l_bytes);
+
+    let gbase: u64 = 0x40_1000;
+    let p_pc = gbase;
+    let t_pc = gbase + 0x0d;
+    let l_pc = gbase + 0x2c;
+    let mid_pc = gbase + 0x33;
+    let end_pc = gbase + 0x40;
+    let fetch = slice_fetch(gbase, &code);
+
+    let make_cache = |dir: Option<std::path::PathBuf>| {
+        let mut h = MacHost::new();
+        h.cache_dir = dir;
+        Cache::new(
+            h,
+            Config {
+                arena_size: 1 << 20,
+                arenas: 2,
+                l2_log2: 8,
+                max_threads: 4,
+                opts: Options {
+                    mode: armor_core::Mode::X86,
+                    guest_base,
+                    in_region_loops: true,
+                    indirect_ic: true,
+                    inline_l1_indirect: true,
+                    fuel_poll: false,
+                    ..Options::default()
+                },
+                smc: false,
+                check_fuel: false,
+                disk_cache: true,
+                ..Config::default()
+            },
+        )
+        .unwrap()
+    };
+
+    // Baseline: compile P cold (before T is in L2) -> duplicates T inside P.
+    let c_cold = make_cache(None);
+    let mut t_cold = c_cold.attach().unwrap();
+    t_cold.state.rip = p_pc;
+    t_cold.state.gpr[0] = 1;
+    t_cold.state.gpr[4] = host_sp;
+    t_cold.state.set_esp(stack_esp);
+    t_cold.state.mxcsr = 0x1f80;
+    assert_eq!(c_cold.run(&mut t_cold, &fetch, Some(end_pc)), Stop::Done);
+    assert_eq!(t_cold.state.gpr[0] & 0xffff_ffff, 47);
+    let p_cold_reg = c_cold
+        .index()
+        .region_at(c_cold.lookup(p_pc).unwrap())
+        .unwrap();
+    let p_cold_hot = p_cold_reg.end - p_cold_reg.entry;
+    c_cold.detach(t_cold);
+
+    // Dedup cache: compile T first, then P (both taken & fallthrough), then prime
+    // `mid_pc` before compiling loop L, then save and warm-reload `.armorcache`.
+    let dir = std::env::temp_dir().join(format!("armor-tail-dedup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let hints = ModuleHints {
+        base: 0x40_0000,
+        end: 0x40_2000,
+        identity: PeIdentity {
+            image_base: 0x40_0000,
+            size_of_image: 0x2000,
+            time_date_stamp: 0x3344_5566,
+            checksum: 0x7788_99aa,
+            header_hash: 0xaabb_ccdd_eeff_0011,
+        },
+        exec_ranges: vec![AddrRange::new(0x40_1000, 0x40_2000)],
+        code_ranges: vec![AddrRange::new(0x40_1000, 0x40_2000)],
+        ..ModuleHints::default()
+    };
+
+    let c1 = make_cache(Some(dir.clone()));
+    c1.add_pe_hints(hints.clone());
+    let mut t1 = c1.attach().unwrap();
+    t1.state.gpr[4] = host_sp;
+    t1.state.set_esp(stack_esp);
+    t1.state.mxcsr = 0x1f80;
+    // 1. Prime T in L2.
+    t1.state.rip = t_pc;
+    t1.state.gpr[0] = 0;
+    assert_eq!(c1.run(&mut t1, &fetch, Some(end_pc)), Stop::Done);
+    assert_eq!(t1.state.gpr[0] & 0xffff_ffff, 45);
+    // 2. Compile P while T is in L2: both non-zero (fallthrough) and zero (jz) paths exact.
+    t1.state.rip = p_pc;
+    t1.state.gpr[0] = 1;
+    assert_eq!(c1.run(&mut t1, &fetch, Some(end_pc)), Stop::Done);
+    assert_eq!(t1.state.gpr[0] & 0xffff_ffff, 47);
+    t1.state.rip = p_pc;
+    t1.state.gpr[0] = 0;
+    assert_eq!(c1.run(&mut t1, &fetch, Some(end_pc)), Stop::Done);
+    assert_eq!(t1.state.gpr[0] & 0xffff_ffff, 45);
+    let p_dedup_reg = c1.index().region_at(c1.lookup(p_pc).unwrap()).unwrap();
+    let p_dedup_hot = p_dedup_reg.end - p_dedup_reg.entry;
+    assert_eq!(
+        p_dedup_reg.guest_len, 0x0d,
+        "P must stop right at compiled tail T instead of duplicating T"
+    );
+    assert!(
+        p_dedup_hot < p_cold_hot,
+        "dedup P hot bytes ({p_dedup_hot}) must be strictly smaller than cold P ({p_cold_hot})"
+    );
+    // 3. Prime interior `mid_pc` in L2, then compile loop L -> L must stay a full loop!
+    t1.state.rip = mid_pc;
+    t1.state.gpr[0] = 1;
+    t1.state.gpr[1] = 1;
+    assert_eq!(c1.run(&mut t1, &fetch, Some(end_pc)), Stop::Done);
+    assert!(c1.lookup(mid_pc).is_some());
+    t1.state.rip = l_pc;
+    t1.state.gpr[0] = 1;
+    t1.state.gpr[1] = 10;
+    assert_eq!(c1.run(&mut t1, &fetch, Some(end_pc)), Stop::Done);
+    assert_eq!(t1.state.gpr[0] & 0xffff_ffff, 11);
+    let l_reg = c1.index().region_at(c1.lookup(l_pc).unwrap()).unwrap();
+    assert_eq!(
+        l_reg.guest_len, 12,
+        "loop L must include its full body + back-edge even when mid_pc is in L2"
+    );
+    assert!(c1.save_disk_caches() >= 3);
+    c1.detach(t1);
+
+    // 4. Warm reload from `.armorcache`: 0 compiles, exact execution on P, T, L!
+    let c2 = make_cache(Some(dir.clone()));
+    c2.add_pe_hints(hints);
+    let mut t2 = c2.attach().unwrap();
+    t2.state.gpr[4] = host_sp;
+    t2.state.set_esp(stack_esp);
+    t2.state.mxcsr = 0x1f80;
+    t2.state.rip = p_pc;
+    t2.state.gpr[0] = 1;
+    assert_eq!(c2.run(&mut t2, &fetch, Some(end_pc)), Stop::Done);
+    assert_eq!(t2.state.gpr[0] & 0xffff_ffff, 47);
+    t2.state.rip = l_pc;
+    t2.state.gpr[0] = 1;
+    t2.state.gpr[1] = 10;
+    assert_eq!(c2.run(&mut t2, &fetch, Some(end_pc)), Stop::Done);
+    assert_eq!(t2.state.gpr[0] & 0xffff_ffff, 11);
+    assert_eq!(c2.stats.compiles.load(Relaxed), 0);
+    c2.detach(t2);
+    let _ = std::fs::remove_dir_all(&dir);
+}

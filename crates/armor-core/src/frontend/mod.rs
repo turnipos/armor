@@ -45,17 +45,27 @@ const FLAG_LOOKAHEAD_INSTS: usize = 8;
 /// Callback for fetching non-contiguous superblock target bytes into a caller buffer.
 pub type FetchSpanFn<'a> = &'a dyn Fn(u64, &mut [u8]) -> usize;
 
+/// Callback reporting whether a guest PC already has a linkable compiled region.
+pub type IsCompiledFn<'a> = &'a dyn Fn(u64) -> bool;
+
+/// Minimum instructions translated before cutting a non-loop fallthrough at an
+/// already-compiled L2 entry (never split tiny `< 4`-instruction fallthroughs).
+const MIN_TAIL_DEDUP_INSTS: usize = 4;
+
 /// External context for [`build_cfg_with_in`]: cross-region `entry_flags_live`
-/// lookup and optional non-contiguous superblock span fetching.
+/// lookup, optional non-contiguous superblock span fetching, and optional
+/// compiled-entry deduplication for non-loop tails.
 pub struct BuildCtx<'a> {
     pub target_flags: &'a dyn Fn(u64) -> FlagSet,
     pub fetch_span: Option<FetchSpanFn<'a>>,
+    pub is_compiled: Option<IsCompiledFn<'a>>,
 }
 
 impl core::fmt::Debug for BuildCtx<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("BuildCtx")
             .field("has_fetch_span", &self.fetch_span.is_some())
+            .field("has_is_compiled", &self.is_compiled.is_some())
             .finish()
     }
 }
@@ -65,6 +75,7 @@ impl Default for BuildCtx<'static> {
         BuildCtx {
             target_flags: &|_| FlagSet::ALL,
             fetch_span: None,
+            is_compiled: None,
         }
     }
 }
@@ -470,6 +481,16 @@ pub fn build_cfg_with_in(
         // so cold `fldt`/outer-loop code never bloats or disqualifies the hot loop.
         starts.truncate_at(end);
         s.extra_len = 0;
+    } else if !starts.loops
+        && let Some(is_compiled) = ctx.is_compiled
+    {
+        // Deduplicate non-loop secondary CFG blocks already compiled in L2
+        // (never runs when `starts.loops` is true, so in-region loop back-edges
+        // are never split or broken).
+        starts.prune_compiled(pc, is_compiled);
+        if !starts.has_extra_spans() {
+            s.extra_len = 0;
+        }
     }
     if starts.len() <= 1 && s.extra_len == 0 {
         return build_straight(s, code, pc, max_insts, cfg, starts.loops, stop_ip, ctx);
@@ -637,6 +658,24 @@ impl Starts {
     fn drop_extra_spans(&mut self) {
         let keep = self.as_slice().partition_point(|&(s, _)| s == 0).max(1);
         self.n = keep;
+    }
+
+    /// Drop secondary starts (`b_pc != pc`) already compiled in the runtime
+    /// cache so non-loop regions emit direct links instead of duplicating tails.
+    fn prune_compiled(&mut self, pc: u64, is_compiled: IsCompiledFn<'_>) {
+        let mut keep = 0usize;
+        for i in 0..self.n {
+            let (span, b_pc) = self.a[i];
+            if (span == 0 && b_pc == pc) || !is_compiled(b_pc) {
+                self.a[keep] = (span, b_pc);
+                keep += 1;
+            }
+        }
+        self.n = keep.max(1);
+    }
+
+    fn has_extra_spans(&self) -> bool {
+        self.a[..self.n].iter().any(|&(span, _)| span > 0)
     }
 
     fn as_slice(&self) -> &[(u8, u64)] {
@@ -1113,7 +1152,14 @@ fn build_straight(
     let mut n = 0;
     let mut next = pc;
     loop {
-        if n >= max_insts || next >= code_end || stop_ip.is_some_and(|e| next >= e) {
+        if n >= max_insts
+            || next >= code_end
+            || stop_ip.is_some_and(|e| next >= e)
+            || (!loops
+                && n >= MIN_TAIL_DEDUP_INSTS
+                && next != pc
+                && ctx.is_compiled.is_some_and(|f| f(next)))
+        {
             t.exit(ExitKind::Direct {
                 target: next,
                 backedge: false,
@@ -1468,6 +1514,10 @@ fn build_dag(
                 || cur_ip >= s_code_end
                 || (b_span == 0 && k > 0 && cur_ip >= s_span_end)
                 || (b_span == 0 && stop_ip.is_some_and(|e| cur_ip >= e))
+                || (!loops
+                    && n >= MIN_TAIL_DEDUP_INSTS
+                    && cur_ip != pc
+                    && ctx.is_compiled.is_some_and(|f| f(cur_ip)))
             {
                 t.exit(ExitKind::Direct {
                     target: cur_ip,

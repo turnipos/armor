@@ -7943,11 +7943,23 @@ impl<H: Host> Cache<H> {
                         &mut extra_held,
                         &mut extra_captured_len,
                     ));
+                    let allow_tail_dedup =
+                        !pre_checked && masks == MXCSR_ALL_MASKED && opts.max_insts > 1;
+                    let is_compiled_cb = |target: u64| -> bool {
+                        self.lookup(target).is_some_and(|e| {
+                            let info = self.region_of_entry(e);
+                            !info.checked() && info.mxcsr_masks == MXCSR_ALL_MASKED
+                        })
+                    };
                     let fetch_span_cb = |target: u64, dst: &mut [u8]| -> usize {
                         // Never chain superblocks into host-native code (e.g. ARM64EC
                         // function bodies sharing a hybrid PE `.text` section with x64
-                        // fast-forward thunks, or redirected ntdll syscall stubs).
-                        if dst.is_empty() || self.host.is_native(target) {
+                        // fast-forward thunks, or redirected ntdll syscall stubs), or
+                        // duplicate an already-compiled linkable target.
+                        if dst.is_empty()
+                            || self.host.is_native(target)
+                            || (allow_tail_dedup && is_compiled_cb(target))
+                        {
                             return 0;
                         }
                         let (p, ps) = self.page_of(target);
@@ -8108,6 +8120,8 @@ impl<H: Host> Cache<H> {
                             .then_some(&fetch_span_cb as &dyn Fn(u64, &mut [u8]) -> usize),
                         read_ro: allow_ro_jtab
                             .then_some(&read_ro_cb as &dyn Fn(u64, &mut [u8]) -> bool),
+                        is_compiled: allow_tail_dedup
+                            .then_some(&is_compiled_cb as &dyn Fn(u64) -> bool),
                     };
                     let c = armor_core::translate_probed_with(
                         &mut s.scratch,
