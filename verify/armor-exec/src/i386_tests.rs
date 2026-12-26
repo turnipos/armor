@@ -3396,3 +3396,269 @@ fn i386_wrap_guard_ends_differential_matrix() {
     }
     assert_eq!(results[0], results[1]);
 }
+
+#[test]
+fn cold_els_gc_safepoint_executes_both_hot_and_cold_paths() {
+    // 32-bit loop with Mono's exact GC safepoint (`test [esi], 1; je +7; mov eax, eax;
+    // call safepoint`) + a second cold `push edx; call helper` arm so both zero-mem
+    // and memory-storing cold `els` blocks execute live on AArch64.
+    let (_g, mut x) = x86_with(Options {
+        policy: armor_core::policy::Policy::Proven,
+        in_region_loops: true,
+        indirect_ic: true,
+        ..Options::default()
+    });
+    let flag_addr = MEM + 0x100;
+    let cnt_addr = MEM + 0x104;
+    // Code layout starting at EIP:
+    //   0x00: f7 06 01 00 00 00   test dword [esi], 1
+    //   0x06: 74 07               je +7 (-> 0x0f)
+    //   0x08: 8b c0               mov eax, eax
+    //   0x0a: e8 14 00 00 00      call +20 (-> 0x23 safepoint)
+    //   0x0f: 83 fa 03            cmp edx, 3
+    //   0x12: 75 06               jne +6 (-> 0x1a)
+    //   0x14: 52                  push edx
+    //   0x15: e8 19 00 00 00      call +25 (-> 0x33 add_arg)
+    //   0x1a: 83 c2 01            add edx, 1
+    //   0x1d: 49                  dec ecx
+    //   0x1e: 75 e0               jnz -32 (-> 0x00)
+    //   0x20: f4                  hlt
+    //   0x21: 90 90               nop; nop
+    //   0x23 (safepoint):
+    //         ff 07               inc dword [edi]
+    //         c7 06 00 00 00 00   mov dword [esi], 0
+    //         c3                  ret
+    //   0x2c..0x32: 7x 90
+    //   0x33 (add_arg, stdcall ret 4):
+    //         8b 44 24 04         mov eax, [esp+4]
+    //         01 47 04            add [edi+4], eax
+    //         c2 04 00            ret 4
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        0xf7, 0x06, 0x01, 0x00, 0x00, 0x00,
+        0x74, 0x07,
+        0x8b, 0xc0,
+        0xe8, 0x14, 0x00, 0x00, 0x00,
+        0x83, 0xfa, 0x03,
+        0x75, 0x06,
+        0x52,
+        0xe8, 0x19, 0x00, 0x00, 0x00,
+        0x83, 0xc2, 0x01,
+        0x49,
+        0x75, 0xe0,
+        0xeb, 0x1b, 0x90, // jmp end (+0x1b -> 0x3d == code.len()); nop
+        // 0x23: safepoint
+        0xff, 0x07,
+        0xc7, 0x06, 0x00, 0x00, 0x00, 0x00,
+        0xc3,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        // 0x33: add_arg (ret 4)
+        0x8b, 0x44, 0x24, 0x04,
+        0x01, 0x47, 0x04,
+        0xc2, 0x04, 0x00,
+    ];
+    // Case 1: safepoint not triggered ([flag_addr] = 0), push+call arm triggers once at edx==3.
+    x.put32(flag_addr, 0);
+    x.put32(cnt_addr, 0);
+    x.put32(cnt_addr + 4, 0);
+    let (stop, st) = x.run(code, &|st| {
+        st.gpr[ESI] = u64::from(flag_addr);
+        st.gpr[EDI] = u64::from(cnt_addr);
+        st.gpr[ECX] = 10;
+        st.gpr[EDX] = 0;
+    });
+    done(&stop);
+    assert_eq!(st.gpr[EDX], 10);
+    assert_eq!(st.gpr[ECX], 0);
+    assert_eq!(x.get32(cnt_addr), 0);
+    assert_eq!(x.get32(cnt_addr + 4), 3);
+
+    // Case 2: safepoint triggered on iteration 0 ([flag_addr] = 1) -> cold call runs,
+    // clears flag, returns via RAS, then remaining iterations stay on hot fallthrough.
+    x.put32(flag_addr, 1);
+    x.put32(cnt_addr, 0);
+    x.put32(cnt_addr + 4, 0);
+    let (stop, st) = x.run(code, &|st| {
+        st.gpr[ESI] = u64::from(flag_addr);
+        st.gpr[EDI] = u64::from(cnt_addr);
+        st.gpr[ECX] = 10;
+        st.gpr[EDX] = 0;
+    });
+    done(&stop);
+    assert_eq!(st.gpr[EDX], 10);
+    assert_eq!(st.gpr[ECX], 0);
+    assert_eq!(x.get32(flag_addr), 0);
+    assert_eq!(x.get32(cnt_addr), 1);
+    assert_eq!(x.get32(cnt_addr + 4), 3);
+}
+
+/// Regression for P0-2 (`lower_dag` `is_cold_els` inside loops on non-AFP/AVX hosts):
+/// sinking a cold `els` exit arm inside a loop with deferred upper-XMM/YMM restores
+/// (`post_restore_upper` / `post_unwritten_ymm` / `post_unwritten_ymm_zero`) skipped
+/// `leave_loop_to_post` and corrupted upper XMM/YMM lanes. Replays the exact failing
+/// loops against `in_region_loops: false` across `afp ∈ {false, true}` and `avx ∈ {false, true}`.
+#[test]
+fn cold_els_in_loop_preserves_non_afp_xmm_and_ymm_upper_lanes() {
+    struct Rng(u64);
+    impl Rng {
+        fn next_u32(&mut self, m: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 20) as u32) % m
+        }
+    }
+
+    let cases: &[(&str, bool)] = &[
+        (
+            "0fb6ea83f905720d01d20fb6ea8b5e30e8350000008d5c05170f11772019c0c5cc58f683f9027408895100e81a000000c5fa107e3089d289c383e90175c2e911000000014740ff4744c38b44240431474831d2c3",
+            true,
+        ),
+        (
+            "89472c8b4630d8c183c2b1f30f2ae00fbae5107105e82800000001d20f28ff11ed4a7f05e812000000f30f2afdd8c089d883e90175d0e911000000014740ff4744c38b44240431474831d2c3",
+            false,
+        ),
+        (
+            "01d383f85a7b0a89470419c0e83e0000000f28c9c5fc28d801d501da39dd720701c3e82100000011d20f28fef30f2acb83fba4760719dbe813000000f30f2ad34975bfe911000000014740ff4744c38b44240431474831d2c3",
+            true,
+        ),
+    ];
+
+    for &(hex, needs_avx) in cases {
+        let code: Vec<u8> = (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        for afp in [false, true] {
+            for avx in [false, true] {
+                if needs_avx && !avx {
+                    continue;
+                }
+                let mk = |loops: bool| Options {
+                    features: armor_core::Features {
+                        afp,
+                        ..armor_core::Features::MODERN
+                    },
+                    avx,
+                    policy: armor_core::policy::Policy::Proven,
+                    in_region_loops: loops,
+                    indirect_ic: true,
+                    tso_forward: true,
+                    fuel_poll: false,
+                    ..Options::default()
+                };
+                let (_g, mut x_ref) = x86_with(mk(false));
+                let mut ref_outs = Vec::new();
+                for seed in 1..=32u64 {
+                    let mut q = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+                    for w in 0..0x100 {
+                        x_ref.put32(MEM + 4 * w, q.next_u32(u32::MAX));
+                    }
+                    let g: Vec<u32> = (0..5)
+                        .map(|_| {
+                            if q.next_u32(2) == 0 {
+                                q.next_u32(8)
+                            } else {
+                                q.next_u32(u32::MAX)
+                            }
+                        })
+                        .collect();
+                    let xm: Vec<u128> = (0..16)
+                        .map(|_| {
+                            (0..4).fold(0u128, |a, _| {
+                                a << 32 | u128::from((q.next_u32(200) as f32 - 100.0).to_bits())
+                            })
+                        })
+                        .collect();
+                    let (stop, st) = x_ref.run(&code, &|s| {
+                        for (k, v) in [(EAX, 0), (EDX, 1), (EBX, 2), (EBP, 3)] {
+                            s.gpr[k] = u64::from(g[v]);
+                        }
+                        s.gpr[ESI] = u64::from(MEM + 0x100);
+                        s.gpr[EDI] = u64::from(MEM + 0x300);
+                        s.gpr[ECX] = 1 + u64::from(g[4] % 12);
+                        s.fuel = 400;
+                        for k in 0..8 {
+                            s.xmm[k] = xm[k];
+                            if avx {
+                                s.ymm_hi[k] = xm[k + 8];
+                            }
+                        }
+                        if avx {
+                            s.ymm_dirty();
+                        }
+                        s.x87_ftw = 0x0fff;
+                        s.x87_fsw = 6 << 11;
+                        s.x87_st[6] = 1.5f64.to_bits();
+                    });
+                    ref_outs.push((
+                        format!("{stop:?}"),
+                        st.gpr[..8].to_vec(),
+                        st.gpr[X86_ESP],
+                        st.rip,
+                        st.xmm,
+                        st.ymm_hi,
+                    ));
+                }
+                drop((x_ref, _g));
+
+                let (_g, mut x_loop) = x86_with(mk(true));
+                for (idx, expected) in ref_outs.iter().enumerate() {
+                    let seed = idx as u64 + 1;
+                    let mut q = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+                    for w in 0..0x100 {
+                        x_loop.put32(MEM + 4 * w, q.next_u32(u32::MAX));
+                    }
+                    let g: Vec<u32> = (0..5)
+                        .map(|_| {
+                            if q.next_u32(2) == 0 {
+                                q.next_u32(8)
+                            } else {
+                                q.next_u32(u32::MAX)
+                            }
+                        })
+                        .collect();
+                    let xm: Vec<u128> = (0..16)
+                        .map(|_| {
+                            (0..4).fold(0u128, |a, _| {
+                                a << 32 | u128::from((q.next_u32(200) as f32 - 100.0).to_bits())
+                            })
+                        })
+                        .collect();
+                    let (stop, st) = x_loop.run(&code, &|s| {
+                        for (k, v) in [(EAX, 0), (EDX, 1), (EBX, 2), (EBP, 3)] {
+                            s.gpr[k] = u64::from(g[v]);
+                        }
+                        s.gpr[ESI] = u64::from(MEM + 0x100);
+                        s.gpr[EDI] = u64::from(MEM + 0x300);
+                        s.gpr[ECX] = 1 + u64::from(g[4] % 12);
+                        s.fuel = 400;
+                        for k in 0..8 {
+                            s.xmm[k] = xm[k];
+                            if avx {
+                                s.ymm_hi[k] = xm[k + 8];
+                            }
+                        }
+                        if avx {
+                            s.ymm_dirty();
+                        }
+                        s.x87_ftw = 0x0fff;
+                        s.x87_fsw = 6 << 11;
+                        s.x87_st[6] = 1.5f64.to_bits();
+                    });
+                    let got = (
+                        format!("{stop:?}"),
+                        st.gpr[..8].to_vec(),
+                        st.gpr[X86_ESP],
+                        st.rip,
+                        st.xmm,
+                        st.ymm_hi,
+                    );
+                    assert_eq!(
+                        &got, expected,
+                        "P0-2 mismatch afp={afp} avx={avx} seed={seed}"
+                    );
+                }
+            }
+        }
+    }
+}

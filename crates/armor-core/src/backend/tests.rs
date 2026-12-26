@@ -4776,3 +4776,61 @@ fn x86_wrap_guard_ends_folds_negative_dominated_and_anchors_safely() {
         c_loop_off.hot_len
     );
 }
+
+#[test]
+fn cold_els_call_sinks_gc_safepoint_out_of_hot_path() {
+    // 32-bit JIT GC safepoint pattern (`test [mem], 1; je +7; mov eax, eax; call gc_safepoint; ...`):
+    // `els` (`mov eax, eax; call`) must sink into the cold `traps` slab so the hot
+    // stream contains ZERO `bl` calls and falls straight through to the continuation.
+    #[rustfmt::skip]
+    let safepoint: &[u8] = &[
+        0xb8, 0x70, 0x00, 0x99, 0x7a,             // mov eax, 0x7a990070
+        0xf7, 0x00, 0x01, 0x00, 0x00, 0x00,       // test dword [eax], 1
+        0x74, 0x07,                               // je +7 (hot fallthrough)
+        0x8b, 0xc0,                               // mov eax, eax
+        0xe8, 0xec, 0x1a, 0x93, 0x06,             // call gc_safepoint
+        0x83, 0x7d, 0x08, 0x00,                   // cmp dword [ebp+8], 0
+        0x0f, 0x84, 0x40, 0x08, 0x00, 0x00,       // je +0x840
+        0x8b, 0x45, 0x08,                         // mov eax, [ebp+8]
+        0x8b, 0xc8,                               // mov ecx, eax
+        0x83, 0xc1, 0x08,                         // add ecx, 8
+        0x8b, 0x49, 0x38,                         // mov ecx, [ecx+0x38]
+        0xc3,                                     // ret
+    ];
+    let opts = Options {
+        mode: crate::Mode::X86,
+        policy: crate::policy::Policy::Proven,
+        wrap_guard_ends: true,
+        tso_forward: true,
+        in_region_loops: true,
+        fuel_poll: false,
+        indirect_ic: true,
+        ..Options::default()
+    };
+    let c = translate(safepoint, 0x272a_0cc8, &opts).unwrap();
+    let hot = c.hot();
+    let hot_words: Vec<u32> = c.code[..hot]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect();
+    let hot_bl = hot_words
+        .iter()
+        .filter(|&&w| (w & 0xfc00_0000) == 0x9400_0000)
+        .count();
+    assert_eq!(
+        hot_bl, 0,
+        "cold GC safepoint `call` must be sunk out of hot code (hot={hot} B)"
+    );
+    // Also verify `cmp [ebp+8], 0; je; mov eax, [ebp+8]` forwards [ebp+8] under Proven:
+    // only 3 TSO loads total (`[0x7a990070]`, `[ebp+8]`, `[ecx+0x38]`, plus `ret`'s `[esp]`).
+    let hot_tso_ld = hot_words
+        .iter()
+        .filter(|&&w| (w & 0x3fe0_0c00) == 0x1940_0000) // ldapur*
+        .count();
+    assert!(
+        hot_tso_ld <= 4,
+        "expected forwarded [ebp+8] load (<= 4 hot ldapur), got {hot_tso_ld}"
+    );
+}

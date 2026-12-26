@@ -6457,6 +6457,11 @@ impl Lower<'_> {
                     self.nzcv = Some((fl_nzv, expected_form));
                 }
             }
+            // A mixed x87+SSE loop (`loop_x87_env().is_none()`) expects SSE `FPCR`
+            // at `loop_top`, so restore SSE `FPCR` before the back-edge jump.
+            if self.loop_x87_env().is_none() && self.region_x87.is_none() {
+                self.leave_x87_fp();
+            }
             self.emit_backedge_parmove(s_back)?;
             self.out.push(MInst::LoopBack);
             self.emit(Inst::B(loop_top));
@@ -6812,6 +6817,11 @@ impl Lower<'_> {
             Ok(())
         };
 
+        // A mixed x87+SSE loop (`loop_x87_env().is_none()`) expects SSE `FPCR`
+        // at `loop_top`, so restore SSE `FPCR` before looping back.
+        if self.loop_x87_env().is_none() && self.region_x87.is_none() {
+            self.leave_x87_fp();
+        }
         // Try emitting hot flags + `ParMove` BEFORE `LoopDec` so `LoopDec`'s `cbz` is
         // immediately followed by `B(loop_top)` and `assemble` inverts it to backward `cbnz`!
         emit_hot_backedge_flags(self)?;

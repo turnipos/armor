@@ -499,7 +499,7 @@ pub(super) struct Lower<'a> {
     /// Region-wide x87 FP environment of a pure-x87 multi-block region (no SSE/AVX
     /// float op, no `FCW` write, no in-region loop): entered once at the start of
     /// `Block(0)` and kept across internal edges; only exits and stubs leave it.
-    region_x87: Option<X87FpEnv>,
+    pub(super) region_x87: Option<X87FpEnv>,
     /// `NZCV` holds `fcmp(a, b, signal)` of these x87 values, emitted at `out[pos - 1]`.
     x87_fcmp: Option<(Value, Value, bool, usize)>,
     /// Per IR value (`Ty::I64`): cached NEON `d` register holding its `f64` bits.
@@ -3362,6 +3362,101 @@ impl<'a> Lower<'a> {
         self.path_pool.push(s);
     }
 
+    /// True iff `b` is a short cold `Term::Exit` block whose body instructions
+    /// cannot emit a nested `TrapBegin` or touch FP/x87 environment state, so it
+    /// can be safely sunk out-of-line into `TrapBegin..TrapEnd` in `lower_dag`.
+    fn can_sink_cold_exit_block(&self, b: Block) -> bool {
+        let blk = self.f.block(b);
+        if blk.insts.len() > 16 || !blk.params.is_empty() {
+            return false;
+        }
+        let Some(Term::Exit { kind, .. }) = blk.term else {
+            return false;
+        };
+        // Only sink genuinely cold call/trap exits (e.g. JIT GC safepoints and
+        // exception-throw calls skipped by a forward branch), leaving symmetric
+        // `Ret`/`Direct` diamond arms inline.
+        if !matches!(kind, ExitKind::CallDirect { .. } | ExitKind::Trap { .. }) {
+            return false;
+        }
+        if self
+            .loop_info
+            .as_ref()
+            .and_then(|li| li.counted.as_ref())
+            .is_some_and(|c| c.exit_bi == b.0 as usize)
+        {
+            return false;
+        }
+        blk.insts.iter().all(|&v| match self.f.op(v) {
+            Op::Const(_)
+            | Op::GuestPc(_)
+            | Op::GetReg(_)
+            | Op::GetFlags
+            | Op::GetDf
+            | Op::GetEflagsSys
+            | Op::SyncSp(_)
+            | Op::Bin(..)
+            | Op::Un(..)
+            | Op::Cast(..)
+            | Op::Extract(..)
+            | Op::Extr { .. }
+            | Op::Insert { .. }
+            | Op::Icmp(..)
+            | Op::Select(..)
+            | Op::Flags { .. }
+            | Op::FlagsMerge { .. }
+            | Op::FlagsSel { .. }
+            | Op::Cond(..)
+            | Op::FlagsBits(_) => true,
+            Op::Load { fp: false, .. } => self.f.ty(v).is_int(),
+            Op::Store {
+                v: val, fp: false, ..
+            } => self.f.ty(val).is_int(),
+            _ => false,
+        })
+    }
+
+    /// Lower a cold `els == bi + 1` single-predecessor `Term::Exit` arm (such as
+    /// a JIT GC safepoint or exception-throw call skipped by a forward branch to
+    /// `then == bi + 2`) out-of-line into `TrapBegin..TrapEnd`, letting the hot
+    /// `then` continuation fall through with zero taken branch.
+    fn lower_cold_els_exit(
+        &mut self,
+        cond: Value,
+        then: Block,
+        els: Block,
+        block_labels: &[Label],
+    ) -> Result<(usize, bool), Error> {
+        let l_cold = block_labels[els.0 as usize];
+        self.branch_unless_cold(cond, l_cold)?;
+        let saved = (
+            self.undo_begin(),
+            self.x87_fp,
+            self.in_loop_active,
+            self.fp_status,
+            self.const_zero_flags,
+        );
+        let prev_direct = self.direct_stubs.len();
+        self.out.push(MInst::TrapBegin);
+        self.out.push(MInst::Label(l_cold));
+        self.block_body(els)?;
+        self.terminate(els)?;
+        self.out.push(MInst::TrapEnd);
+        if self.f.block(els).insts.is_empty() && self.direct_stubs.len() == prev_direct + 1 {
+            let (stub, site, target, plain_direct) = self.direct_stubs[prev_direct];
+            if plain_direct {
+                self.cold_direct_side_exits
+                    .push((l_cold, site, stub, target));
+            }
+        }
+        self.undo_restore(saved.0);
+        self.x87_fp = saved.1;
+        self.in_loop_active = saved.2;
+        self.fp_status = saved.3;
+        self.const_zero_flags = saved.4;
+        Ok((then.0 as usize, true))
+    }
+
     /// Lower a Tier-0 inline side exit (`then == bi+1`, `els == bi+2`, `then` is exit-only).
     /// Returns the next block index and whether that block continues inline (no `BlockBegin`).
     fn lower_inline_side_exit(
@@ -3710,9 +3805,40 @@ impl<'a> Lower<'a> {
                         && preds[els.0 as usize] == 1
                         && f.blocks[els.0 as usize].params.is_empty())
                         || self.is_counted_latch(*cond, *then, *els);
+                    let is_cold_els = !is_inline
+                        && els.0 as usize == bi + 1
+                        && then.0 as usize == bi + 2
+                        && preds[els.0 as usize] == 1
+                        && preds[then.0 as usize] == 1
+                        && f.blocks[then.0 as usize].params.is_empty()
+                        && !self.is_loop_backedge(*els)
+                        && !self.is_loop_backedge(*then)
+                        && !matches!(
+                            f.blocks[then.0 as usize].term,
+                            Some(Term::Exit {
+                                kind: ExitKind::CallDirect { .. } | ExitKind::Trap { .. },
+                                ..
+                            })
+                        )
+                        && (!self.in_loop_active
+                            || self.loop_info.as_ref().is_none_or(|li| {
+                                li.post_restore_upper.is_empty()
+                                    && li.post_unwritten_ymm.is_empty()
+                                    && li.post_unwritten_ymm_zero == 0
+                            }))
+                        && self.can_sink_cold_exit_block(*els);
                     if is_inline {
                         let (next, cont) =
                             self.lower_inline_side_exit(*cond, *then, *els, block_labels)?;
+                        block_out[bi] = Some(self.save_path_state());
+                        if self.is_in_loop(bi) {
+                            max_loop_out = max_loop_out.max(self.out.len());
+                        }
+                        inline_cont = cont;
+                        bi = next;
+                    } else if is_cold_els {
+                        let (next, cont) =
+                            self.lower_cold_els_exit(*cond, *then, *els, block_labels)?;
                         block_out[bi] = Some(self.save_path_state());
                         if self.is_in_loop(bi) {
                             max_loop_out = max_loop_out.max(self.out.len());
@@ -12685,6 +12811,12 @@ impl<'a> Lower<'a> {
     /// NZCV alone; anything else is `b.cond`.
     pub(super) fn branch_unless(&mut self, c: Value, target: Label) -> Result<(), Error> {
         self.branch_cond(c, target, false, true)
+    }
+
+    /// Branch to a cold out-of-line stub (`TrapBegin..TrapEnd`) unless `c` holds:
+    /// never uses ±32 KiB `tbz`/`tbnz`.
+    fn branch_unless_cold(&mut self, c: Value, target: Label) -> Result<(), Error> {
+        self.branch_cond(c, target, false, false)
     }
 
     fn branch_cond(
