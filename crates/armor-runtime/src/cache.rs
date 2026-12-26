@@ -2022,8 +2022,9 @@ struct ColdTables {
     /// miss on a start compiles with a dynamic `TOP` (`Options::x87_top =
     /// None`). A leaf lock, like `unaligned`.
     x87_top_misses: SpinLock<BTreeMap<u64, u8>>,
-    /// `Mode::X86` region starts that trapped `Reason::EbpNotStack` (entered
-    /// with a non-stack / FPO `EBP` outside `[ESP, StackBase)`): recompiled
+    /// `Mode::X86` Windows (`immutable_teb`) region starts that trapped
+    /// `Reason::EbpNotStack` (entered with `ESP < TEB32.StackLimit`, null
+    /// `TEB32`, or `EBP` outside `[ESP, TEB32.StackBase)`): recompiled
     /// permanently with `Options::ebp_stack_guard = false`.
     ebp_not_stack: SpinLock<BTreeSet<u64>>,
     /// Preallocated 2-page snapshot buffer for [`Cache::on_patch_fault`], avoiding
@@ -10483,6 +10484,15 @@ impl<H: Host> Cache<H> {
         }
         self.has_x87_top_misses.store(true, Ordering::Release);
         self.invalidate_st(None, rip, rip.saturating_add(1));
+    }
+
+    /// Clear the `ebp_not_stack` blacklist (for test/fuzz harnesses reusing one
+    /// fixed guest code address across unrelated snippets).
+    pub fn clear_ebp_not_stack(&self) {
+        if self.has_ebp_not_stack.load(Ordering::Acquire) {
+            self.cold.ebp_not_stack.lock_with(|| {}).clear();
+            self.has_ebp_not_stack.store(false, Ordering::Release);
+        }
     }
 
     /// The region at `rip` guarded `[ebp±k]` `StackRelaxed` accesses on `EBP`

@@ -1654,7 +1654,15 @@ impl DualGenerator {
         for g in &mut gpr32 {
             *g = self.value32();
         }
-        gpr32[4] = X86_ESP0;
+        // When `EBP` is the memory base, place `ESP` at `X86_MEM_BASE` (`<= EBP`)
+        // so `TEB32.StackLimit <= ESP <= EBP < TEB32.StackBase` exercises the
+        // guarded `[ebp±k]` fast path under `DIFFFUZZ_LOOPS`/`DIFFFUZZ_STACK_TSO`.
+        let (esp32, rsp64) = if b == Register::EBP {
+            (X86_MEM_BASE, MEM_BASE)
+        } else {
+            (X86_ESP0, ROSETTA_RSP0)
+        };
+        gpr32[4] = esp32;
         gpr32[b.number()] = base.1;
         gpr32[ix.number()] = index.1;
 
@@ -1662,7 +1670,7 @@ impl DualGenerator {
         for r in 0..8 {
             gpr64[r] = u64::from(gpr32[r]);
         }
-        gpr64[4] = ROSETTA_RSP0;
+        gpr64[4] = rsp64;
         gpr64[b.number()] = MEM_BASE + u64::from(base_off);
 
         let mut xmm8 = [0u128; 8];
@@ -2015,8 +2023,9 @@ pub fn run_x86_rosetta(
         }
         idx += m;
         if (idx - start).is_multiple_of((batch as u64) * 5) || idx == stop {
+            let (eg, esp, en) = flt.ebp_guard_stats();
             eprintln!(
-                "x86-rosetta ({set}, afp={}): {}/{n} cases, {agree} agree, {disagree} disagree, {:.1}s",
+                "x86-rosetta ({set}, afp={}): {}/{n} cases, {agree} agree, {disagree} disagree, ebp_guarded={eg} ebp_sp={esp} ebp_trap={en}, {:.1}s",
                 features.afp,
                 idx - start,
                 started.elapsed().as_secs_f64()

@@ -627,6 +627,7 @@ impl DiskRegion {
             flag_dep_targets: Vec::new(),
             extra_spans,
             has_jump_table: false,
+            // Warm disk-loaded records do not persist EBP relaxation stats counters.
             has_ebp_guard: false,
             has_ebp_sp_relaxed: false,
         }
@@ -2838,6 +2839,7 @@ pub(crate) fn decode_record_into(
         flag_dep_targets: Vec::new(),
         extra_spans,
         has_jump_table: false,
+        // Warm disk-loaded records do not persist EBP relaxation stats counters.
         has_ebp_guard: false,
         has_ebp_sp_relaxed: false,
     };

@@ -196,10 +196,14 @@ pub struct Options {
     /// effect under [`policy::Policy::Strict`].
     pub relax_stack_tso: bool,
     /// [`Mode::X86`] only, when `Policy::Proven` and `relax_stack_tso` are both
-    /// active: allow invariant `[ebp±k]` accesses to be `StackRelaxed` behind a
-    /// flag-free, wrap-proof runtime stack-bounds guard (`Reason::EbpNotStack`
-    /// trap on FPO/heap `EBP`, recompiling the region once with `EBP` kept TSO).
-    /// Default `true` (inactive unless `relax_stack_tso` and `Proven` are on).
+    /// active: relax pure `[ebp±k]` accesses proven SP-derived in-region
+    /// (`mov ebp, esp`, zero runtime guard, all OSes) and — on Windows
+    /// (`immutable_teb == true`) — entry-`EBP` `[ebp±k]` accesses behind a
+    /// flag-free, wrap-proof `TEB32.StackLimit <= ESP` and
+    /// `[EBP + min_off, EBP + max_end) ⊆ [ESP + max_esp_up, TEB32.StackBase)`
+    /// guard (`Reason::EbpNotStack` trap on FPO/heap/coroutine `EBP`,
+    /// recompiling once with `EBP` kept TSO). Default `true` (inactive unless
+    /// `relax_stack_tso` and `Proven` are on).
     pub ebp_stack_guard: bool,
     /// Under [`policy::Policy::Proven`] only: reuse a value a `Tso` load or
     /// store already holds for a later `Tso` load of the same address when

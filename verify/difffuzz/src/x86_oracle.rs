@@ -1774,6 +1774,11 @@ impl SdmGenerator {
         let eflags = (self.rng.next_u32() & status) | 0x202;
         let mut mem = vec![0u8; SDM_MEM_LEN];
         self.rng.fill_bytes(&mut mem);
+        // Populate `TEB32.StackBase` (`fs:[4]`) and `TEB32.StackLimit` (`fs:[8]`)
+        // matching the `[0x6000, 0xa000)` stack window so `ebp_stack_guard` runs
+        // its fast path on valid Win32 frames while still trapping FPO cases.
+        mem[0xc004..0xc008].copy_from_slice(&0x0000_a000u32.to_le_bytes());
+        mem[0xc008..0xc00c].copy_from_slice(&0x0000_6000u32.to_le_bytes());
         X86Case {
             code: Vec::new(),
             code_base: X86_CODE_BASE,
@@ -3003,8 +3008,9 @@ pub fn run_x86_sdm(
         }
         let done = i - start + 1;
         if done.is_multiple_of(5000) || done == n {
+            let (eg, esp, en) = flt_proven.ebp_guard_stats();
             eprintln!(
-                "x86-sdm ({set}): {done}/{n} cases, {agree} agree, sdm_diff={sdm_disagree}, proven_diff={proven_disagree}, {:.1}s",
+                "x86-sdm ({set}): {done}/{n} cases, {agree} agree, sdm_diff={sdm_disagree}, proven_diff={proven_disagree}, ebp_guarded={eg} ebp_sp={esp} ebp_trap={en}, {:.1}s",
                 started.elapsed().as_secs_f64()
             );
         }

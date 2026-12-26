@@ -3911,7 +3911,8 @@ fn i386_non_afp_vinslow_preserves_lane1_from_deferred_scalar_single() {
         };
         let (stop_ref, st_ref) = ref_x.run(code, &init);
         done(&stop_ref);
-        drop((_g0, ref_x));
+        drop(ref_x);
+        drop(_g0);
         assert_eq!(
             (st_ref.xmm[0] >> 32) as u32,
             11.0f32.to_bits(),

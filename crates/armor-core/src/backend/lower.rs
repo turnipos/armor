@@ -14096,11 +14096,13 @@ impl<'a> Lower<'a> {
         push_trap(&mut self.stubs, self.f.pc, Reason::X87TopMiss);
     }
 
-    /// `Func::ebp_stack_guard`: trap with [`Reason::EbpNotStack`] unless guest
-    /// `EBP` places every guarded `[ebp±k]` access strictly inside the active
-    /// thread stack `[ESP + max_esp_up, StackBase)` with zero 32-bit wraparound.
-    /// Runs at region entry (or loop preheader) before any guest state mutation;
-    /// 100% flag-free (`NZCV` untouched), using only `x16`/`x17`.
+    /// `Func::ebp_stack_guard` (Windows WoW64 / `immutable_teb` only): trap
+    /// with [`Reason::EbpNotStack`] unless `FS_BASE_REG != 0`,
+    /// `TEB32.StackLimit <= ESP`, and guest `EBP` places every guarded `[ebp±k]`
+    /// access strictly inside `[ESP + max_esp_up, TEB32.StackBase)` with zero
+    /// 32-bit wraparound. Runs at region entry (or loop preheader) before any
+    /// guest state mutation; 100% flag-free (`NZCV` untouched), using only
+    /// `x16`/`x17`.
     pub(super) fn emit_ebp_stack_guard(&mut self) {
         let Some(g) = self.f.ebp_stack_guard else {
             return;

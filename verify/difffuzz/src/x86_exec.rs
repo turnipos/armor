@@ -94,6 +94,9 @@ pub struct ArmorX86 {
     /// `DIFFFUZZ_WRAP_GUARD=1`: no-access guards at `guest_base + 4 GiB` and below `guest_base`.
     _guards: Vec<Mapping>,
     mem: Mapping,
+    /// Synthetic 4 KiB `TEB32` page (`StackBase` at `+4`, `StackLimit` at `+8`)
+    /// used when `case.fs_base == 0` so `ebp_stack_guard` is actively exercised.
+    teb: Mapping,
     _host_stack: Mapping,
     host_sp: u64,
     guest_base: u64,
@@ -102,6 +105,10 @@ pub struct ArmorX86 {
 }
 
 const HOST_STACK_LEN: usize = 0x4_0000;
+/// Synthetic 32-bit guest `TEB32` linear address (in the high 32-bit TEB region,
+/// disjoint from `SDM_MEM [0x0, 0x1_0000)`, `fault-at-each` unmapped `0x2_0000`,
+/// and `X86_MEM [0x10_0000, 0x10_2000)`).
+const X86_SYNTH_TEB: u32 = 0x7ffd_0000;
 
 impl ArmorX86 {
     /// Create a `Mode::X86` runner with fixed `guest_base`, `host_stack_base`,
@@ -173,6 +180,7 @@ impl ArmorX86 {
         let cache = Box::new(Cache::new(host, cfg).map_err(|e| format!("runtime: {e:?}"))?);
         let thread = Some(cache.attach().map_err(|e| format!("attach: {e:?}"))?);
         let mem = Mapping::new(guest_base + u64::from(mem_base), mem_len)?;
+        let teb = Mapping::new(guest_base + u64::from(X86_SYNTH_TEB), 0x1000)?;
         let host_stack = Mapping::new(host_stack_base, HOST_STACK_LEN)?;
         let host_sp = host_stack_base + HOST_STACK_LEN as u64 - 64;
         fault::install()?;
@@ -181,12 +189,23 @@ impl ArmorX86 {
             cache,
             _guards: guards,
             mem,
+            teb,
             _host_stack: host_stack,
             host_sp,
             guest_base,
             mem_base,
             mem_len,
         })
+    }
+
+    /// `(ebp_guarded, ebp_sp_relaxed, ebp_not_stack)` stats from the underlying cache.
+    pub fn ebp_guard_stats(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.cache.stats.ebp_guarded.load(Relaxed),
+            self.cache.stats.ebp_sp_relaxed.load(Relaxed),
+            self.cache.stats.ebp_not_stack.load(Relaxed),
+        )
     }
 
     /// Execute one 32-bit case, checking all `Mode::X86` invariants.
@@ -220,11 +239,22 @@ impl ArmorX86 {
         st.xmm = [0; 16];
         st.xmm[..8].copy_from_slice(&case.xmm);
         st.reset_x87();
-        st.seg_base = [u64::from(case.fs_base), 0];
+        let fs_base = if case.fs_base != 0 {
+            case.fs_base
+        } else {
+            let stack_limit = case.mem_base;
+            let stack_base = case.mem_base.wrapping_add(case.mem.len() as u32);
+            let tb = self.teb.bytes_mut();
+            tb[4..8].copy_from_slice(&stack_base.to_le_bytes());
+            tb[8..12].copy_from_slice(&stack_limit.to_le_bytes());
+            X86_SYNTH_TEB
+        };
+        st.seg_base = [u64::from(fs_base), 0];
         load_flags(st, u64::from(case.eflags));
 
         let start = u64::from(case.code_base);
         let end = start + case.code.len() as u64;
+        self.cache.clear_ebp_not_stack();
         self.cache.invalidate(None, start, end + 16);
         let (jit_lo, jit_hi) = self.cache.code_range();
         let armed = fault::arm(fault::Ctx {
