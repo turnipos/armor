@@ -180,6 +180,17 @@ Measured on a physical 8 GB Snapdragon 8 Gen 2 handheld (Balanced 60 FPS cap, wa
 | **Skyrim Special Edition** (`720p`, 64-bit ARM64EC) | 60.0 FPS · 26 ms p99 · 75.3 °C · 2,881 MB | **59.7 FPS (100% @ 60)** · **17 ms p99** · **70.1 °C** · **2,533 MB** | **−9 ms p99 · −5.2 °C · −348 MB** |
 | **Black Ops II Zombies** (`720p`, 32-bit WoW64) | 60.0 FPS · 52.1 1% low · 0 stalls · 4.45 W · 64.2 °C | **60.0 FPS** · **52.9 1% low** · **0 stalls** · **4.14 W** · **58.2 °C** | **+0.8 1% low · −0.31 W · −6.0 °C** |
 
+### Paired Snapdragon 8 Gen 2 verification: `v0.3.2` vs. `v0.3.1`
+
+Measured on a physical 8 GB Snapdragon 8 Gen 2 handheld (Balanced 60 FPS cap, zero crashes, zero stalls).
+
+| Game (Arch / Setup) | `v0.3.1` | `v0.3.2` | Delta / Notes |
+|---|---|---|---|
+| **Terraria** (`1080p`, 32-bit Mono/XNA, *The Haven of the Picksaw*, cold) | 32.9 FPS · 11.4 1% low · 82 ms p99 · 3.95 W | **53.7 FPS** · **14.9 1% low** · **34 ms p99** · 4.39 W (`ebp_guarded=69,303`, `ebp_sp_relaxed=21,761`, `ebp_not_stack=717` [1.0%]) | **+20.8 FPS (+63.2%) · +3.5 1% low · −48 ms p99 (−58.5%)** |
+| **Terraria** (`1080p`, 32-bit Mono/XNA, *The Haven of the Picksaw*, warm) | 32.9 FPS · 11.4 1% low · 82 ms p99 · 3.95 W | **51.5 FPS** · 9.7 1% low · **34 ms p99** · 4.46 W · **27.8 s TTFF** (vs. 43.6 s cold) | **+18.6 FPS (+56.5%) · −48 ms p99 (−58.5%) · −15.8 s warm TTFF** |
+| **Skyrim Special Edition** (`720p`, 64-bit ARM64EC, Helgen courtyard) | 59.7 FPS · 17 ms p99 · 70.1 °C · 2,533 MB | **59.9 FPS** · **42.6 1% low** · **17 ms p99** · **0 stalls** · **6.65 W** · **67.7 °C** · **2,463 MB** | **−2.4 °C · −70 MB · 0 stalls** |
+| **Black Ops II Zombies** (`720p`, 32-bit WoW64, regression check) | — | **55.8 FPS** · 29.8 1% low · 26 ms p99 · **0 stalls** · **2.97 W** · **53.5 °C** · 2,002 MB (`flushes=0`, `hot_kb=11.3 MB`, `ebp_guarded=668`, `ebp_sp_relaxed=207`, `ebp_not_stack=152`) | **0 stalls · 0 flushes · clean visuals** |
+
 ## In-register `live_fpsr` SSE ↔ x87 arming
 
 100,000 tight `SSE → x87 → SSE` transitions (200,000 FP-mode boundary crossings) on Apple M4 Pro (`cargo test --release -p armor-exec --test live_fpsr_x87 -- --nocapture --test-threads=1`). Exact IEEE-754 sticky exception bits (`MXCSR[5:0]`, `x87_fsw.IE`, `IDC`), `FPCR` rounding/FTZ/DAZ, and `NZCV` are preserved across every crossing.

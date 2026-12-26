@@ -2,6 +2,35 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] - 2026-12-26
+
+### Performance & Codegen (`armor-core`, `armor-runtime`)
+
+- Added two-sided 32-bit `wrap_guard_ends` folding and SSA address anchoring for `Mode::X86` memory operands.
+- Extended 32-bit `StackRelaxed` (`relax_stack_tso`) to cover `[ebp±k]` frame accesses via both zero-guard `sp_track` prologue proofs (`mov ebp, esp`) and a 64-bit unsigned TEB32 stack-bounds guard (`[ESP, TEB32.StackBase)` with `ESP >= TEB32.StackLimit`, off on non-TEB targets, with one-shot cold `Reason::EbpNotStack` fallback and `ebp_guarded`/`ebp_sp_relaxed`/`ebp_not_stack` stats counters).
+- Added asymmetric `inline_ras_push` and skipped `poll_entry` on acyclic leaf backward calls.
+- Added L2-aware deduplication of overlapping non-loop CFG tails against already-compiled L2 entries.
+- Honored `relax_memcpy_tso` on non-`REP` `movs`/`stos` instructions.
+- Sunk short cold `CallDirect` and `Trap` branch exit arms out-of-line in `lower_dag`.
+
+### Correctness & Soundness (`armor-core`, `armor-pdata`)
+
+- Hardened PE32 `EBP`-frame exemption in `armor-pdata::i386` against callees that may read `EBP` (including self-recursive local callees and deferred `[ebp-k]` spills).
+- Preserved upper lanes of `SavedLoopXmm` values on `GetXmm` bases inside non-AFP (`!afp`) `in_region_loops`.
+- Preserved lane-1 demand on `Op::VInsLow` from deferred scalar-single ops on non-AFP hosts.
+- Replaced single `trap_from`/`cold_from` offsets in `armor-core`'s register allocator with a strict LIFO stub stack so nested `TrapBegin`/`FaultBegin` regions from `TsoChecked` loads/stores inside sunk cold arms compile and recover exact faults cleanly.
+
+### Verified Hardware Benchmarks (Snapdragon 8 Gen 2, 8 GB)
+
+Verified on an 8 GB Snapdragon 8 Gen 2 handheld (Balanced 60 FPS cap, zero crashes, zero stalls):
+
+- **Terraria** (`1080p`, 32-bit Mono/XNA, *The Haven of the Picksaw*):
+  - Stock `v0.3.1`: `32.9 FPS` · `11.4` 1% low · `82 ms` p99 · `3.95 W`
+  - `v0.3.2` cold: **`53.7 FPS` (`+63.2%`)** · **`14.9` 1% low** · **`34 ms` p99 (`−58.5%`)** · `4.39 W` (`ebp_guarded=69,303`, `ebp_sp_relaxed=21,761`, `ebp_not_stack=717` [`1.0%`])
+  - `v0.3.2` warm: **`51.5 FPS` (`+56.5%`)** · `9.7` 1% low · **`34 ms` p99 (`−58.5%`)** · `4.46 W` · TTFF **`27.8 s`** (down from `43.6 s` cold)
+- **Skyrim Special Edition** (`720p`, 64-bit ARM64EC, Helgen courtyard): **`59.9 FPS`** · `42.6` 1% low · **`17 ms` p99** · **`0` stalls** · **`6.65 W`** · **`67.7 °C`** (down from `70.1 °C` in `v0.3.1`) · **`2,463 MB`** (down from `2,533 MB`).
+- **Black Ops II Zombies** (`720p`, 32-bit WoW64): **`55.8 FPS`** · `29.8` 1% low · `26 ms` p99 · **`0` stalls** · **`2.97 W`** · **`53.5 °C`** · `2,002 MB` (`flushes=0`, `hot_kb=11.3 MB`, `ebp_guarded=668`, `ebp_sp_relaxed=207`, `ebp_not_stack=152`).
+
 ## [0.3.1] - 2026-12-25
 
 ### Performance & Runtime (`armor-core`, `armor-runtime`)
