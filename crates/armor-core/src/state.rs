@@ -140,6 +140,11 @@ pub enum Reason {
     /// #GP from a ring-0 privileged instruction (Windows: `STATUS_PRIVILEGED_INSTRUCTION`;
     /// Linux: `SIGSEGV` `SI_KERNEL`).
     Privileged = 17,
+    /// [`crate::Mode::X86`]: the region at `rip` guarded `[ebp±k]` `StackRelaxed`
+    /// accesses on `EBP` lying inside the active thread stack, and was entered
+    /// with `EBP` outside those bounds (e.g. an FPO heap pointer); nothing ran yet.
+    /// The runtime drops and recompiles `rip` with `EBP` kept `Ordering::Tso`.
+    EbpNotStack = 18,
 }
 
 impl Reason {
@@ -163,6 +168,7 @@ impl Reason {
             15 => Reason::X87TopMiss,
             16 => Reason::SingleStep,
             17 => Reason::Privileged,
+            18 => Reason::EbpNotStack,
             _ => return None,
         })
     }
@@ -405,10 +411,11 @@ mod tests {
             (15, Reason::X87TopMiss),
             (16, Reason::SingleStep),
             (17, Reason::Privileged),
+            (18, Reason::EbpNotStack),
         ] {
             assert_eq!(want as u64, n);
             assert_eq!(Reason::from_u64(n), Some(want));
         }
-        assert_eq!(Reason::from_u64(18), None);
+        assert_eq!(Reason::from_u64(19), None);
     }
 }

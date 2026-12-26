@@ -226,6 +226,10 @@ pub struct Relax {
     pub hw_tso: bool,
     /// `Options::immutable_teb`: Windows TEB immutable header fields.
     pub immutable_teb: bool,
+    /// `Options::ebp_stack_guard`: runtime stack-bounds-guarded `[ebp±k]` `StackRelaxed`.
+    pub ebp_stack_guard: bool,
+    /// `Options::in_region_loops`: allows 1-access guarded `[ebp±k]` loops.
+    pub in_region_loops: bool,
 }
 
 impl Relax {
@@ -236,6 +240,8 @@ impl Relax {
         single_thread: false,
         hw_tso: false,
         immutable_teb: false,
+        ebp_stack_guard: false,
+        in_region_loops: false,
     };
 }
 
@@ -349,6 +355,7 @@ fn set_uniform(f: &mut Func, ord: Ordering, why: Option<Provenance>) {
         }
     }
     f.provenance = prov;
+    f.ebp_stack_guard = None;
 }
 
 fn find_range(ranges: &[AddrRange], addr: u64, size: u64) -> Option<AddrRange> {
@@ -1378,6 +1385,10 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
         }
     }
     f.provenance = prov;
+    f.ebp_stack_guard = None;
+    if x86 && relax.stack_tso && relax.ebp_stack_guard && !relax.single_thread && !relax.hw_tso {
+        apply_ebp_stack_guard(f, hints, &const_val, &sp_track, &preds, relax);
+    }
     fence_listed(f, &fenced);
     *s = Scratch {
         const_val,
@@ -1389,6 +1400,404 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
         preds,
         entry,
     };
+}
+
+/// Relax invariant 32-bit `[ebp±k]` accesses to `Ordering::Plain` (`StackRelaxed`)
+/// behind a flag-free, wrap-proof runtime stack-bounds guard (`Func::ebp_stack_guard`).
+/// Strictly disqualifies any region that writes `EBP`, uses `EBP` as non-address data
+/// (`lea`, `mov r, ebp`, `push ebp`, etc.), contains atomics/fences, or has unbounded
+/// upward `ESP` motion before an `[ebp±k]` access.
+fn apply_ebp_stack_guard(
+    f: &mut Func,
+    hints: &PolicyHints<'_>,
+    const_val: &[Option<u64>],
+    sp_track: &[Option<SpTrack>],
+    preds: &[u32],
+    relax: Relax,
+) {
+    const MAX_EBP_OFF: i64 = 4096;
+    const EBP: Gpr = Gpr(5);
+    let guest_sp_off = |t: Option<SpTrack>| match t {
+        Some(SpTrack::Guest(o)) => Some(o),
+        _ => None,
+    };
+    let n = f.insts.len();
+    let nb = f.blocks.len();
+    let guest_base = f.guest_base;
+    let rbp_idx = EBP.0 as usize;
+    let sp_idx = crate::state::X86_ESP;
+
+    // 1. Disqualify if EBP is modified in any exit/snapshot, or if any atomic/fence exists.
+    let mut has_loop = false;
+    let mut saw_get_ebp = false;
+    for b in &f.blocks {
+        for &v in &b.insts {
+            match f.op(v) {
+                Op::GetReg(EBP) => saw_get_ebp = true,
+                Op::Rmw { .. } | Op::Cas { .. } | Op::Cas128 { .. } | Op::Fence(_) => return,
+                _ => {}
+            }
+        }
+        if let Some(Term::Exit { kind, state }) = &b.term {
+            if let Some(v) = state.gpr[rbp_idx]
+                && f.op(v) != Op::GetReg(EBP)
+            {
+                return;
+            }
+            if let ExitKind::Direct {
+                target,
+                backedge: true,
+            } = kind
+                && *target == f.pc
+            {
+                has_loop = true;
+                if let Some(sv) = state.gpr[sp_idx]
+                    && guest_sp_off(sp_track[sv.0 as usize]) != Some(0)
+                {
+                    return;
+                }
+            }
+        }
+    }
+    if !saw_get_ebp {
+        return;
+    }
+    for (_, snap) in &f.snapshots {
+        if let Some(v) = snap.gpr[rbp_idx]
+            && f.op(v) != Op::GetReg(EBP)
+        {
+            return;
+        }
+    }
+
+    // 2. Track affine `EBP + const` values (mirroring `sp_track` for `Mode::X86`).
+    let mut ebp_track: Vec<Option<SpTrack>> = alloc::vec![None; n];
+    for b in &f.blocks {
+        for &v in &b.insts {
+            let vi = v.0 as usize;
+            let ty = f.insts[vi].ty;
+            match f.insts[vi].op {
+                Op::GetReg(EBP) => {
+                    ebp_track[vi] = Some(SpTrack::Guest(0));
+                }
+                Op::Bin(BinOp::Add, a, b) => {
+                    let (ai, bi_) = (a.0 as usize, b.0 as usize);
+                    if ty == Ty::I32 {
+                        let pair =
+                            match (ebp_track[ai], const_val[bi_], const_val[ai], ebp_track[bi_]) {
+                                (Some(SpTrack::Guest(o)), Some(c), _, _) => Some((o, c)),
+                                (_, _, Some(c), Some(SpTrack::Guest(o))) => Some((o, c)),
+                                _ => None,
+                            };
+                        if let Some((o, c)) = pair
+                            && let Some(d) = x86_signed_delta(c)
+                        {
+                            ebp_track[vi] = bounded_sp_add(o, d, MAX_EBP_OFF).map(SpTrack::Guest);
+                        }
+                    } else if ty == Ty::I64 {
+                        let pair =
+                            match (ebp_track[ai], const_val[bi_], const_val[ai], ebp_track[bi_]) {
+                                (Some(t), Some(c), _, _) => Some((t, c)),
+                                (_, _, Some(c), Some(t)) => Some((t, c)),
+                                _ => None,
+                            };
+                        if let Some((t, c)) = pair {
+                            ebp_track[vi] = match t {
+                                SpTrack::Guest(o) if guest_base != 0 && c == guest_base => {
+                                    Some(SpTrack::Host(o))
+                                }
+                                SpTrack::Host(o) if c <= MAX_EBP_OFF as u64 => {
+                                    bounded_sp_add(o, c as i64, MAX_EBP_OFF).map(SpTrack::Host)
+                                }
+                                SpTrack::Guest(o) if c <= MAX_EBP_OFF as u64 => {
+                                    bounded_sp_add(o, c as i64, MAX_EBP_OFF).map(SpTrack::Guest)
+                                }
+                                SpTrack::Guest(o) | SpTrack::Mod32(o) => x86_signed_delta(c)
+                                    .and_then(|d| bounded_sp_add(o, d, MAX_EBP_OFF))
+                                    .map(SpTrack::Mod32),
+                                SpTrack::Host(_) => None,
+                            };
+                        }
+                    }
+                }
+                Op::Bin(BinOp::Sub, a, b) => {
+                    let (ai, bi_) = (a.0 as usize, b.0 as usize);
+                    if ty == Ty::I32 {
+                        if let (Some(SpTrack::Guest(oa)), Some(cb)) =
+                            (ebp_track[ai], const_val[bi_])
+                            && let Some(d) = x86_signed_delta(cb)
+                        {
+                            ebp_track[vi] = bounded_sp_sub(oa, d, MAX_EBP_OFF).map(SpTrack::Guest);
+                        }
+                    } else if ty == Ty::I64
+                        && let (Some(SpTrack::Guest(oa) | SpTrack::Mod32(oa)), Some(cb)) =
+                            (ebp_track[ai], const_val[bi_])
+                        && let Some(d) = x86_signed_delta(cb)
+                    {
+                        ebp_track[vi] = bounded_sp_sub(oa, d, MAX_EBP_OFF).map(SpTrack::Mod32);
+                    }
+                }
+                Op::Cast(c, a) => {
+                    let ai = a.0 as usize;
+                    let from = f.insts[ai].ty;
+                    ebp_track[vi] = match (c, from, ty, ebp_track[ai]) {
+                        (
+                            Cast::Trunc,
+                            Ty::I64,
+                            Ty::I32,
+                            Some(SpTrack::Guest(o) | SpTrack::Mod32(o)),
+                        ) => Some(SpTrack::Guest(o)),
+                        (Cast::Zext, Ty::I32, Ty::I64, Some(SpTrack::Guest(o))) => {
+                            Some(SpTrack::Guest(o))
+                        }
+                        _ => None,
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 3. Disqualify if any `ebp_track` value has ANY non-memory-base use (catches
+    //    `lea r, [ebp±k]`, `mov r, ebp`, `push ebp`, `cmp ebp, ...`, escapes, etc.).
+    let is_ebp = |v: Value| ebp_track[v.0 as usize].is_some();
+    for b in &f.blocks {
+        for &v in &b.insts {
+            let vi = v.0 as usize;
+            if ebp_track[vi].is_some() {
+                continue;
+            }
+            match f.insts[vi].op {
+                Op::Load { .. } | Op::CondLoad { .. } => {}
+                Op::Store { v: val, .. } => {
+                    if is_ebp(val) {
+                        return;
+                    }
+                }
+                Op::MaskMovQ { data, mask, .. } => {
+                    if is_ebp(data) || is_ebp(mask) {
+                        return;
+                    }
+                }
+                Op::Store256 { lo, hi, .. } => {
+                    if is_ebp(lo) || is_ebp(hi) {
+                        return;
+                    }
+                }
+                Op::VMaskStore { mask, data, .. } => {
+                    if is_ebp(mask) || is_ebp(data) {
+                        return;
+                    }
+                }
+                op => {
+                    if op.args().any(is_ebp) {
+                        return;
+                    }
+                }
+            }
+        }
+        match &b.term {
+            Some(Term::Br(_, args)) => {
+                if args.iter().copied().any(is_ebp) {
+                    return;
+                }
+            }
+            Some(Term::BrIf { cond, .. }) => {
+                if is_ebp(*cond) {
+                    return;
+                }
+            }
+            Some(Term::Exit { kind, state }) => {
+                match kind {
+                    ExitKind::Indirect(v)
+                    | ExitKind::CallIndirect { target: v, .. }
+                    | ExitKind::Ret(v)
+                        if is_ebp(*v) =>
+                    {
+                        return;
+                    }
+                    _ => {}
+                }
+                for (i, opt_v) in state.gpr.iter().enumerate() {
+                    if i != rbp_idx && opt_v.is_some_and(is_ebp) {
+                        return;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    for (_, snap) in &f.snapshots {
+        for (i, opt_v) in snap.gpr.iter().enumerate() {
+            if i != rbp_idx && opt_v.is_some_and(is_ebp) {
+                return;
+            }
+        }
+    }
+
+    // 4. Track exact upper bound on guest `ESP` (`esp_entry`) across all paths
+    //    (independent of `rsp_escaped`) and collect candidate `[ebp±k]` TSO accesses.
+    let mut esp_entry: Vec<Option<i64>> = alloc::vec![None; nb];
+    let mut esp_seen: Vec<u32> = alloc::vec![0; nb];
+    let mut pc_entry: Vec<u64> = alloc::vec![f.pc; nb];
+    if nb > 0 {
+        esp_entry[0] = Some(0);
+        esp_seen[0] = preds[0];
+    }
+    let mut cands: Vec<(Value, u64)> = Vec::new();
+    let mut min_off: i64 = 0;
+    let mut max_end: i64 = 0;
+    let mut max_esp_up: i64 = 0;
+    for bi in 0..nb {
+        let mut cur_load_sp = if bi == 0 || esp_seen[bi] == preds[bi] {
+            esp_entry[bi]
+        } else {
+            None
+        };
+        let mut cur_store_sp = cur_load_sp;
+        let mut pc = pc_entry[bi];
+        for &v in &f.blocks[bi].insts {
+            let vi = v.0 as usize;
+            let ty = f.insts[vi].ty;
+            let op = f.insts[vi].op;
+            match op {
+                Op::GuestPc(p) => {
+                    pc = p;
+                    let pre = if let Some(snap) = f.snapshot(p) {
+                        match snap.gpr[sp_idx] {
+                            None => Some(0),
+                            Some(r) => guest_sp_off(sp_track[r.0 as usize]),
+                        }
+                    } else {
+                        cur_store_sp
+                    };
+                    let post = if let Some(&(_, after)) =
+                        f.x86_esp_after.iter().find(|&&(epc, _)| epc == p)
+                    {
+                        guest_sp_off(sp_track[after.0 as usize])
+                    } else {
+                        pre
+                    };
+                    cur_load_sp = pre;
+                    cur_store_sp = post;
+                }
+                Op::SyncSp(nrsp) => {
+                    let s = guest_sp_off(sp_track[nrsp.0 as usize]);
+                    cur_load_sp = s;
+                    cur_store_sp = s;
+                }
+                _ => {}
+            }
+            let access = match op {
+                Op::Load { addr, ord, .. } => Some((addr, (ty.bits() / 8) as i64, true, ord)),
+                Op::CondLoad { addr, ord, .. } => Some((addr, (ty.bits() / 8) as i64, true, ord)),
+                Op::Store {
+                    addr, v: val, ord, ..
+                } => Some((
+                    addr,
+                    (f.insts[val.0 as usize].ty.bits() / 8) as i64,
+                    false,
+                    ord,
+                )),
+                Op::MaskMovQ { addr, ord, .. } => Some((addr, 8, false, ord)),
+                Op::Store256 { addr, ord, .. } => Some((addr, 32, false, ord)),
+                Op::VMaskStore { addr, ord, .. } => Some((addr, 16, false, ord)),
+                _ => None,
+            };
+            if let Some((addr, size, is_load, ord)) = access {
+                let off_opt = match ebp_track[addr.0 as usize] {
+                    Some(SpTrack::Host(o)) if guest_base != 0 => Some(o),
+                    Some(SpTrack::Guest(o)) if guest_base == 0 => Some(o),
+                    _ => None,
+                };
+                if let Some(off) = off_opt
+                    && ord == Ordering::Tso
+                    && size > 0
+                {
+                    let listed = !hints.volatile_ranges.is_empty()
+                        && find_range(hints.volatile_ranges, pc, 1).is_some();
+                    if listed {
+                        continue;
+                    }
+                    let Some(cur_sp) = (if is_load { cur_load_sp } else { cur_store_sp }) else {
+                        return;
+                    };
+                    let end = match off.checked_add(size) {
+                        Some(e)
+                            if (-MAX_EBP_OFF..=MAX_EBP_OFF).contains(&off)
+                                && (-MAX_EBP_OFF..=MAX_EBP_OFF).contains(&e) =>
+                        {
+                            e
+                        }
+                        _ => return,
+                    };
+                    if cur_sp > MAX_EBP_OFF {
+                        return;
+                    }
+                    min_off = min_off.min(off);
+                    max_end = max_end.max(end);
+                    max_esp_up = max_esp_up.max(cur_sp.max(0));
+                    cands.push((v, pc));
+                }
+            }
+        }
+        let mut prop = |ti: usize| {
+            if ti <= bi || ti >= nb {
+                return;
+            }
+            if esp_seen[ti] == 0 {
+                esp_entry[ti] = cur_store_sp;
+                pc_entry[ti] = pc;
+            } else {
+                esp_entry[ti] = match (esp_entry[ti], cur_store_sp) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    _ => None,
+                };
+            }
+            esp_seen[ti] += 1;
+        };
+        match &f.blocks[bi].term {
+            Some(Term::Br(t, _)) => prop(t.0 as usize),
+            Some(Term::BrIf { then, els, .. }) => {
+                prop(then.0 as usize);
+                prop(els.0 as usize);
+            }
+            _ => {}
+        }
+    }
+
+    let min_cands = if has_loop && relax.in_region_loops {
+        1
+    } else {
+        2
+    };
+    if cands.len() < min_cands {
+        return;
+    }
+    f.ebp_stack_guard = Some(crate::ir::EbpStackGuard {
+        min_off: min_off as i32,
+        max_end: max_end as i32,
+        max_esp_up: max_esp_up as i32,
+        use_teb: relax.immutable_teb,
+    });
+    for (v, pc) in cands {
+        match &mut f.insts[v.0 as usize].op {
+            Op::Load { ord, .. }
+            | Op::Store { ord, .. }
+            | Op::CondLoad { ord, .. }
+            | Op::MaskMovQ { ord, .. }
+            | Op::Store256 { ord, .. }
+            | Op::VMaskStore { ord, .. } => {
+                *ord = Ordering::Plain;
+            }
+            _ => {}
+        }
+        f.provenance.push(Relaxed {
+            value: v,
+            pc,
+            why: Provenance::StackRelaxed,
+        });
+    }
 }
 
 /// Static read-only jump-table detection (`B1a`): after IR optimization, scan
@@ -4736,5 +5145,122 @@ mod tests {
             },
         );
         assert_eq!(access_ords(&f3), [(0x1010, Ordering::Plain)]);
+    }
+
+    #[test]
+    fn ebp_stack_guard_policy_matrix_and_disqualifiers() {
+        let run = |code: &[u8], policy: Policy, relax: Relax, hints: &PolicyHints<'_>| {
+            let mut f = crate::frontend::build_cfg(
+                code,
+                0x1000,
+                64,
+                crate::frontend::Cfg {
+                    x86: true,
+                    ..crate::frontend::Cfg::default()
+                },
+            )
+            .unwrap();
+            apply_with_relax(&mut f, policy, hints, relax);
+            f
+        };
+        let on = Relax {
+            stack_tso: true,
+            ebp_stack_guard: true,
+            immutable_teb: true,
+            in_region_loops: true,
+            ..Relax::NONE
+        };
+
+        // 1. Qualifying region with 2 `[ebp±k]` accesses + `add esp, 8` before second access:
+        #[rustfmt::skip]
+        let ok = [
+            0x8b, 0x45, 0x08,       // mov eax, [ebp+8]
+            0x83, 0xc4, 0x08,       // add esp, 8
+            0x89, 0x45, 0xf0,       // mov [ebp-0x10], eax
+        ];
+        let f = run(&ok, Policy::Proven, on, &PolicyHints::EMPTY);
+        let g = f.ebp_stack_guard.expect("expected ebp_stack_guard");
+        assert_eq!(g.min_off, -16);
+        assert_eq!(g.max_end, 12);
+        assert_eq!(g.max_esp_up, 8);
+        assert!(g.use_teb);
+        assert!(access_ords(&f).iter().all(|&(_, o)| o == Ordering::Plain));
+        assert!(
+            f.provenance
+                .iter()
+                .all(|r| r.why == Provenance::StackRelaxed)
+        );
+
+        // 2. Policy::Strict and relax.stack_tso == false MUST stay Tso:
+        let f_strict = run(&ok, Policy::Strict, on, &PolicyHints::EMPTY);
+        assert!(f_strict.ebp_stack_guard.is_none());
+        assert!(
+            access_ords(&f_strict)
+                .iter()
+                .all(|&(_, o)| o == Ordering::Tso)
+        );
+        let f_nostack = run(
+            &ok,
+            Policy::Proven,
+            Relax {
+                stack_tso: false,
+                ..on
+            },
+            &PolicyHints::EMPTY,
+        );
+        assert!(f_nostack.ebp_stack_guard.is_none());
+        assert!(
+            access_ords(&f_nostack)
+                .iter()
+                .all(|&(_, o)| o == Ordering::Tso)
+        );
+
+        // 3. Static disqualifiers: EBP written (`add ebp, 4`), `lea eax, [ebp-4]`,
+        //    `mov eax, ebp`, `push ebp`, `lock add`, `mfence`, non-constant `add esp, ebx`,
+        //    and single non-loop `[ebp+8]` access MUST NOT set `ebp_stack_guard`.
+        #[rustfmt::skip]
+        let bad_cases: &[(&str, &[u8])] = &[
+            ("add_ebp_4", &[0x8b, 0x45, 0x08, 0x89, 0x45, 0xfc, 0x83, 0xc5, 0x04]),
+            ("lea_ebp", &[0x8b, 0x45, 0x08, 0x8d, 0x4d, 0xfc, 0x89, 0x45, 0xfc]),
+            ("mov_r_ebp", &[0x8b, 0x45, 0x08, 0x89, 0xe9, 0x89, 0x45, 0xfc]),
+            ("push_ebp", &[0x55, 0x8b, 0x45, 0x08, 0x89, 0x45, 0xfc]),
+            ("lock_add", &[0x8b, 0x45, 0x08, 0xf0, 0x01, 0x06, 0x89, 0x45, 0xfc]),
+            ("mfence", &[0x8b, 0x45, 0x08, 0x0f, 0xae, 0xf0, 0x89, 0x45, 0xfc]),
+            ("non_const_esp", &[0x01, 0xdc, 0x8b, 0x45, 0x08, 0x89, 0x45, 0xfc]),
+            ("single_non_loop", &[0x8b, 0x45, 0x08]),
+        ];
+        for &(name, bytes) in bad_cases {
+            let fb = run(bytes, Policy::Proven, on, &PolicyHints::EMPTY);
+            assert!(
+                fb.ebp_stack_guard.is_none(),
+                "{name} should disqualify ebp_stack_guard"
+            );
+        }
+
+        // 4. Loop with 1 `[ebp+8]` access qualifies when `in_region_loops` is on.
+        #[rustfmt::skip]
+        let loop1 = [
+            0x03, 0x45, 0x08, // add eax, [ebp+8]
+            0x49,             // dec ecx
+            0x75, 0xfa,       // jnz -6
+        ];
+        let fl = run(&loop1, Policy::Proven, on, &PolicyHints::EMPTY);
+        assert!(fl.ebp_stack_guard.is_some());
+        assert_eq!(access_ords(&fl), [(0x1000, Ordering::Plain)]);
+
+        // 5. Listed `/volatileMetadata` access stays Tso.
+        let vol = [AddrRange::new(0x1000, 0x1003)];
+        let fv = run(
+            &ok,
+            Policy::Proven,
+            on,
+            &PolicyHints {
+                volatile_ranges: &vol,
+                ..PolicyHints::EMPTY
+            },
+        );
+        // Only 1 remaining non-listed `[ebp-0x10]` access (< 2 non-loop threshold) -> no guard, both Tso.
+        assert!(fv.ebp_stack_guard.is_none());
+        assert!(access_ords(&fv).iter().all(|&(_, o)| o == Ordering::Tso));
     }
 }

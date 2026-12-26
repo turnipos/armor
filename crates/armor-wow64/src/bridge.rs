@@ -516,7 +516,8 @@ pub fn raise_for(
         | Reason::Syscall
         | Reason::LinuxInt80
         | Reason::LinuxSysenter
-        | Reason::X87TopMiss => Raise::Resume,
+        | Reason::X87TopMiss
+        | Reason::EbpNotStack => Raise::Resume,
     }
 }
 

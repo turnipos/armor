@@ -2012,6 +2012,10 @@ struct ColdTables {
     /// miss on a start compiles with a dynamic `TOP` (`Options::x87_top =
     /// None`). A leaf lock, like `unaligned`.
     x87_top_misses: SpinLock<BTreeMap<u64, u8>>,
+    /// `Mode::X86` region starts that trapped `Reason::EbpNotStack` (entered
+    /// with a non-stack / FPO `EBP` outside `[ESP, StackBase)`): recompiled
+    /// permanently with `Options::ebp_stack_guard = false`.
+    ebp_not_stack: SpinLock<BTreeSet<u64>>,
     /// Preallocated 2-page snapshot buffer for [`Cache::on_patch_fault`], avoiding
     /// heap allocation inside signal/exception handlers (locked only under `PageLock`).
     patch_buf: SpinLock<Box<[u8]>>,
@@ -2089,6 +2093,7 @@ pub struct Cache<H: Host> {
     /// (`LazyExec`): set at load, cleared when all views drain.
     has_lazy_exec: AtomicBool,
     has_x87_top_misses: AtomicBool,
+    has_ebp_not_stack: AtomicBool,
     /// The SMC page tracker (`PageLock`, §4.1), by page address. Order:
     /// CodeLock before PageLock.
     pages: CachePadded<SpinLock<BTreeMap<u64, PageRec>>>,
@@ -2999,6 +3004,7 @@ impl<H: Host> Cache<H> {
             pending_protects: SpinLock::new(Vec::new()),
             unaligned: SpinLock::new(BTreeSet::new()),
             x87_top_misses: SpinLock::new(BTreeMap::new()),
+            ebp_not_stack: SpinLock::new(BTreeSet::new()),
             patch_buf: SpinLock::new(patch_buf),
             single: SpinLock::new(BTreeSet::new()),
             checked_set: SpinLock::new(BTreeSet::new()),
@@ -3052,6 +3058,7 @@ impl<H: Host> Cache<H> {
             has_verified: AtomicBool::new(false),
             has_lazy_exec: AtomicBool::new(false),
             has_x87_top_misses: AtomicBool::new(false),
+            has_ebp_not_stack: AtomicBool::new(false),
             pages: CachePadded(SpinLock::new(BTreeMap::new())),
             page_bloom: core::array::from_fn(|_| AtomicU64::new(0)),
             module_bloom: core::array::from_fn(|_| AtomicU64::new(0)),
@@ -5860,6 +5867,10 @@ impl<H: Host> Cache<H> {
                 self.x87_top_miss(s.rip);
                 None
             }
+            Some(Reason::EbpNotStack) => {
+                self.ebp_not_stack_miss(s.rip);
+                None
+            }
             Some(Reason::Access) => {
                 // A recovery stub put the exact guest pc in `rip`. Without
                 // one (W_INEXACT, an Armor bug) `rip` is the host pc and
@@ -7663,6 +7674,9 @@ impl<H: Host> Cache<H> {
             let wg_active = self.wrap_guard_state.load(Ordering::Acquire) == WG_ACTIVE;
             opts.wrap_guard &= wg_active;
             opts.wrap_guard_ends &= wg_active;
+            let ebp_excluded = self.has_ebp_not_stack.load(Ordering::Acquire)
+                && self.cold.ebp_not_stack.lock_with(|| {}).contains(&rip);
+            opts.ebp_stack_guard = opts.ebp_stack_guard && !pre_checked && !ebp_excluded;
             if self.has_single.load(Ordering::Acquire) {
                 let single = self.cold.single.lock_with(|| {});
                 if single.contains(&rip) {
@@ -7784,6 +7798,7 @@ impl<H: Host> Cache<H> {
             // disabled `immutable_teb`) into `.armorcache`.
             let stageable = self.cfg.disk_cache
                 && !pre_checked
+                && !ebp_excluded
                 && !opts.single_thread
                 && (!self.cfg.opts.immutable_teb || imm_teb)
                 && (!(self.cfg.opts.wrap_guard || self.cfg.opts.wrap_guard_ends) || wg_active)
@@ -10416,6 +10431,22 @@ impl<H: Host> Cache<H> {
             *n = n.saturating_add(1);
         }
         self.has_x87_top_misses.store(true, Ordering::Release);
+        self.invalidate_st(None, rip, rip.saturating_add(1));
+    }
+
+    /// The region at `rip` guarded `[ebp±k]` `StackRelaxed` accesses on `EBP`
+    /// lying inside the active thread stack and was entered with a non-stack
+    /// `EBP`: record `rip` so it recompiles permanently with `EBP` kept `Tso`,
+    /// invalidate the guarded translation, and tombstone any `.armorcache` entry.
+    fn ebp_not_stack_miss(&self, rip: u64) {
+        self.cold.ebp_not_stack.lock_with(|| {}).insert(rip);
+        self.has_ebp_not_stack.store(true, Ordering::Release);
+        if self.cfg.disk_cache {
+            let hi = rip.saturating_add(1);
+            let mut d = self.cold.disk.lock_with(|| {});
+            let seq = self.disk_inval_seq.fetch_add(1, Ordering::Release) + 1;
+            d.note_invalidation(seq, rip, hi);
+        }
         self.invalidate_st(None, rip, rip.saturating_add(1));
     }
 

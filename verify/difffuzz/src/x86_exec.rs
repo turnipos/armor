@@ -287,7 +287,8 @@ impl ArmorX86 {
                     | Reason::Syscall
                     | Reason::LinuxInt80
                     | Reason::LinuxSysenter
-                    | Reason::X87TopMiss => FaultKind::Harness,
+                    | Reason::X87TopMiss
+                    | Reason::EbpNotStack => FaultKind::Harness,
                 };
                 let access = reason == Reason::Access;
                 let exact = !access || (st.rt[rt::W_INEXACT] & rt::INEXACT_BIT) == 0;

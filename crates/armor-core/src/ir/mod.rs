@@ -1542,6 +1542,23 @@ pub struct JumpTable {
 }
 
 /// One translation region: a straight trace with side exits in Tier 0.
+/// [`crate::Mode::X86`] runtime stack-bounds guard for `StackRelaxed` `[ebp±k]`
+/// accesses: emitted flag-free at region entry (before any guest state mutation)
+/// to trap with [`crate::state::Reason::EbpNotStack`] if `EBP` is outside the
+/// current thread's active stack `[ESP + max_esp_up, StackBase)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EbpStackGuard {
+    /// Minimum signed offset (`<= 0`, in `[-4096, 0]`) across all guarded `[ebp+off]` accesses.
+    pub min_off: i32,
+    /// Maximum signed exclusive end (`>= 0`, in `[0, 4096]`) across all guarded `[ebp+off]`.
+    pub max_end: i32,
+    /// Maximum upward movement of guest `ESP` (`>= 0`, in `[0, 4096]`) before any guarded access.
+    pub max_esp_up: i32,
+    /// Read exact `TEB32.StackBase` from `[FS_BASE_REG, #4]` (Windows WoW64);
+    /// otherwise bound to `min(ESP + 64 KiB, 2^32)` (i386 Linux).
+    pub use_teb: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Func {
     pub insts: Vec<InstData>,
@@ -1625,6 +1642,10 @@ pub struct Func {
     /// A back-edge to `pc` leaves another `TOP` than `x87_top`: with
     /// `x87_guard`, the next iteration needs other code (no in-region loop).
     pub x87_top_moves: bool,
+    /// [`crate::Mode::X86`]: runtime stack-bounds guard proving every relaxed
+    /// `[ebp±k]` access in this region lands inside the current thread's active
+    /// stack (`Options::relax_stack_tso` + `Options::ebp_stack_guard`).
+    pub ebp_stack_guard: Option<EbpStackGuard>,
     /// Recycled `BlockData` buffers retained across [`Func::reset`] so
     /// multi-block compiles avoid reallocating `blocks[1..]`'s `Vec`s.
     recycled_blocks: Vec<BlockData>,
@@ -1685,6 +1706,7 @@ impl Func {
         self.x87_top = None;
         self.x87_guard = false;
         self.x87_top_moves = false;
+        self.ebp_stack_guard = None;
         self
     }
 

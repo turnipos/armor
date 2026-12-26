@@ -780,6 +780,7 @@ pub(super) fn lower(
         l.analyse_upper_lanes();
     }
     l.emit_x87_top_guard();
+    l.emit_ebp_stack_guard();
     if l.x87_mem {
         l.x87_homes_mem(true, SCRATCH0);
     }
@@ -14090,6 +14091,194 @@ impl<'a> Lower<'a> {
         }));
         self.stubs.push(MInst::Label(miss));
         push_trap(&mut self.stubs, self.f.pc, Reason::X87TopMiss);
+    }
+
+    /// `Func::ebp_stack_guard`: trap with [`Reason::EbpNotStack`] unless guest
+    /// `EBP` places every guarded `[ebp±k]` access strictly inside the active
+    /// thread stack `[ESP + max_esp_up, StackBase)` with zero 32-bit wraparound.
+    /// Runs at region entry (or loop preheader) before any guest state mutation;
+    /// 100% flag-free (`NZCV` untouched), using only `x16`/`x17`.
+    pub(super) fn emit_ebp_stack_guard(&mut self) {
+        let Some(g) = self.f.ebp_stack_guard else {
+            return;
+        };
+        let x16 = Reg::P(SCRATCH0);
+        let x17 = Reg::P(SCRATCH1);
+        let x_esp = Reg::P(HOMES[crate::state::X86_ESP]);
+        let x_ebp = Reg::P(HOMES[5]);
+        let miss = self.label();
+
+        let emit_sub_pos = |out: &mut Vec<MInst>, r: Reg, mut delta: u32| {
+            while delta > 0 {
+                let step = delta.min(4095) as u16;
+                out.push(MInst::I(Inst::AddImm {
+                    op: AddOp::Sub,
+                    sz: Sz::X,
+                    rd: r,
+                    rn: r,
+                    imm12: step,
+                    lsl12: false,
+                }));
+                delta -= u32::from(step);
+            }
+        };
+
+        // 1. `x17 = (x_ebp - x_esp) - (max_esp_up - min_off)`: bit 63 == 0 iff
+        //    `x_ebp + min_off >= x_esp + max_esp_up` (and `x_ebp >= x_esp + max_esp_up`).
+        debug_assert!(g.min_off <= 0 && g.max_end >= 0 && g.max_esp_up >= 0);
+        let need_lo = (i64::from(g.max_esp_up) - i64::from(g.min_off)) as u32;
+        let max_end = g.max_end as u32;
+        self.out.push(MInst::I(Inst::Alu {
+            op: AluOp::Sub,
+            sz: Sz::X,
+            rd: x17,
+            rn: x_ebp,
+            rm: x_esp,
+            shift: Shift::Lsl,
+            amt: 0,
+        }));
+        emit_sub_pos(&mut self.out, x17, need_lo);
+
+        if g.use_teb {
+            // 2a. Windows WoW64: exact `TEB32.StackBase` at `[FS_BASE_REG + 4]`.
+            let fs = Reg::P(FS_BASE_REG);
+            self.out.push(MInst::I(Inst::Cbz {
+                nz: false,
+                sz: Sz::X,
+                rt: fs,
+                target: miss,
+            }));
+            if self.f.guest_base == 0 {
+                self.out.push(MInst::I(Inst::Ld {
+                    sz: MSz::W,
+                    rt: x16,
+                    rn: fs,
+                    off: 4,
+                    acq: false,
+                }));
+            } else {
+                for insn in mov_imm_seq(x16, ZR, self.f.guest_base, Sz::X) {
+                    self.out.push(MInst::I(insn));
+                }
+                self.out.push(MInst::I(Inst::Alu {
+                    op: AluOp::Add,
+                    sz: Sz::X,
+                    rd: x16,
+                    rn: x16,
+                    rm: fs,
+                    shift: Shift::Lsl,
+                    amt: 0,
+                }));
+                self.out.push(MInst::I(Inst::Ld {
+                    sz: MSz::W,
+                    rt: x16,
+                    rn: x16,
+                    off: 4,
+                    acq: false,
+                }));
+            }
+            // `x16 = StackBase - x_ebp - max_end`: bit 63 == 0 iff `x_ebp + max_end <= StackBase`.
+            self.out.push(MInst::I(Inst::Alu {
+                op: AluOp::Sub,
+                sz: Sz::X,
+                rd: x16,
+                rn: x16,
+                rm: x_ebp,
+                shift: Shift::Lsl,
+                amt: 0,
+            }));
+            emit_sub_pos(&mut self.out, x16, max_end);
+            self.out.push(MInst::I(Inst::Alu {
+                op: AluOp::Orr,
+                sz: Sz::X,
+                rd: x16,
+                rn: x16,
+                rm: x17,
+                shift: Shift::Lsl,
+                amt: 0,
+            }));
+        } else {
+            // 2b. Linux i386 (no TEB32): bound to `min(x_esp + 64 KiB, 2^32)`.
+            self.out.push(MInst::I(Inst::MovWide {
+                op: MovOp::Z,
+                sz: Sz::X,
+                rd: x16,
+                imm16: 1,
+                hw: 1, // 0x10000 = 64 KiB
+            }));
+            self.out.push(MInst::I(Inst::Alu {
+                op: AluOp::Sub,
+                sz: Sz::X,
+                rd: x16,
+                rn: x16,
+                rm: x_ebp,
+                shift: Shift::Lsl,
+                amt: 0,
+            }));
+            self.out.push(MInst::I(Inst::Alu {
+                op: AluOp::Add,
+                sz: Sz::X,
+                rd: x16,
+                rn: x16,
+                rm: x_esp,
+                shift: Shift::Lsl,
+                amt: 0,
+            }));
+            emit_sub_pos(&mut self.out, x16, max_end);
+            self.out.push(MInst::I(Inst::Alu {
+                op: AluOp::Orr,
+                sz: Sz::X,
+                rd: x16,
+                rn: x16,
+                rm: x17,
+                shift: Shift::Lsl,
+                amt: 0,
+            }));
+            // Also require `x_ebp + max_end <= 0x1_0000_0000` (zero 32-bit wrap).
+            self.out.push(MInst::I(Inst::MovWide {
+                op: MovOp::Z,
+                sz: Sz::X,
+                rd: x17,
+                imm16: 1,
+                hw: 2, // 0x1_0000_0000 = 4 GiB
+            }));
+            self.out.push(MInst::I(Inst::Alu {
+                op: AluOp::Sub,
+                sz: Sz::X,
+                rd: x17,
+                rn: x17,
+                rm: x_ebp,
+                shift: Shift::Lsl,
+                amt: 0,
+            }));
+            emit_sub_pos(&mut self.out, x17, max_end);
+            self.out.push(MInst::I(Inst::Alu {
+                op: AluOp::Orr,
+                sz: Sz::X,
+                rd: x16,
+                rn: x16,
+                rm: x17,
+                shift: Shift::Lsl,
+                amt: 0,
+            }));
+        }
+        // Use `and + cbnz` (±1 MiB range) rather than `tbnz` (±32 KiB) so the
+        // cold trap stub reaches across the full 1 MiB hot/cold arena window.
+        self.out.push(MInst::I(Inst::LogImm {
+            op: LogOp::And,
+            sz: Sz::X,
+            rd: x16,
+            rn: x16,
+            imm: 1u64 << 63,
+        }));
+        self.out.push(MInst::I(Inst::Cbz {
+            nz: true,
+            sz: Sz::X,
+            rt: x16,
+            target: miss,
+        }));
+        self.stubs.push(MInst::Label(miss));
+        push_trap(&mut self.stubs, self.f.pc, Reason::EbpNotStack);
     }
 
     fn exit_glue(&mut self) -> Label {

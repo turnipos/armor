@@ -195,6 +195,12 @@ pub struct Options {
     /// Heap accesses keep TSO; `lock`ed and `xchg` accesses stay atomic. No
     /// effect under [`policy::Policy::Strict`].
     pub relax_stack_tso: bool,
+    /// [`Mode::X86`] only, when `Policy::Proven` and `relax_stack_tso` are both
+    /// active: allow invariant `[ebp±k]` accesses to be `StackRelaxed` behind a
+    /// flag-free, wrap-proof runtime stack-bounds guard (`Reason::EbpNotStack`
+    /// trap on FPO/heap `EBP`, recompiling the region once with `EBP` kept TSO).
+    /// Default `true` (inactive unless `relax_stack_tso` and `Proven` are on).
+    pub ebp_stack_guard: bool,
     /// Under [`policy::Policy::Proven`] only: reuse a value a `Tso` load or
     /// store already holds for a later `Tso` load of the same address when
     /// no ordered load, fence, atomic or possibly aliasing access runs in
@@ -342,6 +348,7 @@ impl Default for Options {
             relax_vector_tso: false,
             relax_memcpy_tso: false,
             relax_stack_tso: false,
+            ebp_stack_guard: true,
             tso_forward: true,
             denormal_flag: false,
             mxcsr_masks: MXCSR_ALL_MASKED,
@@ -619,6 +626,8 @@ pub fn translate_probed_with(
                 single_thread: opts.single_thread,
                 hw_tso: opts.hw_tso,
                 immutable_teb: opts.immutable_teb,
+                ebp_stack_guard: opts.ebp_stack_guard,
+                in_region_loops: opts.in_region_loops,
             },
             &mut s.0.policy,
         );

@@ -3851,3 +3851,214 @@ fn i386_non_afp_loop_saved_scalar_xmm_wide_consumer_preserves_upper_lanes() {
         }
     }
 }
+
+/// Adversarial test for `Mode::X86` stack-bounds-guarded `[ebp±k]` `StackRelaxed`:
+/// - Valid stack `EBP` inside `[ESP, TEB32.StackBase)` (and Linux 64 KiB window)
+///   executes plain `ldr`/`str` with zero traps and preserves live entry `EFLAGS`.
+/// - Out-of-bounds / FPO `EBP` (above `StackBase`, below `ESP`, fiber `ESP > StackBase`,
+///   null `TEB32`, and 32-bit wrap edges near `0` and `0xFFFF_FFF0`) traps ONCE via
+///   `Reason::EbpNotStack`, recompiles permanently with `EBP` kept `Ordering::Tso`,
+///   never re-traps, and preserves exact guest registers and live `EFLAGS`.
+#[test]
+fn i386_ebp_stack_guard_relaxes_stack_and_recompiles_fpo_traps() {
+    use armor_core::policy::Policy;
+
+    // Region with 2 invariant `[ebp±k]` accesses + live entry CF read (`adc eax, 0`):
+    //   mov eax, [ebp+8]
+    //   adc eax, 0
+    //   mov [ebp-4], eax
+    //   add eax, [ebp-4]
+    let code: &[u8] = &[
+        0x8b, 0x45, 0x08, // mov eax, [ebp+8]
+        0x83, 0xd0, 0x00, // adc eax, 0 (reads incoming CF!)
+        0x89, 0x45, 0xfc, // mov [ebp-4], eax
+        0x03, 0x45, 0xfc, // add eax, [ebp-4]
+    ];
+
+    // 1. Valid stack frame with `immutable_teb = true` (TEB32.StackBase) and `false` (64 KiB):
+    for use_teb in [true, false] {
+        let (_g, mut x) = x86_with(Options {
+            policy: Policy::Proven,
+            relax_stack_tso: true,
+            ebp_stack_guard: true,
+            immutable_teb: use_teb,
+            ..Options::default()
+        });
+        let teb = MEM + 0x100;
+        let esp = MEM + 0x400;
+        let ebp = MEM + 0x480;
+        let stack_base = MEM + 0x800;
+        x.put32(teb + 4, stack_base);
+        x.put32(ebp + 8, 20);
+        x.put32(ebp - 4, 0);
+        let (stop, st) = x.run(code, &|s| {
+            s.gpr[X86_ESP] = u64::from(esp);
+            s.gpr[EBP] = u64::from(ebp);
+            s.seg_base = [u64::from(teb), 0];
+            load_flags(s, 0x203); // CF = 1
+        });
+        done(&stop);
+        assert_eq!(st.gpr[EAX], 42, "use_teb={use_teb}: (20 + CF=1) * 2");
+        assert_eq!(x.get32(ebp - 4), 21, "use_teb={use_teb}");
+        assert_eq!(
+            x.f.cache
+                .stats
+                .compiles
+                .load(core::sync::atomic::Ordering::Relaxed),
+            1,
+            "use_teb={use_teb}: valid stack frame must not trap/recompile"
+        );
+    }
+
+    // 2. FPO / out-of-bounds cases: each must trap ONCE to `EbpNotStack`, recompile
+    //    with `ebp_stack_guard = false`, preserve incoming CF=1, and never re-trap.
+    let teb = MEM + 0x100;
+    let fpo_cases: &[(&str, bool, u32, u32, u32, u32)] = &[
+        // (name, use_teb, teb_base, stack_base, esp, ebp)
+        (
+            "above_stack_base",
+            true,
+            teb,
+            MEM + 0x500,
+            MEM + 0x400,
+            MEM + 0x700,
+        ),
+        (
+            "below_esp",
+            true,
+            teb,
+            MEM + 0x800,
+            MEM + 0x600,
+            MEM + 0x480,
+        ),
+        (
+            "ebp_eq_esp_neg_off",
+            true,
+            teb,
+            MEM + 0x800,
+            MEM + 0x480,
+            MEM + 0x480,
+        ),
+        (
+            "fiber_esp_gt_stack_base",
+            true,
+            teb,
+            MEM + 0x300,
+            MEM + 0x600,
+            MEM + 0x480,
+        ),
+        ("null_teb", true, 0, MEM + 0x800, MEM + 0x400, MEM + 0x480),
+        ("linux_below_esp", false, 0, 0, MEM + 0x600, MEM + 0x480),
+    ];
+    for &(name, use_teb, teb_addr, stack_base, esp, ebp) in fpo_cases {
+        let (_g, mut x) = x86_with(Options {
+            policy: Policy::Proven,
+            relax_stack_tso: true,
+            ebp_stack_guard: true,
+            immutable_teb: use_teb,
+            ..Options::default()
+        });
+        if teb_addr != 0 {
+            x.put32(teb_addr + 4, stack_base);
+        }
+        x.put32(ebp + 8, 30);
+        x.put32(ebp - 4, 0);
+        let (stop, st) = x.run(code, &|s| {
+            s.gpr[X86_ESP] = u64::from(esp);
+            s.gpr[EBP] = u64::from(ebp);
+            s.seg_base = [u64::from(teb_addr), 0];
+            load_flags(s, 0x203); // CF = 1
+        });
+        done(&stop);
+        assert_eq!(st.gpr[EAX], 62, "{name}: (30 + CF=1) * 2");
+        assert_eq!(x.get32(ebp - 4), 31, "{name}");
+        let compiles_after_first =
+            x.f.cache
+                .stats
+                .compiles
+                .load(core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            compiles_after_first, 2,
+            "{name}: expected exactly 1 guarded compile + 1 TSO recompile"
+        );
+        // Second execution with same FPO EBP must hit cached TSO region (0 new compiles).
+        x.put32(ebp + 8, 50);
+        let (stop2, st2) = x.rerun(code, &|s| {
+            s.gpr[X86_ESP] = u64::from(esp);
+            s.gpr[EBP] = u64::from(ebp);
+            s.seg_base = [u64::from(teb_addr), 0];
+            load_flags(s, 0x203); // CF = 1
+        });
+        done(&stop2);
+        assert_eq!(st2.gpr[EAX], 102, "{name} rerun");
+        assert_eq!(
+            x.f.cache
+                .stats
+                .compiles
+                .load(core::sync::atomic::Ordering::Relaxed),
+            2,
+            "{name}: must never re-trap after TSO recompile"
+        );
+        // Even after cache invalidation, `ebp_not_stack` persists (1 compile, 0 traps).
+        let (stop3, st3) = x.run(code, &|s| {
+            s.gpr[X86_ESP] = u64::from(esp);
+            s.gpr[EBP] = u64::from(ebp);
+            s.seg_base = [u64::from(teb_addr), 0];
+            load_flags(s, 0x203); // CF = 1
+        });
+        done(&stop3);
+        assert_eq!(st3.gpr[EAX], 102, "{name} run after inval");
+        assert_eq!(
+            x.f.cache
+                .stats
+                .compiles
+                .load(core::sync::atomic::Ordering::Relaxed),
+            3,
+            "{name}: ebp_not_stack must persist across invalidation"
+        );
+    }
+
+    // 3. 32-bit wraparound edges near `0x0` and `0xFFFF_FFF0` (faulting guest mem,
+    //    verifying guard rejects wraparound BEFORE executing relaxed loads):
+    for (name, esp, ebp, stack_base) in [
+        ("wrap_near_zero", 0u32, 2u32, 0x1000u32),
+        (
+            "wrap_near_u32_max",
+            0xffff_ffe0u32,
+            0xffff_fff8u32,
+            0xffff_ffffu32,
+        ),
+    ] {
+        let (_g, mut x) = x86_with(Options {
+            policy: Policy::Proven,
+            relax_stack_tso: true,
+            ebp_stack_guard: true,
+            immutable_teb: true,
+            ..Options::default()
+        });
+        x.put32(teb + 4, stack_base);
+        let (stop, _) = x.run(code, &|s| {
+            s.gpr[X86_ESP] = u64::from(esp);
+            s.gpr[EBP] = u64::from(ebp);
+            s.seg_base = [u64::from(teb), 0];
+        });
+        assert!(
+            matches!(
+                stop,
+                Stop::Fault {
+                    reason: Reason::Access,
+                    ..
+                }
+            ),
+            "{name}: expected guest Access fault after TSO recompile, got {stop:?}"
+        );
+        assert_eq!(
+            x.f.cache
+                .stats
+                .compiles
+                .load(core::sync::atomic::Ordering::Relaxed),
+            2,
+            "{name}: wrap edge must trap guard and recompile to TSO before faulting"
+        );
+    }
+}

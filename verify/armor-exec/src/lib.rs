@@ -204,7 +204,8 @@ impl Executor for Armor {
                     | Reason::Syscall
                     | Reason::LinuxInt80
                     | Reason::LinuxSysenter
-                    | Reason::X87TopMiss => FaultKind::Harness,
+                    | Reason::X87TopMiss
+                    | Reason::EbpNotStack => FaultKind::Harness,
                 };
                 let access = reason == Reason::Access;
                 // An access fault without a recovery stub has no exact state.

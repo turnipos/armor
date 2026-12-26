@@ -187,7 +187,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// Monotonic codegen / policy revision mixed into [`DEFAULT_BUILD_TAG`].
 /// Bump whenever codegen or `.pdata` analysis changes invalidate old cached
 /// machine code without changing ABI offsets or [`FORMAT_VERSION`].
-pub const CODEGEN_REV: u64 = 21;
+pub const CODEGEN_REV: u64 = 22;
 
 /// Default build tag mixing crate version, format version, [`CODEGEN_REV`],
 /// optional `ARMOR_BUILD_TAG`, and runtime/core ABI layout constants.
@@ -275,7 +275,14 @@ impl CacheKey {
             // Bits 22..=29: guest-visible logical CPU count (1..=255) for CPUID.
             | (u32::from(cfg.opts.cpu_count.max(1)) << 22)
             // Bit 30: two-sided 32-bit ends guard (`Options::wrap_guard_ends`).
-            | (u32::from(cfg.opts.wrap_guard_ends && cfg.opts.mode == armor_core::Mode::X86) << 30);
+            | (u32::from(cfg.opts.wrap_guard_ends && cfg.opts.mode == armor_core::Mode::X86) << 30)
+            // Bit 31: stack-bounds-guarded 32-bit `[ebp±k]` `StackRelaxed`.
+            | (u32::from(
+                cfg.opts.ebp_stack_guard
+                    && cfg.opts.mode == armor_core::Mode::X86
+                    && cfg.opts.relax_stack_tso
+                    && cfg.opts.policy == Policy::Proven,
+            ) << 31);
         let policy_bits: u32 = match cfg.opts.policy {
             Policy::Strict => 0,
             Policy::Proven => 1,
