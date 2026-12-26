@@ -8,3 +8,6 @@ verify/wine/logs/
 *.swp
 proto/
 shots/
+compat/armor-proton/armor-dlls/
+compat/armor-proton/out/
+compat/armor-proton/.ccache/
