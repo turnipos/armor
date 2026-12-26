@@ -171,8 +171,10 @@ pub struct CompileOpts {
     pub indirect_ic: bool,
     /// Inline L1 probe at indirect exits (`Options.inline_l1_indirect`).
     pub inline_l1: bool,
-    /// Inline RAS push/pop at `CallDirect`/`Ret` exits (`Options.inline_ras`).
-    pub inline_ras: bool,
+    /// Inline RAS push at `CallDirect` exits (`Options.inline_ras || Options.inline_ras_push`).
+    pub inline_ras_push: bool,
+    /// Inline RAS pop/check at `Ret` exits (`Options.inline_ras`).
+    pub inline_ras_ret: bool,
     /// Suppress RAS pushes at `CallDirect`/`CallIndirect` (`Options.no_ras_push`).
     pub no_ras_push: bool,
     /// i386 `[x + d]` without the 32-bit wrap (`Options.wrap_guard`).
@@ -191,7 +193,8 @@ impl Default for CompileOpts {
             checked_loop: false,
             indirect_ic: false,
             inline_l1: false,
-            inline_ras: false,
+            inline_ras_push: false,
+            inline_ras_ret: false,
             no_ras_push: false,
             wrap_guard: false,
             wrap_guard_ends: false,

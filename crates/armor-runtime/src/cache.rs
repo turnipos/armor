@@ -2184,6 +2184,7 @@ struct BatchTarget {
     entry: u64,
     uses_fp: bool,
     pure_x87: bool,
+    skip_l1_poll: bool,
     fp_entry: u64,
     poll_entry: u64,
 }
@@ -7411,6 +7412,7 @@ impl<H: Host> Cache<H> {
                 entry,
                 uses_fp,
                 pure_x87,
+                skip_l1_poll: c.skip_l1_poll,
                 fp_entry,
                 poll_entry,
             };
@@ -7467,6 +7469,7 @@ impl<H: Host> Cache<H> {
                     entry: dst_entry,
                     uses_fp: dst_info.uses_fp(),
                     pure_x87: dst_info.pure_x87(),
+                    skip_l1_poll: dst_info.skip_l1_poll(),
                     fp_entry: dst_info.fp_entry(),
                     poll_entry: dst_info.poll_entry(),
                 }
@@ -7479,6 +7482,12 @@ impl<H: Host> Cache<H> {
                 } else {
                     dst.entry
                 }
+            } else if (exit.orig & 0xfc00_0000) == 0x9400_0000 && dst.skip_l1_poll {
+                // Backward `CallDirect` (`bl`) into an acyclic `skip_l1_poll` leaf:
+                // every exit of `dst` is `Ret` (polls `W_POLL`), `Trap`, or a
+                // strictly backward `Direct` (links to `poll_entry`), so skipping
+                // `poll_entry` here cannot form an unpolled cycle.
+                dst.fp_entry
             } else {
                 dst.poll_entry
             };
@@ -7704,6 +7713,7 @@ impl<H: Host> Cache<H> {
                 // Checked CALLs must not push (`no_ras_push` or `GLUE_RAS_PUSH`
                 // → `noop_ret`) and unmasked RETs leave through `glue.poll`.
                 opts.inline_ras = false;
+                opts.inline_ras_push = false;
             }
             if n == 0 {
                 return Err(Stop::Fault {
@@ -8157,6 +8167,8 @@ impl<H: Host> Cache<H> {
                         || opts.indirect_ic
                         || opts.inline_l1_indirect
                         || opts.inline_ras
+                        || opts.inline_ras_push
+                        || opts.ebp_stack_guard
                         || !c.extra_spans.is_empty()
                         || !c.flag_dep_targets.is_empty()
                         || c.has_jump_table;
@@ -8166,6 +8178,8 @@ impl<H: Host> Cache<H> {
                     opts.indirect_ic = false;
                     opts.inline_l1_indirect = false;
                     opts.inline_ras = false;
+                    opts.inline_ras_push = false;
+                    opts.ebp_stack_guard = false;
                     if !policy_hints.frame_ranges.is_empty()
                         || !policy_hints.frame_derived_ranges.is_empty()
                     {
@@ -8953,6 +8967,13 @@ impl<H: Host> Cache<H> {
             } else {
                 entry
             }
+        } else if (orig & 0xfc00_0000) == 0x9400_0000 && dst_info.skip_l1_poll() {
+            // Backward `CallDirect` (`bl`) into an acyclic `skip_l1_poll` leaf:
+            // every exit of `dst` is `Ret` (polls `W_POLL`), `Trap`, or a
+            // strictly backward `Direct` (links to `poll_entry`), so skipping
+            // `poll_entry` here cannot form an unpolled cycle. Backward
+            // `ExitKind::Direct` (`b`/`b.cc`/`cbz`) never takes this path.
+            dst_info.fp_entry()
         } else {
             dst_info.poll_entry()
         };

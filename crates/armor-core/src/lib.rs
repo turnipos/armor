@@ -249,7 +249,7 @@ pub struct Options {
     pub inline_l1_indirect: bool,
     /// Inline the return address stack (spec §3.4) at `CallDirect` and `Ret`
     /// exits instead of going through `GLUE_RAS_PUSH` / `GLUE_RET`: a direct
-    /// CALL pushes `{ret ^ (ras_epoch << 48), &cont}` with 10 flag-free
+    /// CALL pushes `{ret ^ (ras_epoch << 48), &cont}` with 4 flag-free
     /// instructions, and a RET polls, pops and compares the top entry, then
     /// `ret`s straight to the caller's continuation; a poll, fuel stop or
     /// RAS miss leaves through a 2-instruction cold stub to `GLUE_RET`. Never
@@ -257,6 +257,12 @@ pub struct Options {
     /// through the redirected glue); the runtime must also disable it for
     /// `Checked` SMC regions, whose CALLs must not push (§4.1). Default `false`.
     pub inline_ras: bool,
+    /// Inline ONLY the 4-instruction RAS push at `CallDirect` exits while keeping
+    /// compact 1-instruction `b glue.ret` on `Ret` exits (`+12 B` hot, `-8 B` cold
+    /// per CALL, avoiding the `+32 B` hot `Ret` L1i expansion on 32-bit `Mode::X86`).
+    /// Ignored when `mxcsr_masks != MXCSR_ALL_MASKED` or `no_ras_push` is set.
+    /// Default `false`.
+    pub inline_ras_push: bool,
     /// Suppress return-address-stack pushes on `CallDirect` and `CallIndirect`
     /// exits (for `Checked` SMC regions, §4.1): `CallDirect` lowers to a plain
     /// linkable direct branch (`b stub`, no `GLUE_RAS_PUSH` or continuation
@@ -359,6 +365,7 @@ impl Default for Options {
             indirect_ic: false,
             inline_l1_indirect: false,
             inline_ras: false,
+            inline_ras_push: false,
             no_ras_push: false,
             avx: false,
             mode: Mode::X64,
@@ -660,7 +667,9 @@ pub fn translate_probed_with(
             checked_loop: opts.checked_loop,
             indirect_ic: opts.indirect_ic,
             inline_l1: opts.inline_l1_indirect && opts.mxcsr_masks == MXCSR_ALL_MASKED,
-            inline_ras: opts.inline_ras && opts.mxcsr_masks == MXCSR_ALL_MASKED,
+            inline_ras_push: (opts.inline_ras || opts.inline_ras_push)
+                && opts.mxcsr_masks == MXCSR_ALL_MASKED,
+            inline_ras_ret: opts.inline_ras && opts.mxcsr_masks == MXCSR_ALL_MASKED,
             no_ras_push: opts.no_ras_push,
             wrap_guard: opts.wrap_guard && opts.mode == Mode::X86,
             wrap_guard_ends: opts.wrap_guard_ends && opts.mode == Mode::X86,

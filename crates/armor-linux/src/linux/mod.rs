@@ -580,6 +580,7 @@ fn core_options(
         indirect_ic: k.indirect_ic,
         inline_l1_indirect: k.inline_l1_indirect,
         inline_ras: k.inline_ras_for(mode),
+        inline_ras_push: k.inline_ras_push_for(mode),
         avx: k.avx,
         tso_forward: k.tso_forward,
         hw_tso: !k.strict_tso && k.hw_tso && host_hw_tso,

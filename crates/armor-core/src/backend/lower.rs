@@ -419,8 +419,10 @@ pub(super) struct Lower<'a> {
     indirect_ic: bool,
     /// Inline L1 probe at `Indirect`/`CallIndirect` exits (`Options.inline_l1_indirect`).
     inline_l1: bool,
-    /// Inline RAS push/pop at `CallDirect`/`Ret` exits (`Options.inline_ras`).
-    inline_ras: bool,
+    /// Inline RAS push at `CallDirect` exits (`Options.inline_ras || Options.inline_ras_push`).
+    inline_ras_push: bool,
+    /// Inline RAS pop/check at `Ret` exits (`Options.inline_ras`).
+    inline_ras_ret: bool,
     /// Suppress RAS pushes at `CallDirect`/`CallIndirect` (`Options.no_ras_push`).
     no_ras_push: bool,
     /// [`CompileOpts::wrap_guard`].
@@ -654,7 +656,8 @@ impl<'a> Lower<'a> {
             checked_loop: opts.checked_loop,
             indirect_ic: opts.indirect_ic,
             inline_l1: opts.inline_l1,
-            inline_ras: opts.inline_ras,
+            inline_ras_push: opts.inline_ras_push,
+            inline_ras_ret: opts.inline_ras_ret,
             no_ras_push: opts.no_ras_push,
             wrap_guard: opts.wrap_guard,
             wrap_guard_ends: opts.wrap_guard_ends,
@@ -14590,7 +14593,7 @@ impl<'a> Lower<'a> {
                     // inline (10 flag-free instructions, no `blr`/`ret` pair), or
                     // through `GLUE_RAS_PUSH`, which the dispatcher points at a
                     // no-op for Checked regions (§4.1, §3.4).
-                    if self.inline_ras {
+                    if self.inline_ras_push {
                         self.inline_ras_push(cont);
                     } else if self.indirect_ic {
                         // Compact 1-insn hot `bl .Lras_push_stub` (`16 -> 12 B` hot):
@@ -14807,7 +14810,7 @@ impl<'a> Lower<'a> {
                 }
             }
             ExitKind::Ret(_) => {
-                if self.inline_ras {
+                if self.inline_ras_ret {
                     self.inline_ras_ret();
                 } else if self.indirect_ic {
                     // Compact 1-insn hot `b .Lret_stub` (`8 -> 4 B` hot):

@@ -696,3 +696,468 @@ fn compact_x86_patch_direct_ras_hit_miss_checked_and_diskcache() {
     );
     c3.detach(t3);
 }
+
+#[test]
+fn asymmetric_x86_inline_ras_push_with_glue_ret_and_diskcache() {
+    use armor_core::Mode;
+    use armor_core::policy::AddrRange;
+    use armor_runtime::hints::{ModuleHints, PeIdentity};
+
+    let mut mem = vec![0u8; 0x8000];
+    let guest_base = mem.as_mut_ptr() as u64;
+    let stack_esp: u32 = 0x7000;
+    let mut host_stack = vec![0u8; 0x4000];
+    let host_sp = host_stack.as_mut_ptr() as u64 + 0x3800;
+    // 32-bit guest code at guest VA 0x40_1000:
+    //  0: b9 32 00 00 00       mov ecx, 50
+    //  5: f9                   stc
+    //  6: e8 12 00 00 00       call 29 (callee: lea eax, [eax+3]; ret)
+    // 11: 83 d0 00             adc eax, 0    ; CF survives inline push + glue.ret
+    // 14: 49                   dec ecx
+    // 15: 75 f4                jnz 5
+    // 17: e8 11 00 00 00       call 39 (mismatch: push 0x401030; ret)
+    // 22: 83 c0 01             add eax, 1
+    // 25: eb 19                jmp 52 (end)
+    // 27..29: 2x nop
+    // 29: 8d 40 03             lea eax, [eax+3]
+    // 32: c3                   ret
+    // 33..39: 6x nop
+    // 39: 68 30 10 40 00       push 0x401030 (48: tramp)
+    // 44: c3                   ret
+    // 45..48: 3x nop
+    // 48: 83 c0 0a             add eax, 10
+    // 51: c3                   ret
+    // 52: 90                   nop
+    #[rustfmt::skip]
+    let x86_code: [u8; 53] = [
+        0xb9, 0x32, 0x00, 0x00, 0x00,
+        0xf9,
+        0xe8, 0x12, 0x00, 0x00, 0x00,
+        0x83, 0xd0, 0x00,
+        0x49, 0x75, 0xf4,
+        0xe8, 0x11, 0x00, 0x00, 0x00,
+        0x83, 0xc0, 0x01,
+        0xeb, 0x19,
+        0x90, 0x90,
+        0x8d, 0x40, 0x03, 0xc3,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x68, 0x30, 0x10, 0x40, 0x00, 0xc3,
+        0x90, 0x90, 0x90,
+        0x83, 0xc0, 0x0a, 0xc3,
+        0x90,
+    ];
+    let gbase: u64 = 0x40_1000;
+    let gend: u64 = gbase + x86_code.len() as u64;
+    let make_cache_asym = |dir: Option<std::path::PathBuf>| {
+        let mut h = MacHost::new();
+        h.cache_dir = dir;
+        Cache::new(
+            h,
+            Config {
+                arena_size: 1 << 20,
+                arenas: 2,
+                l2_log2: 8,
+                max_threads: 4,
+                opts: armor_core::Options {
+                    mode: Mode::X86,
+                    guest_base,
+                    inline_ras: false,
+                    inline_ras_push: true,
+                    indirect_ic: true,
+                    inline_l1_indirect: true,
+                    fuel_poll: false,
+                    ..armor_core::Options::default()
+                },
+                smc: false,
+                check_fuel: false,
+                disk_cache: true,
+                ..Config::default()
+            },
+        )
+        .unwrap()
+    };
+    let dir = std::env::temp_dir().join(format!("armor-asym-ras-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let hints = ModuleHints {
+        base: 0x40_0000,
+        end: 0x40_2000,
+        identity: PeIdentity {
+            image_base: 0x40_0000,
+            size_of_image: 0x2000,
+            time_date_stamp: 0x2233_4455,
+            checksum: 0x6677_8899,
+            header_hash: 0x1122_3344_5566_7788,
+        },
+        exec_ranges: vec![AddrRange::new(0x40_1000, 0x40_2000)],
+        code_ranges: vec![AddrRange::new(0x40_1000, 0x40_2000)],
+        ..ModuleHints::default()
+    };
+    let fetch = armor_runtime::slice_fetch(gbase, &x86_code);
+
+    let c1 = make_cache_asym(Some(dir.clone()));
+    c1.add_pe_hints(hints.clone());
+    let mut t1 = c1.attach().unwrap();
+    t1.state.rip = gbase;
+    t1.state.gpr[4] = host_sp;
+    t1.state.set_esp(stack_esp);
+    t1.state.mxcsr = 0x1f80;
+    assert_eq!(c1.run(&mut t1, &fetch, Some(gend)), Stop::Done);
+    assert_eq!(t1.state.gpr[0] & 0xffff_ffff, 50 * 4 + 10 + 1);
+    assert_eq!(t1.state.esp(), stack_esp);
+    assert_eq!(
+        t1.state.rt[W_RAS_SP],
+        t1.state.rt[W_RAS_BASE] + RAS_INIT_OFF
+    );
+
+    // Callee RET must still be patched directly to `b glue.ret` (`inline_ras == false`).
+    let callee_reg = c1
+        .index()
+        .region_at(c1.lookup(gbase + 29).unwrap())
+        .unwrap();
+    // SAFETY: `callee_reg.end - 4` is the last hot instruction in the live code cache.
+    let ret_word = unsafe { *((callee_reg.end - 4) as *const u32) };
+    let expected_b_ret = armor_runtime::glue::branch(callee_reg.end - 4, c1.glue().ret).unwrap();
+    assert_eq!(
+        ret_word, expected_b_ret,
+        "asymmetric mode must keep RET compact via b glue.ret"
+    );
+
+    // Caller CallDirect must use inline `stp x9, x10, [x23], #16` right before `bl site; b cont`,
+    // NOT `bl glue.ras_push`.
+    let caller_reg = c1.index().region_at(c1.lookup(gbase).unwrap()).unwrap();
+    // SAFETY: `caller_reg.end - 12` lies inside the live hot region.
+    let pre_bl_word = unsafe { *((caller_reg.end - 12) as *const u32) };
+    assert_ne!(
+        pre_bl_word & 0xfc00_0000,
+        0x9400_0000,
+        "inline_ras_push must not emit bl glue.ras_push"
+    );
+    // `stp x9, x10, [x23], #16` has opcode bits [31:22] == 0xa880_0000 >> 22 (post-index STP 64-bit).
+    assert_eq!(
+        pre_bl_word & 0xffc0_0000,
+        0xa880_0000,
+        "inline_ras_push must emit post-index stp right before CallDirect bl: {pre_bl_word:#x}"
+    );
+
+    assert!(c1.save_disk_caches() >= 3);
+    c1.detach(t1);
+
+    // Warm reload from `.armorcache`: compiles == 0, executes identically.
+    let c2 = make_cache_asym(Some(dir.clone()));
+    c2.add_pe_hints(hints);
+    let mut t2 = c2.attach().unwrap();
+    t2.state.rip = gbase;
+    t2.state.gpr[4] = host_sp;
+    t2.state.set_esp(stack_esp);
+    t2.state.mxcsr = 0x1f80;
+    assert_eq!(c2.run(&mut t2, &fetch, Some(gend)), Stop::Done);
+    assert_eq!(t2.state.gpr[0] & 0xffff_ffff, 50 * 4 + 10 + 1);
+    assert_eq!(c2.stats.compiles.load(Relaxed), 0);
+    c2.detach(t2);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Unmasked MXCSR disables inline_ras_push cleanly.
+    let c3 = make_cache_asym(None);
+    let mut t3 = c3.attach().unwrap();
+    t3.state.rip = gbase;
+    t3.state.gpr[4] = host_sp;
+    t3.state.set_esp(stack_esp);
+    t3.state.mxcsr = 0x1f00;
+    assert_eq!(c3.run(&mut t3, &fetch, Some(gend)), Stop::Done);
+    assert_eq!(t3.state.gpr[0] & 0xffff_ffff, 50 * 4 + 10 + 1);
+    c3.detach(t3);
+}
+
+#[test]
+fn backward_call_direct_skips_poll_only_for_acyclic_leaf() {
+    use armor_core::Mode;
+    use armor_runtime::rt::DOORBELL;
+
+    let mut mem = vec![0u8; 0x8000];
+    let guest_base = mem.as_mut_ptr() as u64;
+    let stack_esp: u32 = 0x7000;
+    let mut host_stack = vec![0u8; 0x4000];
+    let host_sp = host_stack.as_mut_ptr() as u64 + 0x3800;
+    let make_x86 = || {
+        Cache::new(
+            MacHost::new(),
+            Config {
+                arena_size: 1 << 20,
+                arenas: 2,
+                l2_log2: 8,
+                max_threads: 4,
+                opts: armor_core::Options {
+                    mode: Mode::X86,
+                    guest_base,
+                    inline_ras: false,
+                    inline_ras_push: true,
+                    indirect_ic: true,
+                    inline_l1_indirect: true,
+                    in_region_loops: false,
+                    fuel_poll: false,
+                    ..armor_core::Options::default()
+                },
+                smc: false,
+                check_fuel: false,
+                ..Config::default()
+            },
+        )
+        .unwrap()
+    };
+    let decode_b_target = |site: u64, word: u32| -> u64 {
+        let imm26 = ((word & 0x03ff_ffff) as i32) << 6 >> 6;
+        (site as i64 + (imm26 as i64) * 4) as u64
+    };
+
+    // (a) Backward CallDirect into an acyclic `skip_l1_poll` leaf at LOWER address:
+    //  0: 83 c0 03             add eax, 3          ; leaf at gbase+0 (skip_l1_poll == true)
+    //  3: c3                   ret
+    //  4..16: nop
+    // 16: b9 14 00 00 00       mov ecx, 20         ; caller at gbase+16
+    // 21: e8 e6 ff ff ff       call 0              ; backward CallDirect to leaf (0 < 21)!
+    // 26: 49                   dec ecx
+    // 27: 75 f8                jnz 21
+    // 29: 90                   nop (end)
+    let gbase: u64 = 0x40_2000;
+    #[rustfmt::skip]
+    let leaf_code: [u8; 30] = [
+        0x83, 0xc0, 0x03, 0xc3,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0xb9, 0x14, 0x00, 0x00, 0x00,
+        0xe8, 0xe6, 0xff, 0xff, 0xff,
+        0x49, 0x75, 0xf8,
+        0x90,
+    ];
+    let c1 = make_x86();
+    let mut t1 = c1.attach().unwrap();
+    t1.state.rip = gbase + 16;
+    t1.state.gpr[4] = host_sp;
+    t1.state.set_esp(stack_esp);
+    t1.state.mxcsr = 0x1f80;
+    assert_eq!(
+        c1.run(
+            &mut t1,
+            &armor_runtime::slice_fetch(gbase, &leaf_code),
+            Some(gbase + leaf_code.len() as u64)
+        ),
+        Stop::Done
+    );
+    assert_eq!(t1.state.gpr[0] & 0xffff_ffff, 60);
+    let leaf_reg = c1.index().region_at(c1.lookup(gbase).unwrap()).unwrap();
+    assert!(
+        leaf_reg.skip_l1_poll(),
+        "acyclic add+ret leaf must set skip_l1_poll"
+    );
+    assert_ne!(
+        leaf_reg.poll_entry(),
+        leaf_reg.fp_entry(),
+        "leaf still has a poll_entry distinct from fp_entry"
+    );
+    // Caller loop body at gbase+21 ends with `bl <leaf>; b <cont>`.
+    let call_reg = c1
+        .index()
+        .region_at(c1.lookup(gbase + 21).unwrap())
+        .unwrap();
+    let bl_site = call_reg.end - 8;
+    // SAFETY: `bl_site` is inside the live hot region.
+    let bl_word = unsafe { *(bl_site as *const u32) };
+    assert_eq!(bl_word & 0xfc00_0000, 0x9400_0000, "expected patched bl");
+    assert_eq!(
+        decode_b_target(bl_site, bl_word),
+        leaf_reg.fp_entry(),
+        "backward CallDirect into acyclic leaf must skip poll_entry and enter fp_entry"
+    );
+    c1.detach(t1);
+
+    // (b) Mutual recursion A <-> B (`skip_l1_poll == false`): backward CallDirect
+    // MUST land on `poll_entry`, and DOORBELL yields cleanly.
+    //  0: 85 c9                test ecx, ecx       ; A at gbase+0
+    //  2: 74 06                jz 10
+    //  4: 49                   dec ecx
+    //  5: e8 06 00 00 00       call 16 (B)
+    // 10: c3                   ret
+    // 11..16: nop
+    // 16: 85 c9                test ecx, ecx       ; B at gbase+16
+    // 18: 74 06                jz 26
+    // 20: 49                   dec ecx
+    // 21: e8 e6 ff ff ff       call 0 (A)          ; backward CallDirect to non-leaf A!
+    // 26: c3                   ret
+    // 27..32: nop
+    // 32: e8 db ff ff ff       call 0 (A)          ; entry at gbase+32
+    // 37: 90                   nop (end)
+    #[rustfmt::skip]
+    let rec_code: [u8; 38] = [
+        0x85, 0xc9, 0x74, 0x06, 0x49, 0xe8, 0x06, 0x00, 0x00, 0x00, 0xc3,
+        0x90, 0x90, 0x90, 0x90, 0x90,
+        0x85, 0xc9, 0x74, 0x06, 0x49, 0xe8, 0xe6, 0xff, 0xff, 0xff, 0xc3,
+        0x90, 0x90, 0x90, 0x90, 0x90,
+        0xe8, 0xdb, 0xff, 0xff, 0xff,
+        0x90,
+    ];
+    let c2 = make_x86();
+    let mut t2 = c2.attach().unwrap();
+    t2.state.rip = gbase + 32;
+    t2.state.gpr[1] = 20; // ecx = 20
+    t2.state.gpr[4] = host_sp;
+    t2.state.set_esp(stack_esp);
+    t2.state.mxcsr = 0x1f80;
+    assert_eq!(
+        c2.run(
+            &mut t2,
+            &armor_runtime::slice_fetch(gbase, &rec_code),
+            Some(gbase + rec_code.len() as u64)
+        ),
+        Stop::Done
+    );
+    assert_eq!(t2.state.gpr[1] & 0xffff_ffff, 0);
+    let a_reg = c2.index().region_at(c2.lookup(gbase).unwrap()).unwrap();
+    assert!(
+        !a_reg.skip_l1_poll(),
+        "recursive A calling B must NOT set skip_l1_poll"
+    );
+    let b_reg = c2
+        .index()
+        .region_at(c2.lookup(gbase + 16).unwrap())
+        .unwrap();
+    let (b_bl_site, b_bl_word) = (b_reg.entry..b_reg.end)
+        .step_by(4)
+        .chain((b_reg.cold()..b_reg.cold_end()).step_by(4))
+        .find_map(|addr| {
+            // SAFETY: `addr` lies inside the live hot or cold region.
+            let w = unsafe { *(addr as *const u32) };
+            ((w & 0xfc00_0000) == 0x9400_0000).then_some((addr, w))
+        })
+        .expect("expected patched bl in B");
+    assert_eq!(
+        decode_b_target(b_bl_site, b_bl_word),
+        a_reg.poll_entry(),
+        "backward CallDirect into non-leaf A must still enter poll_entry"
+    );
+    // Verify DOORBELL is served during mutual recursion cleanly.
+    let rec_doorbells = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rd = std::sync::Arc::clone(&rec_doorbells);
+    let mut h2b = MacHost::new();
+    h2b.on_doorbell = Some(Box::new(move |_| {
+        rd.fetch_add(1, Relaxed);
+    }));
+    let c2b = Cache::new(
+        h2b,
+        Config {
+            arena_size: 1 << 20,
+            arenas: 2,
+            l2_log2: 8,
+            max_threads: 4,
+            opts: armor_core::Options {
+                mode: Mode::X86,
+                guest_base,
+                inline_ras: false,
+                inline_ras_push: true,
+                indirect_ic: true,
+                inline_l1_indirect: true,
+                in_region_loops: false,
+                fuel_poll: false,
+                ..armor_core::Options::default()
+            },
+            smc: false,
+            check_fuel: false,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let mut t2b = c2b.attach().unwrap();
+    t2b.state.rip = gbase + 32;
+    t2b.state.gpr[1] = 100;
+    t2b.state.gpr[4] = host_sp;
+    t2b.state.set_esp(stack_esp);
+    t2b.state.mxcsr = 0x1f80;
+    c2b.signal_all(DOORBELL);
+    assert_eq!(
+        c2b.run(
+            &mut t2b,
+            &armor_runtime::slice_fetch(gbase, &rec_code),
+            Some(gbase + rec_code.len() as u64)
+        ),
+        Stop::Done
+    );
+    assert!(
+        rec_doorbells.load(Relaxed) >= 1,
+        "mutual recursion must serve DOORBELL"
+    );
+    c2b.detach(t2b);
+    c2.detach(t2);
+
+    // (c) Backward `ExitKind::Direct` (`jmp`) MUST still land on `poll_entry`
+    // (never skip poll on backward Direct!), and DOORBELL breaks an infinite
+    // backward Direct loop by steering RIP to `gbase + 3`.
+    //  0: 40                   inc eax             ; region at gbase+0
+    //  1: eb fd                jmp 0               ; self backward Direct -> poll_entry!
+    //  3: 90                   nop                 ; stop target
+    let loop_code: [u8; 4] = [0x40, 0xeb, 0xfd, 0x90];
+    let loop_doorbells = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ld = std::sync::Arc::clone(&loop_doorbells);
+    let mut h3 = MacHost::new();
+    h3.on_doorbell = Some(Box::new(move |st| {
+        ld.fetch_add(1, Relaxed);
+        st.rip = gbase + 3;
+    }));
+    let c3 = Cache::new(
+        h3,
+        Config {
+            arena_size: 1 << 20,
+            arenas: 2,
+            l2_log2: 8,
+            max_threads: 4,
+            opts: armor_core::Options {
+                mode: Mode::X86,
+                guest_base,
+                inline_ras: false,
+                inline_ras_push: true,
+                indirect_ic: true,
+                inline_l1_indirect: true,
+                in_region_loops: false,
+                fuel_poll: false,
+                ..armor_core::Options::default()
+            },
+            smc: false,
+            check_fuel: false,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let mut t3 = c3.attach().unwrap();
+    t3.state.rip = gbase;
+    t3.state.gpr[4] = host_sp;
+    t3.state.set_esp(stack_esp);
+    t3.state.mxcsr = 0x1f80;
+    let c3_ref = &c3;
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while c3_ref.stats.links.load(Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            c3_ref.signal_all(DOORBELL);
+        });
+        let stop = c3_ref.run(
+            &mut t3,
+            &armor_runtime::slice_fetch(gbase, &loop_code),
+            Some(gbase + 3),
+        );
+        assert_eq!(stop, Stop::Done, "backward Direct loop must poll DOORBELL");
+    });
+    assert!(
+        loop_doorbells.load(Relaxed) >= 1,
+        "backward Direct loop must serve DOORBELL"
+    );
+    let loop_reg = c3.index().region_at(c3.lookup(gbase).unwrap()).unwrap();
+    let b_site = loop_reg.end - 4;
+    // SAFETY: `b_site` is inside the live hot region.
+    let b_word = unsafe { *(b_site as *const u32) };
+    assert_eq!(b_word & 0xfc00_0000, 0x1400_0000, "expected patched b");
+    assert_eq!(
+        decode_b_target(b_site, b_word),
+        loop_reg.poll_entry(),
+        "backward Direct must ALWAYS target poll_entry"
+    );
+    c3.detach(t3);
+}

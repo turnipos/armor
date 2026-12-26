@@ -340,20 +340,21 @@ impl Bench {
         maps.push(low);
         maps.extend(heap_map);
         maps.push(hstack);
+        let ras_knobs = armor_runtime::knobs::Knobs {
+            inline_ras: std::env::var("TB_RAS").ok().and_then(|v| match v.as_str() {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            }),
+            ..Default::default()
+        };
         let opts = Options {
             mode,
             guest_base: hbase,
             // `TB_RAS=1/0` as `ARMOR_INLINE_RAS`; unset: the shipping default
-            // for the mode (`Knobs::inline_ras_for`: 64-bit on, 32-bit off).
-            inline_ras: armor_runtime::knobs::Knobs {
-                inline_ras: std::env::var("TB_RAS").ok().and_then(|v| match v.as_str() {
-                    "1" => Some(true),
-                    "0" => Some(false),
-                    _ => None,
-                }),
-                ..Default::default()
-            }
-            .inline_ras_for(mode),
+            // for the mode (`Knobs::inline_ras_for` / `inline_ras_push_for`).
+            inline_ras: ras_knobs.inline_ras_for(mode),
+            inline_ras_push: ras_knobs.inline_ras_push_for(mode),
             ..opts
         };
         let cfg = Config {

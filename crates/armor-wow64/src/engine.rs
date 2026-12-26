@@ -58,8 +58,10 @@ pub fn x86_options(base: Options, k: Knobs) -> Option<Options> {
         in_region_loops: k.in_region_loops,
         indirect_ic: k.indirect_ic,
         inline_l1_indirect: k.inline_l1_indirect,
-        // Off unless `ARMOR_WOW64_RAS=1` or `ARMOR_INLINE_RAS=1` (`Knobs::inline_ras_for`).
+        // Full inline RAS (push+pop) off unless `ARMOR_WOW64_RAS=1` or `ARMOR_INLINE_RAS=1`;
+        // compact 4-insn `inline_ras_push` defaults on for `Mode::X86`.
         inline_ras: k.inline_ras_for(Mode::X86),
+        inline_ras_push: k.inline_ras_push_for(Mode::X86),
         // `sim::process_init` keeps it only once the 4 GiB guard is reserved.
         wrap_guard: k.wrap_guard,
         // Off unless `ARMOR_WOW64_AVX=1` (and not disabled via `ARMOR_AVX=0`);
@@ -272,22 +274,28 @@ mod tests {
         assert!(o.in_region_loops && o.indirect_ic && o.inline_l1_indirect);
         assert!(
             !o.inline_ras,
-            "32-bit default: inline RAS off (opt-in via ARMOR_WOW64_RAS=1)"
+            "32-bit default: inline RAS pop off (opt-in via ARMOR_WOW64_RAS=1)"
+        );
+        assert!(
+            o.inline_ras_push,
+            "32-bit default: compact inline RAS push on (opt-out via ARMOR_INLINE_RAS=0)"
         );
         let opt_in_ras = Knobs {
             wow64_ras: Some(true),
             ..Knobs::default()
         };
+        let opt_in_o = x86_options(base, opt_in_ras).unwrap();
         assert!(
-            x86_options(base, opt_in_ras).unwrap().inline_ras,
+            opt_in_o.inline_ras && opt_in_o.inline_ras_push,
             "ARMOR_WOW64_RAS=1"
         );
         let no_ras = Knobs {
             inline_ras: Some(false),
             ..Knobs::default()
         };
+        let no_ras_o = x86_options(base, no_ras).unwrap();
         assert!(
-            !x86_options(base, no_ras).unwrap().inline_ras,
+            !no_ras_o.inline_ras && !no_ras_o.inline_ras_push,
             "ARMOR_INLINE_RAS=0"
         );
         assert!(o.tso_forward, "load reuse on by default");
@@ -337,7 +345,13 @@ mod tests {
             !s.relax_stack_tso,
             "strict_tso must override relax_stack_tso"
         );
-        assert!(!s.in_region_loops && !s.indirect_ic && !s.inline_l1_indirect && !s.inline_ras);
+        assert!(
+            !s.in_region_loops
+                && !s.indirect_ic
+                && !s.inline_l1_indirect
+                && !s.inline_ras
+                && !s.inline_ras_push
+        );
         assert!(!s.wrap_guard);
         assert!(STATE_CONVENTIONS.iter().any(|(k, _)| k.contains("X86_ESP")));
         assert!(Knobs::default().pdata());

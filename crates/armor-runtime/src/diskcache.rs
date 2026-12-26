@@ -187,7 +187,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// Monotonic codegen / policy revision mixed into [`DEFAULT_BUILD_TAG`].
 /// Bump whenever codegen or `.pdata` analysis changes invalidate old cached
 /// machine code without changing ABI offsets or [`FORMAT_VERSION`].
-pub const CODEGEN_REV: u64 = 22;
+pub const CODEGEN_REV: u64 = 23;
 
 /// Default build tag mixing crate version, format version, [`CODEGEN_REV`],
 /// optional `ARMOR_BUILD_TAG`, and runtime/core ABI layout constants.
@@ -292,7 +292,7 @@ impl CacheKey {
             armor_core::Mode::X64 => 0,
             armor_core::Mode::X86 => 1,
         };
-        let max_insts = (cfg.opts.max_insts.min(0xfff)) as u32;
+        let max_insts = (cfg.opts.max_insts.min(0x7ff)) as u32;
         let opts_bits: u32 = (policy_bits & 0x3)
             | (u32::from(cfg.opts.denormal_flag) << 2)
             | (u32::from(cfg.opts.fuel_poll) << 3)
@@ -304,6 +304,7 @@ impl CacheKey {
             | (u32::from(cfg.pdata_hints) << 14)
             | (mode_bit << 15)
             | (max_insts << 16)
+            | (u32::from(cfg.opts.inline_ras_push) << 27)
             | (u32::from(cfg.opts.relax_vector_tso) << 28)
             | (u32::from(cfg.opts.relax_memcpy_tso) << 29)
             | (u32::from(cfg.volatile_metadata) << 30)

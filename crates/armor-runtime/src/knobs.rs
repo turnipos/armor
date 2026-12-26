@@ -270,7 +270,7 @@ impl Knobs {
         }
     }
 
-    /// `Options::inline_ras` for `mode`:
+    /// `Options::inline_ras` (full push+pop) for `mode`:
     /// - 64-bit (`Mode::X64`): `ARMOR_INLINE_RAS` if set, else on (pinned `x23 = RAS_SP`).
     /// - 32-bit (`Mode::X86`): `ARMOR_WOW64_RAS` if set, else `ARMOR_INLINE_RAS`,
     ///   else off by default (protects 64 KiB L1i on 32-bit games; glue still uses
@@ -279,6 +279,18 @@ impl Knobs {
         match mode {
             Mode::X64 => self.inline_ras.unwrap_or(true),
             Mode::X86 => self.wow64_ras.or(self.inline_ras).unwrap_or(false),
+        }
+    }
+
+    /// `Options::inline_ras_push` (compact 4-insn CALL push only) for `mode`:
+    /// - 64-bit (`Mode::X64`): matches [`Self::inline_ras_for`].
+    /// - 32-bit (`Mode::X86`): `ARMOR_WOW64_RAS` if set, else `ARMOR_INLINE_RAS`,
+    ///   else **on** by default (`+12 B` hot / `-8 B` cold per CALL, eliminating
+    ///   the `bl glue.ras_push + ret` round-trip while keeping `RET` compact).
+    pub fn inline_ras_push_for(&self, mode: Mode) -> bool {
+        match mode {
+            Mode::X64 => self.inline_ras.unwrap_or(true),
+            Mode::X86 => self.wow64_ras.or(self.inline_ras).unwrap_or(true),
         }
     }
 
@@ -559,6 +571,7 @@ mod tests {
         ]);
         assert!(!k.indirect_ic && !k.inline_l1_indirect && !k.pdata_hints && !k.pdata());
         assert!(!k.inline_ras_for(Mode::X64) && !k.inline_ras_for(Mode::X86));
+        assert!(!k.inline_ras_push_for(Mode::X64) && !k.inline_ras_push_for(Mode::X86));
         assert!(!k.patch_smc && !k.wrap_guard && !k.checked_inline);
         let d = knobs(&[]);
         assert!(d.patch_smc && d.wrap_guard && d.pdata() && !d.pdata_whole && d.checked_inline);
@@ -566,25 +579,32 @@ mod tests {
         assert!(w.pdata() && w.pdata_whole);
     }
 
-    /// Inline RAS: on by default for 64-bit, off by default for 32-bit
-    /// (`Mode::X86`); `ARMOR_WOW64_RAS=1/0` overrides 32-bit, `ARMOR_INLINE_RAS=1/0`
-    /// overrides both (when `ARMOR_WOW64_RAS` is unset); other values fall through.
+    /// Inline RAS: full push+pop is on by default for 64-bit and off for 32-bit
+    /// (`Mode::X86`), while compact 4-insn `inline_ras_push` defaults on for
+    /// both; `ARMOR_WOW64_RAS=1/0` overrides both on 32-bit, `ARMOR_INLINE_RAS=1/0`
+    /// overrides both on both modes (when `ARMOR_WOW64_RAS` is unset).
     #[test]
     fn inline_ras_defaults_per_mode() {
         let d = knobs(&[]);
         assert_eq!(d.inline_ras, None);
         assert_eq!(d.wow64_ras, None);
         assert!(d.inline_ras_for(Mode::X64) && !d.inline_ras_for(Mode::X86));
+        assert!(d.inline_ras_push_for(Mode::X64) && d.inline_ras_push_for(Mode::X86));
         let w_on = knobs(&[("ARMOR_WOW64_RAS", "1")]);
         assert!(w_on.inline_ras_for(Mode::X64) && w_on.inline_ras_for(Mode::X86));
+        assert!(w_on.inline_ras_push_for(Mode::X64) && w_on.inline_ras_push_for(Mode::X86));
         let w_off = knobs(&[("ARMOR_WOW64_RAS", "0"), ("ARMOR_INLINE_RAS", "1")]);
         assert!(w_off.inline_ras_for(Mode::X64) && !w_off.inline_ras_for(Mode::X86));
+        assert!(w_off.inline_ras_push_for(Mode::X64) && !w_off.inline_ras_push_for(Mode::X86));
         let on = knobs(&[("ARMOR_INLINE_RAS", "1")]);
         assert!(on.inline_ras_for(Mode::X64) && on.inline_ras_for(Mode::X86));
+        assert!(on.inline_ras_push_for(Mode::X64) && on.inline_ras_push_for(Mode::X86));
         let off = knobs(&[("ARMOR_INLINE_RAS", "0")]);
         assert!(!off.inline_ras_for(Mode::X64) && !off.inline_ras_for(Mode::X86));
+        assert!(!off.inline_ras_push_for(Mode::X64) && !off.inline_ras_push_for(Mode::X86));
         let other = knobs(&[("ARMOR_INLINE_RAS", "yes"), ("ARMOR_WOW64_RAS", "yes")]);
         assert!(other.inline_ras_for(Mode::X64) && !other.inline_ras_for(Mode::X86));
+        assert!(other.inline_ras_push_for(Mode::X64) && other.inline_ras_push_for(Mode::X86));
     }
 
     /// 32-bit WoW64 AVX/AVX2/FMA3/BMI2 is strictly opt-in via `ARMOR_WOW64_AVX=1`.

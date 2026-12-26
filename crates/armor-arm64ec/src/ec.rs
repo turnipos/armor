@@ -780,6 +780,7 @@ pub fn process_init(
             indirect_ic,
             inline_l1_indirect,
             inline_ras,
+            inline_ras_push: inline_ras,
             avx,
             tso_forward: k.tso_forward,
             hw_tso: k.hw_tso && host.features.hw_tso,
