@@ -2637,7 +2637,7 @@ impl<'a> Lower<'a> {
                 }
                 Op::VInsLow { base, v: x, esz } => {
                     let e = esz_lane(esz);
-                    demand[x.0 as usize] = demand[x.0 as usize].max(d.min(e));
+                    demand[x.0 as usize] = demand[x.0 as usize].max(e);
                     if !skip_base_upper && d > e {
                         demand[base.0 as usize] = demand[base.0 as usize].max(d);
                     }

@@ -3852,6 +3852,97 @@ fn i386_non_afp_loop_saved_scalar_xmm_wide_consumer_preserves_upper_lanes() {
     }
 }
 
+/// Regression for `!afp` `Op::VInsLow` lane demand (`lower.rs:2640`): `movsd xmm0, xmm3`
+/// reading a deferred scalar-single result (`maxss xmm3, xmm2`) must demand all of
+/// `esz` (`LANE_D`, lanes 0..1) from `xmm3`, not `d.min(e)`, so lane 1 of `xmm3` is
+/// never lost on non-AFP hosts.
+#[test]
+fn i386_non_afp_vinslow_preserves_lane1_from_deferred_scalar_single() {
+    use armor_core::policy::Policy;
+
+    let pack = |a: [f32; 4]| {
+        a.iter()
+            .rev()
+            .fold(0u128, |acc, f| (acc << 32) | u128::from(f.to_bits()))
+    };
+
+    // Exact minimal repro:
+    //   movaps   xmm4, xmm0
+    //   movsd    xmm4, xmm2
+    //   maxss    xmm3, xmm2
+    //   movsd    xmm0, xmm3
+    //   cvtsi2ss xmm3, eax
+    let straight: &[u8] = &[
+        0x0f, 0x28, 0xe0, // movaps xmm4, xmm0
+        0xf2, 0x0f, 0x10, 0xe2, // movsd xmm4, xmm2
+        0xf3, 0x0f, 0x5f, 0xda, // maxss xmm3, xmm2
+        0xf2, 0x0f, 0x10, 0xc3, // movsd xmm0, xmm3
+        0xf3, 0x0f, 0x2a, 0xd8, // cvtsi2ss xmm3, eax
+    ];
+    let mut looped = straight.to_vec();
+    looped.extend_from_slice(&[
+        0x49, // dec ecx
+        0x75, 0xea, // jnz -22 (back to start)
+    ]);
+
+    for (name, code, iters) in [
+        ("straight", straight, 1u64),
+        ("loop_1", looped.as_slice(), 1),
+        ("loop_4", looped.as_slice(), 4),
+    ] {
+        let (_g0, mut ref_x) = x86_with(Options {
+            features: armor_core::Features {
+                afp: true,
+                ..armor_core::Features::MODERN
+            },
+            in_region_loops: false,
+            policy: Policy::Strict,
+            fuel_poll: false,
+            ..Options::default()
+        });
+        let init = |s: &mut armor_core::state::CpuState| {
+            s.gpr[EAX] = 42;
+            s.gpr[ECX] = iters;
+            s.fuel = 400;
+            s.xmm[0] = pack([1.0, 2.0, 3.0, 4.0]);
+            s.xmm[2] = pack([5.0, 6.0, 7.0, 8.0]);
+            s.xmm[3] = pack([2.5, 11.0, 12.0, 13.0]);
+            s.xmm[4] = pack([99.0, 98.0, 97.0, 96.0]);
+        };
+        let (stop_ref, st_ref) = ref_x.run(code, &init);
+        done(&stop_ref);
+        drop((_g0, ref_x));
+        assert_eq!(
+            (st_ref.xmm[0] >> 32) as u32,
+            11.0f32.to_bits(),
+            "{name}: reference xmm0 lane 1 must equal xmm3 lane 1 (11.0)"
+        );
+
+        for afp in [false, true] {
+            for loops in [false, true] {
+                let (_g, mut x) = x86_with(Options {
+                    features: armor_core::Features {
+                        afp,
+                        ..armor_core::Features::MODERN
+                    },
+                    in_region_loops: loops,
+                    policy: Policy::Proven,
+                    fuel_poll: false,
+                    ..Options::default()
+                });
+                let (stop, st) = x.run(code, &init);
+                done(&stop);
+                for reg in [0usize, 2, 3, 4] {
+                    assert_eq!(
+                        st.xmm[reg], st_ref.xmm[reg],
+                        "{name} xmm{reg} mismatch afp={afp} loops={loops}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Adversarial test for `Mode::X86` stack-bounds-guarded `[ebp±k]` `StackRelaxed`:
 /// - Valid stack `EBP` inside `[ESP, TEB32.StackBase)` (and Linux 64 KiB window)
 ///   executes plain `ldr`/`str` with zero traps and preserves live entry `EFLAGS`.
