@@ -182,7 +182,7 @@ fn host_feature(get: Getter<'_>, token: &str) -> bool {
 impl Knobs {
     /// Game-profile preset (`ARMOR_TSO=game` / `ARMOR_PROFILE=game`): `Proven`
     /// with `/volatileMetadata`, stack relaxation, and FEX-parity vector +
-    /// `REP` memcpy TSO relaxation enabled.
+    /// memcpy (`MOVS`/`STOS`) TSO relaxation enabled.
     pub fn game_preset() -> Self {
         Knobs {
             relax_vector_tso: true,

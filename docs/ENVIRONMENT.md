@@ -8,7 +8,7 @@ The Wine DLLs read variables at `ProcessInit` through `RtlQueryEnvironmentVariab
 
 | Switch | `ARMOR_*` | FEX fallback (first match) | Default |
 |---|---|---|---|
-| TSO policy / preset | `ARMOR_TSO=strict` → `Strict` (turns off every relaxation below and volatile metadata); `ARMOR_TSO=game` (or `ARMOR_PROFILE=game`) → `Proven` with vector + `REP` memcpy TSO relaxed (FEX game parity); `ARMOR_TSO=proven` → `Proven` with strict vector/memcpy defaults | none | `Proven` |
+| TSO policy / preset | `ARMOR_TSO=strict` → `Strict` (turns off every relaxation below and volatile metadata); `ARMOR_TSO=game` (or `ARMOR_PROFILE=game`) → `Proven` with vector + memcpy (`MOVS`/`STOS`) TSO relaxed (FEX game parity); `ARMOR_TSO=proven` → `Proven` with strict vector/memcpy defaults | none | `Proven` |
 | Vector TSO relaxation | `ARMOR_VECTOR_TSO=0` relaxes, `=1` keeps TSO; `ARMOR_TSO=game` / `ARMOR_PROFILE=game` relaxes by default | `FEX_VECTORTSOENABLED=0/1`; `FEX_TSOENABLED=0` relaxes | off (`on` in `game` preset) |
 | `MOVS`/`STOS` (`REP` and non-`REP`) relaxation (keeps `CMPS`/`SCAS`/`LODS`, `Strict`, and volatile-metadata listed accesses TSO) | `ARMOR_MEMCPY_TSO=0` relaxes, `=1` keeps TSO; `ARMOR_TSO=game` / `ARMOR_PROFILE=game` relaxes by default | `FEX_MEMCPYSETTSOENABLED=0/1`; `FEX_TSOENABLED=0` relaxes | off (`on` in `game` preset) |
 | Stack relaxation: accesses whose base or index is RSP/ESP, and `push`/`pop`/`call`/`ret`/`enter`/`leave`/`pushad`/`popad`/`pushf`/`popf`, as plain `ldr`/`str`. Heap accesses, a copy of RSP in another register and `bt*` memory forms keep TSO; `lock`/`xchg` stay atomic | `ARMOR_STACK_TSO=1` keeps TSO, `=0` relaxes | none | on |

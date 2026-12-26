@@ -164,7 +164,7 @@ pub enum Provenance {
     /// x87/XMM/MM scalar data load/store (`fp`), relaxed to `Ordering::Plain`
     /// under `Policy::Proven`.
     VectorRelaxed,
-    /// Opt-in `REP MOVS`/`REP STOS` relaxation (`Options::relax_memcpy_tso`,
+    /// Opt-in `MOVS`/`STOS` (`REP` and non-`REP`) relaxation (`Options::relax_memcpy_tso`,
     /// matching `FEX_MEMCPYSETTSOENABLED=0`) under `Policy::Proven`.
     MemcpyRelaxed,
     /// Opt-in stack relaxation (`Options::relax_stack_tso`, FEX's
@@ -216,7 +216,7 @@ pub fn apply_with_hints(f: &mut Func, p: Policy, hints: &PolicyHints<'_>) {
 pub struct Relax {
     /// `Options::relax_vector_tso`: vector and x87/XMM/MM data accesses.
     pub vector_tso: bool,
-    /// `Options::relax_memcpy_tso`: `REP MOVS`/`REP STOS`.
+    /// `Options::relax_memcpy_tso`: `MOVS`/`STOS` (`REP` and non-`REP`).
     pub memcpy_tso: bool,
     /// `Options::relax_stack_tso`: [`Func::stack_accesses`].
     pub stack_tso: bool,
