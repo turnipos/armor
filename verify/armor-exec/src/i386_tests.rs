@@ -3662,3 +3662,192 @@ fn cold_els_in_loop_preserves_non_afp_xmm_and_ymm_upper_lanes() {
         }
     }
 }
+
+/// Regression for `!afp` + `in_region_loops` `SavedLoopXmm` upper-lane corruption:
+/// when a loop-carried scalar XMM (`loop_saved[x]`) is the `base` of a scalar op
+/// whose own result is read at wider width inside the loop (`addps`, `addsd`,
+/// `movups`, cross-register `vmovaps + cvtsi2ss`, or via a diamond block param),
+/// `GetXmm(x)` holds zeroed/stale upper lanes on iteration 2+, so `deferred_upper`
+/// must map `GetXmm(x)` (and `root == (0, x)` block params) to `SavedLoopXmm(x)`.
+#[test]
+fn i386_non_afp_loop_saved_scalar_xmm_wide_consumer_preserves_upper_lanes() {
+    use armor_core::policy::Policy;
+
+    let pack = |a: [f32; 4]| {
+        a.iter()
+            .rev()
+            .fold(0u128, |acc, f| (acc << 32) | u128::from(f.to_bits()))
+    };
+
+    // 1. Exact minimal repro: cvtsi2ss xmm7, ebx; addps xmm5, xmm7; mulss xmm7, xmm3; dec ecx; jnz -14
+    let repro_addps: &[u8] = &[
+        0xf3, 0x0f, 0x2a, 0xfb, // cvtsi2ss xmm7, ebx
+        0x0f, 0x58, 0xef, // addps xmm5, xmm7
+        0xf3, 0x0f, 0x59, 0xfb, // mulss xmm7, xmm3
+        0x49, // dec ecx
+        0x75, 0xf2, // jnz -14
+    ];
+    for afp in [false, true] {
+        for loops in [false, true] {
+            for policy in [Policy::Strict, Policy::Proven] {
+                let (_g, mut x) = x86_with(Options {
+                    features: armor_core::Features {
+                        afp,
+                        ..armor_core::Features::MODERN
+                    },
+                    in_region_loops: loops,
+                    policy,
+                    fuel_poll: false,
+                    ..Options::default()
+                });
+                for n in [1u64, 2, 5] {
+                    let (stop, st) = x.run(repro_addps, &|s| {
+                        s.gpr[EBX] = 3;
+                        s.gpr[ECX] = n;
+                        s.fuel = 400;
+                        s.xmm[5] = pack([0.0; 4]);
+                        s.xmm[7] = pack([9.0, 10.0, 20.0, 30.0]);
+                        s.xmm[3] = pack([2.0, 77.0, 88.0, 99.0]);
+                    });
+                    done(&stop);
+                    let want5 = pack([
+                        3.0 * n as f32,
+                        10.0 * n as f32,
+                        20.0 * n as f32,
+                        30.0 * n as f32,
+                    ]);
+                    let want7 = pack([6.0, 10.0, 20.0, 30.0]);
+                    assert_eq!(
+                        st.xmm[5], want5,
+                        "repro_addps xmm5 afp={afp} loops={loops} policy={policy:?} n={n}"
+                    );
+                    assert_eq!(
+                        st.xmm[7], want7,
+                        "repro_addps xmm7 afp={afp} loops={loops} policy={policy:?} n={n}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2-5. Additional wide-consumer shapes compared loops=true vs loops=false at afp=false:
+    //   - `addsd` reading 64-bit LANE_D of a 32-bit `mulss` chain
+    //   - `movups [edi], xmm7` storing all 128 bits before `mulss` back-edge
+    //   - AVX `vmovaps ymm1, ymm7; cvtsi2ss xmm1, eax; addss xmm7, xmm7`
+    //   - Diamond CFG passing `GetXmm(7)` across a `V128` block param into `cvtsi2ss` + `addps`
+    let cases: &[(&str, bool, &[u8])] = &[
+        (
+            "addsd_reads_mulss",
+            false,
+            &[
+                0xf3, 0x0f, 0x59, 0xc9, // mulss xmm1, xmm1
+                0xf2, 0x0f, 0x58, 0xe9, // addsd xmm5, xmm1
+                0xf3, 0x0f, 0x58, 0xcf, // addss xmm1, xmm7
+                0x49, // dec ecx
+                0x75, 0xf1, // jnz -15
+            ],
+        ),
+        (
+            "movups_store_before_mulss",
+            false,
+            &[
+                0xf3, 0x0f, 0x58, 0xfe, // addss xmm7, xmm6
+                0x0f, 0x11, 0x7f, 0x00, // movups [edi], xmm7
+                0xf3, 0x0f, 0x59, 0xfb, // mulss xmm7, xmm3
+                0x49, // dec ecx
+                0x75, 0xf1, // jnz -15
+            ],
+        ),
+        (
+            "avx_cross_reg_vmovaps_cvtsi2ss",
+            true,
+            &[
+                0xc5, 0xfc, 0x28, 0xcf, // vmovaps ymm1, ymm7
+                0xf3, 0x0f, 0x2a, 0xc8, // cvtsi2ss xmm1, eax
+                0xf3, 0x0f, 0x58, 0xff, // addss xmm7, xmm7
+                0x49, // dec ecx
+                0x75, 0xf1, // jnz -15
+            ],
+        ),
+        (
+            "diamond_param_getxmm_cvtsi2ss_addps",
+            false,
+            &[
+                0x85, 0xc0, // test eax, eax
+                0x74, 0x04, // jz +4
+                0x83, 0xc3, 0x01, // add ebx, 1
+                0x90, // nop
+                0xf3, 0x0f, 0x2a, 0xfb, // cvtsi2ss xmm7, ebx
+                0x0f, 0x58, 0xef, // addps xmm5, xmm7
+                0xf3, 0x0f, 0x59, 0xfb, // mulss xmm7, xmm3
+                0x49, // dec ecx
+                0x75, 0xea, // jnz -22
+            ],
+        ),
+    ];
+
+    let init = |s: &mut CpuState, n: u64, avx: bool| {
+        s.gpr[EAX] = 7;
+        s.gpr[EBX] = 3;
+        s.gpr[ECX] = n;
+        s.gpr[EDI] = u64::from(MEM + 0x200);
+        s.fuel = 400;
+        s.xmm[1] = pack([1.5, 2.5, 3.5, 4.5]);
+        s.xmm[3] = pack([2.0, 77.0, 88.0, 99.0]);
+        s.xmm[5] = pack([0.25, 0.5, 0.75, 1.0]);
+        s.xmm[6] = pack([1.25, -2.0, 3.0, -4.0]);
+        s.xmm[7] = pack([9.0, 10.0, 20.0, 30.0]);
+        if avx {
+            s.ymm_hi[7] = pack([11.0, 12.0, 13.0, 14.0]);
+            s.ymm_dirty();
+        }
+    };
+
+    for &(name, avx, code) in cases {
+        let mk = |loops: bool| Options {
+            features: armor_core::Features {
+                afp: false,
+                ..armor_core::Features::MODERN
+            },
+            avx,
+            in_region_loops: loops,
+            policy: Policy::Proven,
+            fuel_poll: false,
+            ..Options::default()
+        };
+        let mut ref_outs = Vec::new();
+        {
+            let (_g0, mut x_ref) = x86_with(mk(false));
+            for n in [1u64, 2, 5] {
+                for off in 0..4u32 {
+                    x_ref.put32(MEM + 0x200 + 4 * off, 0xdead_beef);
+                }
+                let (s0, st0) = x_ref.run(code, &|s| init(s, n, avx));
+                done(&s0);
+                let mem: [u32; 4] =
+                    core::array::from_fn(|off| x_ref.get32(MEM + 0x200 + 4 * off as u32));
+                ref_outs.push((n, st0.xmm, st0.ymm_hi, mem));
+            }
+        }
+        {
+            let (_g1, mut x_loop) = x86_with(mk(true));
+            for (n, want_xmm, want_ymm, want_mem) in ref_outs {
+                for off in 0..4u32 {
+                    x_loop.put32(MEM + 0x200 + 4 * off, 0xdead_beef);
+                }
+                let (s1, st1) = x_loop.run(code, &|s| init(s, n, avx));
+                done(&s1);
+                assert_eq!(st1.xmm, want_xmm, "{name} xmm n={n}");
+                assert_eq!(st1.ymm_hi, want_ymm, "{name} ymm_hi n={n}");
+                for (off, want_w) in want_mem.into_iter().enumerate() {
+                    assert_eq!(
+                        x_loop.get32(MEM + 0x200 + 4 * off as u32),
+                        want_w,
+                        "{name} mem+{:#x} n={n}",
+                        4 * off
+                    );
+                }
+            }
+        }
+    }
+}

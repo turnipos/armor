@@ -3181,27 +3181,49 @@ impl<'a> Lower<'a> {
             li.post_restore_upper = post_restore_entries;
         }
 
-        // Populate `deferred_upper[v]` for scalar ops (and `Ty::V128` block params) whose
-        // upper lanes are dead in hot instructions (`dem <= esz_lane`) yet needed in cold exits/snapshots.
+        // Populate `deferred_upper[v]` for `loop_saved` entry `GetXmm(x)` values,
+        // `Ty::V128` block params, and scalar ops whose upper lanes are dead in hot
+        // instructions (`dem <= esz_lane`) yet needed in `copy_upper_base` or cold
+        // exits/snapshots. On iteration 2+ of a `loop_saved` loop, `GetXmm(x)` holds
+        // the back-edge scalar result with stale/zeroed upper lanes, so any scalar op
+        // rooted at `GetXmm(x)` whose own result is read at wider width (`addps`,
+        // `addsd`, `movups`, cross-register copy) must source its upper lanes from
+        // `SavedLoopXmm(x)` rather than `copy_q(GetXmm(x))`.
         self.deferred_upper.fill(None);
+        for x in 0..16u8 {
+            if let Some(esz) = loop_saved[x as usize]
+                && let Some(gx) = get_xmm_val[x as usize]
+            {
+                self.deferred_upper[gx.0 as usize] = Some((esz, UpperSrc::SavedLoopXmm(x)));
+            }
+        }
         for b in &f.blocks {
             for &p in &b.params {
                 if f.ty(p) != Ty::V128 {
                     continue;
                 }
-                if let Some((esz, x)) = root[p.0 as usize]
-                    && esz != 0
-                    && self.lane_demand[p.0 as usize] > esz_lane(esz)
-                    && dem[p.0 as usize] <= esz_lane(esz)
-                {
-                    if invariant_xmm[x as usize] {
-                        self.deferred_upper[p.0 as usize] = Some((esz, UpperSrc::InvariantXmm(x)));
-                    } else if loop_saved[x as usize] == Some(esz) {
-                        self.deferred_upper[p.0 as usize] = Some((esz, UpperSrc::SavedLoopXmm(x)));
-                    } else if non_loop_defer(x)
-                        && let Some(gx) = get_xmm_val[x as usize]
+                if let Some((r_esz, x)) = root[p.0 as usize] {
+                    let eff_esz = if r_esz != 0 {
+                        Some(r_esz)
+                    } else {
+                        loop_saved[x as usize]
+                    };
+                    if let Some(esz) = eff_esz
+                        && self.lane_demand[p.0 as usize] > esz_lane(esz)
+                        && dem[p.0 as usize] <= esz_lane(esz)
                     {
-                        self.deferred_upper[p.0 as usize] = Some((esz, UpperSrc::Value(gx)));
+                        if r_esz != 0 && invariant_xmm[x as usize] {
+                            self.deferred_upper[p.0 as usize] =
+                                Some((esz, UpperSrc::InvariantXmm(x)));
+                        } else if loop_saved[x as usize] == Some(esz) {
+                            self.deferred_upper[p.0 as usize] =
+                                Some((esz, UpperSrc::SavedLoopXmm(x)));
+                        } else if r_esz != 0
+                            && non_loop_defer(x)
+                            && let Some(gx) = get_xmm_val[x as usize]
+                        {
+                            self.deferred_upper[p.0 as usize] = Some((esz, UpperSrc::Value(gx)));
+                        }
                     }
                 }
             }
