@@ -26,6 +26,16 @@ tree**. No prefix files and no registry values are touched:
   translator from its own tree;
 - "verify integrity of game files" is a no-op — `steamapps/common` is untouched.
 
+One thing needs a patch: a prefix links `drive_c/windows/system32/libarm64ecfex.dll`
+and `libwow64fex.dll` to the compatibility tool that *created* it, and Proton only
+refreshes Wine builtin DLLs when a different tool runs the prefix
+(`update_builtin_libs`) — the translator DLLs are not Wine builtins. Without a fix,
+a prefix made under Armada Proton kept loading FEX from the old tool's tree.
+`patches/proton/0001-proton-Refresh-the-ARM64EC-translator-links-when-the-tool-changes.patch`
+re-points those two links at this tool's copies at every launch (a real file, a
+user's drop-in, is left alone). Switching back to Armada Proton reverted to FEX
+even without a matching change there.
+
 Engine identity is still provable: `/proc/<pid>/maps` names the file under
 `compatibilitytools.d/armor-proton/…`, and `ARMOR_STATS=1 ARMOR_SHIM_QUIET=0`
 prints Armor's banner and compile/cache counters on stderr (Wine logs reach

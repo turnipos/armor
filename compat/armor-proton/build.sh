@@ -132,6 +132,23 @@ while read -r patch; do
     echo "- \`${rel}\`" >>"${notes}"
 done <<<"${patches}"
 
+# Armor's own patches, on top of armada-proton's (same <tree>/NNNN-*.patch layout).
+armor_patches=$(find /work/patches -name '*.patch' 2>/dev/null | LC_ALL=C sort || true)
+while read -r patch; do
+    [[ -n "${patch}" ]] || continue
+    rel=${patch#/work/}
+    [[ "${rel}" == patches/*/* ]] || { echo "armor:${rel} is not in a source tree directory" >&2; exit 1; }
+    name=$(dirname "${rel#patches/}")
+    tree=${src}
+    [[ "${name}" == proton ]] || tree=${src}/${name}
+    [[ -e "${tree}/.git" ]] || { echo "armor:${rel}: ${name} is not a source tree" >&2; exit 1; }
+    git -C "${tree}" apply --whitespace=nowarn "${patch}"
+    echo "- \`armor:${rel}\`" >>"${notes}"
+done <<<"${armor_patches}"
+# The translator-link refresh is what lets an existing Armada Proton prefix switch to Armor.
+grep -q 'def refresh_translator_links' "${src}/proton" ||
+    { echo "armor proton patch did not apply" >&2; exit 1; }
+
 # FEX keys its code caches on its commit, so a change to its patches must change the commit.
 git -C "${src}/FEX" add -A
 GIT_AUTHOR_DATE='@0 +0000' GIT_COMMITTER_DATE='@0 +0000' git -C "${src}/FEX" -c user.name=Armada -c user.email=noreply@armada \
