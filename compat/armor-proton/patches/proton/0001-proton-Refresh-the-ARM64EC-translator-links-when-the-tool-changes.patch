@@ -1,0 +1,55 @@
+From c7b21a7f317254029ddc1aca727d6ba9c1e98103 Mon Sep 17 00:00:00 2001
+From: Kevin Hester <kevinh@geeksville.com>
+Date: Fri, 25 Dec 2026 22:52:13 +0000
+Subject: [PATCH] proton: Refresh the ARM64EC translator links when the tool
+ changes
+
+---
+ proton | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/proton b/proton
+index 09d798b..5d727d1 100755
+--- a/proton
++++ b/proton
+@@ -942,6 +942,29 @@ class CompatData:
+                     if tracked_name not in prev_tracked_files:
+                         tracked_files.write(tracked_name + "\n")
+ 
++    def refresh_translator_links(self):
++        """Point the ARM64EC translator DLL links at this tool's files.
++
++        A prefix links drive_c/windows/system32/libarm64ecfex.dll and
++        libwow64fex.dll to the compatibility tool that created it. Proton only
++        refreshes Wine builtin DLLs when the tool changes, so a game moved to
++        another tool kept the old one's translator. Re-point links that belong to
++        another tool; leave a real file (a user's drop-in) alone.
++        """
++        system32 = self.prefix_dir + "drive_c/windows/system32/"
++        if not os.path.isdir(system32):
++            return
++        for name in ("libarm64ecfex.dll", "libwow64fex.dll"):
++            dst = system32 + name
++            src = g_proton.path("files/lib/wine/aarch64-windows/" + name)
++            if not file_exists(src, follow_symlinks=True):
++                continue
++            if os.path.islink(dst):
++                if os.path.realpath(dst) == os.path.realpath(src):
++                    continue
++                os.remove(dst)
++                os.symlink(src, dst)
++
+     def create_symlink(self, lname, fname):
+         if file_exists(lname, follow_symlinks=False):
+             if os.path.islink(lname):
+@@ -2200,6 +2223,7 @@ class Session:
+             if self.log_file is not None:
+                 self.log_file.flush()
+ 
++        g_compatdata.refresh_translator_links()
+         if update_prefix_files:
+             g_compatdata.setup_prefix()
+         g_compatdata.sync_appcache()
+-- 
+2.56.1
+

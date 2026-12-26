@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Armada compatibility tool
+
+- Added `compat/armor-proton`, the tool build and release workflow for Armor Proton: Armada Proton's Proton Experimental with Armor's standalone Wine CPU DLLs in place of FEX (experimental on Armada OS). `build.sh` takes armada-proton's patches and game fixes at a pinned commit, removes the FEX runtime files, and ships Armor's DLLs as `libarm64ecfex.dll`/`libwow64fex.dll`; `patches/proton/0001` refreshes the prefix's translator links when the tool changes.
+
 ## [0.3.2] - 2026-12-26
 
 ### Performance & Codegen (`armor-core`, `armor-runtime`)
