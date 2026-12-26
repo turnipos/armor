@@ -41,11 +41,15 @@ Engine identity is still provable: `/proc/<pid>/maps` names the file under
 prints Armor's banner and compile/cache counters on stderr (Wine logs reach
 `~/.steam/steam/logs` or the game's own log).
 
-The FEX DLLs Proton builds are replaced in the tree (their `files/share/fex-emu/`
-config and `files/lib/wine/aarch64-unix/libarm64ecfex.so` remain as built and are
-unused by Armor). Armor's knobs (`ARMOR_TSO=proven|game|strict`,
-`ARMOR_PROFILE=game`, …) and the FEX environment values Armor inherits by design
-are documented in `docs/ENVIRONMENT.md`.
+The FEX DLLs Proton builds are replaced in the tree, and the FEX runtime files it
+builds (`files/lib/wine/aarch64-unix/lib{arm64ec,wow64}fex.so`, `files/share/fex-emu/`)
+are removed from the tool (`tools/check-release.py` rejects them): Armor's standalone
+DLLs import only `ntdll`/`wow64` and never load them (verified on odin3 — the `.so`
+is not mapped and the game checksum matches FEX). The FEX submodule and
+`patches/FEX/*` still appear in the release notes because they are part of
+armada-proton's Proton build inputs; they are inert here. Armor's knobs
+(`ARMOR_TSO=proven|game|strict`, `ARMOR_PROFILE=game`, …) and the FEX environment
+values Armor inherits by design are documented in `docs/ENVIRONMENT.md`.
 
 ## Build
 

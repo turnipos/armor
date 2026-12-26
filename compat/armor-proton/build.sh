@@ -69,13 +69,16 @@ grep -qF "${PROTON_SDK_IMAGE%@*}:${PROTON_SDK_VERSION}" "${src}/Makefile.in"
 git -C "${src}" submodule update -q --init --recursive --filter=tree:0 --jobs 8
 
 {
-    echo "Armor Proton ${VERSION}: Proton ${PROTON_TAG} at https://github.com/ValveSoftware/Proton/commit/${PROTON_COMMIT},"
-    echo "armada-proton's patches and game fixes from ${ARMADA_REPO} at ${ARMADA_COMMIT},"
-    echo "and Armor's Wine CPU DLLs:"
+    echo "Armor Proton ${VERSION}: Proton ${PROTON_TAG} at https://github.com/ValveSoftware/Proton/commit/${PROTON_COMMIT}"
+    echo "with armada-proton's patches and game fixes from ${ARMADA_REPO} at ${ARMADA_COMMIT}."
+    echo
+    echo "Translator: Armor. Wine's libarm64ecfex.dll and libwow64fex.dll in this tool are Armor's standalone"
+    echo "DLLs (hashes below); FEX is not used and its runtime files are not shipped."
+    echo "The FEX submodule and patches/FEX/* listed below are part of armada-proton's Proton build and are inert here."
     echo
     cat "${dlls}/armor-build-info.json"
     echo
-    echo "Components:"
+    echo "Proton build inputs (inherited from armada-proton):"
 } >"${notes}"
 
 while read -r name; do
@@ -188,6 +191,13 @@ install -m 0644 "${dlls}/libwow64armor.dll" "${wine_pe}/libwow64fex.dll"
 install -m 0644 "${dlls}/LICENSE.armor" "${dist}/LICENSE.armor"
 install -m 0644 "${dlls}/armor-build-info.json" "${dist}/armor-build-info.json"
 
+# The FEX runtime Proton built belongs to the translator that was just replaced: Armor's
+# standalone DLLs import only ntdll/wow64 and never load these (verified on odin3: the .so
+# is not mapped and the Factorio checksum matches FEX). Do not ship a second translator.
+rm -f "${dist}/files/lib/wine/aarch64-unix/libarm64ecfex.so" \
+      "${dist}/files/lib/wine/aarch64-unix/libwow64fex.so"
+rm -rf "${dist}/files/share/fex-emu"
+
 # Armada Store rewrites compatibilitytool.vdf under the app id; keep the name users see.
 python3 - "${dist}/compatibilitytool.vdf" <<'PY'
 import re, sys
@@ -207,9 +217,8 @@ echo "${stamp} ${name}-armor-proton-${VERSION}" >"${dist}/version"
 for f in proton game_fixes.py game_fixes.json eac.py launcher2k.py prereqs.py toolmanifest.vdf compatibilitytool.vdf \
     armor-build-info.json LICENSE.armor \
     files/bin-arm64/{wine,wineserver} \
-    files/lib/wine/aarch64-unix/{ntdll.so,libarm64ecfex.so} \
+    files/lib/wine/aarch64-unix/ntdll.so \
     files/lib/wine/aarch64-windows/{ntdll,libarm64ecfex,libwow64fex}.dll \
-    files/share/fex-emu/Config.json \
     files/lib/aarch64-linux-gnu/{libavcodec.so.61,libavformat.so.61,libavutil.so.59} \
     files/lib/aarch64-linux-gnu/gstreamer-1.0/{libgstlibav,libgstasf,libgstrealmedia,libgstmpegpsdemux,libgstmxf,libgstflv,libgstdash}.so \
     files/lib/wine/{dxvk,dxvk-sarek}/{aarch64,i386}-windows/d3d11.dll \

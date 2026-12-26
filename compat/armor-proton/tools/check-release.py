@@ -39,6 +39,12 @@ TRANSLATORS = (
     ("files/lib/wine/aarch64-windows/libarm64ecfex.dll", "libarm64ecarmor.dll"),
     ("files/lib/wine/aarch64-windows/libwow64fex.dll", "libwow64armor.dll"),
 )
+# FEX runtime files Proton builds; build.sh removes them so the tool carries Armor only.
+FEX_RUNTIME = (
+    "files/lib/wine/aarch64-unix/libarm64ecfex.so",
+    "files/lib/wine/aarch64-unix/libwow64fex.so",
+    "files/share/fex-emu",
+)
 
 
 def vdf_value(text, key):
@@ -70,6 +76,10 @@ def main():
 
         for rel in REQUIRED:
             payload(rel)
+        for rel in FEX_RUNTIME:
+            if any(name == top + "/" + rel or name.startswith(top + "/" + rel + "/")
+                   for name in members):
+                sys.exit("FEX runtime file shipped: %s/%s (armor-proton must ship Armor only)" % (top, rel))
         tool = payload("compatibilitytool.vdf").decode("utf-8", "replace")
         platforms = (vdf_value(tool, "from_oslist"), vdf_value(tool, "to_oslist"))
         if platforms != ("windows", "linux"):
