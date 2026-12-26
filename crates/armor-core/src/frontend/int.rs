@@ -13,6 +13,7 @@ impl Tr {
     pub(super) fn inst(&mut self, i: &Instruction) -> Result<Flow, Error> {
         let m = i.mnemonic();
         self.stack_ea = None;
+        self.ebp_ea = None;
         if i.has_lock_prefix() {
             return self.locked(i, m);
         }

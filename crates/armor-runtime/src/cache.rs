@@ -1846,6 +1846,12 @@ pub struct Stats {
     pub single_marks: AtomicU64,
     /// Post-warmup dead-code compaction flushes triggered by maintenance.
     pub compactions: AtomicU64,
+    /// Compiled regions guarded by a 32-bit `Func::ebp_stack_guard` runtime check.
+    pub ebp_guarded: AtomicU64,
+    /// Compiled regions with zero-guard `[ebp±k]` relaxation via `sp_track` (prologues).
+    pub ebp_sp_relaxed: AtomicU64,
+    /// Runtime `Reason::EbpNotStack` traps (FPO/non-stack `EBP` permanently recompiled `Tso`).
+    pub ebp_not_stack: AtomicU64,
 }
 
 impl Stats {
@@ -1866,7 +1872,8 @@ impl Stats {
              ckpts={} ckpt_ms={} ckpt_max_ms={} disk_appends={} disk_tombstones={} ckpt_fresh={} \
              ckpt_deferred={} disk_rewrites={} disk_verified_loaded={} disk_verified={} disk_verify_miss={} \
              hot_kb={} cold_kb={} st_compiles={} st_flushes={} st_flushed={} st_flush_ms={} \
-             dispatches={} fp_arm_slow={} superblocks={} single_marks={} compactions={}\n",
+             dispatches={} fp_arm_slow={} superblocks={} single_marks={} compactions={} \
+             ebp_guarded={} ebp_sp_relaxed={} ebp_not_stack={}\n",
             r(&self.compiles),
             r(&self.translations),
             r(&self.discarded),
@@ -1913,6 +1920,9 @@ impl Stats {
             r(&self.superblocks),
             r(&self.single_marks),
             r(&self.compactions),
+            r(&self.ebp_guarded),
+            r(&self.ebp_sp_relaxed),
+            r(&self.ebp_not_stack),
         )
     }
 }
@@ -8779,6 +8789,12 @@ impl<H: Host> Cache<H> {
         if !c.extra_spans.is_empty() {
             self.stats.superblocks.fetch_add(1, Ordering::Relaxed);
         }
+        if c.has_ebp_guard {
+            self.stats.ebp_guarded.fetch_add(1, Ordering::Relaxed);
+        }
+        if c.has_ebp_sp_relaxed {
+            self.stats.ebp_sp_relaxed.fetch_add(1, Ordering::Relaxed);
+        }
         let slot = g.arenas[k].metas.len() as u32;
         g.arenas[k].metas.push(Meta::new(
             info_ptr,
@@ -10474,6 +10490,7 @@ impl<H: Host> Cache<H> {
     /// `EBP`: record `rip` so it recompiles permanently with `EBP` kept `Tso`,
     /// invalidate the guarded translation, and tombstone any `.armorcache` entry.
     fn ebp_not_stack_miss(&self, rip: u64) {
+        self.stats.ebp_not_stack.fetch_add(1, Ordering::Relaxed);
         self.cold.ebp_not_stack.lock_with(|| {}).insert(rip);
         self.has_ebp_not_stack.store(true, Ordering::Release);
         if self.cfg.disk_cache {

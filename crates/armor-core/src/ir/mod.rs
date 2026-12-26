@@ -1541,11 +1541,11 @@ pub struct JumpTable {
     pub table_range: crate::policy::AddrRange,
 }
 
-/// One translation region: a straight trace with side exits in Tier 0.
 /// [`crate::Mode::X86`] runtime stack-bounds guard for `StackRelaxed` `[ebp±k]`
 /// accesses: emitted flag-free at region entry (before any guest state mutation)
-/// to trap with [`crate::state::Reason::EbpNotStack`] if `EBP` is outside the
-/// current thread's active stack `[ESP + max_esp_up, StackBase)`.
+/// to trap with [`crate::state::Reason::EbpNotStack`] unless
+/// `TEB32.StackLimit <= ESP` and `[EBP + min_off, EBP + max_end)` lies inside
+/// `[ESP + max_esp_up, TEB32.StackBase)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EbpStackGuard {
     /// Minimum signed offset (`<= 0`, in `[-4096, 0]`) across all guarded `[ebp+off]` accesses.
@@ -1554,11 +1554,9 @@ pub struct EbpStackGuard {
     pub max_end: i32,
     /// Maximum upward movement of guest `ESP` (`>= 0`, in `[0, 4096]`) before any guarded access.
     pub max_esp_up: i32,
-    /// Read exact `TEB32.StackBase` from `[FS_BASE_REG, #4]` (Windows WoW64);
-    /// otherwise bound to `min(ESP + 64 KiB, 2^32)` (i386 Linux).
-    pub use_teb: bool,
 }
 
+/// One translation region: a straight trace or forward CFG with side exits in Tier 0.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Func {
     pub insts: Vec<InstData>,
@@ -1613,6 +1611,12 @@ pub struct Func {
     /// `Push`/`Pop`, `OpcodeDispatcher.h:1603`, `:2720-2746`). Only
     /// `Options::relax_stack_tso` reads it.
     pub stack_accesses: Vec<Value>,
+    /// [`crate::Mode::X86`] only: non-atomic, non-segment, non-`bt*` guest
+    /// accesses whose x86 memory operand uses pure `[ebp ± disp]` (or
+    /// `[ebp*1 ± disp]`), ascending. Read by `Options::relax_stack_tso` +
+    /// `Options::ebp_stack_guard` so `lea eax, [ebp-k]; mov [eax], ...` keeps
+    /// `[eax]` strictly `Tso` while `[ebp±k]` relaxes.
+    pub ebp_accesses: Vec<Value>,
     /// Guest loads and stores emitted by `MOVS*`/`STOS*` string instructions
     /// that lower as IR `Op::Load`/`Op::Store` (non-`REP` `movsb`/`movsw`/
     /// `movsd`/`movsq` and `stosb`/`stosw`/`stosd`/`stosq`, plus `REP` fallback
@@ -1646,6 +1650,9 @@ pub struct Func {
     /// `[ebp±k]` access in this region lands inside the current thread's active
     /// stack (`Options::relax_stack_tso` + `Options::ebp_stack_guard`).
     pub ebp_stack_guard: Option<EbpStackGuard>,
+    /// [`crate::Mode::X86`]: true iff at least one `[ebp±k]` access was relaxed
+    /// via `sp_track` (e.g. after `push ebp; mov ebp, esp`) with zero guard.
+    pub ebp_sp_relaxed: bool,
     /// Recycled `BlockData` buffers retained across [`Func::reset`] so
     /// multi-block compiles avoid reallocating `blocks[1..]`'s `Vec`s.
     recycled_blocks: Vec<BlockData>,
@@ -1700,6 +1707,7 @@ impl Func {
         self.guest_base = 0;
         self.x86_esp_after.clear();
         self.stack_accesses.clear();
+        self.ebp_accesses.clear();
         self.memcpy_accesses.clear();
         self.nontemporal_stores.clear();
         self.unwindless_gapped.clear();
@@ -1707,6 +1715,7 @@ impl Func {
         self.x87_guard = false;
         self.x87_top_moves = false;
         self.ebp_stack_guard = None;
+        self.ebp_sp_relaxed = false;
         self
     }
 

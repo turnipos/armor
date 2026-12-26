@@ -187,7 +187,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// Monotonic codegen / policy revision mixed into [`DEFAULT_BUILD_TAG`].
 /// Bump whenever codegen or `.pdata` analysis changes invalidate old cached
 /// machine code without changing ABI offsets or [`FORMAT_VERSION`].
-pub const CODEGEN_REV: u64 = 23;
+pub const CODEGEN_REV: u64 = 24;
 
 /// Default build tag mixing crate version, format version, [`CODEGEN_REV`],
 /// optional `ARMOR_BUILD_TAG`, and runtime/core ABI layout constants.
@@ -627,6 +627,8 @@ impl DiskRegion {
             flag_dep_targets: Vec::new(),
             extra_spans,
             has_jump_table: false,
+            has_ebp_guard: false,
+            has_ebp_sp_relaxed: false,
         }
     }
 }
@@ -2836,6 +2838,8 @@ pub(crate) fn decode_record_into(
         flag_dep_targets: Vec::new(),
         extra_spans,
         has_jump_table: false,
+        has_ebp_guard: false,
+        has_ebp_sp_relaxed: false,
     };
     let rf = RecordFlags {
         used_ro_hint: (hdr.flags & FLAG_USED_RO_HINT) != 0,
@@ -5034,6 +5038,8 @@ mod tests {
             entry_flags_live: 0x3f,
             flag_dep_targets: Vec::new(),
             extra_spans: ExtraSpans::default(),
+            has_ebp_guard: false,
+            has_ebp_sp_relaxed: false,
         };
         DiskRegion::from_compiled(base, 0x10_000, base + 0x1000, &c, true, true).unwrap()
     }
@@ -5521,6 +5527,8 @@ mod tests {
             flag_dep_targets: Vec::new(),
             extra_spans: ExtraSpans::default(),
             has_jump_table: false,
+            has_ebp_guard: false,
+            has_ebp_sp_relaxed: false,
             relaxed: Vec::new(),
             ro_ranges: Vec::new(),
             spills: 0,
@@ -5609,6 +5617,8 @@ mod tests {
             flag_dep_targets: Vec::new(),
             extra_spans: ExtraSpans::default(),
             has_jump_table: false,
+            has_ebp_guard: false,
+            has_ebp_sp_relaxed: false,
             relaxed: Vec::new(),
             ro_ranges: Vec::new(),
             spills: 0,

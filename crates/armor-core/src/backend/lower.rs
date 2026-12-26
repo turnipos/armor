@@ -14142,129 +14142,128 @@ impl<'a> Lower<'a> {
         }));
         emit_sub_pos(&mut self.out, x17, need_lo);
 
-        if g.use_teb {
-            // 2a. Windows WoW64: exact `TEB32.StackBase` at `[FS_BASE_REG + 4]`.
-            let fs = Reg::P(FS_BASE_REG);
-            self.out.push(MInst::I(Inst::Cbz {
-                nz: false,
-                sz: Sz::X,
-                rt: fs,
-                target: miss,
+        // 2. Windows WoW64 TEB32 check: require `FS_BASE_REG != 0`,
+        //    `TEB32.StackLimit ([fs + 8]) <= x_esp` (rejects custom coroutine
+        //    stacks placed below a heap object sitting below `StackBase`), and
+        //    `x_ebp + max_end <= TEB32.StackBase ([fs + 4])`.
+        let fs = Reg::P(FS_BASE_REG);
+        self.out.push(MInst::I(Inst::Cbz {
+            nz: false,
+            sz: Sz::X,
+            rt: fs,
+            target: miss,
+        }));
+        if self.f.guest_base == 0 {
+            self.out.push(MInst::I(Inst::Ld {
+                sz: MSz::W,
+                rt: x16,
+                rn: fs,
+                off: 8,
+                acq: false,
             }));
-            if self.f.guest_base == 0 {
-                self.out.push(MInst::I(Inst::Ld {
-                    sz: MSz::W,
-                    rt: x16,
-                    rn: fs,
-                    off: 4,
-                    acq: false,
-                }));
-            } else {
-                for insn in mov_imm_seq(x16, ZR, self.f.guest_base, Sz::X) {
-                    self.out.push(MInst::I(insn));
-                }
-                self.out.push(MInst::I(Inst::Alu {
-                    op: AluOp::Add,
-                    sz: Sz::X,
-                    rd: x16,
-                    rn: x16,
-                    rm: fs,
-                    shift: Shift::Lsl,
-                    amt: 0,
-                }));
-                self.out.push(MInst::I(Inst::Ld {
-                    sz: MSz::W,
-                    rt: x16,
-                    rn: x16,
-                    off: 4,
-                    acq: false,
-                }));
-            }
-            // `x16 = StackBase - x_ebp - max_end`: bit 63 == 0 iff `x_ebp + max_end <= StackBase`.
             self.out.push(MInst::I(Inst::Alu {
                 op: AluOp::Sub,
                 sz: Sz::X,
                 rd: x16,
-                rn: x16,
-                rm: x_ebp,
+                rn: x_esp,
+                rm: x16,
                 shift: Shift::Lsl,
                 amt: 0,
             }));
-            emit_sub_pos(&mut self.out, x16, max_end);
             self.out.push(MInst::I(Inst::Alu {
                 op: AluOp::Orr,
                 sz: Sz::X,
-                rd: x16,
-                rn: x16,
-                rm: x17,
+                rd: x17,
+                rn: x17,
+                rm: x16,
                 shift: Shift::Lsl,
                 amt: 0,
+            }));
+            self.out.push(MInst::I(Inst::Ld {
+                sz: MSz::W,
+                rt: x16,
+                rn: fs,
+                off: 4,
+                acq: false,
             }));
         } else {
-            // 2b. Linux i386 (no TEB32): bound to `min(x_esp + 64 KiB, 2^32)`.
-            self.out.push(MInst::I(Inst::MovWide {
-                op: MovOp::Z,
-                sz: Sz::X,
-                rd: x16,
-                imm16: 1,
-                hw: 1, // 0x10000 = 64 KiB
-            }));
-            self.out.push(MInst::I(Inst::Alu {
-                op: AluOp::Sub,
-                sz: Sz::X,
-                rd: x16,
-                rn: x16,
-                rm: x_ebp,
-                shift: Shift::Lsl,
-                amt: 0,
-            }));
+            for insn in mov_imm_seq(x16, ZR, self.f.guest_base, Sz::X) {
+                self.out.push(MInst::I(insn));
+            }
             self.out.push(MInst::I(Inst::Alu {
                 op: AluOp::Add,
                 sz: Sz::X,
                 rd: x16,
                 rn: x16,
-                rm: x_esp,
+                rm: fs,
                 shift: Shift::Lsl,
                 amt: 0,
             }));
-            emit_sub_pos(&mut self.out, x16, max_end);
-            self.out.push(MInst::I(Inst::Alu {
-                op: AluOp::Orr,
-                sz: Sz::X,
-                rd: x16,
+            self.out.push(MInst::I(Inst::Ld {
+                sz: MSz::W,
+                rt: x16,
                 rn: x16,
-                rm: x17,
-                shift: Shift::Lsl,
-                amt: 0,
-            }));
-            // Also require `x_ebp + max_end <= 0x1_0000_0000` (zero 32-bit wrap).
-            self.out.push(MInst::I(Inst::MovWide {
-                op: MovOp::Z,
-                sz: Sz::X,
-                rd: x17,
-                imm16: 1,
-                hw: 2, // 0x1_0000_0000 = 4 GiB
+                off: 8,
+                acq: false,
             }));
             self.out.push(MInst::I(Inst::Alu {
                 op: AluOp::Sub,
                 sz: Sz::X,
-                rd: x17,
-                rn: x17,
-                rm: x_ebp,
+                rd: x16,
+                rn: x_esp,
+                rm: x16,
                 shift: Shift::Lsl,
                 amt: 0,
             }));
-            emit_sub_pos(&mut self.out, x17, max_end);
             self.out.push(MInst::I(Inst::Alu {
                 op: AluOp::Orr,
                 sz: Sz::X,
-                rd: x16,
-                rn: x16,
-                rm: x17,
+                rd: x17,
+                rn: x17,
+                rm: x16,
                 shift: Shift::Lsl,
                 amt: 0,
             }));
+            for insn in mov_imm_seq(x16, ZR, self.f.guest_base, Sz::X) {
+                self.out.push(MInst::I(insn));
+            }
+            self.out.push(MInst::I(Inst::Alu {
+                op: AluOp::Add,
+                sz: Sz::X,
+                rd: x16,
+                rn: x16,
+                rm: fs,
+                shift: Shift::Lsl,
+                amt: 0,
+            }));
+            self.out.push(MInst::I(Inst::Ld {
+                sz: MSz::W,
+                rt: x16,
+                rn: x16,
+                off: 4,
+                acq: false,
+            }));
         }
+        // `x16 = StackBase - x_ebp - max_end`: bit 63 == 0 iff `x_ebp + max_end <= StackBase`.
+        self.out.push(MInst::I(Inst::Alu {
+            op: AluOp::Sub,
+            sz: Sz::X,
+            rd: x16,
+            rn: x16,
+            rm: x_ebp,
+            shift: Shift::Lsl,
+            amt: 0,
+        }));
+        emit_sub_pos(&mut self.out, x16, max_end);
+        self.out.push(MInst::I(Inst::Alu {
+            op: AluOp::Orr,
+            sz: Sz::X,
+            rd: x16,
+            rn: x16,
+            rm: x17,
+            shift: Shift::Lsl,
+            amt: 0,
+        }));
         // Use `and + cbnz` (±1 MiB range) rather than `tbnz` (±32 KiB) so the
         // cold trap stub reaches across the full 1 MiB hot/cold arena window.
         self.out.push(MInst::I(Inst::LogImm {
@@ -14590,7 +14589,7 @@ impl<'a> Lower<'a> {
                     let stub = self.label();
                     let cont_stub = self.label();
                     // Push `{x15 ^ (ras_epoch << 48), &cont}` onto the thread's RAS:
-                    // inline (10 flag-free instructions, no `blr`/`ret` pair), or
+                    // inline (4 flag-free instructions, no `blr`/`ret` pair), or
                     // through `GLUE_RAS_PUSH`, which the dispatcher points at a
                     // no-op for Checked regions (§4.1, §3.4).
                     if self.inline_ras_push {

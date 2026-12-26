@@ -2276,6 +2276,10 @@ struct Tr {
     /// it plus a constant, go to [`Func::stack_accesses`]. Cleared per
     /// instruction ([`Tr::inst`]); never set for `lock`ed instructions.
     stack_ea: Option<Value>,
+    /// [`crate::Mode::X86`]: the current instruction's memory operand address
+    /// when it is pure `[ebp ± disp]` (or `[ebp*1 ± disp]`), without segment
+    /// overrides, `lock`, or `bt*`. Cleared per instruction ([`Tr::inst`]).
+    ebp_ea: Option<Value>,
 }
 
 fn unsupported(i: &Instruction, what: &str) -> Error {
@@ -2347,6 +2351,7 @@ impl Tr {
             guest_base: 0,
             linux_syscall: false,
             stack_ea: None,
+            ebp_ea: None,
         }
     }
 
@@ -2524,6 +2529,19 @@ impl Tr {
                     if a == sa && matches!(self.f.op(k), Op::Const(_))))
         {
             self.f.stack_accesses.push(v);
+        }
+        if let Some(ea) = self.ebp_ea
+            && let Op::Load { addr, .. }
+            | Op::Store { addr, .. }
+            | Op::MaskMovQ { addr, .. }
+            | Op::Store256 { addr, .. }
+            | Op::CondLoad { addr, .. }
+            | Op::VMaskStore { addr, .. } = op
+            && (addr == ea
+                || matches!(self.f.op(addr), Op::Bin(BinOp::Add, a, k)
+                    if a == ea && matches!(self.f.op(k), Op::Const(_))))
+        {
+            self.f.ebp_accesses.push(v);
         }
         v
     }
@@ -2840,10 +2858,21 @@ impl Tr {
                         i.mnemonic(),
                         Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
                     )
-                    && (i.memory_base().full_register() == Register::RSP
-                        || i.memory_index().full_register() == Register::RSP)
                 {
-                    self.stack_ea = Some(a);
+                    if i.memory_base().full_register() == Register::RSP
+                        || i.memory_index().full_register() == Register::RSP
+                    {
+                        self.stack_ea = Some(a);
+                    }
+                    if self.x86
+                        && ((i.memory_base() == Register::EBP
+                            && i.memory_index() == Register::None)
+                            || (i.memory_base() == Register::None
+                                && i.memory_index() == Register::EBP
+                                && i.memory_index_scale() == 1))
+                    {
+                        self.ebp_ea = Some(a);
+                    }
                 }
                 return Ok(a);
             }

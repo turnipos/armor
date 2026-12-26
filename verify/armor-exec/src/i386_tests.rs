@@ -3944,15 +3944,19 @@ fn i386_non_afp_vinslow_preserves_lane1_from_deferred_scalar_single() {
 }
 
 /// Adversarial test for `Mode::X86` stack-bounds-guarded `[ebp±k]` `StackRelaxed`:
-/// - Valid stack `EBP` inside `[ESP, TEB32.StackBase)` (and Linux 64 KiB window)
+/// - Valid stack `EBP` inside `[ESP, TEB32.StackBase)` with `ESP >= TEB32.StackLimit`
 ///   executes plain `ldr`/`str` with zero traps and preserves live entry `EFLAGS`.
-/// - Out-of-bounds / FPO `EBP` (above `StackBase`, below `ESP`, fiber `ESP > StackBase`,
-///   null `TEB32`, and 32-bit wrap edges near `0` and `0xFFFF_FFF0`) traps ONCE via
-///   `Reason::EbpNotStack`, recompiles permanently with `EBP` kept `Ordering::Tso`,
-///   never re-traps, and preserves exact guest registers and live `EFLAGS`.
+/// - Out-of-bounds / FPO `EBP` (above `StackBase`, below `ESP`, custom coroutine stack
+///   `ESP < TEB32.StackLimit`, fiber `ESP > StackBase`, null `TEB32`, and 32-bit wrap
+///   edges near `0` and `0xFFFF_FFF0`) traps ONCE via `Reason::EbpNotStack`, recompiles
+///   permanently with `EBP` kept `Ordering::Tso`, never re-traps, and preserves exact
+///   guest registers and live `EFLAGS`.
+/// - Prologues (`push ebp; mov ebp, esp`), epilogues (`leave; ret`), `lea` regions,
+///   Linux `!immutable_teb`, and `hot #5` (`add ebp, 4` loops) obey exact stats & semantics.
 #[test]
 fn i386_ebp_stack_guard_relaxes_stack_and_recompiles_fpo_traps() {
     use armor_core::policy::Policy;
+    use core::sync::atomic::Ordering::Relaxed;
 
     // Region with 2 invariant `[ebp±k]` accesses + live entry CF read (`adc eax, 0`):
     //   mov eax, [ebp+8]
@@ -3966,7 +3970,9 @@ fn i386_ebp_stack_guard_relaxes_stack_and_recompiles_fpo_traps() {
         0x03, 0x45, 0xfc, // add eax, [ebp-4]
     ];
 
-    // 1. Valid stack frame with `immutable_teb = true` (TEB32.StackBase) and `false` (64 KiB):
+    // 1. Valid stack frame with `immutable_teb = true` (`TEB32.StackLimit <= ESP <= EBP < StackBase`)
+    //    sets `ebp_guarded == 1` and `ebp_not_stack == 0`; `immutable_teb = false` (Linux) emits
+    //    no guard (`ebp_guarded == 0`).
     for use_teb in [true, false] {
         let (_g, mut x) = x86_with(Options {
             policy: Policy::Proven,
@@ -3976,10 +3982,12 @@ fn i386_ebp_stack_guard_relaxes_stack_and_recompiles_fpo_traps() {
             ..Options::default()
         });
         let teb = MEM + 0x100;
+        let stack_limit = MEM + 0x200;
         let esp = MEM + 0x400;
         let ebp = MEM + 0x480;
         let stack_base = MEM + 0x800;
         x.put32(teb + 4, stack_base);
+        x.put32(teb + 8, stack_limit);
         x.put32(ebp + 8, 20);
         x.put32(ebp - 4, 0);
         let (stop, st) = x.run(code, &|s| {
@@ -3991,66 +3999,76 @@ fn i386_ebp_stack_guard_relaxes_stack_and_recompiles_fpo_traps() {
         done(&stop);
         assert_eq!(st.gpr[EAX], 42, "use_teb={use_teb}: (20 + CF=1) * 2");
         assert_eq!(x.get32(ebp - 4), 21, "use_teb={use_teb}");
+        assert_eq!(x.f.cache.stats.compiles.load(Relaxed), 1);
         assert_eq!(
-            x.f.cache
-                .stats
-                .compiles
-                .load(core::sync::atomic::Ordering::Relaxed),
-            1,
-            "use_teb={use_teb}: valid stack frame must not trap/recompile"
+            x.f.cache.stats.ebp_guarded.load(Relaxed),
+            u64::from(use_teb),
+            "use_teb={use_teb}: ebp_guarded counter"
         );
+        assert_eq!(x.f.cache.stats.ebp_not_stack.load(Relaxed), 0);
     }
 
-    // 2. FPO / out-of-bounds cases: each must trap ONCE to `EbpNotStack`, recompile
-    //    with `ebp_stack_guard = false`, preserve incoming CF=1, and never re-trap.
+    // 2. FPO / out-of-bounds / coroutine-stack cases: each must trap ONCE to
+    //    `EbpNotStack`, recompile with `ebp_stack_guard = false`, preserve incoming
+    //    CF=1, and never re-trap.
     let teb = MEM + 0x100;
-    let fpo_cases: &[(&str, bool, u32, u32, u32, u32)] = &[
-        // (name, use_teb, teb_base, stack_base, esp, ebp)
+    let fpo_cases: &[(&str, u32, u32, u32, u32, u32)] = &[
+        // (name, teb_base, stack_limit, stack_base, esp, ebp)
         (
             "above_stack_base",
-            true,
             teb,
+            MEM + 0x200,
             MEM + 0x500,
             MEM + 0x400,
             MEM + 0x700,
         ),
         (
             "below_esp",
-            true,
             teb,
+            MEM + 0x200,
             MEM + 0x800,
             MEM + 0x600,
             MEM + 0x480,
         ),
         (
             "ebp_eq_esp_neg_off",
-            true,
             teb,
+            MEM + 0x200,
             MEM + 0x800,
             MEM + 0x480,
             MEM + 0x480,
         ),
         (
             "fiber_esp_gt_stack_base",
-            true,
             teb,
+            MEM + 0x200,
             MEM + 0x300,
             MEM + 0x600,
             MEM + 0x480,
         ),
-        ("null_teb", true, 0, MEM + 0x800, MEM + 0x400, MEM + 0x480),
-        ("linux_below_esp", false, 0, 0, MEM + 0x600, MEM + 0x480),
+        // Custom coroutine stack below a heap object sitting below `TEB32.StackBase`:
+        // `ESP < TEB32.StackLimit <= EBP < TEB32.StackBase` MUST trap!
+        (
+            "esp_below_stack_limit",
+            teb,
+            MEM + 0x500,
+            MEM + 0x800,
+            MEM + 0x400,
+            MEM + 0x600,
+        ),
+        ("null_teb", 0, 0, MEM + 0x800, MEM + 0x400, MEM + 0x480),
     ];
-    for &(name, use_teb, teb_addr, stack_base, esp, ebp) in fpo_cases {
+    for &(name, teb_addr, stack_limit, stack_base, esp, ebp) in fpo_cases {
         let (_g, mut x) = x86_with(Options {
             policy: Policy::Proven,
             relax_stack_tso: true,
             ebp_stack_guard: true,
-            immutable_teb: use_teb,
+            immutable_teb: true,
             ..Options::default()
         });
         if teb_addr != 0 {
             x.put32(teb_addr + 4, stack_base);
+            x.put32(teb_addr + 8, stack_limit);
         }
         x.put32(ebp + 8, 30);
         x.put32(ebp - 4, 0);
@@ -4063,14 +4081,15 @@ fn i386_ebp_stack_guard_relaxes_stack_and_recompiles_fpo_traps() {
         done(&stop);
         assert_eq!(st.gpr[EAX], 62, "{name}: (30 + CF=1) * 2");
         assert_eq!(x.get32(ebp - 4), 31, "{name}");
-        let compiles_after_first =
-            x.f.cache
-                .stats
-                .compiles
-                .load(core::sync::atomic::Ordering::Relaxed);
         assert_eq!(
-            compiles_after_first, 2,
+            x.f.cache.stats.compiles.load(Relaxed),
+            2,
             "{name}: expected exactly 1 guarded compile + 1 TSO recompile"
+        );
+        assert_eq!(
+            x.f.cache.stats.ebp_not_stack.load(Relaxed),
+            1,
+            "{name}: expected exactly 1 EbpNotStack trap"
         );
         // Second execution with same FPO EBP must hit cached TSO region (0 new compiles).
         x.put32(ebp + 8, 50);
@@ -4083,13 +4102,11 @@ fn i386_ebp_stack_guard_relaxes_stack_and_recompiles_fpo_traps() {
         done(&stop2);
         assert_eq!(st2.gpr[EAX], 102, "{name} rerun");
         assert_eq!(
-            x.f.cache
-                .stats
-                .compiles
-                .load(core::sync::atomic::Ordering::Relaxed),
+            x.f.cache.stats.compiles.load(Relaxed),
             2,
             "{name}: must never re-trap after TSO recompile"
         );
+        assert_eq!(x.f.cache.stats.ebp_not_stack.load(Relaxed), 1);
         // Even after cache invalidation, `ebp_not_stack` persists (1 compile, 0 traps).
         let (stop3, st3) = x.run(code, &|s| {
             s.gpr[X86_ESP] = u64::from(esp);
@@ -4100,23 +4117,22 @@ fn i386_ebp_stack_guard_relaxes_stack_and_recompiles_fpo_traps() {
         done(&stop3);
         assert_eq!(st3.gpr[EAX], 102, "{name} run after inval");
         assert_eq!(
-            x.f.cache
-                .stats
-                .compiles
-                .load(core::sync::atomic::Ordering::Relaxed),
+            x.f.cache.stats.compiles.load(Relaxed),
             3,
             "{name}: ebp_not_stack must persist across invalidation"
         );
+        assert_eq!(x.f.cache.stats.ebp_not_stack.load(Relaxed), 1);
     }
 
     // 3. 32-bit wraparound edges near `0x0` and `0xFFFF_FFF0` (faulting guest mem,
     //    verifying guard rejects wraparound BEFORE executing relaxed loads):
-    for (name, esp, ebp, stack_base) in [
-        ("wrap_near_zero", 0u32, 2u32, 0x1000u32),
+    for (name, esp, ebp, stack_limit, stack_base) in [
+        ("wrap_near_zero", 0u32, 2u32, 0u32, 0x1000u32),
         (
             "wrap_near_u32_max",
             0xffff_ffe0u32,
             0xffff_fff8u32,
+            0xffff_f000u32,
             0xffff_ffffu32,
         ),
     ] {
@@ -4128,6 +4144,7 @@ fn i386_ebp_stack_guard_relaxes_stack_and_recompiles_fpo_traps() {
             ..Options::default()
         });
         x.put32(teb + 4, stack_base);
+        x.put32(teb + 8, stack_limit);
         let (stop, _) = x.run(code, &|s| {
             s.gpr[X86_ESP] = u64::from(esp);
             s.gpr[EBP] = u64::from(ebp);
@@ -4144,12 +4161,145 @@ fn i386_ebp_stack_guard_relaxes_stack_and_recompiles_fpo_traps() {
             "{name}: expected guest Access fault after TSO recompile, got {stop:?}"
         );
         assert_eq!(
-            x.f.cache
-                .stats
-                .compiles
-                .load(core::sync::atomic::Ordering::Relaxed),
+            x.f.cache.stats.compiles.load(Relaxed),
             2,
             "{name}: wrap edge must trap guard and recompile to TSO before faulting"
         );
+    }
+
+    // 4. Prologue (`push ebp; mov ebp, esp; sub esp, 0x20; mov [ebp-4], eax; mov ecx, [ebp+8]`):
+    //    zero runtime guard (`ebp_guarded == 0`, `ebp_sp_relaxed == 1`), works even with null TEB!
+    {
+        let (_g, mut x) = x86_with(Options {
+            policy: Policy::Proven,
+            relax_stack_tso: true,
+            ebp_stack_guard: true,
+            immutable_teb: true,
+            ..Options::default()
+        });
+        let prologue: &[u8] = &[
+            0x55, // push ebp
+            0x89, 0xe5, // mov ebp, esp
+            0x83, 0xec, 0x20, // sub esp, 0x20
+            0x89, 0x45, 0xfc, // mov [ebp-4], eax
+            0x8b, 0x4d, 0x08, // mov ecx, [ebp+8]
+        ];
+        let esp0 = MEM + 0x500;
+        x.put32(esp0 + 4, 0x1234_5678); // [ebp+8] after `push ebp; mov ebp, esp`
+        let (stop, st) = x.run(prologue, &|s| {
+            s.gpr[EAX] = 0xdead_beef;
+            s.gpr[X86_ESP] = u64::from(esp0);
+            s.gpr[EBP] = 0; // FPO/zero entry EBP must NOT trap!
+            s.seg_base = [0, 0];
+        });
+        done(&stop);
+        assert_eq!(st.gpr[ECX], 0x1234_5678);
+        assert_eq!(x.get32(esp0 - 8), 0xdead_beef);
+        assert_eq!(x.f.cache.stats.ebp_guarded.load(Relaxed), 0);
+        assert_eq!(x.f.cache.stats.ebp_sp_relaxed.load(Relaxed), 1);
+        assert_eq!(x.f.cache.stats.ebp_not_stack.load(Relaxed), 0);
+    }
+
+    // 5. Epilogue (`mov eax, [ebp-4]; mov [ebp-8], eax; leave`) + `lea` region:
+    //    both execute cleanly with `ebp_guarded == 1` and 0 traps on a valid TEB32 stack.
+    {
+        let (_g, mut x) = x86_with(Options {
+            policy: Policy::Proven,
+            relax_stack_tso: true,
+            ebp_stack_guard: true,
+            immutable_teb: true,
+            ..Options::default()
+        });
+        let epilogue: &[u8] = &[
+            0x8b, 0x45, 0xfc, // mov eax, [ebp-4]
+            0x89, 0x45, 0xf8, // mov [ebp-8], eax
+            0xc9, // leave
+        ];
+        let esp = MEM + 0x400;
+        let ebp = MEM + 0x480;
+        x.put32(teb + 4, MEM + 0x800);
+        x.put32(teb + 8, MEM + 0x200);
+        x.put32(ebp - 4, 77);
+        x.put32(ebp, 0x5555_6666); // saved caller ebp popped by `leave`
+        let (stop, st) = x.run(epilogue, &|s| {
+            s.gpr[X86_ESP] = u64::from(esp);
+            s.gpr[EBP] = u64::from(ebp);
+            s.seg_base = [u64::from(teb), 0];
+        });
+        done(&stop);
+        assert_eq!(st.gpr[EAX], 77);
+        assert_eq!(st.gpr[EBP], 0x5555_6666);
+        assert_eq!(st.gpr[X86_ESP], u64::from(ebp + 4));
+        assert_eq!(x.get32(ebp - 8), 77);
+        assert_eq!(x.f.cache.stats.ebp_guarded.load(Relaxed), 1);
+        assert_eq!(x.f.cache.stats.ebp_not_stack.load(Relaxed), 0);
+    }
+    {
+        let (_g, mut x) = x86_with(Options {
+            policy: Policy::Proven,
+            relax_stack_tso: true,
+            ebp_stack_guard: true,
+            immutable_teb: true,
+            ..Options::default()
+        });
+        let lea_code: &[u8] = &[
+            0x8d, 0x45, 0xf0, // lea eax, [ebp-0x10]
+            0x89, 0x08, // mov [eax], ecx
+            0x8b, 0x55, 0xec, // mov edx, [ebp-0x14]
+            0x89, 0x55, 0xe8, // mov [ebp-0x18], edx
+        ];
+        let esp = MEM + 0x400;
+        let ebp = MEM + 0x480;
+        x.put32(teb + 4, MEM + 0x800);
+        x.put32(teb + 8, MEM + 0x200);
+        x.put32(ebp - 0x14, 99);
+        let (stop, st) = x.run(lea_code, &|s| {
+            s.gpr[ECX] = 123;
+            s.gpr[X86_ESP] = u64::from(esp);
+            s.gpr[EBP] = u64::from(ebp);
+            s.seg_base = [u64::from(teb), 0];
+        });
+        done(&stop);
+        assert_eq!(st.gpr[EDX], 99);
+        assert_eq!(x.get32(ebp - 0x10), 123);
+        assert_eq!(x.get32(ebp - 0x18), 99);
+        assert_eq!(x.f.cache.stats.ebp_guarded.load(Relaxed), 1);
+        assert_eq!(x.f.cache.stats.ebp_not_stack.load(Relaxed), 0);
+    }
+
+    // 6. `hot #5` (`add ebp, 4; add eax, [ebp]; dec ecx; jnz -9`): loop mutates EBP,
+    //    so it must NOT emit a guard (`ebp_guarded == 0`, `ebp_not_stack == 0`) even on heap EBP.
+    {
+        let (_g, mut x) = x86_with(Options {
+            policy: Policy::Proven,
+            relax_stack_tso: true,
+            ebp_stack_guard: true,
+            immutable_teb: true,
+            in_region_loops: true,
+            ..Options::default()
+        });
+        let hot5: &[u8] = &[
+            0x83, 0xc5, 0x04, // add ebp, 4
+            0x03, 0x45, 0x00, // add eax, [ebp]
+            0x49, // dec ecx
+            0x75, 0xf7, // jnz -9
+        ];
+        let arr = MEM + 0x600;
+        for i in 1..=4u32 {
+            x.put32(arr + i * 4, i * 10);
+        }
+        x.put32(teb + 4, MEM + 0x500);
+        x.put32(teb + 8, MEM + 0x200);
+        let (stop, st) = x.run(hot5, &|s| {
+            s.gpr[EAX] = 0;
+            s.gpr[ECX] = 4;
+            s.gpr[X86_ESP] = u64::from(MEM + 0x400);
+            s.gpr[EBP] = u64::from(arr); // heap pointer > StackBase!
+            s.seg_base = [u64::from(teb), 0];
+        });
+        done(&stop);
+        assert_eq!(st.gpr[EAX], 100);
+        assert_eq!(x.f.cache.stats.ebp_guarded.load(Relaxed), 0);
+        assert_eq!(x.f.cache.stats.ebp_not_stack.load(Relaxed), 0);
     }
 }

@@ -275,6 +275,11 @@ pub struct Compiled {
     pub extra_spans: crate::ir::ExtraSpans,
     /// True iff the region lowered at least one static RO jump table (`B1a`).
     pub has_jump_table: bool,
+    /// True iff this region emits a 32-bit `Func::ebp_stack_guard` runtime guard.
+    pub has_ebp_guard: bool,
+    /// True iff this region relaxed at least one `[ebp±k]` access via `sp_track`
+    /// (zero runtime guard, e.g. after `push ebp; mov ebp, esp`).
+    pub has_ebp_sp_relaxed: bool,
 }
 
 impl Compiled {
@@ -753,6 +758,8 @@ fn assemble(
         flag_dep_targets: f.flag_dep_targets.clone(),
         extra_spans: f.extra_spans,
         has_jump_table: !f.jump_tables.is_empty(),
+        has_ebp_guard: f.ebp_stack_guard.is_some(),
+        has_ebp_sp_relaxed: f.ebp_sp_relaxed,
     })
 }
 

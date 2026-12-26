@@ -129,13 +129,24 @@ impl ArmorX86 {
         // `DIFFFUZZ_FORWARD=0`: no `tso_forward` load reuse under `Proven`.
         opts.tso_forward = std::env::var_os("DIFFFUZZ_FORWARD").is_none_or(|v| v != "0");
         // `DIFFFUZZ_LOOPS=1`: the WoW64 region options (in-region loops,
-        // indirect ICs, inline L1, inline RAS), so loop lowering is fuzzed too.
+        // indirect ICs, inline L1, inline RAS, stack/EBP relaxation), so loop
+        // lowering and the TEB32-guarded EBP fast path are fuzzed too.
         if std::env::var_os("DIFFFUZZ_LOOPS").is_some() {
             opts.in_region_loops = true;
             opts.indirect_ic = true;
             opts.inline_l1_indirect = true;
             // `DIFFFUZZ_RAS=0`: the glue return stack instead.
             opts.inline_ras = std::env::var_os("DIFFFUZZ_RAS").is_none_or(|v| v != "0");
+        }
+        // `DIFFFUZZ_STACK_TSO=1` (or `DIFFFUZZ_LOOPS` under `Proven`): fuzz
+        // 32-bit `StackRelaxed` + `ebp_stack_guard` (`TEB32` bounds).
+        if std::env::var_os("DIFFFUZZ_STACK_TSO").is_some_and(|v| v == "1")
+            || (policy == armor_core::policy::Policy::Proven
+                && std::env::var_os("DIFFFUZZ_LOOPS").is_some()
+                && std::env::var_os("DIFFFUZZ_STACK_TSO").is_none_or(|v| v != "0"))
+        {
+            opts.relax_stack_tso = true;
+            opts.immutable_teb = true;
         }
         // `DIFFFUZZ_WRAP_GUARD=1`: the WoW64 DLL's i386 `[x + d]` fold, behind
         // the guards it promises (`Options::wrap_guard`): no access at

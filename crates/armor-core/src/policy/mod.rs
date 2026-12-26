@@ -1086,8 +1086,10 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
     }
 
     debug_assert!(f.stack_accesses.is_sorted());
+    debug_assert!(f.ebp_accesses.is_sorted());
     debug_assert!(f.memcpy_accesses.is_sorted());
     debug_assert!(f.nontemporal_stores.is_sorted());
+    f.ebp_sp_relaxed = false;
     // Pass 2: track active SP bounds, escapes, and classify every guest access.
     let mut prov = core::mem::take(&mut f.provenance);
     prov.clear();
@@ -1281,6 +1283,21 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                 } else if relax.stack_tso && !listed && f.stack_accesses.binary_search(&v).is_ok() {
                     // FEX keeps a listed access TSO whatever its class.
                     Some(Provenance::StackRelaxed)
+                } else if x86
+                    && relax.stack_tso
+                    && relax.ebp_stack_guard
+                    && !listed
+                    && f.ebp_accesses.binary_search(&v).is_ok()
+                    && match sp_track[addr.0 as usize] {
+                        Some(SpTrack::Host(_)) if guest_base != 0 => true,
+                        Some(SpTrack::Guest(_)) if guest_base == 0 => true,
+                        _ => false,
+                    }
+                {
+                    // Prologue `[ebp±k]` after `mov ebp, esp`: `EBP` is proven
+                    // SP-derived in-region, so it relaxes with zero runtime guard.
+                    f.ebp_sp_relaxed = true;
+                    Some(Provenance::StackRelaxed)
                 } else if relax.memcpy_tso && !listed && f.memcpy_accesses.binary_search(&v).is_ok()
                 {
                     // FEX keeps a listed access TSO whatever its class.
@@ -1386,7 +1403,13 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
     }
     f.provenance = prov;
     f.ebp_stack_guard = None;
-    if x86 && relax.stack_tso && relax.ebp_stack_guard && !relax.single_thread && !relax.hw_tso {
+    if x86
+        && relax.stack_tso
+        && relax.ebp_stack_guard
+        && relax.immutable_teb
+        && !relax.single_thread
+        && !relax.hw_tso
+    {
         apply_ebp_stack_guard(f, hints, &const_val, &sp_track, &preds, relax);
     }
     fence_listed(f, &fenced);
@@ -1402,11 +1425,19 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
     };
 }
 
-/// Relax invariant 32-bit `[ebp±k]` accesses to `Ordering::Plain` (`StackRelaxed`)
-/// behind a flag-free, wrap-proof runtime stack-bounds guard (`Func::ebp_stack_guard`).
-/// Strictly disqualifies any region that writes `EBP`, uses `EBP` as non-address data
-/// (`lea`, `mov r, ebp`, `push ebp`, etc.), contains atomics/fences, or has unbounded
-/// upward `ESP` motion before an `[ebp±k]` access.
+/// Relax entry-`EBP` 32-bit `[ebp±k]` accesses (`Func::ebp_accesses`) to
+/// `Ordering::Plain` (`StackRelaxed`) behind a flag-free, wrap-proof runtime
+/// stack-bounds guard (`Func::ebp_stack_guard`).
+///
+/// - Only syntactic `[ebp±k]` operands (`Func::ebp_accesses`) backed by entry
+///   `GetReg(EBP)` are candidates, so `lea eax, [ebp-k]; mov [eax], ...` keeps
+///   `[eax]` strictly `Tso` while `[ebp±k]` in the same region relaxes.
+/// - Prologues (`push ebp; mov ebp, esp`) are already relaxed with zero guard
+///   in Pass 2 via `sp_track`.
+/// - Epilogues (`...; leave; ret` / `pop ebp; ret`) qualify because pre-`leave`
+///   `[ebp±k]` accesses use untouched `GetReg(EBP)` and post-`leave` accesses do
+///   not; loop back-edges that mutate `EBP` (e.g. FPO `add ebp, 4`) stay
+///   strictly disqualified.
 fn apply_ebp_stack_guard(
     f: &mut Func,
     hints: &PolicyHints<'_>,
@@ -1415,6 +1446,9 @@ fn apply_ebp_stack_guard(
     preds: &[u32],
     relax: Relax,
 ) {
+    if f.ebp_accesses.is_empty() {
+        return;
+    }
     const MAX_EBP_OFF: i64 = 4096;
     const EBP: Gpr = Gpr(5);
     let guest_sp_off = |t: Option<SpTrack>| match t {
@@ -1427,7 +1461,8 @@ fn apply_ebp_stack_guard(
     let rbp_idx = EBP.0 as usize;
     let sp_idx = crate::state::X86_ESP;
 
-    // 1. Disqualify if EBP is modified in any exit/snapshot, or if any atomic/fence exists.
+    // 1. Disqualify if any atomic/fence exists, or if a loop back-edge mutates
+    //    `EBP` (e.g. FPO `add ebp, 4`) or moves `ESP` away from entry.
     let mut has_loop = false;
     let mut saw_get_ebp = false;
     for b in &f.blocks {
@@ -1438,39 +1473,36 @@ fn apply_ebp_stack_guard(
                 _ => {}
             }
         }
-        if let Some(Term::Exit { kind, state }) = &b.term {
+        if let Some(Term::Exit {
+            kind:
+                ExitKind::Direct {
+                    target,
+                    backedge: true,
+                },
+            state,
+        }) = &b.term
+            && *target == f.pc
+        {
+            has_loop = true;
             if let Some(v) = state.gpr[rbp_idx]
                 && f.op(v) != Op::GetReg(EBP)
             {
                 return;
             }
-            if let ExitKind::Direct {
-                target,
-                backedge: true,
-            } = kind
-                && *target == f.pc
+            if let Some(sv) = state.gpr[sp_idx]
+                && guest_sp_off(sp_track[sv.0 as usize]) != Some(0)
             {
-                has_loop = true;
-                if let Some(sv) = state.gpr[sp_idx]
-                    && guest_sp_off(sp_track[sv.0 as usize]) != Some(0)
-                {
-                    return;
-                }
+                return;
             }
         }
     }
     if !saw_get_ebp {
         return;
     }
-    for (_, snap) in &f.snapshots {
-        if let Some(v) = snap.gpr[rbp_idx]
-            && f.op(v) != Op::GetReg(EBP)
-        {
-            return;
-        }
-    }
 
-    // 2. Track affine `EBP + const` values (mirroring `sp_track` for `Mode::X86`).
+    // 2. Track affine entry-`GetReg(EBP) + const` values (mirroring `sp_track`).
+    //    Any `[ebp±k]` after `pop ebp`/`leave`/`mov ebp, ...` derives from the
+    //    new `EBP` value (not `GetReg(EBP)`), so `ebp_track` stays `None` (`Tso`).
     let mut ebp_track: Vec<Option<SpTrack>> = alloc::vec![None; n];
     for b in &f.blocks {
         for &v in &b.insts {
@@ -1558,85 +1590,8 @@ fn apply_ebp_stack_guard(
         }
     }
 
-    // 3. Disqualify if any `ebp_track` value has ANY non-memory-base use (catches
-    //    `lea r, [ebp±k]`, `mov r, ebp`, `push ebp`, `cmp ebp, ...`, escapes, etc.).
-    let is_ebp = |v: Value| ebp_track[v.0 as usize].is_some();
-    for b in &f.blocks {
-        for &v in &b.insts {
-            let vi = v.0 as usize;
-            if ebp_track[vi].is_some() {
-                continue;
-            }
-            match f.insts[vi].op {
-                Op::Load { .. } | Op::CondLoad { .. } => {}
-                Op::Store { v: val, .. } => {
-                    if is_ebp(val) {
-                        return;
-                    }
-                }
-                Op::MaskMovQ { data, mask, .. } => {
-                    if is_ebp(data) || is_ebp(mask) {
-                        return;
-                    }
-                }
-                Op::Store256 { lo, hi, .. } => {
-                    if is_ebp(lo) || is_ebp(hi) {
-                        return;
-                    }
-                }
-                Op::VMaskStore { mask, data, .. } => {
-                    if is_ebp(mask) || is_ebp(data) {
-                        return;
-                    }
-                }
-                op => {
-                    if op.args().any(is_ebp) {
-                        return;
-                    }
-                }
-            }
-        }
-        match &b.term {
-            Some(Term::Br(_, args)) => {
-                if args.iter().copied().any(is_ebp) {
-                    return;
-                }
-            }
-            Some(Term::BrIf { cond, .. }) => {
-                if is_ebp(*cond) {
-                    return;
-                }
-            }
-            Some(Term::Exit { kind, state }) => {
-                match kind {
-                    ExitKind::Indirect(v)
-                    | ExitKind::CallIndirect { target: v, .. }
-                    | ExitKind::Ret(v)
-                        if is_ebp(*v) =>
-                    {
-                        return;
-                    }
-                    _ => {}
-                }
-                for (i, opt_v) in state.gpr.iter().enumerate() {
-                    if i != rbp_idx && opt_v.is_some_and(is_ebp) {
-                        return;
-                    }
-                }
-            }
-            None => {}
-        }
-    }
-    for (_, snap) in &f.snapshots {
-        for (i, opt_v) in snap.gpr.iter().enumerate() {
-            if i != rbp_idx && opt_v.is_some_and(is_ebp) {
-                return;
-            }
-        }
-    }
-
-    // 4. Track exact upper bound on guest `ESP` (`esp_entry`) across all paths
-    //    (independent of `rsp_escaped`) and collect candidate `[ebp±k]` TSO accesses.
+    // 3. Track exact upper bound on guest `ESP` (`esp_entry`) across all paths
+    //    and collect candidate `[ebp±k]` TSO accesses in `Func::ebp_accesses`.
     let mut esp_entry: Vec<Option<i64>> = alloc::vec![None; nb];
     let mut esp_seen: Vec<u32> = alloc::vec![0; nb];
     let mut pc_entry: Vec<u64> = alloc::vec![f.pc; nb];
@@ -1644,7 +1599,7 @@ fn apply_ebp_stack_guard(
         esp_entry[0] = Some(0);
         esp_seen[0] = preds[0];
     }
-    let mut cands: Vec<(Value, u64)> = Vec::new();
+    let mut cands: Vec<(Value, u64, bool)> = Vec::new();
     let mut min_off: i64 = 0;
     let mut max_end: i64 = 0;
     let mut max_esp_up: i64 = 0;
@@ -1704,16 +1659,17 @@ fn apply_ebp_stack_guard(
                 Op::VMaskStore { addr, ord, .. } => Some((addr, 16, false, ord)),
                 _ => None,
             };
-            if let Some((addr, size, is_load, ord)) = access {
+            if let Some((addr, size, is_load, ord)) = access
+                && ord == Ordering::Tso
+                && size > 0
+                && f.ebp_accesses.binary_search(&v).is_ok()
+            {
                 let off_opt = match ebp_track[addr.0 as usize] {
                     Some(SpTrack::Host(o)) if guest_base != 0 => Some(o),
                     Some(SpTrack::Guest(o)) if guest_base == 0 => Some(o),
                     _ => None,
                 };
-                if let Some(off) = off_opt
-                    && ord == Ordering::Tso
-                    && size > 0
-                {
+                if let Some(off) = off_opt {
                     let listed = !hints.volatile_ranges.is_empty()
                         && find_range(hints.volatile_ranges, pc, 1).is_some();
                     if listed {
@@ -1737,7 +1693,7 @@ fn apply_ebp_stack_guard(
                     min_off = min_off.min(off);
                     max_end = max_end.max(end);
                     max_esp_up = max_esp_up.max(cur_sp.max(0));
-                    cands.push((v, pc));
+                    cands.push((v, pc, !is_load));
                 }
             }
         }
@@ -1766,7 +1722,8 @@ fn apply_ebp_stack_guard(
         }
     }
 
-    let min_cands = if has_loop && relax.in_region_loops {
+    let any_store = cands.iter().any(|&(_, _, is_store)| is_store);
+    let min_cands = if (has_loop && relax.in_region_loops) || any_store {
         1
     } else {
         2
@@ -1778,9 +1735,8 @@ fn apply_ebp_stack_guard(
         min_off: min_off as i32,
         max_end: max_end as i32,
         max_esp_up: max_esp_up as i32,
-        use_teb: relax.immutable_teb,
     });
-    for (v, pc) in cands {
+    for (v, pc, _) in cands {
         match &mut f.insts[v.0 as usize].op {
             Op::Load { ord, .. }
             | Op::Store { ord, .. }
@@ -5183,12 +5139,27 @@ mod tests {
         assert_eq!(g.min_off, -16);
         assert_eq!(g.max_end, 12);
         assert_eq!(g.max_esp_up, 8);
-        assert!(g.use_teb);
         assert!(access_ords(&f).iter().all(|&(_, o)| o == Ordering::Plain));
         assert!(
             f.provenance
                 .iter()
                 .all(|r| r.why == Provenance::StackRelaxed)
+        );
+        // Without `immutable_teb` (Linux i386), guarded entry-EBP stays strictly OFF.
+        let f_no_teb = run(
+            &ok,
+            Policy::Proven,
+            Relax {
+                immutable_teb: false,
+                ..on
+            },
+            &PolicyHints::EMPTY,
+        );
+        assert!(f_no_teb.ebp_stack_guard.is_none());
+        assert!(
+            access_ords(&f_no_teb)
+                .iter()
+                .all(|&(_, o)| o == Ordering::Tso)
         );
 
         // 2. Policy::Strict and relax.stack_tso == false MUST stay Tso:
@@ -5215,19 +5186,16 @@ mod tests {
                 .all(|&(_, o)| o == Ordering::Tso)
         );
 
-        // 3. Static disqualifiers: EBP written (`add ebp, 4`), `lea eax, [ebp-4]`,
-        //    `mov eax, ebp`, `push ebp`, `lock add`, `mfence`, non-constant `add esp, ebx`,
-        //    and single non-loop `[ebp+8]` access MUST NOT set `ebp_stack_guard`.
+        // 3. Static disqualifiers: FPO loop mutating EBP (`add ebp, 4; ...; jnz`),
+        //    `lock add`, `mfence`, non-constant `add esp, ebx`, and single non-loop
+        //    `[ebp+8]` load MUST NOT set `ebp_stack_guard`.
         #[rustfmt::skip]
         let bad_cases: &[(&str, &[u8])] = &[
-            ("add_ebp_4", &[0x8b, 0x45, 0x08, 0x89, 0x45, 0xfc, 0x83, 0xc5, 0x04]),
-            ("lea_ebp", &[0x8b, 0x45, 0x08, 0x8d, 0x4d, 0xfc, 0x89, 0x45, 0xfc]),
-            ("mov_r_ebp", &[0x8b, 0x45, 0x08, 0x89, 0xe9, 0x89, 0x45, 0xfc]),
-            ("push_ebp", &[0x55, 0x8b, 0x45, 0x08, 0x89, 0x45, 0xfc]),
+            ("hot5_add_ebp_loop", &[0x83, 0xc5, 0x04, 0x8b, 0x45, 0x00, 0x49, 0x75, 0xf8]),
             ("lock_add", &[0x8b, 0x45, 0x08, 0xf0, 0x01, 0x06, 0x89, 0x45, 0xfc]),
             ("mfence", &[0x8b, 0x45, 0x08, 0x0f, 0xae, 0xf0, 0x89, 0x45, 0xfc]),
             ("non_const_esp", &[0x01, 0xdc, 0x8b, 0x45, 0x08, 0x89, 0x45, 0xfc]),
-            ("single_non_loop", &[0x8b, 0x45, 0x08]),
+            ("single_non_loop_load", &[0x8b, 0x45, 0x08]),
         ];
         for &(name, bytes) in bad_cases {
             let fb = run(bytes, Policy::Proven, on, &PolicyHints::EMPTY);
@@ -5235,9 +5203,104 @@ mod tests {
                 fb.ebp_stack_guard.is_none(),
                 "{name} should disqualify ebp_stack_guard"
             );
+            assert!(
+                access_ords(&fb).iter().all(|&(_, o)| o == Ordering::Tso),
+                "{name} must keep accesses Tso"
+            );
         }
 
-        // 4. Loop with 1 `[ebp+8]` access qualifies when `in_region_loops` is on.
+        // 4. Prologue (`push ebp; mov ebp, esp; sub esp, 0x20; mov [ebp-4], eax; mov ecx, [ebp+8]`):
+        //    relaxed via `sp_track` with ZERO runtime guard (`ebp_stack_guard == None`)!
+        #[rustfmt::skip]
+        let prologue = [
+            0x55,                   // push ebp
+            0x89, 0xe5,             // mov ebp, esp
+            0x83, 0xec, 0x20,       // sub esp, 0x20
+            0x89, 0x45, 0xfc,       // mov [ebp-4], eax
+            0x8b, 0x4d, 0x08,       // mov ecx, [ebp+8]
+        ];
+        let fp = run(&prologue, Policy::Proven, on, &PolicyHints::EMPTY);
+        assert!(
+            fp.ebp_stack_guard.is_none(),
+            "prologue should relax via sp_track with no runtime guard"
+        );
+        assert!(fp.ebp_sp_relaxed);
+        assert!(access_ords(&fp).iter().all(|&(_, o)| o == Ordering::Plain));
+        let fp_strict = run(&prologue, Policy::Strict, on, &PolicyHints::EMPTY);
+        assert!(!fp_strict.ebp_sp_relaxed);
+        assert!(
+            access_ords(&fp_strict)
+                .iter()
+                .all(|&(_, o)| o == Ordering::Tso)
+        );
+        let fp_nostack = run(
+            &prologue,
+            Policy::Proven,
+            Relax {
+                stack_tso: false,
+                ..on
+            },
+            &PolicyHints::EMPTY,
+        );
+        assert!(!fp_nostack.ebp_sp_relaxed);
+        assert!(
+            !fp_nostack
+                .provenance
+                .iter()
+                .any(|r| r.why == Provenance::StackRelaxed)
+        );
+        // `[ebp+8]` is above `entry_esp` (cannot be `PROOF_LOCAL_STACK`), so it stays `Tso`.
+        assert_eq!(access_ords(&fp_nostack).last().unwrap().1, Ordering::Tso);
+
+        // 5. Epilogue (`mov eax, [ebp-4]; mov [ebp-8], eax; leave; ret`):
+        //    pre-`leave` `[ebp-4]`/`[ebp-8]` relax behind guard; `leave`/`ret` unaffected.
+        #[rustfmt::skip]
+        let epilogue = [
+            0x8b, 0x45, 0xfc,       // mov eax, [ebp-4]
+            0x89, 0x45, 0xf8,       // mov [ebp-8], eax
+            0xc9,                   // leave
+            0xc3,                   // ret
+        ];
+        let fe = run(&epilogue, Policy::Proven, on, &PolicyHints::EMPTY);
+        let ge = fe
+            .ebp_stack_guard
+            .expect("epilogue must set ebp_stack_guard");
+        assert_eq!(ge.min_off, -8);
+        assert_eq!(ge.max_end, 0);
+        assert_eq!(ge.max_esp_up, 0);
+        assert!(access_ords(&fe).iter().all(|&(_, o)| o == Ordering::Plain));
+
+        // 6. `lea eax, [ebp-0x10]; mov [eax], ecx; mov edx, [ebp-0x14]; mov [ebp-0x18], edx`:
+        //    direct `[ebp-0x14]`/`[ebp-0x18]` relax behind guard while `[eax]` stays STRICTLY `Tso`!
+        #[rustfmt::skip]
+        let lea_case = [
+            0x8d, 0x45, 0xf0,       // 0x1000: lea eax, [ebp-0x10]
+            0x89, 0x08,             // 0x1003: mov [eax], ecx       (MUST stay Tso!)
+            0x8b, 0x55, 0xec,       // 0x1005: mov edx, [ebp-0x14]  (Plain)
+            0x89, 0x55, 0xe8,       // 0x1008: mov [ebp-0x18], edx  (Plain)
+        ];
+        let fl_lea = run(&lea_case, Policy::Proven, on, &PolicyHints::EMPTY);
+        let gl = fl_lea
+            .ebp_stack_guard
+            .expect("lea region must guard direct [ebp±k]");
+        assert_eq!(gl.min_off, -0x18);
+        assert_eq!(gl.max_end, 0);
+        assert_eq!(
+            access_ords(&fl_lea),
+            [
+                (0x1003, Ordering::Tso),
+                (0x1005, Ordering::Plain),
+                (0x1008, Ordering::Plain),
+            ]
+        );
+
+        // 7. Single non-loop `[ebp-4]` store qualifies; single load does not (checked above).
+        let single_store = [0x89, 0x45, 0xfc]; // mov [ebp-4], eax
+        let fs = run(&single_store, Policy::Proven, on, &PolicyHints::EMPTY);
+        assert!(fs.ebp_stack_guard.is_some());
+        assert_eq!(access_ords(&fs), [(0x1000, Ordering::Plain)]);
+
+        // 8. Loop with 1 `[ebp+8]` access qualifies when `in_region_loops` is on.
         #[rustfmt::skip]
         let loop1 = [
             0x03, 0x45, 0x08, // add eax, [ebp+8]
@@ -5248,7 +5311,7 @@ mod tests {
         assert!(fl.ebp_stack_guard.is_some());
         assert_eq!(access_ords(&fl), [(0x1000, Ordering::Plain)]);
 
-        // 5. Listed `/volatileMetadata` access stays Tso.
+        // 9. Listed `/volatileMetadata` access stays Tso while non-listed store relaxes.
         let vol = [AddrRange::new(0x1000, 0x1003)];
         let fv = run(
             &ok,
@@ -5259,8 +5322,10 @@ mod tests {
                 ..PolicyHints::EMPTY
             },
         );
-        // Only 1 remaining non-listed `[ebp-0x10]` access (< 2 non-loop threshold) -> no guard, both Tso.
-        assert!(fv.ebp_stack_guard.is_none());
-        assert!(access_ords(&fv).iter().all(|&(_, o)| o == Ordering::Tso));
+        assert!(fv.ebp_stack_guard.is_some());
+        assert_eq!(
+            access_ords(&fv),
+            [(0x1000, Ordering::Tso), (0x1006, Ordering::Plain)]
+        );
     }
 }
