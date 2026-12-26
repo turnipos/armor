@@ -1596,6 +1596,11 @@ pub struct Func {
     /// `Push`/`Pop`, `OpcodeDispatcher.h:1603`, `:2720-2746`). Only
     /// `Options::relax_stack_tso` reads it.
     pub stack_accesses: Vec<Value>,
+    /// Guest loads and stores emitted by `MOVS*`/`STOS*` string instructions
+    /// that lower as IR `Op::Load`/`Op::Store` (non-`REP` `movsb`/`movsw`/
+    /// `movsd`/`movsq` and `stosb`/`stosw`/`stosd`/`stosq`, plus `REP` fallback
+    /// forms), ascending. Only `Options::relax_memcpy_tso` reads it.
+    pub memcpy_accesses: Vec<Value>,
     /// Non-temporal stores (`MOVNTI`/`MOVNTQ`/`MOVNTPS`/`MOVNTPD`/`MOVNTDQ`/
     /// `VMOVNTPS`/`VMOVNTPD`/`VMOVNTDQ`), ascending: weakly ordered on x86
     /// (Intel SDM Vol. 3A §12.10.2) until `SFENCE`/`MFENCE`/`LOCK`, so
@@ -1674,6 +1679,7 @@ impl Func {
         self.guest_base = 0;
         self.x86_esp_after.clear();
         self.stack_accesses.clear();
+        self.memcpy_accesses.clear();
         self.nontemporal_stores.clear();
         self.unwindless_gapped.clear();
         self.x87_top = None;

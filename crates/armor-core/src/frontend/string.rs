@@ -117,15 +117,18 @@ impl Tr {
             M::Movsb | M::Movsw | M::Movsd | M::Movsq => {
                 let s = ptr(self, RSI);
                 let v = self.load(s, ty);
+                self.f.memcpy_accesses.push(v);
                 let d = ptr(self, RDI);
-                self.store(d, v);
+                let st = self.store(d, v);
+                self.f.memcpy_accesses.push(st);
                 advance(self, RSI);
                 advance(self, RDI);
             }
             M::Stosb | M::Stosw | M::Stosd | M::Stosq => {
                 let v = self.read_reg(i, acc)?;
                 let d = ptr(self, RDI);
-                self.store(d, v);
+                let st = self.store(d, v);
+                self.f.memcpy_accesses.push(st);
                 advance(self, RDI);
             }
             M::Lodsb | M::Lodsw | M::Lodsd | M::Lodsq => {

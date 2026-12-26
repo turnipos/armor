@@ -1079,6 +1079,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
     }
 
     debug_assert!(f.stack_accesses.is_sorted());
+    debug_assert!(f.memcpy_accesses.is_sorted());
     debug_assert!(f.nontemporal_stores.is_sorted());
     // Pass 2: track active SP bounds, escapes, and classify every guest access.
     let mut prov = core::mem::take(&mut f.provenance);
@@ -1273,6 +1274,10 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
                 } else if relax.stack_tso && !listed && f.stack_accesses.binary_search(&v).is_ok() {
                     // FEX keeps a listed access TSO whatever its class.
                     Some(Provenance::StackRelaxed)
+                } else if relax.memcpy_tso && !listed && f.memcpy_accesses.binary_search(&v).is_ok()
+                {
+                    // FEX keeps a listed access TSO whatever its class.
+                    Some(Provenance::MemcpyRelaxed)
                 } else if relax.vector_tso && is_vector && !listed {
                     // FEX keeps a listed access TSO whatever its class.
                     Some(Provenance::VectorRelaxed)
@@ -3724,6 +3729,82 @@ mod tests {
             assert_eq!((ld, st, dmb), (0, 0, 0));
             assert_eq!(plain.relaxed.len(), 1);
             assert_eq!(plain.relaxed[0].why, Provenance::MemcpyRelaxed);
+        }
+    }
+
+    #[test]
+    fn relax_memcpy_tso_relaxes_non_rep_movs_and_stos_under_proven_only() {
+        // Non-REP movsb (0xa4), movsw (0x66 0xa5), movsd (0xa5), stosd (0xab), stosb (0xaa)
+        for (code, pc, expected_accesses) in [
+            (&[0xa4, 0x90][..], 0x1000u64, 2usize), // movsb; nop (load + store)
+            (&[0x66, 0xa5, 0x90][..], 0x2000, 2),   // movsw; nop (load + store)
+            (&[0xa5, 0x90][..], 0x3000, 2),         // movsd; nop (load + store)
+            (&[0xab, 0x90][..], 0x4000, 1),         // stosd; nop (store)
+            (&[0xaa, 0x90][..], 0x5000, 1),         // stosb; nop (store)
+        ] {
+            for mode in [crate::Mode::X86, crate::Mode::X64] {
+                let compile = |policy, relax_memcpy_tso| {
+                    translate_with_hints(
+                        code,
+                        pc,
+                        &Options {
+                            mode,
+                            policy,
+                            relax_memcpy_tso,
+                            ..Options::default()
+                        },
+                        &|_| false,
+                        &PolicyHints::EMPTY,
+                    )
+                    .unwrap()
+                };
+                let strict = compile(Policy::Strict, true);
+                let no_relax = compile(Policy::Proven, false);
+                let relaxed = compile(Policy::Proven, true);
+                assert!(strict.relaxed.is_empty(), "{mode:?} strict");
+                assert!(no_relax.relaxed.is_empty(), "{mode:?} no_relax");
+                assert_eq!(strict.code, no_relax.code, "{mode:?} strict == no_relax");
+                let (sld, sst, _) = census(&strict.code);
+                assert_eq!(sld + sst, expected_accesses, "{mode:?} strict census");
+                let (rld, rst, rdmb) = census(&relaxed.code);
+                assert_eq!((rld, rst, rdmb), (0, 0, 0), "{mode:?} relaxed census");
+                let memcpy_provs: Vec<_> = relaxed
+                    .relaxed
+                    .iter()
+                    .filter(|r| r.why == Provenance::MemcpyRelaxed)
+                    .collect();
+                assert_eq!(
+                    memcpy_provs.len(),
+                    expected_accesses,
+                    "{mode:?}: {memcpy_provs:?}"
+                );
+            }
+        }
+        // cmpsb (0xa6), scasb (0xae), lodsb (0xac) MUST stay TSO even with relax_memcpy_tso=true.
+        for (code, pc) in [
+            (&[0xa6, 0x90][..], 0x6000u64),
+            (&[0xae, 0x90][..], 0x7000),
+            (&[0xac, 0x90][..], 0x8000),
+        ] {
+            let compiled = translate_with_hints(
+                code,
+                pc,
+                &Options {
+                    policy: Policy::Proven,
+                    relax_memcpy_tso: true,
+                    ..Options::default()
+                },
+                &|_| false,
+                &PolicyHints::EMPTY,
+            )
+            .unwrap();
+            assert!(
+                compiled.relaxed.is_empty(),
+                "pc={pc:#x}: {:?}",
+                compiled.relaxed
+            );
+            let (ld, st, _) = census(&compiled.code);
+            assert!(ld + st >= 1, "pc={pc:#x} expected TSO accesses");
         }
     }
 

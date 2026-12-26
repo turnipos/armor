@@ -180,10 +180,12 @@ pub struct Options {
     /// atomics, fences, or `REP` string ops, and has no effect under
     /// [`policy::Policy::Strict`].
     pub relax_vector_tso: bool,
-    /// Relax `REP MOVS`/`REP STOS` to `Ordering::Plain` (no `dmb ish`, plain
-    /// `ldr`/`str`) under [`policy::Policy::Proven`], matching FEX's
-    /// `FEX_MEMCPYSETTSOENABLED=0` (default `false`). No effect under
-    /// [`policy::Policy::Strict`].
+    /// Relax both `REP` and non-`REP` `MOVS`/`STOS` (`movsb`/`movsw`/`movsd`/
+    /// `movsq`, `stosb`/`stosw`/`stosd`/`stosq`) to `Ordering::Plain` (no
+    /// `dmb ish`, plain `ldr`/`str`) under [`policy::Policy::Proven`], matching
+    /// FEX's `FEX_MEMCPYSETTSOENABLED=0` (default `false`). Keeps `CMPS`/`SCAS`/
+    /// `LODS`, volatile-metadata listed accesses, and [`policy::Policy::Strict`]
+    /// at TSO.
     pub relax_memcpy_tso: bool,
     /// Relax non-atomic accesses through RSP/ESP (base or index register,
     /// and `push`/`pop`/`call`/`ret`/`enter`/`leave`/`pushad`/`popad`/
