@@ -13681,3 +13681,245 @@ fn tail_dedup_runtime_links_shrinks_icache_preserves_loops_and_diskcache() {
     c2.detach(t2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Regression for Skyrim SE startup crash `Internal("unbalanced trap stub")`:
+/// end-to-end execution on both `Mode::X64` and `Mode::X86` of sunk cold
+/// `CallDirect` and `Trap` (`int3`) arms containing `TsoChecked` (unwindless)
+/// loads and stores — exercising the hot skip path, the unaligned 16B-crossing
+/// inner `TrapBegin..TrapEnd` slow path, the inner `FaultBegin..FaultEnd` fault
+/// path, and the cold `int3` breakpoint trap path.
+#[test]
+fn sunk_cold_call_and_trap_arms_with_tso_checked_execute_and_fault_exact() {
+    use armor_runtime::hints::ModuleHints;
+    let _g = lock();
+
+    // 1. 64-bit (`Mode::X64`) with unwindless `no_unwind_ranges` (`TsoChecked`!):
+    //  0: 85 c0              test eax, eax
+    //  2: 75 0b              jnz 15 (hot)
+    //  4: 48 8b 0b           mov rcx, [rbx]    ; TsoChecked (nested Trap + Fault)
+    //  7: 48 89 0a           mov [rdx], rcx    ; TsoChecked (nested Trap + Fault)
+    // 10: e8 07 00 00 00     call 22 (callee)  ; cold CallDirect -> sunk!
+    // 15: 83 c0 01           add eax, 1        ; hot fallthrough
+    // 18: eb 0a              jmp 30 (end)
+    // 20..22: nop
+    // 22: 48 83 c0 0a        add rax, 10       ; callee
+    // 26: c3                 ret
+    // 27..30: nop
+    #[rustfmt::skip]
+    let x64_call: [u8; 30] = [
+        0x85, 0xc0, 0x75, 0x0b, 0x48, 0x8b, 0x0b, 0x48, 0x89, 0x0a,
+        0xe8, 0x07, 0x00, 0x00, 0x00,
+        0x83, 0xc0, 0x01, 0xeb, 0x0a, 0x90, 0x90,
+        0x48, 0x83, 0xc0, 0x0a, 0xc3, 0x90, 0x90, 0x90,
+    ];
+    // 64-bit cold `int3` trap arm:
+    //  0: 85 c0              test eax, eax
+    //  2: 75 07              jnz 11 (hot)
+    //  4: 48 8b 0b           mov rcx, [rbx]
+    //  7: 48 89 0a           mov [rdx], rcx
+    // 10: cc                 int3              ; cold Trap -> sunk!
+    // 11: 83 c0 01           add eax, 1
+    // 14: 90                 nop
+    #[rustfmt::skip]
+    let x64_trap: [u8; 15] = [
+        0x85, 0xc0, 0x75, 0x07, 0x48, 0x8b, 0x0b, 0x48, 0x89, 0x0a, 0xcc,
+        0x83, 0xc0, 0x01, 0x90,
+    ];
+    let base64 = 0x1_8000_65e0u64;
+    let hints64 = ModuleHints {
+        base: 0x1_8000_0000,
+        end: 0x1_8001_0000,
+        unwind_ranges: Some(Vec::new().into()),
+        ..ModuleHints::default()
+    };
+    let cache64 = Cache::new(
+        MacHost::new(),
+        Config {
+            arena_size: 1 << 20,
+            arenas: 2,
+            l2_log2: 8,
+            max_threads: 4,
+            opts: Options {
+                mode: armor_core::Mode::X64,
+                policy: armor_core::policy::Policy::Proven,
+                indirect_ic: true,
+                inline_ras: true,
+                inline_ras_push: true,
+                fuel_poll: false,
+                ..Options::default()
+            },
+            smc: false,
+            check_fuel: false,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    cache64.add_pe_hints(hints64);
+    let mut stack64 = vec![0u8; 0x8000];
+    let sp64 = (stack64.as_mut_ptr() as u64 + 0x6000) & !15;
+    // 64-byte buffer with 16-byte-crossing unaligned offsets (+13 and +29)!
+    let mut buf64 = vec![0u8; 64];
+    let bptr = ((buf64.as_mut_ptr() as u64) + 15) & !15;
+    let src_unaligned = bptr + 13; // 8B crosses 16B boundary!
+    let dst_unaligned = bptr + 29; // 8B crosses 16B boundary!
+    // SAFETY: `src_unaligned..src_unaligned+8` lies inside `buf64`.
+    unsafe { (src_unaligned as *mut u64).write_unaligned(0x1122_3344_5566_7788) };
+
+    fault::install().unwrap();
+    let mut t64 = cache64.attach().unwrap();
+    let (jit_lo, jit_hi) = cache64.code_range();
+    let _armed = fault::arm(fault::Ctx {
+        jit_lo,
+        jit_hi,
+        trap_glue: t64.state.glue_trap,
+        index: cache64.index(),
+        mem_lo: 0,
+        mem_hi: 0,
+        smc: core::ptr::null(),
+    });
+    let f_call64 = slice_fetch(base64, &x64_call);
+    // (a) Hot skip path (`eax = 5 != 0`).
+    t64.state.rip = base64;
+    t64.state.gpr[0] = 5;
+    t64.state.gpr[4] = sp64;
+    t64.state.mxcsr = 0x1f80;
+    assert_eq!(
+        cache64.run(&mut t64, &f_call64, Some(base64 + 30)),
+        Stop::Done
+    );
+    assert_eq!(t64.state.gpr[0], 6);
+
+    // (b) Cold CallDirect arm with 16B-crossing unaligned TsoChecked load & store!
+    t64.state.rip = base64;
+    t64.state.gpr[0] = 0;
+    t64.state.gpr[3] = src_unaligned;
+    t64.state.gpr[2] = dst_unaligned;
+    t64.state.gpr[4] = sp64;
+    assert_eq!(
+        cache64.run(&mut t64, &f_call64, Some(base64 + 30)),
+        Stop::Done
+    );
+    assert_eq!(t64.state.gpr[0], 11); // callee +10, then hot +1
+    assert_eq!(t64.state.gpr[1], 0x1122_3344_5566_7788);
+    assert_eq!(
+        // SAFETY: `dst_unaligned..dst_unaligned+8` lies inside `buf64`.
+        unsafe { (dst_unaligned as *const u64).read_unaligned() },
+        0x1122_3344_5566_7788
+    );
+
+    // (c) Aligned & unaligned faults inside sunk cold CallDirect arm (`rbx = 0`
+    //     hits `fl_fast`, `rbx = 15` takes nested `TrapBegin..TrapEnd` slow path
+    //     and hits `fl_slow`) -> both must recover exact `Access` Fault!
+    for bad_addr in [0u64, 15u64] {
+        t64.state.rip = base64;
+        t64.state.gpr[0] = 0;
+        t64.state.gpr[1] = 0xaaaa;
+        t64.state.gpr[3] = bad_addr;
+        t64.state.gpr[2] = dst_unaligned;
+        t64.state.gpr[4] = sp64;
+        assert_eq!(
+            cache64.run(&mut t64, &f_call64, Some(base64 + 30)),
+            Stop::Fault {
+                reason: armor_core::state::Reason::Access,
+                rip: base64 + 4,
+            }
+        );
+        assert_eq!(t64.state.gpr[1], 0xaaaa, "pre-fault rcx must be exact");
+    }
+
+    // (d) Cold `int3` Trap arm with unaligned TsoChecked load & store!
+    let base64_t = base64 + 0x100;
+    let f_trap64 = slice_fetch(base64_t, &x64_trap);
+    // SAFETY: inside `buf64`.
+    unsafe { (dst_unaligned as *mut u64).write_unaligned(0) };
+    t64.state.rip = base64_t;
+    t64.state.gpr[0] = 0;
+    t64.state.gpr[3] = src_unaligned;
+    t64.state.gpr[2] = dst_unaligned;
+    t64.state.gpr[4] = sp64;
+    assert_eq!(
+        cache64.run(&mut t64, &f_trap64, Some(base64_t + 15)),
+        Stop::Fault {
+            reason: armor_core::state::Reason::Breakpoint,
+            rip: base64_t + 11,
+        }
+    );
+    assert_eq!(t64.state.gpr[1], 0x1122_3344_5566_7788);
+    assert_eq!(
+        // SAFETY: `dst_unaligned..dst_unaligned+8` lies inside `buf64`.
+        unsafe { (dst_unaligned as *const u64).read_unaligned() },
+        0x1122_3344_5566_7788
+    );
+    drop(_armed);
+    cache64.detach(t64);
+
+    // 2. 32-bit (`Mode::X86`) with unwindless `no_unwind_ranges`:
+    #[rustfmt::skip]
+    let x86_call: [u8; 27] = [
+        0x85, 0xc0, 0x75, 0x09, 0x8b, 0x0b, 0x89, 0x0a,
+        0xe8, 0x07, 0x00, 0x00, 0x00,
+        0x83, 0xc0, 0x01, 0xeb, 0x09, 0x90, 0x90,
+        0x83, 0xc0, 0x0a, 0xc3, 0x90, 0x90, 0x90,
+    ];
+    let mut mem32 = vec![0u8; 0x8000];
+    let guest_base = mem32.as_mut_ptr() as u64;
+    let base32 = 0x40_1000u64;
+    let hints32 = ModuleHints {
+        base: 0x40_0000,
+        end: 0x40_2000,
+        unwind_ranges: Some(Vec::new().into()),
+        ..ModuleHints::default()
+    };
+    let cache32 = Cache::new(
+        MacHost::new(),
+        Config {
+            arena_size: 1 << 20,
+            arenas: 2,
+            l2_log2: 8,
+            max_threads: 4,
+            opts: Options {
+                mode: armor_core::Mode::X86,
+                guest_base,
+                policy: armor_core::policy::Policy::Proven,
+                indirect_ic: true,
+                inline_ras: false,
+                inline_ras_push: true,
+                fuel_poll: false,
+                ..Options::default()
+            },
+            smc: false,
+            check_fuel: false,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    cache32.add_pe_hints(hints32);
+    let mut t32 = cache32.attach().unwrap();
+    // Write unaligned 4B crossing 16B boundary inside `mem32`.
+    let src32 = 0x100du32;
+    let dst32 = 0x101du32;
+    mem32[src32 as usize..src32 as usize + 4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+    let f_call32 = slice_fetch(base32, &x86_call);
+    t32.state.rip = base32;
+    t32.state.gpr[0] = 0;
+    t32.state.gpr[3] = u64::from(src32);
+    t32.state.gpr[2] = u64::from(dst32);
+    t32.state.gpr[4] = sp64;
+    t32.state.set_esp(0x7000);
+    t32.state.mxcsr = 0x1f80;
+    assert_eq!(
+        cache32.run(&mut t32, &f_call32, Some(base32 + 27)),
+        Stop::Done
+    );
+    assert_eq!(t32.state.gpr[0] & 0xffff_ffff, 11);
+    assert_eq!(t32.state.gpr[1] & 0xffff_ffff, 0xdead_beef);
+    assert_eq!(
+        u32::from_le_bytes(
+            mem32[dst32 as usize..dst32 as usize + 4]
+                .try_into()
+                .unwrap()
+        ),
+        0xdead_beef
+    );
+    cache32.detach(t32);
+}

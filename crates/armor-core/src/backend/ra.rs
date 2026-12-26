@@ -15,6 +15,15 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
 
+/// Nesting tag for `SideExit`/`Trap`/`Fault`/`Skip` regions in [`allocate_loop`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StubKind {
+    SideExit,
+    Trap,
+    Fault,
+    Skip,
+}
+
 /// Allocated code.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum AInst {
@@ -1083,6 +1092,7 @@ pub(super) struct RaBufs {
     saved: Saved,
     traps: Vec<AInst>,
     cold: Vec<AInst>,
+    stub_stack: Vec<(StubKind, usize)>,
     pm_regs: Vec<(PReg, PReg)>,
     pm_loads: Vec<(PReg, u16)>,
     out: Vec<AInst>,
@@ -1559,12 +1569,13 @@ pub(super) fn allocate_loop(
     block_entry.resize_with(nrb, || None);
     let mut cur_rb = 0usize;
     // Side-exit traps go after exit stubs; fault-recovery stubs go last.
+    // A single LIFO stack supports nested `Trap`/`Fault`/`SideExit`/`Skip`
+    // regions (e.g. a `TsoChecked` load/store inside a sunk cold branch arm).
     let mut traps: Vec<AInst> = empty(&mut bufs.traps);
-    let mut trap_from = None;
     let mut cold: Vec<AInst> = empty(&mut bufs.cold);
+    let mut stub_stack: Vec<(StubKind, usize)> = empty(&mut bufs.stub_stack);
     let mut regs: Vec<(PReg, PReg)> = empty(&mut bufs.pm_regs);
     let mut loads: Vec<(PReg, u16)> = empty(&mut bufs.pm_loads);
-    let mut cold_from = None;
     let mut cold_depth = 0u32;
     let mut in_hot_loop = has_loop;
     let mut in_loop_body = false;
@@ -1808,17 +1819,23 @@ pub(super) fn allocate_loop(
             MInst::GuestPc(pc) => a.out.push(AInst::GuestPc(*pc)),
             MInst::FaultPoint(l) => fault = Some(*l),
             MInst::SideExitBegin | MInst::TrapBegin | MInst::FaultBegin => {
-                if *m == MInst::TrapBegin {
-                    trap_from = Some(a.out.len());
-                    cold_depth += 1;
-                    a.hot_loop_active = false;
-                    a.lock_active = false;
-                } else if *m == MInst::FaultBegin {
-                    cold_from = Some(a.out.len());
-                    cold_depth += 1;
-                    a.hot_loop_active = false;
-                    a.lock_active = false;
-                }
+                let kind = match *m {
+                    MInst::SideExitBegin => StubKind::SideExit,
+                    MInst::TrapBegin => {
+                        cold_depth += 1;
+                        a.hot_loop_active = false;
+                        a.lock_active = false;
+                        StubKind::Trap
+                    }
+                    MInst::FaultBegin => {
+                        cold_depth += 1;
+                        a.hot_loop_active = false;
+                        a.lock_active = false;
+                        StubKind::Fault
+                    }
+                    _ => unreachable!(),
+                };
+                stub_stack.push((kind, a.out.len()));
                 saved.push(&a.st);
                 if *m == MInst::FaultBegin
                     && let Some((old_v, p, new_d)) = fault_clobbered.take()
@@ -1834,23 +1851,25 @@ pub(super) fn allocate_loop(
                 }
             }
             MInst::SideExitEnd | MInst::TrapEnd | MInst::FaultEnd => {
-                let mut entry = saved
+                let (want_kind, err_msg) = match *m {
+                    MInst::SideExitEnd => (StubKind::SideExit, "unbalanced side exit"),
+                    MInst::TrapEnd => (StubKind::Trap, "unbalanced trap stub"),
+                    MInst::FaultEnd => (StubKind::Fault, "unbalanced fault stub"),
+                    _ => unreachable!(),
+                };
+                let (kind, from) = stub_stack
                     .pop()
-                    .ok_or_else(|| Error::Internal("unbalanced side exit".into()))?;
+                    .filter(|&(k, _)| k == want_kind)
+                    .ok_or_else(|| Error::Internal(err_msg.into()))?;
+                let mut entry = saved.pop().ok_or_else(|| Error::Internal(err_msg.into()))?;
                 core::mem::swap(&mut a.st, &mut *entry);
                 saved.recycle(entry);
-                if *m == MInst::TrapEnd {
-                    let from = trap_from
-                        .take()
-                        .ok_or_else(|| Error::Internal("unbalanced trap stub".into()))?;
+                if kind == StubKind::Trap {
                     traps.extend(a.out.drain(from..));
                     cold_depth = cold_depth.saturating_sub(1);
                     a.hot_loop_active = in_hot_loop && cold_depth == 0;
                     a.lock_active = in_loop_body && cold_depth == 0;
-                } else if *m == MInst::FaultEnd {
-                    let from = cold_from
-                        .take()
-                        .ok_or_else(|| Error::Internal("unbalanced fault stub".into()))?;
+                } else if kind == StubKind::Fault {
                     cold.extend(a.out.drain(from..));
                     cold_depth = cold_depth.saturating_sub(1);
                     a.hot_loop_active = in_hot_loop && cold_depth == 0;
@@ -1859,8 +1878,15 @@ pub(super) fn allocate_loop(
                 // Values whose last use was inside the side exit are dead now.
                 a.free_dead(i, cur_rb);
             }
-            MInst::SkipBegin => saved.push(&a.st),
+            MInst::SkipBegin => {
+                stub_stack.push((StubKind::Skip, a.out.len()));
+                saved.push(&a.st);
+            }
             MInst::SkipEnd => {
+                stub_stack
+                    .pop()
+                    .filter(|&(k, _)| k == StubKind::Skip)
+                    .ok_or_else(|| Error::Internal("unbalanced skip block".into()))?;
                 let mut entry = saved
                     .pop()
                     .ok_or_else(|| Error::Internal("unbalanced skip block".into()))?;
@@ -1908,6 +1934,9 @@ pub(super) fn allocate_loop(
             }
         }
     }
+    if !stub_stack.is_empty() {
+        return Err(Error::Internal("unclosed stub".into()));
+    }
     let hot_end = hot_end.unwrap_or(a.out.len());
     a.out.append(&mut traps);
     a.out.append(&mut cold);
@@ -1922,6 +1951,7 @@ pub(super) fn allocate_loop(
     bufs.block_entry = block_entry;
     bufs.traps = traps;
     bufs.cold = cold;
+    bufs.stub_stack = stub_stack;
     bufs.pm_regs = regs;
     bufs.pm_loads = loads;
     Ok((out, spills, hot, hot_end))
@@ -1938,9 +1968,17 @@ fn immediate_fault_end(code: &[MInst], i: usize, fl: Label) -> Option<usize> {
     if code.get(k) != Some(&MInst::FaultBegin) || code.get(k + 1) != Some(&MInst::Label(fl)) {
         return None;
     }
+    let mut depth = 1u32;
     for (j, m) in code.iter().enumerate().skip(k + 2) {
-        if *m == MInst::FaultEnd {
-            return Some(j);
+        match *m {
+            MInst::FaultBegin => depth += 1,
+            MInst::FaultEnd => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            _ => {}
         }
     }
     None
@@ -2158,5 +2196,71 @@ mod tests {
             .filter(|a| matches!(a, AInst::I(Inst::Ld { rn, .. }) if *rn == STATE))
             .count();
         assert_eq!(reloads_before_skip, 3, "{out:?}");
+    }
+
+    #[test]
+    fn nested_trap_fault_side_exit_stubs_drain_lifo_and_reject_mismatch() {
+        let mk = |code: Vec<MInst>, cold_at: usize| Lowered {
+            code,
+            par_moves: Vec::new(),
+            edge_moves: Vec::new(),
+            nvregs: 0,
+            pinned: Vec::new(),
+            labels: 4,
+            exits: Vec::new(),
+            direct_stubs: Vec::new(),
+            cold_direct_side_exits: Vec::new(),
+            ic_sites: Vec::new(),
+            vec: Vec::new(),
+            reserved: Vec::new(),
+            x86: false,
+            is_loop: false,
+            counted_chunk: false,
+            counted_chunk_exit_flags: false,
+            pure_x87: false,
+            x87_sync: false,
+            skip_l1_poll: false,
+            unaligned_fallback: None,
+            cold_at,
+        };
+        let nop = MInst::I(Inst::Nop);
+        let l0 = Label(0);
+        let l1 = Label(1);
+        let l2 = Label(2);
+        let l3 = Label(3);
+        // Outer Trap containing nested Trap, nested Fault, and nested SideExit.
+        let nested = alloc::vec![
+            nop,
+            MInst::TrapBegin,
+            MInst::Label(l0),
+            MInst::TrapBegin,
+            MInst::Label(l1),
+            nop,
+            MInst::TrapEnd,
+            MInst::FaultBegin,
+            MInst::Label(l2),
+            nop,
+            MInst::FaultEnd,
+            MInst::SideExitBegin,
+            MInst::Label(l3),
+            nop,
+            MInst::SideExitEnd,
+            MInst::TrapEnd,
+            nop,
+        ];
+        let cold_at = nested.len();
+        let (out, _, hot_end) = allocate(&mk(nested, cold_at), &mut RaBufs::default()).unwrap();
+        // Hot part keeps only the 2 outer `nop`s; `traps` holds inner `l1` then
+        // outer `l0`+`l3`; `cold` holds `l2` last.
+        assert_eq!(hot_end, 2, "{out:?}");
+        let pos = |l: Label| out.iter().position(|a| *a == AInst::Label(l)).unwrap();
+        assert!(pos(l1) >= hot_end && pos(l0) > pos(l1) && pos(l3) > pos(l0) && pos(l2) > pos(l3));
+
+        // Mismatched nesting (`TrapBegin .. FaultEnd`) must fail cleanly.
+        let bad = alloc::vec![MInst::TrapBegin, nop, MInst::FaultEnd];
+        assert!(matches!(
+            allocate(&mk(bad, 3), &mut RaBufs::default()),
+            Err(Error::Internal(_))
+        ));
     }
 }

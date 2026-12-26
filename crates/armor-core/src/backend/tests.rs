@@ -4839,3 +4839,97 @@ fn cold_els_call_sinks_gc_safepoint_out_of_hot_path() {
         "expected forwarded [ebp+8] load (<= 4 hot ldapur), got {hot_tso_ld}"
     );
 }
+
+/// Regression for Skyrim SE startup crash `Internal("unbalanced trap stub")`:
+/// a sunk cold `CallDirect` or `Trap` arm (`lower_cold_els_exit`, outer
+/// `TrapBegin..TrapEnd`) containing a `TsoChecked` load/store (e.g. unwindless
+/// code or unaligned access, inner `TrapBegin..TrapEnd` + `FaultBegin..FaultEnd`)
+/// must compile cleanly on both `Mode::X64` and `Mode::X86`.
+#[test]
+fn sunk_cold_arm_with_nested_tso_checked_traps_and_faults_compiles() {
+    use crate::policy::{AddrRange, Policy, PolicyHints};
+    use crate::{Mode, Scratch, translate_with_scratch};
+
+    // 64-bit: `test eax, eax; jnz +12 (hot); mov rcx, [rbx]; mov [rdx], rcx; call +0x100; hot: add eax, 1; ret`
+    #[rustfmt::skip]
+    let x64_call: &[u8] = &[
+        0x85, 0xc0,                         // test eax, eax
+        0x75, 0x0b,                         // jnz +11 -> hot (offset 15)
+        0x48, 0x8b, 0x0b,                   // mov rcx, [rbx]   (TsoChecked -> nested TrapBegin..TrapEnd + Fault)
+        0x48, 0x89, 0x0a,                   // mov [rdx], rcx   (TsoChecked -> nested TrapBegin..TrapEnd + Fault)
+        0xe8, 0x00, 0x01, 0x00, 0x00,       // call +0x100      (cold CallDirect exit -> sunk!)
+        0x83, 0xc0, 0x01,                   // add eax, 1
+        0xc3,                               // ret
+    ];
+    // 64-bit cold `int3` trap arm with TsoChecked load/store:
+    #[rustfmt::skip]
+    let x64_trap: &[u8] = &[
+        0x85, 0xc0,                         // test eax, eax
+        0x75, 0x07,                         // jnz +7 -> hot (offset 11)
+        0x48, 0x8b, 0x0b,                   // mov rcx, [rbx]
+        0x48, 0x89, 0x0a,                   // mov [rdx], rcx
+        0xcc,                               // int3             (cold Trap exit -> sunk!)
+        0x83, 0xc0, 0x01,                   // add eax, 1
+        0xc3,                               // ret
+    ];
+    // 32-bit equivalents:
+    #[rustfmt::skip]
+    let x86_call: &[u8] = &[
+        0x85, 0xc0,                         // test eax, eax
+        0x75, 0x09,                         // jnz +9 -> hot (offset 13)
+        0x8b, 0x0b,                         // mov ecx, [ebx]
+        0x89, 0x0a,                         // mov [edx], ecx
+        0xe8, 0x00, 0x01, 0x00, 0x00,       // call +0x100
+        0x83, 0xc0, 0x01,                   // add eax, 1
+        0xc3,                               // ret
+    ];
+    #[rustfmt::skip]
+    let x86_trap: &[u8] = &[
+        0x85, 0xc0,                         // test eax, eax
+        0x75, 0x05,                         // jnz +5 -> hot (offset 9)
+        0x8b, 0x0b,                         // mov ecx, [ebx]
+        0x89, 0x0a,                         // mov [edx], ecx
+        0xcc,                               // int3
+        0x83, 0xc0, 0x01,                   // add eax, 1
+        0xc3,                               // ret
+    ];
+
+    let pc = 0x1_8000_65e1u64;
+    let nu = [AddrRange::new(pc, pc + 0x100)];
+    let hints = PolicyHints {
+        no_unwind_ranges: &nu,
+        ..PolicyHints::EMPTY
+    };
+    let mut scratch = Scratch::new();
+    for (name, mode, code) in [
+        ("x64_call", Mode::X64, x64_call),
+        ("x64_trap", Mode::X64, x64_trap),
+        ("x86_call", Mode::X86, x86_call),
+        ("x86_trap", Mode::X86, x86_trap),
+    ] {
+        for policy in [Policy::Strict, Policy::Proven] {
+            for lse2 in [false, true] {
+                let opts = Options {
+                    mode,
+                    policy,
+                    features: crate::Features {
+                        lse2,
+                        ..crate::Features::MODERN
+                    },
+                    indirect_ic: true,
+                    inline_ras: mode == Mode::X64,
+                    inline_ras_push: true,
+                    ..Options::default()
+                };
+                let c = translate_with_scratch(&mut scratch, code, pc, &opts, &|_| false, &hints)
+                    .unwrap_or_else(|e| {
+                        panic!("{name} policy={policy:?} lse2={lse2} failed: {e:?}")
+                    });
+                assert!(
+                    c.hot() < c.code.len(),
+                    "{name}: expected hot/cold split with sunk cold arm"
+                );
+            }
+        }
+    }
+}

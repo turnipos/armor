@@ -3389,8 +3389,10 @@ impl<'a> Lower<'a> {
     }
 
     /// True iff `b` is a short cold `Term::Exit` block whose body instructions
-    /// cannot emit a nested `TrapBegin` or touch FP/x87 environment state, so it
-    /// can be safely sunk out-of-line into `TrapBegin..TrapEnd` in `lower_dag`.
+    /// do not touch FP/x87 environment state, so it can be safely sunk
+    /// out-of-line into `TrapBegin..TrapEnd` in `lower_dag` (nested `TrapBegin`
+    /// and `FaultBegin` regions from `TsoChecked` loads/stores are handled by
+    /// `ra.rs`'s LIFO stub stack).
     fn can_sink_cold_exit_block(&self, b: Block) -> bool {
         let blk = self.f.block(b);
         if blk.insts.len() > 16 || !blk.params.is_empty() {
