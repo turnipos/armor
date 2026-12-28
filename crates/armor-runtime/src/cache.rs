@@ -338,6 +338,9 @@ const RI_PURE_X87: u8 = 1 << 7;
 const RI2_IMMUTABLE: u8 = 1 << 0;
 /// Published into a reused arena (§3.6 step 6: readers must `isb` before running).
 const RI2_REUSED: u8 = 1 << 1;
+/// Region maps at most one distinct guest instruction (O(1) fast path for
+/// [`RegionInfo::inst_count`], even when out-of-line slow paths repeat that PC).
+const RI2_SINGLE_INST: u8 = 1 << 2;
 /// 40-bit saturation sentinel for [`RegionInfo`]'s packed `pub_seq` (~1.1T publishes).
 const PUB_SEQ_SAT: u64 = (1u64 << 40) - 1;
 
@@ -505,9 +508,33 @@ impl RegionInfo {
         self.flags & RI_WIDE_TABLES != 0
     }
 
-    /// Number of guest instructions mapped in this region's `pcs` table.
+    /// Number of distinct guest instructions mapped in this region's `pcs` table.
     pub fn inst_count(&self) -> usize {
-        self.pcs_len as usize
+        if self.pcs_len <= 1 {
+            return self.pcs_len as usize;
+        }
+        if self.flags2 & RI2_SINGLE_INST != 0 {
+            return 1;
+        }
+        if self.wide_tables() {
+            let pcs = self.pcs_wide();
+            let mut count = 0usize;
+            for (i, &(_, d)) in pcs.iter().enumerate() {
+                if !pcs[..i].iter().any(|&(_, prev)| prev == d) {
+                    count += 1;
+                }
+            }
+            count
+        } else {
+            let pcs = self.pcs_compact();
+            let mut count = 0usize;
+            for (i, &(_, d)) in pcs.iter().enumerate() {
+                if !pcs[..i].iter().any(|&(_, prev)| prev == d) {
+                    count += 1;
+                }
+            }
+            count
+        }
     }
 
     /// 1-hop local status-flag demand at region entry (6-bit `FlagSet` mask).
@@ -854,6 +881,8 @@ impl MetaSlab {
                 );
             }
             let seq = spec.pub_seq.min(PUB_SEQ_SAT);
+            let single_inst =
+                !spec.pcs.is_empty() && spec.pcs.iter().all(|&(_, pc)| pc == spec.pcs[0].1);
             info_ptr.write(RegionInfo {
                 guest: spec.guest,
                 entry: spec.entry,
@@ -872,7 +901,8 @@ impl MetaSlab {
                 entry_flags_live: spec.entry_flags_live & 0x3f,
                 extra_spans_len: extra_spans_len as u8,
                 flags2: (u8::from(spec.immutable) * RI2_IMMUTABLE)
-                    | (u8::from(spec.reused) * RI2_REUSED),
+                    | (u8::from(spec.reused) * RI2_REUSED)
+                    | (u8::from(single_inst) * RI2_SINGLE_INST),
             });
             info_ptr as *const RegionInfo
         }
@@ -2562,14 +2592,11 @@ fn is_pure_load(w: u32) -> bool {
 /// instruction, return the `max_insts` cutoff that ends the region right after
 /// that store (preserves inline-SMC semantics on writable Checked pages).
 fn first_write_before_end(c: &armor_core::backend::Compiled) -> Option<usize> {
-    if c.pcs.len() <= 1 {
+    if c.guest_insts <= 1 || c.pcs.len() <= 1 {
         return None;
     }
-    let last_off = c.pcs.last()?.0;
+    let mut earliest: Option<usize> = None;
     for &(host_off, _) in &c.faults {
-        if host_off >= last_off {
-            break;
-        }
         let i = host_off as usize;
         if i + 4 > c.code.len() {
             continue;
@@ -2580,10 +2607,21 @@ fn first_write_before_end(c: &armor_core::backend::Compiled) -> Option<usize> {
                 .pcs
                 .partition_point(|&(o, _)| o <= host_off)
                 .saturating_sub(1);
-            return Some(idx + 1);
+            let gpc = c.pcs[idx].1;
+            let first = c.pcs.iter().position(|&(_, p)| p == gpc).unwrap_or(idx);
+            let mut ord = 0usize;
+            for (j, &(_, p)) in c.pcs[..first].iter().enumerate() {
+                if !c.pcs[..j].iter().any(|&(_, prev)| prev == p) {
+                    ord += 1;
+                }
+            }
+            let cut = ord + 1;
+            if cut < c.guest_insts {
+                earliest = Some(earliest.map_or(cut, |e| e.min(cut)));
+            }
         }
     }
-    None
+    earliest
 }
 
 /// Whether `info`'s exits may be linked: not a Checked region the
@@ -12250,6 +12288,272 @@ mod tests {
         assert_eq!(info.fault_stub(0x108), Some(0x110));
         assert_eq!(info.fault_stub(0x10c), None);
         assert_eq!(info.pub_seq_reused(), (0x12_3456_789a, true));
+    }
+
+    #[test]
+    fn tso_checked_slow_path_guest_pc_and_inst_count() {
+        use armor_core::policy::{AddrRange, Policy, PolicyHints};
+        use armor_core::{Features, Mode, Scratch, translate_with_scratch};
+
+        let pc = 0x1_8000_65e1u64;
+        let nu = [AddrRange::new(pc, pc + 0x100)];
+        let hints = PolicyHints {
+            no_unwind_ranges: &nu,
+            ..PolicyHints::EMPTY
+        };
+        let mut scratch = Scratch::new();
+
+        // (a) Multi-instruction region with a sunk cold arm containing nested
+        // `TsoChecked` load (`pc + 4`) and store (`pc + 7`), followed by hot
+        // instructions (`pc + 15`, `pc + 18`): every fault point — both fast
+        // and out-of-line slow paths — must resolve via `guest_pc_at` to its
+        // exact faulting guest PC.
+        #[rustfmt::skip]
+        let sunk_x64: &[u8] = &[
+            0x85, 0xc0,                   // +0:  test eax, eax
+            0x75, 0x0b,                   // +2:  jnz +11 -> +15
+            0x48, 0x8b, 0x0b,             // +4:  mov rcx, [rbx]  (TsoChecked load in sunk arm)
+            0x48, 0x89, 0x0a,             // +7:  mov [rdx], rcx  (TsoChecked store in sunk arm)
+            0xe8, 0x00, 0x01, 0x00, 0x00, // +10: call +0x100
+            0x83, 0xc0, 0x01,             // +15: add eax, 1
+            0xc3,                         // +18: ret
+        ];
+        // Also test a hot `TsoChecked` load (`pc + 0`) followed by a second
+        // instruction (`pc + 3`) so the slow path sits after `pc + 3` in code.
+        #[rustfmt::skip]
+        let hot_x64: &[u8] = &[
+            0x48, 0x8b, 0x03, // +0: mov rax, [rbx] (TsoChecked)
+            0x48, 0x89, 0x01, // +3: mov [rcx], rax (TsoChecked)
+            0xc3,             // +6: ret
+        ];
+
+        let mut slab = MetaSlab::default();
+        for (name, bytes, load_pc, store_pc, call_pc, ret_pc, expect_insts) in [
+            (
+                "sunk_arm",
+                sunk_x64,
+                pc + 4,
+                pc + 7,
+                Some(pc + 10),
+                pc + 18,
+                7usize,
+            ),
+            ("hot_checked", hot_x64, pc, pc + 3, None, pc + 6, 3usize),
+        ] {
+            for lse2 in [false, true] {
+                let opts = Options {
+                    mode: Mode::X64,
+                    policy: Policy::Strict,
+                    features: Features {
+                        lse2,
+                        ..Features::MODERN
+                    },
+                    indirect_ic: true,
+                    inline_ras: true,
+                    inline_ras_push: true,
+                    ..Options::default()
+                };
+                let c = translate_with_scratch(&mut scratch, bytes, pc, &opts, &|_| false, &hints)
+                    .unwrap();
+                let hot = c.hot() as u64;
+                let cold_len = (c.code.len() - c.hot()) as u32;
+                assert!(cold_len > 0, "{name} lse2={lse2}: expected cold code");
+                let entry = 0x10_0000u64;
+                let cold = entry + 0x4000; // split hot/cold layout
+                let ptr = slab.alloc_region(&RegionSpec {
+                    guest: pc,
+                    guest_len: c.guest_len,
+                    entry,
+                    end: entry + hot,
+                    cold,
+                    cold_len,
+                    pub_seq: 1,
+                    reused: false,
+                    checked: false,
+                    inline_check: false,
+                    has_call: false,
+                    uses_fp: false,
+                    pure_x87: false,
+                    skip_l1_poll: false,
+                    has_xpwl: true,
+                    sets_mxcsr: false,
+                    immutable: true,
+                    mxcsr_masks: MXCSR_ALL_MASKED,
+                    entry_flags_live: 0x3f,
+                    extra_spans: &[],
+                    guest_bytes: &[],
+                    pcs: &c.pcs,
+                    faults: &c.faults,
+                });
+                // SAFETY: `ptr` lives in `slab` for the duration of the test.
+                let info = unsafe { &*ptr };
+                assert_eq!(
+                    info.inst_count(),
+                    expect_insts,
+                    "{name} lse2={lse2}: inst_count must count distinct guest instructions"
+                );
+                let mut load_faults = 0usize;
+                let mut store_faults = 0usize;
+                let mut cold_load_faults = 0usize;
+                let mut cold_store_faults = 0usize;
+                for &(at, _) in &c.faults {
+                    let i = at as usize;
+                    let w = u32::from_le_bytes([
+                        c.code[i],
+                        c.code[i + 1],
+                        c.code[i + 2],
+                        c.code[i + 3],
+                    ]);
+                    let host_pc = info.addr_of(at);
+                    let got = info.guest_pc_at(host_pc);
+                    let in_cold = u64::from(at) >= hot;
+                    if is_pure_load(w) {
+                        if got == Some(load_pc) {
+                            load_faults += 1;
+                            if in_cold {
+                                cold_load_faults += 1;
+                            }
+                        } else {
+                            assert_eq!(
+                                got,
+                                Some(ret_pc),
+                                "{name} lse2={lse2}: load fault at off={at:#x} mapped to {got:#x?}, want {load_pc:#x} or {ret_pc:#x}"
+                            );
+                        }
+                    } else if got == Some(store_pc) {
+                        store_faults += 1;
+                        if in_cold {
+                            cold_store_faults += 1;
+                        }
+                    } else {
+                        assert_eq!(
+                            got, call_pc,
+                            "{name} lse2={lse2}: store fault at off={at:#x} mapped to {got:#x?}, want {store_pc:#x} or {call_pc:#x?}"
+                        );
+                    }
+                }
+                // Both `TsoChecked` load and store emit fast + out-of-line slow fault points.
+                assert!(
+                    load_faults >= 2,
+                    "{name} lse2={lse2}: expected fast+slow load faults"
+                );
+                assert!(
+                    store_faults >= 2,
+                    "{name} lse2={lse2}: expected fast+slow store faults"
+                );
+                assert!(
+                    cold_load_faults >= 1,
+                    "{name} lse2={lse2}: expected cold slow-path load fault"
+                );
+                assert!(
+                    cold_store_faults >= 1,
+                    "{name} lse2={lse2}: expected cold slow-path store fault"
+                );
+            }
+        }
+
+        // (b) Single-instruction `TsoChecked` regions: `inst_count()` MUST remain 1
+        // (never 2 despite out-of-line slow-path `pcs` entry) and `first_write_before_end`
+        // MUST return `None` (never infinite-loop recompiling a Checked single-inst store).
+        let single_load: &[u8] = &[0x48, 0x8b, 0x03]; // mov rax, [rbx]
+        let single_store: &[u8] = &[0x48, 0x89, 0x01]; // mov [rcx], rax
+        let load_then_store: &[u8] = &[0x48, 0x8b, 0x03, 0x48, 0x89, 0x01];
+        let store_then_load: &[u8] = &[0x48, 0x89, 0x01, 0x48, 0x8b, 0x03];
+
+        for (name, bytes) in [("single_load", single_load), ("single_store", single_store)] {
+            let opts = Options {
+                mode: Mode::X64,
+                policy: Policy::Strict,
+                max_insts: 1,
+                ..Options::default()
+            };
+            let c =
+                translate_with_scratch(&mut scratch, bytes, pc, &opts, &|_| false, &hints).unwrap();
+            assert_eq!(c.guest_insts, 1);
+            assert!(
+                c.pcs.len() >= 2,
+                "{name}: expected hot + out-of-line slow-path pcs entries"
+            );
+            assert_eq!(
+                first_write_before_end(&c),
+                None,
+                "{name}: 1-inst region must not trigger first_write_before_end cutoff"
+            );
+            let hot = c.hot() as u64;
+            let ptr = slab.alloc_region(&RegionSpec {
+                guest: pc,
+                guest_len: c.guest_len,
+                entry: 0x20_0000,
+                end: 0x20_0000 + hot,
+                cold: 0x20_0000 + hot,
+                cold_len: (c.code.len() - c.hot()) as u32,
+                pub_seq: 2,
+                reused: false,
+                checked: false,
+                inline_check: false,
+                has_call: false,
+                uses_fp: false,
+                pure_x87: false,
+                skip_l1_poll: false,
+                has_xpwl: true,
+                sets_mxcsr: false,
+                immutable: true,
+                mxcsr_masks: MXCSR_ALL_MASKED,
+                entry_flags_live: 0x3f,
+                extra_spans: &[],
+                guest_bytes: &[],
+                pcs: &c.pcs,
+                faults: &c.faults,
+            });
+            // SAFETY: `ptr` lives in `slab` for the duration of the test.
+            let info = unsafe { &*ptr };
+            assert_eq!(
+                info.inst_count(),
+                1,
+                "{name}: 1-inst region must report inst_count() == 1"
+            );
+            for &(at, _) in &c.faults {
+                assert_eq!(info.guest_pc_at(info.addr_of(at)), Some(pc));
+            }
+        }
+
+        // Verify `first_write_before_end` on 2-inst `TsoChecked` regions.
+        let opts2 = Options {
+            mode: Mode::X64,
+            policy: Policy::Strict,
+            max_insts: 2,
+            ..Options::default()
+        };
+        let c_ls = translate_with_scratch(
+            &mut scratch,
+            load_then_store,
+            pc,
+            &opts2,
+            &|_| false,
+            &hints,
+        )
+        .unwrap();
+        assert_eq!(c_ls.guest_insts, 2);
+        assert_eq!(
+            first_write_before_end(&c_ls),
+            None,
+            "store on the last instruction must not be cut"
+        );
+        let c_sl = translate_with_scratch(
+            &mut scratch,
+            store_then_load,
+            pc,
+            &opts2,
+            &|_| false,
+            &hints,
+        )
+        .unwrap();
+        assert_eq!(c_sl.guest_insts, 2);
+        assert_eq!(
+            first_write_before_end(&c_sl),
+            Some(1),
+            "store on instruction 0 of 2 must cut to max_insts=1"
+        );
     }
 
     #[test]

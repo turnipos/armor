@@ -1092,7 +1092,7 @@ pub(super) struct RaBufs {
     saved: Saved,
     traps: Vec<AInst>,
     cold: Vec<AInst>,
-    stub_stack: Vec<(StubKind, usize)>,
+    stub_stack: Vec<(StubKind, usize, Option<u64>)>,
     pm_regs: Vec<(PReg, PReg)>,
     pm_loads: Vec<(PReg, u16)>,
     out: Vec<AInst>,
@@ -1573,7 +1573,9 @@ pub(super) fn allocate_loop(
     // regions (e.g. a `TsoChecked` load/store inside a sunk cold branch arm).
     let mut traps: Vec<AInst> = empty(&mut bufs.traps);
     let mut cold: Vec<AInst> = empty(&mut bufs.cold);
-    let mut stub_stack: Vec<(StubKind, usize)> = empty(&mut bufs.stub_stack);
+    let mut stub_stack: Vec<(StubKind, usize, Option<u64>)> = empty(&mut bufs.stub_stack);
+    let mut cur_guest_pc: Option<u64> = None;
+    let mut last_trap_pc: Option<u64> = None;
     let mut regs: Vec<(PReg, PReg)> = empty(&mut bufs.pm_regs);
     let mut loads: Vec<(PReg, u16)> = empty(&mut bufs.pm_loads);
     let mut cold_depth = 0u32;
@@ -1816,7 +1818,10 @@ pub(super) fn allocate_loop(
                 a.alloc_edge(to_rb, moves, &mut block_entry, &mut saved)?;
             }
             MInst::Label(l) => a.out.push(AInst::Label(*l)),
-            MInst::GuestPc(pc) => a.out.push(AInst::GuestPc(*pc)),
+            MInst::GuestPc(pc) => {
+                cur_guest_pc = Some(*pc);
+                a.out.push(AInst::GuestPc(*pc));
+            }
             MInst::FaultPoint(l) => fault = Some(*l),
             MInst::SideExitBegin | MInst::TrapBegin | MInst::FaultBegin => {
                 let kind = match *m {
@@ -1835,7 +1840,7 @@ pub(super) fn allocate_loop(
                     }
                     _ => unreachable!(),
                 };
-                stub_stack.push((kind, a.out.len()));
+                stub_stack.push((kind, a.out.len(), cur_guest_pc));
                 saved.push(&a.st);
                 if *m == MInst::FaultBegin
                     && let Some((old_v, p, new_d)) = fault_clobbered.take()
@@ -1857,14 +1862,37 @@ pub(super) fn allocate_loop(
                     MInst::FaultEnd => (StubKind::Fault, "unbalanced fault stub"),
                     _ => unreachable!(),
                 };
-                let (kind, from) = stub_stack
+                let (kind, from, saved_pc) = stub_stack
                     .pop()
-                    .filter(|&(k, _)| k == want_kind)
+                    .filter(|&(k, _, _)| k == want_kind)
                     .ok_or_else(|| Error::Internal(err_msg.into()))?;
+                cur_guest_pc = saved_pc;
                 let mut entry = saved.pop().ok_or_else(|| Error::Internal(err_msg.into()))?;
                 core::mem::swap(&mut a.st, &mut *entry);
                 saved.recycle(entry);
                 if kind == StubKind::Trap {
+                    let slice = &a.out[from..];
+                    let needs_entry_pc = slice
+                        .iter()
+                        .find_map(|inst| match inst {
+                            AInst::GuestPc(_) => Some(false),
+                            AInst::Fault(_) => Some(true),
+                            _ => None,
+                        })
+                        .unwrap_or(false);
+                    if needs_entry_pc
+                        && let Some(pc) = saved_pc
+                        && (traps.is_empty() || last_trap_pc != Some(pc))
+                    {
+                        traps.push(AInst::GuestPc(pc));
+                        last_trap_pc = Some(pc);
+                    }
+                    if let Some(pc) = slice.iter().rev().find_map(|inst| match *inst {
+                        AInst::GuestPc(pc) => Some(pc),
+                        _ => None,
+                    }) {
+                        last_trap_pc = Some(pc);
+                    }
                     traps.extend(a.out.drain(from..));
                     cold_depth = cold_depth.saturating_sub(1);
                     a.hot_loop_active = in_hot_loop && cold_depth == 0;
@@ -1879,14 +1907,15 @@ pub(super) fn allocate_loop(
                 a.free_dead(i, cur_rb);
             }
             MInst::SkipBegin => {
-                stub_stack.push((StubKind::Skip, a.out.len()));
+                stub_stack.push((StubKind::Skip, a.out.len(), cur_guest_pc));
                 saved.push(&a.st);
             }
             MInst::SkipEnd => {
-                stub_stack
+                let (_, _, saved_pc) = stub_stack
                     .pop()
-                    .filter(|&(k, _)| k == StubKind::Skip)
+                    .filter(|&(k, _, _)| k == StubKind::Skip)
                     .ok_or_else(|| Error::Internal("unbalanced skip block".into()))?;
+                cur_guest_pc = saved_pc;
                 let mut entry = saved
                     .pop()
                     .ok_or_else(|| Error::Internal("unbalanced skip block".into()))?;

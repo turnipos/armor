@@ -5199,6 +5199,64 @@ fn sunk_cold_arm_with_nested_tso_checked_traps_and_faults_compiles() {
                     c.hot() < c.code.len(),
                     "{name}: expected hot/cold split with sunk cold arm"
                 );
+                // Every fault point (both fast path and out-of-line `TsoChecked`
+                // slow path, including nested slow paths inside the sunk cold
+                // arm) must resolve via `c.pcs` to its exact guest PC (`load`,
+                // `store`, `call` push, or `ret` pop).
+                let load_pc = pc + 4;
+                let store_pc = if mode == Mode::X64 { pc + 7 } else { pc + 6 };
+                let call_pc = match name {
+                    "x64_call" => Some(pc + 10),
+                    "x86_call" => Some(pc + 8),
+                    _ => None,
+                };
+                let ret_pc = pc + code.len() as u64 - 1;
+                let mut load_hits = 0usize;
+                let mut store_hits = 0usize;
+                let mut call_hits = 0usize;
+                let mut ret_hits = 0usize;
+                for &(at, _) in &c.faults {
+                    let i = c.pcs.partition_point(|&(o, _)| o <= at);
+                    let got = c
+                        .pcs
+                        .get(i.checked_sub(1).expect("fault before first pc"))
+                        .unwrap()
+                        .1;
+                    if got == load_pc {
+                        load_hits += 1;
+                    } else if got == store_pc {
+                        store_hits += 1;
+                    } else if Some(got) == call_pc {
+                        call_hits += 1;
+                    } else if got == ret_pc {
+                        ret_hits += 1;
+                    } else {
+                        panic!(
+                            "{name} policy={policy:?} lse2={lse2}: fault at {at:#x} mapped to {got:#x}, expected one of load={load_pc:#x}, store={store_pc:#x}, call={call_pc:#x?}, ret={ret_pc:#x}\npcs={:#x?}\nfaults={:#x?}",
+                            c.pcs, c.faults
+                        );
+                    }
+                }
+                assert!(
+                    load_hits >= 2,
+                    "{name} policy={policy:?} lse2={lse2}: expected fast+slow load fault mappings"
+                );
+                assert!(
+                    store_hits >= 2,
+                    "{name} policy={policy:?} lse2={lse2}: expected fast+slow store fault mappings"
+                );
+                if call_pc.is_some() {
+                    assert!(
+                        call_hits >= 1,
+                        "{name} policy={policy:?} lse2={lse2}: expected call fault mapping"
+                    );
+                }
+                if mode == Mode::X64 {
+                    assert!(
+                        ret_hits >= 1,
+                        "{name} policy={policy:?} lse2={lse2}: expected ret fault mapping"
+                    );
+                }
             }
         }
     }

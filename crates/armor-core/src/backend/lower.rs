@@ -8445,6 +8445,9 @@ impl<'a> Lower<'a> {
         self.out.push(MInst::Label(slow));
         self.emit(Inst::Dmb(Barrier::IshSt));
         for &slot in &resolved[..count] {
+            if let Some(si) = slot.snap {
+                self.out.push(MInst::GuestPc(self.f.snapshots[si].0));
+            }
             self.fault = slot.fl_slow;
             self.emit_access(Inst::StQ {
                 rt: slot.rt,
