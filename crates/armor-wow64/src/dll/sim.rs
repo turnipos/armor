@@ -2733,6 +2733,24 @@ pub fn flush_all() {
     unsafe { cache().flush_state(st) };
 }
 
+fn revoke_wrap_guard_now(addr: u64, len: u64) {
+    let p = this_thread();
+    let st = if p.is_null() {
+        None
+    } else {
+        // SAFETY: this thread's registered state.
+        Some(unsafe { &mut *(*p).thread.state as *mut CpuState })
+    };
+    cache().revoke_wrap_guard(st);
+    if WRAP_GUARD_ACTIVE.swap(0, AcqRel) != 0 {
+        line("armor: wrap_guard revoked at ")
+            .x(addr)
+            .s(" len=")
+            .x(len)
+            .out();
+    }
+}
+
 /// If a guest allocation, free, protection change, or section mapping overlaps
 /// an active 32-bit wrap-guard window (`[0, WRAP_GUARD)`,
 /// `[4 GiB − WRAP_GUARD, 4 GiB)`, or `[4 GiB, 4 GiB + WRAP_GUARD)` in `Full`
@@ -2745,21 +2763,35 @@ pub fn flush_all() {
 pub fn check_wrap_guard_overlap(addr: u64, len: u64, is_free: bool) {
     let mode = WRAP_GUARD_ACTIVE.load(Relaxed);
     if mem::wrap_guard_overlap_revokes(mode, addr, len, is_free) {
-        let p = this_thread();
-        let st = if p.is_null() {
-            None
-        } else {
-            // SAFETY: this thread's registered state.
-            Some(unsafe { &mut *(*p).thread.state as *mut CpuState })
-        };
-        cache().revoke_wrap_guard(st);
-        if WRAP_GUARD_ACTIVE.swap(0, AcqRel) != 0 {
-            line("armor: wrap_guard revoked at ")
-                .x(addr)
-                .s(" len=")
-                .x(len)
-                .out();
-        }
+        revoke_wrap_guard_now(addr, len);
+    }
+}
+
+/// `NtAllocateVirtualMemory` variant of [`check_wrap_guard_overlap`]: skips
+/// `PAGE_NOACCESS` (non-`PAGE_GUARD`) and pure `MEM_RESERVE`.
+pub fn check_wrap_guard_alloc(addr: u64, len: u64, ty: u32, prot: u32) {
+    let mode = WRAP_GUARD_ACTIVE.load(Relaxed);
+    if mem::wrap_guard_alloc_revokes(mode, addr, len, ty, prot) {
+        revoke_wrap_guard_now(addr, len);
+    }
+}
+
+/// `NtProtectVirtualMemory` variant of [`check_wrap_guard_overlap`]: skips
+/// `PAGE_NOACCESS` (non-`PAGE_GUARD`), and skips the pre-syscall revoke for
+/// requests wholly inside `[0, WRAP_GUARD)` when `[0, WRAP_GUARD)` is `MEM_FREE`.
+pub fn check_wrap_guard_protect(addr: u64, len: u64, prot: u32, after: bool) {
+    let mode = WRAP_GUARD_ACTIVE.load(Relaxed);
+    if mode == 0 || mem::prot_inaccessible(prot) {
+        return;
+    }
+    let g = armor_core::WRAP_GUARD;
+    let end = addr.saturating_add(len.max(1));
+    let lo_free = !after
+        && addr < g
+        && end <= g
+        && host::query_raw(0).is_some_and(|m| m.state == mem::MEM_FREE && m.region_size >= g);
+    if mem::wrap_guard_protect_revokes(mode, addr, len, prot, after, lo_free) {
+        revoke_wrap_guard_now(addr, len);
     }
 }
 

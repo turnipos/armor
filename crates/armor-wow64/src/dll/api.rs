@@ -264,7 +264,7 @@ pub extern "system" fn BTCpuNotifyMemoryAlloc(
         const MEM_COMMIT: u32 = 0x1000;
         const MEM_RESET: u32 = 0x8_0000;
         if !a.is_null() && (after == 0 || st >= 0) {
-            sim::check_wrap_guard_overlap(a as u64, s as u64, false);
+            sim::check_wrap_guard_alloc(a as u64, s as u64, ty, prot);
         }
         // Pure MEM_RESERVE cannot alter any committed `vm_cacheable` mapping.
         // Skip before the kernel chooses an address (`after == 0 && a == null`)
@@ -355,7 +355,7 @@ pub extern "system" fn BTCpuNotifyMemoryProtect(
     if sim::active() {
         if after == 0 || st >= 0 {
             if !a.is_null() {
-                sim::check_wrap_guard_overlap(a as u64, s as u64, false);
+                sim::check_wrap_guard_protect(a as u64, s as u64, prot, after != 0);
             }
             host::vm_invalidate_range_or_all(a as u64, s as u64);
         }
