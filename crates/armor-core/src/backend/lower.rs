@@ -3588,9 +3588,11 @@ impl<'a> Lower<'a> {
     /// `then` continuation fall through with zero taken branch.
     fn lower_cold_els_exit(
         &mut self,
+        bi: usize,
         cond: Value,
         then: Block,
         els: Block,
+        then_preds: u32,
         block_labels: &[Label],
     ) -> Result<(usize, bool), Error> {
         let l_cold = block_labels[els.0 as usize];
@@ -3620,7 +3622,27 @@ impl<'a> Lower<'a> {
         self.in_loop_active = saved.2;
         self.fp_status = saved.3;
         self.const_zero_flags = saved.4;
-        Ok((then.0 as usize, true))
+        if then.0 as usize == bi + 2 && then_preds == 1 {
+            Ok((then.0 as usize, true))
+        } else {
+            if then_preds > 1 && self.in_loop_active && !self.is_in_loop(then.0 as usize) {
+                self.leave_loop_to_post(then.0 as usize)?;
+            } else if !(self.in_loop_active && self.loop_x87_env().is_some())
+                && self.region_x87.is_none()
+            {
+                self.leave_x87_fp();
+            }
+            self.save_live_nzcv();
+            self.out.push(MInst::Edge {
+                to: then.0,
+                start: 0,
+                len: 0,
+            });
+            if then.0 as usize != bi + 2 {
+                self.emit(Inst::B(block_labels[then.0 as usize]));
+            }
+            Ok((bi + 2, false))
+        }
     }
 
     /// Lower a Tier-0 inline side exit (`then == bi+1`, `els == bi+2`, `then` is exit-only).
@@ -3975,9 +3997,7 @@ impl<'a> Lower<'a> {
                         || self.is_counted_latch(*cond, *then, *els);
                     let is_cold_els = !is_inline
                         && els.0 as usize == bi + 1
-                        && then.0 as usize == bi + 2
                         && preds[els.0 as usize] == 1
-                        && preds[then.0 as usize] == 1
                         && f.blocks[then.0 as usize].params.is_empty()
                         && !self.is_loop_backedge(*els)
                         && !self.is_loop_backedge(*then)
@@ -4005,8 +4025,14 @@ impl<'a> Lower<'a> {
                         inline_cont = cont;
                         bi = next;
                     } else if is_cold_els {
-                        let (next, cont) =
-                            self.lower_cold_els_exit(*cond, *then, *els, block_labels)?;
+                        let (next, cont) = self.lower_cold_els_exit(
+                            bi,
+                            *cond,
+                            *then,
+                            *els,
+                            preds[then.0 as usize],
+                            block_labels,
+                        )?;
                         block_out[bi] = Some(self.save_path_state());
                         if self.is_in_loop(bi) {
                             max_loop_out = max_loop_out.max(self.out.len());

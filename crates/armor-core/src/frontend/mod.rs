@@ -37,6 +37,11 @@ use iced_x86::{
 
 /// Maximum number of guest-PC CFG basic blocks in one acyclic region.
 const MAX_CFG_BLOCKS: usize = 8;
+/// Additional block slots reserved exclusively for short cold-exit arms
+/// (`<= 4` straight-line insns skipped by a forward `jcc` and ending in
+/// `Call | Ud2 | Int3 | Int`, e.g. Mono GC safepoints and bounds checks).
+const MAX_COLD_EXIT_ARMS: usize = 4;
+const MAX_STARTS: usize = MAX_CFG_BLOCKS + MAX_COLD_EXIT_ARMS;
 /// Maximum forward byte span from region entry `pc` for internal branches.
 const MAX_FORWARD_SPAN: u64 = 512;
 /// Maximum instructions inspected by SMC-safe direct-exit flag lookahead.
@@ -751,6 +756,7 @@ pub fn build_cfg_with_in(
         max_insts,
         cfg,
         starts.as_slice(),
+        starts.skipped_cold_slice(),
         starts.loops,
         stop_ip,
         ctx,
@@ -864,11 +870,19 @@ pub(crate) fn loop_budget_in(
 }
 
 /// The sorted set of `(span_id, block_pc)` starts [`discover_cfg_in`] finds
-/// (at most [`MAX_CFG_BLOCKS`]), inline so straight traces never allocate.
+/// (at most [`MAX_CFG_BLOCKS`] regular blocks plus [`MAX_COLD_EXIT_ARMS`] short
+/// cold-exit arms), inline so straight traces never allocate.
 #[derive(Clone, Copy)]
 struct Starts {
-    a: [(u8, u64); MAX_CFG_BLOCKS],
+    a: [(u8, u64); MAX_STARTS],
     n: usize,
+    /// Bit `i` is set iff `a[i]` occupies one of the [`MAX_COLD_EXIT_ARMS`] slots.
+    cold_mask: u16,
+    /// Cold-exit fallthrough `next_ip`s skipped when block caps were full while
+    /// still admitting the hot `target`, so Phase 2 emits `side_exit(!c, next_ip)`
+    /// + internal `Jump(target)` instead of falling through into the cold call.
+    skipped_cold: [(u8, u64); MAX_COLD_EXIT_ARMS],
+    skipped_cold_len: u8,
     /// A scanned branch in Span 0 targets the region start (in-region loop candidate).
     loops: bool,
     /// Instructions scanned when the first such branch was found.
@@ -883,11 +897,14 @@ struct Starts {
 
 impl Starts {
     fn one(pc: u64) -> Starts {
-        let mut a = [(0u8, 0u64); MAX_CFG_BLOCKS];
+        let mut a = [(0u8, 0u64); MAX_STARTS];
         a[0] = (0, pc);
         Starts {
             a,
             n: 1,
+            cold_mask: 0,
+            skipped_cold: [(0, 0); MAX_COLD_EXIT_ARMS],
+            skipped_cold_len: 0,
             loops: false,
             loop_at: None,
             last_backedge_ip: None,
@@ -902,25 +919,32 @@ impl Starts {
             .partition_point(|&(s, x)| s == 0 && x < stop_ip)
             .max(1);
         self.n = keep;
+        self.cold_mask &= (1u16 << keep) - 1;
     }
 
     fn drop_extra_spans(&mut self) {
         let keep = self.as_slice().partition_point(|&(s, _)| s == 0).max(1);
         self.n = keep;
+        self.cold_mask &= (1u16 << keep) - 1;
     }
 
     /// Drop secondary starts (`b_pc != pc`) already compiled in the runtime
     /// cache so non-loop regions emit direct links instead of duplicating tails.
     fn prune_compiled(&mut self, pc: u64, is_compiled: IsCompiledFn<'_>) {
         let mut keep = 0usize;
+        let mut new_mask = 0u16;
         for i in 0..self.n {
             let (span, b_pc) = self.a[i];
             if (span == 0 && b_pc == pc) || !is_compiled(b_pc) {
                 self.a[keep] = (span, b_pc);
+                if (self.cold_mask & (1u16 << i)) != 0 {
+                    new_mask |= 1u16 << keep;
+                }
                 keep += 1;
             }
         }
         self.n = keep.max(1);
+        self.cold_mask = new_mask;
     }
 
     fn has_extra_spans(&self) -> bool {
@@ -931,19 +955,51 @@ impl Starts {
         &self.a[..self.n]
     }
 
+    fn skipped_cold_slice(&self) -> &[(u8, u64)] {
+        &self.skipped_cold[..self.skipped_cold_len as usize]
+    }
+
     fn len(&self) -> usize {
         self.n
+    }
+
+    fn cold_len(&self) -> usize {
+        self.cold_mask.count_ones() as usize
+    }
+
+    fn regular_len(&self) -> usize {
+        self.n - self.cold_len()
     }
 
     fn contains(&self, span: u8, x: u64) -> bool {
         self.as_slice().binary_search(&(span, x)).is_ok()
     }
 
-    fn insert(&mut self, span: u8, x: u64) {
+    fn insert_kind(&mut self, span: u8, x: u64, is_cold: bool) {
         if let Err(i) = self.as_slice().binary_search(&(span, x)) {
             self.a.copy_within(i..self.n, i + 1);
             self.a[i] = (span, x);
+            let lo_mask = (1u16 << i) - 1;
+            let lo = self.cold_mask & lo_mask;
+            let hi = (self.cold_mask & !lo_mask) << 1;
+            self.cold_mask = lo | hi | (u16::from(is_cold) << i);
             self.n += 1;
+        }
+    }
+
+    fn insert(&mut self, span: u8, x: u64) {
+        self.insert_kind(span, x, false);
+    }
+
+    fn insert_cold(&mut self, span: u8, x: u64) {
+        self.insert_kind(span, x, true);
+    }
+
+    fn record_skipped_cold(&mut self, span: u8, x: u64) {
+        let len = self.skipped_cold_len as usize;
+        if len < MAX_COLD_EXIT_ARMS && !self.skipped_cold[..len].contains(&(span, x)) {
+            self.skipped_cold[len] = (span, x);
+            self.skipped_cold_len += 1;
         }
     }
 
@@ -1005,6 +1061,47 @@ fn record_span_pages(
         }
         p = p.wrapping_add(0x1000);
     }
+}
+
+/// True iff `[next_ip, target)` inside `bytes` (starting at `base_pc`) decodes
+/// as `<= 4` straight-line non-branching instructions ending exactly at `target`
+/// with `Call | Ud2 | Int3 | Int` (e.g. a Mono GC safepoint or bounds-check throw).
+fn is_short_cold_exit_arm(
+    bytes: &[u8],
+    base_pc: u64,
+    next_ip: u64,
+    target: u64,
+    bitness: u32,
+) -> bool {
+    if target <= next_ip || next_ip < base_pc || target - next_ip > 40 {
+        return false;
+    }
+    let start = (next_ip - base_pc) as usize;
+    let end = (target - base_pc) as usize;
+    if end > bytes.len() {
+        return false;
+    }
+    let mut dec = Decoder::with_ip(bitness, &bytes[start..end], next_ip, DecoderOptions::NONE);
+    let mut ins = Instruction::default();
+    for _ in 0..4 {
+        if !dec.can_decode() {
+            return false;
+        }
+        dec.decode_out(&mut ins);
+        if ins.is_invalid() {
+            return false;
+        }
+        if matches!(
+            ins.mnemonic(),
+            Mnemonic::Call | Mnemonic::Ud2 | Mnemonic::Int3 | Mnemonic::Int
+        ) {
+            return ins.next_ip() == target;
+        }
+        if ins.flow_control() != iced_x86::FlowControl::Next {
+            return false;
+        }
+    }
+    false
 }
 
 /// Phase 1: discover reachable forward acyclic CFG block start `(span_id, pc)`s
@@ -1161,9 +1258,34 @@ fn discover_cfg_in(
                     && next_ip < s_span_end
                     && budget < max_insts
                 {
+                    let cold_arm = target > next_ip
+                        && is_short_cold_exit_arm(s_bytes, s_pc, next_ip, target, bitness);
+                    if cold_arm {
+                        let need_cold = usize::from(!discovered.contains(b_span, next_ip));
+                        let need_reg = usize::from(!discovered.contains(b_span, target));
+                        if discovered.cold_len() + need_cold <= MAX_COLD_EXIT_ARMS
+                            && discovered.regular_len() + need_reg <= MAX_CFG_BLOCKS
+                        {
+                            discovered.insert_cold(b_span, next_ip);
+                            discovered.insert(b_span, target);
+                            break;
+                        }
+                        if discovered.regular_len() + need_cold + need_reg <= MAX_CFG_BLOCKS {
+                            discovered.insert(b_span, next_ip);
+                            discovered.insert(b_span, target);
+                            break;
+                        }
+                        // Never fall through into a cold-exit `next_ip` over `target`:
+                        // admit `target` alone if a regular slot fits, else stop this block.
+                        if discovered.regular_len() + need_reg <= MAX_CFG_BLOCKS {
+                            discovered.insert(b_span, target);
+                            discovered.record_skipped_cold(b_span, next_ip);
+                        }
+                        break;
+                    }
                     let need = usize::from(!discovered.contains(b_span, next_ip))
                         + usize::from(target != next_ip && !discovered.contains(b_span, target));
-                    if discovered.len() + need <= MAX_CFG_BLOCKS {
+                    if discovered.regular_len() + need <= MAX_CFG_BLOCKS {
                         discovered.insert(b_span, next_ip);
                         discovered.insert(b_span, target);
                         break;
@@ -1179,7 +1301,7 @@ fn discover_cfg_in(
                         && target < s_span_end
                         && budget < max_insts
                         && (discovered.contains(b_span, target)
-                            || discovered.len() < MAX_CFG_BLOCKS)
+                            || discovered.regular_len() < MAX_CFG_BLOCKS)
                     {
                         discovered.insert(b_span, target);
                     } else if target != pc && target.abs_diff(pc) <= crate::ir::MAX_SUPERBLOCK_DIST
@@ -1189,7 +1311,7 @@ fn discover_cfg_in(
                             && !(fuel_poll && target <= cur_ip)
                             && !discovered.loops
                             && max_insts.saturating_sub(budget) >= 4
-                            && discovered.len() < MAX_CFG_BLOCKS
+                            && discovered.regular_len() < MAX_CFG_BLOCKS
                             && (*extra_len as usize) < crate::ir::MAX_EXTRA_SPANS
                         {
                             // Compute non-overlapping fetch cap strictly disjoint from
@@ -1544,6 +1666,7 @@ fn build_dag(
     max_insts: usize,
     cfg: Cfg,
     starts: &[(u8, u64)],
+    skipped_cold: &[(u8, u64)],
     loops: bool,
     stop_ip: Option<u64>,
     ctx: &BuildCtx<'_>,
@@ -1566,6 +1689,9 @@ fn build_dag(
     t.x87_loop_candidate = loops;
     t.x87_loop = loops && !s.x87_cache_loops;
     t.internal_targets.extend_from_slice(starts);
+    t.skipped_cold_len = skipped_cold.len().min(MAX_COLD_EXIT_ARMS) as u8;
+    t.skipped_cold[..t.skipped_cold_len as usize]
+        .copy_from_slice(&skipped_cold[..t.skipped_cold_len as usize]);
 
     let mut incoming = core::mem::take(&mut s.dag_incoming);
     if incoming.len() < starts.len() {
@@ -2509,6 +2635,9 @@ struct Tr {
     cpu_count: u8,
     /// Sorted internal CFG block entry `(span_id, pc)`s (empty for single-block traces).
     internal_targets: Vec<(u8, u64)>,
+    /// Cold-exit fallthrough `next_ip`s skipped in favour of admitting their hot `target`.
+    skipped_cold: [(u8, u64); MAX_COLD_EXIT_ARMS],
+    skipped_cold_len: u8,
     /// Span id currently being translated (`0` = primary span, `1..=MAX_EXTRA_SPANS` = extra).
     cur_span: u8,
     /// True when the current instruction may emit an internal forward edge.
@@ -2594,6 +2723,8 @@ impl Tr {
             sha: false,
             cpu_count: 1,
             internal_targets: Vec::new(),
+            skipped_cold: [(0, 0); MAX_COLD_EXIT_ARMS],
+            skipped_cold_len: 0,
             cur_span: 0,
             allow_internal_branch: false,
             x86: false,
@@ -2642,6 +2773,11 @@ impl Tr {
                 .internal_targets
                 .binary_search(&(self.cur_span, target))
                 .is_ok()
+    }
+
+    fn is_skipped_cold_branch(&self, next_ip: u64, target: u64) -> bool {
+        self.skipped_cold[..self.skipped_cold_len as usize].contains(&(self.cur_span, next_ip))
+            && self.is_internal_jump(next_ip, target)
     }
 
     fn capture_state(&self) -> BlockState {

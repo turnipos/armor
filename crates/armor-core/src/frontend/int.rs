@@ -603,6 +603,17 @@ impl Tr {
             if self.has_internal_branch(i.next_ip(), target) {
                 return Ok(Flow::Branch { cond: c, target });
             }
+            if self.is_skipped_cold_branch(i.next_ip(), target) {
+                let inv = self.cond(cc.negate());
+                self.side_exit(
+                    inv,
+                    ExitKind::Direct {
+                        target: i.next_ip(),
+                        backedge: false,
+                    },
+                );
+                return Ok(Flow::Jump { target });
+            }
             self.side_exit(
                 c,
                 ExitKind::Direct {

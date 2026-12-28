@@ -4955,6 +4955,161 @@ fn cold_els_call_sinks_gc_safepoint_out_of_hot_path() {
     );
 }
 
+#[test]
+fn mono_gc_safepoint_plus_three_bounds_checks_loop_compiles_as_loop_with_cold_calls_sunk() {
+    // 17-insn 32-bit Mono-style loop: 1 GC safepoint + 3 array bounds checks
+    // (4 cold skipped-`call` arms -> 9 total CFG blocks = 5 regular + 4 cold).
+    // Must discover the back-edge (`is_loop == true`) and sink all 4 cold calls.
+    #[rustfmt::skip]
+    let mono_loop: &[u8] = &[
+        // 0x00: GC safepoint
+        0xf7, 0x05, 0x70, 0x00, 0x99, 0x7a, 0x01, 0x00, 0x00, 0x00, // test dword [0x7a990070], 1 (10)
+        0x74, 0x05,                                                 // je +5 -> 0x11 (2)
+        0xe8, 0x00, 0x10, 0x00, 0x00,                               // call gc_safepoint (5)
+        // 0x11: bounds check 1
+        0x3b, 0x4b, 0x04,                                           // cmp ecx, [ebx+4] (3)
+        0x72, 0x07,                                                 // jb +7 -> 0x1d (2)
+        0x6a, 0x00,                                                 // push 0 (2)
+        0xe8, 0x10, 0x10, 0x00, 0x00,                               // call throw_oob1 (5)
+        // 0x1d: bounds check 2
+        0x3b, 0x4a, 0x04,                                           // cmp ecx, [edx+4] (3)
+        0x72, 0x05,                                                 // jb +5 -> 0x27 (2)
+        0xe8, 0x20, 0x10, 0x00, 0x00,                               // call throw_oob2 (5)
+        // 0x27: bounds check 3
+        0x3b, 0x4e, 0x04,                                           // cmp ecx, [esi+4] (3)
+        0x72, 0x05,                                                 // jb +5 -> 0x31 (2)
+        0xe8, 0x30, 0x10, 0x00, 0x00,                               // call throw_oob3 (5)
+        // 0x31: loop body + back-edge to 0x00
+        0x03, 0x44, 0x8b, 0x08,                                     // add eax, [ebx+ecx*4+8] (4)
+        0x41,                                                       // inc ecx (1)
+        0x39, 0xf9,                                                 // cmp ecx, edi (2)
+        0x7c, 0xc6,                                                 // jl -58 -> 0x00 (2) [0x3a - 0x3a = 0x00]
+        // 0x3a: post-loop ret
+        0xc3,                                                       // ret (1)
+    ];
+    let opts = Options {
+        mode: crate::Mode::X86,
+        policy: crate::policy::Policy::Proven,
+        wrap_guard_ends: true,
+        tso_forward: true,
+        in_region_loops: true,
+        fuel_poll: false,
+        ..Options::default()
+    };
+    let check_loop = |code: &[u8], pc: u64, label: &str| {
+        let mut f = crate::frontend::build_cfg(
+            code,
+            pc,
+            64,
+            crate::frontend::Cfg {
+                x86: true,
+                fuel_poll: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::opt::run_cfg(
+            &mut f,
+            &mut Default::default(),
+            crate::opt::Cfg {
+                tso_forward: true,
+                wrap_guard_ends: true,
+                ..Default::default()
+            },
+        );
+        crate::policy::apply(&mut f, crate::policy::Policy::Proven);
+        let copts = super::CompileOpts {
+            in_region_loops: true,
+            fuel_poll: false,
+            wrap_guard_ends: true,
+            ..Default::default()
+        };
+        let low = super::lower::lower(
+            &f,
+            &opts.features,
+            copts,
+            &mut |_| {},
+            &mut Default::default(),
+        )
+        .unwrap();
+        assert!(low.is_loop, "{label} must compile as an in-region loop");
+        let c = translate(code, pc, &opts).unwrap();
+        let hot = c.hot();
+        assert!(
+            c.exits
+                .iter()
+                .all(|e| e.offset as usize >= hot || e.target != pc),
+            "{label} hot back-edge must be in-region (not an external hot exit)"
+        );
+        let hot_bl = c.code[..hot]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .filter(|&w| (w & 0xfc00_0000) == 0x9400_0000)
+            .count();
+        assert_eq!(
+            hot_bl, 0,
+            "{label}: all cold calls must be sunk out of hot code (hot={hot} B)"
+        );
+    };
+    check_loop(mono_loop, 0x2000_0000, "Mono 1 safepoint + 3 bounds checks");
+
+    // 5 cold-exit arms (exceeding `MAX_COLD_EXIT_ARMS = 4`): must still never
+    // fall through into a cold-exit `call` over the hot continuation and must
+    // still discover the in-region loop back-edge!
+    #[rustfmt::skip]
+    let mono_loop_5: &[u8] = &[
+        // 0x00: check 1
+        0x85, 0xc0, 0x74, 0x05, 0xe8, 0x00, 0x10, 0x00, 0x00,       // test eax, eax; je +5; call (9)
+        // 0x09: check 2
+        0x3b, 0x4b, 0x04, 0x72, 0x05, 0xe8, 0x10, 0x10, 0x00, 0x00, // cmp ecx,[ebx+4]; jb +5; call (10)
+        // 0x13: check 3
+        0x3b, 0x4a, 0x04, 0x72, 0x05, 0xe8, 0x20, 0x10, 0x00, 0x00, // cmp ecx,[edx+4]; jb +5; call (10)
+        // 0x1d: check 4
+        0x3b, 0x4e, 0x04, 0x72, 0x05, 0xe8, 0x30, 0x10, 0x00, 0x00, // cmp ecx,[esi+4]; jb +5; call (10)
+        // 0x27: check 5
+        0x3b, 0x4d, 0x04, 0x72, 0x05, 0xe8, 0x40, 0x10, 0x00, 0x00, // cmp ecx,[ebp+4]; jb +5; call (10)
+        // 0x31: body + back-edge to 0x00
+        0x41,                                                       // inc ecx (1)
+        0x39, 0xf9,                                                 // cmp ecx, edi (2)
+        0x7c, 0xca,                                                 // jl -54 -> 0x00 (2) [0x36 - 0x36 = 0]
+        0xc3,                                                       // ret
+    ];
+    check_loop(
+        mono_loop_5,
+        0x2000_1000,
+        "Mono 5-check loop (> MAX_COLD_EXIT_ARMS)",
+    );
+
+    // Merge target (`preds[then] > 1` / split trampoline): a branch skipping over
+    // a cold `call` into a shared join target must still sink the cold `call`.
+    #[rustfmt::skip]
+    let shared_join: &[u8] = &[
+        0x85, 0xc0,                               // test eax, eax (2)
+        0x74, 0x0b,                               // je .join (+11 -> 0x0f) (2)
+        0x3b, 0x4b, 0x04,                         // cmp ecx, [ebx+4] (3)
+        0x72, 0x05,                               // jb .join (+5 -> 0x0f) (2)
+        0xe8, 0x00, 0x10, 0x00, 0x00,             // call throw_oob (5)
+        // 0x0f (.join):
+        0x01, 0xc8,                               // add eax, ecx (2)
+        0xc3,                                     // ret (1)
+    ];
+    let cs = translate(shared_join, 0x2000_2000, &opts).unwrap();
+    let hots = cs.hot();
+    let hots_bl = cs.code[..hots]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .filter(|&w| (w & 0xfc00_0000) == 0x9400_0000)
+        .count();
+    assert_eq!(
+        hots_bl, 0,
+        "cold call before shared join target must be sunk out of hot code"
+    );
+}
+
 /// Regression for Skyrim SE startup crash `Internal("unbalanced trap stub")`:
 /// a sunk cold `CallDirect` or `Trap` arm (`lower_cold_els_exit`, outer
 /// `TrapBegin..TrapEnd`) containing a `TsoChecked` load/store (e.g. unwindless

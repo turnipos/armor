@@ -7996,17 +7996,25 @@ impl<H: Host> Cache<H> {
                                 }
                             } else {
                                 drop(pg);
-                                if self.cfg.disk_cache
+                                let in_bloom = self.cfg.disk_cache
                                     && Self::bloom_may_hit(
                                         &self.module_bloom,
                                         target,
                                         target.saturating_add(1),
-                                    )
-                                {
+                                    );
+                                if in_bloom {
                                     self.cold
                                         .disk
                                         .lock_with(|| {})
                                         .exec_span_cap(target, dst.len().min(page_rem))
+                                } else if let Some(m) = self.host.query(p)
+                                    && m.committed
+                                    && matches!(m.prot, Prot::ReadExec | Prot::ReadWriteExec)
+                                    && !self.is_protect_pending(p)
+                                {
+                                    let avail = m.base.saturating_add(m.len).saturating_sub(target)
+                                        as usize;
+                                    dst.len().min(page_rem).min(avail)
                                 } else {
                                     0
                                 }
@@ -16003,6 +16011,107 @@ mod tests {
         assert!(
             c.region_of_entry(sb_a3.entry).extra_spans().is_empty(),
             "superblock must not chain into a target starting at a single PC"
+        );
+        c.detach(t);
+    }
+
+    #[test]
+    fn anon_rwx_and_rx_pages_chain_superblocks_and_stay_sound_on_checked_fallback() {
+        let c = clock_cache();
+        let mut t = c.attach().unwrap();
+        let st: *mut CpuState = &mut *t.state;
+        const PAGE_A: u64 = 0x21_0000;
+        const PAGE_B: u64 = 0x21_1000; // untracked [anon] RWX
+        const PAGE_C: u64 = 0x21_2000; // untracked [anon] RX
+        {
+            let mut pr = c.host.prots.lock_with(|| {});
+            pr.insert(PAGE_A, Prot::ReadWriteExec);
+            pr.insert(PAGE_B, Prot::ReadWriteExec);
+            pr.insert(PAGE_C, Prot::ReadExec);
+        }
+        // PAGE_A + 0x00: `add eax, 1; jmp PAGE_B + 0x00` (rel32 = 0x1000 - 8 = 0xff8)
+        // PAGE_A + 0x40: `add eax, 1; jmp PAGE_C + 0x00` (rel32 = 0x2000 - 0x48 = 0x1fb8)
+        // PAGE_A + 0x80: `add eax, 1; jmp PAGE_B + 0x20` (rel32 = 0x1020 - 0x88 = 0xf98)
+        let mut buf_a = [0x90u8; 0x100];
+        buf_a[0x00..0x08].copy_from_slice(&[0x83, 0xc0, 0x01, 0xe9, 0xf8, 0x0f, 0x00, 0x00]);
+        buf_a[0x40..0x48].copy_from_slice(&[0x83, 0xc0, 0x01, 0xe9, 0xb8, 0x1f, 0x00, 0x00]);
+        buf_a[0x80..0x88].copy_from_slice(&[0x83, 0xc0, 0x01, 0xe9, 0x98, 0x0f, 0x00, 0x00]);
+        // PAGE_B + 0x00 and +0x20: `add eax, 2; ret`
+        let mut buf_b = [0x90u8; 0x100];
+        buf_b[0x00..0x04].copy_from_slice(&[0x83, 0xc0, 0x02, 0xc3]);
+        buf_b[0x20..0x24].copy_from_slice(&[0x83, 0xc0, 0x02, 0xc3]);
+        // PAGE_C + 0x00: `add eax, 3; ret`
+        let mut buf_c = [0x90u8; 0x100];
+        buf_c[0x00..0x04].copy_from_slice(&[0x83, 0xc0, 0x03, 0xc3]);
+
+        let fetch = |pc: u64, dst: &mut [u8]| -> usize {
+            let src = if (PAGE_A..PAGE_A + buf_a.len() as u64).contains(&pc) {
+                &buf_a[(pc - PAGE_A) as usize..]
+            } else if (PAGE_B..PAGE_B + buf_b.len() as u64).contains(&pc) {
+                &buf_b[(pc - PAGE_B) as usize..]
+            } else if (PAGE_C..PAGE_C + buf_c.len() as u64).contains(&pc) {
+                &buf_c[(pc - PAGE_C) as usize..]
+            } else {
+                return 0;
+            };
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            n
+        };
+
+        // 1. Untracked [anon] RWX page (PAGE_B) chains into superblock AND gets
+        //    write-protected by `track_spans` so future writes trigger SMC faults.
+        assert!(!c.pages.lock_with(|| {}).contains_key(&PAGE_B));
+        let sb_b = c.compile(st, PAGE_A, MXCSR_ALL_MASKED, &fetch).unwrap();
+        let info_b = c.region_of_entry(sb_b.entry);
+        assert!(
+            !info_b.extra_spans().is_empty(),
+            "untracked [anon] RWX page must chain superblock extra_spans"
+        );
+        {
+            let pg = c.pages.lock_with(|| {});
+            let rb = pg.get(&PAGE_B).expect("PAGE_B must be tracked after chain");
+            assert_eq!(rb.guest, Some(Prot::ReadWriteExec));
+            assert!(!rb.checked);
+            assert_eq!(
+                c.host.prots.lock_with(|| {}).get(&PAGE_B).copied(),
+                Some(Prot::ReadExec),
+                "RWX extra-span page must be write-protected to ReadExec"
+            );
+        }
+
+        // 2. Untracked [anon] RX page (PAGE_C) chains into superblock and records `known_rx`.
+        assert!(!c.pages.lock_with(|| {}).contains_key(&PAGE_C));
+        let sb_c = c
+            .compile(st, PAGE_A + 0x40, MXCSR_ALL_MASKED, &fetch)
+            .unwrap();
+        let info_c = c.region_of_entry(sb_c.entry);
+        assert!(
+            !info_c.extra_spans().is_empty(),
+            "untracked [anon] RX page must chain superblock extra_spans"
+        );
+        assert!(c.pages.lock_with(|| {}).get(&PAGE_C).unwrap().known_rx);
+
+        // 3. SMC write fault on PAGE_B MUST invalidate PAGE_A's chained superblock,
+        //    and once PAGE_B is promoted to `Checked`, chaining into PAGE_B MUST NOT
+        //    retain multi-span `extra_spans` (falls back cleanly to single-span).
+        assert!(c.on_write_fault(PAGE_B));
+        assert!(
+            c.lookup(PAGE_A).is_none(),
+            "SMC write on chained extra-span PAGE_B must invalidate PAGE_A superblock"
+        );
+        {
+            let mut pg = c.pages.lock_with(|| {});
+            let rb = pg.get_mut(&PAGE_B).unwrap();
+            c.set_page_checked(PAGE_B, rb, c.host.now_ns());
+        }
+        let sb_checked = c
+            .compile(st, PAGE_A + 0x80, MXCSR_ALL_MASKED, &fetch)
+            .unwrap();
+        let info_checked = c.region_of_entry(sb_checked.entry);
+        assert!(
+            info_checked.extra_spans().is_empty(),
+            "Checked [anon] page must never be chained into superblock extra_spans"
         );
         c.detach(t);
     }
