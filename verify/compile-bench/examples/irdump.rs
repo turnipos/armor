@@ -21,6 +21,7 @@ fn main() {
             x87_top: None,
             cpu_count: 1,
             fuel_poll: opts.fuel_poll,
+            x87_fp_armed: false,
         };
         let mut f = armor_core::frontend::build_cfg(&i.code, PC, opts.max_insts, cfg).unwrap();
         let n0 = f.insts.len();

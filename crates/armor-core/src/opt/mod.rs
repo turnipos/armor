@@ -165,6 +165,9 @@ pub fn run_cfg(f: &mut Func, s: &mut Scratch, cfg: Cfg) {
     if defer_join_flags(f, s) {
         dce_with(f, s);
     }
+    if defer_cold_x87_joins(f, s) {
+        dce_with(f, s);
+    }
     if maybe_anchor && anchor_addresses(f, s, cfg) {
         dce_with(f, s);
     }
@@ -1363,6 +1366,554 @@ fn rebuild(
     c
 }
 
+/// Sink cold-only x87 compare-and-branch (`fnstsw ax; test ah, k; jcc`) diamond
+/// join parameters (`RAX`, `EFLAGS`, `FSW` condition bits) from predecessor edges
+/// into the join block so `X87Cmp`, `GetX87Ioc`, `fnstsw ax`, and `test ah` stay
+/// off the hot path and materialise only inside cold recovery stubs.
+fn defer_cold_x87_joins(f: &mut Func, s: &mut Scratch) -> bool {
+    let nb = f.blocks.len();
+    let n = f.insts.len();
+    if nb < 3
+        || !f.blocks.iter().any(|b| !b.params.is_empty())
+        || !f.insts.iter().any(|i| matches!(i.op, Op::X87Cmp { .. }))
+        || f.insts.iter().any(|i| {
+            matches!(
+                i.op,
+                Op::SetX87Ctrl(crate::ir::X87Ctrl::Fsw, _) | Op::X87LeaveFp
+            )
+        })
+    {
+        return false;
+    }
+
+    let mut preds = core::mem::take(&mut s.df_preds);
+    preds.resize_with(nb, Vec::new);
+    for p in &mut preds[..nb] {
+        p.clear();
+    }
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let mut ok = true;
+        let mut add = |t: crate::ir::Block, preds: &mut Vec<Vec<usize>>| {
+            if (t.0 as usize) <= bi || t.0 as usize >= nb {
+                ok = false;
+            } else {
+                preds[t.0 as usize].push(bi);
+            }
+        };
+        match &b.term {
+            Some(Term::Br(t, _)) => add(*t, &mut preds),
+            Some(Term::BrIf { then, els, .. }) => {
+                add(*then, &mut preds);
+                add(*els, &mut preds);
+            }
+            Some(Term::Exit { .. }) => {}
+            None => {
+                s.df_preds = preds;
+                return false;
+            }
+        }
+        if !ok {
+            s.df_preds = preds;
+            return false;
+        }
+    }
+    let mut idom = filled(&mut s.df_idom, nb, 0usize);
+    for b in 1..nb {
+        let Some((&p0, rest)) = preds[b].split_first() else {
+            s.df_preds = preds;
+            s.df_idom = idom;
+            return false;
+        };
+        let mut d = p0;
+        for &p in rest {
+            let mut x = p;
+            while x != d {
+                if x > d {
+                    x = idom[x];
+                } else {
+                    d = idom[d];
+                }
+            }
+        }
+        idom[b] = d;
+    }
+    let dominates = |a: usize, mut b: usize| {
+        while b > a {
+            b = idom[b];
+        }
+        b == a
+    };
+    let mut def_block = filled(&mut s.df_def_block, n, u32::MAX);
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for &v in b.params.iter().chain(&b.insts) {
+            def_block[v.0 as usize] = bi as u32;
+        }
+    }
+
+    // Exact hot liveness across all SSA values (excluding `f.snapshots` and
+    // `f.x87_snapshots`; conservatively keeping all `Term::Exit` & `f.x87_exits` hot).
+    let mut hot = filled(&mut s.df_hot, n, false);
+    let mut work = core::mem::take(&mut s.work);
+    work.clear();
+    let mark = |v: Value, hot: &mut [bool], work: &mut Vec<u32>| {
+        let idx = v.0 as usize;
+        if idx < hot.len() && !hot[idx] {
+            hot[idx] = true;
+            work.push(v.0);
+        }
+    };
+    for b in &f.blocks {
+        for &v in &b.insts {
+            if f.insts[v.0 as usize].op.has_effect() {
+                mark(v, &mut hot, &mut work);
+            }
+        }
+        if let Some(t) = &b.term {
+            match t {
+                Term::BrIf { cond, .. } => mark(*cond, &mut hot, &mut work),
+                Term::Exit { kind, state } => {
+                    match *kind {
+                        ExitKind::Indirect(v)
+                        | ExitKind::CallIndirect { target: v, .. }
+                        | ExitKind::Ret(v) => mark(v, &mut hot, &mut work),
+                        ExitKind::CallDirect { ret, .. } => mark(ret, &mut hot, &mut work),
+                        _ => {}
+                    }
+                    if let ExitKind::CallIndirect { ret, .. } = *kind {
+                        mark(ret, &mut hot, &mut work);
+                    }
+                    for v in state.gpr.iter().flatten() {
+                        mark(*v, &mut hot, &mut work);
+                    }
+                    for v in state.xmm.iter().flatten() {
+                        mark(*v, &mut hot, &mut work);
+                    }
+                    for v in state.ymm_hi.iter().flatten() {
+                        mark(*v, &mut hot, &mut work);
+                    }
+                    if state.flags_live.0 != 0
+                        && let Some(fl) = state.flags
+                    {
+                        mark(fl, &mut hot, &mut work);
+                    }
+                    for v in state.x87.iter().flatten() {
+                        mark(*v, &mut hot, &mut work);
+                    }
+                }
+                Term::Br(..) => {}
+            }
+        }
+    }
+    for (_, xs) in &f.x87_exits {
+        if let Some(v) = xs.fsw {
+            mark(v, &mut hot, &mut work);
+        }
+        if let Some(v) = xs.ftw {
+            mark(v, &mut hot, &mut work);
+        }
+        if let Some(v) = xs.fip {
+            mark(v, &mut hot, &mut work);
+        }
+        if let Some(v) = xs.mmx_mask {
+            mark(v, &mut hot, &mut work);
+        }
+        for &(_, v) in &xs.st {
+            mark(v, &mut hot, &mut work);
+        }
+    }
+    while let Some(vi) = work.pop() {
+        if let Op::Param(b, idx) = f.insts[vi as usize].op {
+            for &pred in &preds[b.0 as usize] {
+                if let Some(Term::Br(_, args)) = &f.blocks[pred].term
+                    && let Some(&a) = args.get(idx as usize)
+                {
+                    mark(a, &mut hot, &mut work);
+                }
+            }
+        } else {
+            f.insts[vi as usize]
+                .op
+                .for_each_arg(|a| mark(a, &mut hot, &mut work));
+        }
+    }
+
+    fn uses_x87_ioc(f: &Func, v: Value, depth: u32) -> bool {
+        match f.insts[v.0 as usize].op {
+            Op::GetX87Ioc => true,
+            op if depth > 0 => op.args().any(|a| uses_x87_ioc(f, a, depth - 1)),
+            _ => false,
+        }
+    }
+    fn from_x87_cmp_any(f: &Func, v: Value, depth: u32) -> bool {
+        match f.insts[v.0 as usize].op {
+            Op::X87Cmp { .. } => true,
+            op if depth > 0 => op.args().any(|a| from_x87_cmp_any(f, a, depth - 1)),
+            _ => false,
+        }
+    }
+    fn same_unifiable_op(o0: Op, o1: Op) -> bool {
+        match (o0, o1) {
+            (Op::Const(a), Op::Const(b)) => a == b,
+            (Op::Bin(a, ..), Op::Bin(b, ..)) => a == b && pure_int(o0),
+            (Op::Un(a, _), Op::Un(b, _)) => a == b && pure_int(o0),
+            (Op::Cast(a, _), Op::Cast(b, _)) => a == b,
+            (Op::Extract(_, l0), Op::Extract(_, l1)) => l0 == l1,
+            (Op::Extr { lsb: l0, .. }, Op::Extr { lsb: l1, .. }) => l0 == l1,
+            (Op::Insert { lsb: l0, .. }, Op::Insert { lsb: l1, .. }) => l0 == l1,
+            (Op::Flags { op: a, .. }, Op::Flags { op: b, .. }) => a == b && pure_flags(a, false),
+            (Op::X87Cmp { signal: s0, .. }, Op::X87Cmp { signal: s1, .. }) => s0 == s1,
+            (Op::GetX87Ioc, Op::GetX87Ioc) => true,
+            _ => false,
+        }
+    }
+    fn unify_check(
+        f: &Func,
+        a0: Value,
+        a1: Value,
+        avail: &dyn Fn(Value) -> bool,
+        visited: &mut Vec<(Value, Value)>,
+        leaves: &mut Vec<(Value, Value)>,
+    ) -> bool {
+        if a0 == a1 && avail(a0) {
+            return true;
+        }
+        if visited.contains(&(a0, a1)) || leaves.contains(&(a0, a1)) {
+            return true;
+        }
+        if f.ty(a0) != f.ty(a1) {
+            return false;
+        }
+        let (o0, o1) = (f.op(a0), f.op(a1));
+        if same_unifiable_op(o0, o1) {
+            if visited.len() >= 32 {
+                return false;
+            }
+            visited.push((a0, a1));
+            let args0: Vec<Value> = o0.args().collect();
+            let args1: Vec<Value> = o1.args().collect();
+            if args0.len() != args1.len() {
+                return false;
+            }
+            for (x0, x1) in args0.into_iter().zip(args1) {
+                if !unify_check(f, x0, x1, avail, visited, leaves) {
+                    return false;
+                }
+            }
+            true
+        } else if f.ty(a0).is_int() && leaves.len() < 4 {
+            leaves.push((a0, a1));
+            true
+        } else {
+            false
+        }
+    }
+    fn unify_build(
+        f: &mut Func,
+        a0: Value,
+        a1: Value,
+        avail: &dyn Fn(Value) -> bool,
+        memo: &mut Vec<((Value, Value), Value)>,
+        out: &mut Vec<Value>,
+    ) -> Value {
+        if a0 == a1 && avail(a0) {
+            return a0;
+        }
+        if let Some(&(_, r)) = memo.iter().find(|&&(k, _)| k == (a0, a1)) {
+            return r;
+        }
+        let mut op = f.op(a0);
+        let ty = f.ty(a0);
+        let args0: Vec<Value> = f.op(a0).args().collect();
+        let args1: Vec<Value> = f.op(a1).args().collect();
+        let mut built = Vec::with_capacity(args0.len());
+        for (x0, x1) in args0.iter().copied().zip(args1.iter().copied()) {
+            built.push(unify_build(f, x0, x1, avail, memo, out));
+        }
+        let mut ai = 0usize;
+        map_op_args(&mut op, |_| {
+            let v = built[ai];
+            ai += 1;
+            v
+        });
+        let r = f.make(op, ty);
+        out.push(r);
+        memo.push(((a0, a1), r));
+        r
+    }
+
+    let mut changed = false;
+    for (j, pj) in preds[..nb].iter().enumerate().skip(1) {
+        if pj.len() != 2 {
+            continue;
+        }
+        let (p0, p1) = (pj[0], pj[1]);
+        let (Some(Term::Br(t0, a0_vec)), Some(Term::Br(t1, a1_vec))) =
+            (&f.blocks[p0].term, &f.blocks[p1].term)
+        else {
+            continue;
+        };
+        if t0.0 as usize != j || t1.0 as usize != j {
+            continue;
+        }
+        let cold_idx: Vec<usize> = f.blocks[j]
+            .params
+            .iter()
+            .enumerate()
+            .filter_map(|(pi, &p)| {
+                if hot[p.0 as usize] {
+                    return None;
+                }
+                let (x0, x1) = (a0_vec[pi], a1_vec[pi]);
+                (from_x87_cmp_any(f, x0, 12) || from_x87_cmp_any(f, x1, 12)).then_some(pi)
+            })
+            .collect();
+        if cold_idx.is_empty() {
+            continue;
+        }
+
+        // If any cold param depends on `Op::GetX87Ioc`, verify every snapshot
+        // that reads it (directly or transitively) lies inside block `j` before
+        // block `j`'s first x87 FP op so deferred `FPSR.IOC` reads stay bit-exact.
+        let ioc_params: Vec<Value> = cold_idx
+            .iter()
+            .filter_map(|&pi| {
+                let (x0, x1) = (a0_vec[pi], a1_vec[pi]);
+                (uses_x87_ioc(f, x0, 12) || uses_x87_ioc(f, x1, 12))
+                    .then_some(f.blocks[j].params[pi])
+            })
+            .collect();
+        if !ioc_params.is_empty() {
+            // Compute transitive closure of values derived from `ioc_params`.
+            let mut tainted = alloc::vec![false; f.insts.len()];
+            for &p in &ioc_params {
+                tainted[p.0 as usize] = true;
+            }
+            for b in &f.blocks {
+                for &v in &b.insts {
+                    if f.insts[v.0 as usize]
+                        .op
+                        .args()
+                        .any(|a| tainted[a.0 as usize])
+                    {
+                        tainted[v.0 as usize] = true;
+                    }
+                }
+            }
+            // Collect all `GuestPc`s in block `j` strictly before the first x87 FP op.
+            let mut safe_pcs: Vec<u64> = Vec::new();
+            let mut cur_pc: Option<u64> = None;
+            let mut hit_fp = false;
+            for &v in &f.blocks[j].insts {
+                match f.insts[v.0 as usize].op {
+                    Op::GuestPc(pc) => {
+                        cur_pc = Some(pc);
+                        if !hit_fp {
+                            safe_pcs.push(pc);
+                        }
+                    }
+                    Op::X87Bin { .. }
+                    | Op::X87Cmp { .. }
+                    | Op::X87CmpCond { .. }
+                    | Op::X87Un { .. } => {
+                        if let Some(pc) = cur_pc
+                            && !hit_fp
+                        {
+                            // A fault on this instruction happens BEFORE its x87 FP op runs.
+                            let _ = pc;
+                        }
+                        hit_fp = true;
+                    }
+                    _ => {}
+                }
+            }
+            let snap_uses_tainted = |st: &crate::ir::ExitState| {
+                st.gpr.iter().flatten().any(|v| tainted[v.0 as usize])
+                    || st.xmm.iter().flatten().any(|v| tainted[v.0 as usize])
+                    || st.ymm_hi.iter().flatten().any(|v| tainted[v.0 as usize])
+                    || st.flags.is_some_and(|v| tainted[v.0 as usize])
+            };
+            let x87_snap_uses_tainted = |xs: &X87Snapshot| {
+                xs.fsw.is_some_and(|v| tainted[v.0 as usize])
+                    || xs.ftw.is_some_and(|v| tainted[v.0 as usize])
+                    || xs.fip.is_some_and(|v| tainted[v.0 as usize])
+                    || xs.mmx_mask.is_some_and(|v| tainted[v.0 as usize])
+                    || xs.st.iter().any(|&(_, v)| tainted[v.0 as usize])
+            };
+            let ok_snaps = f
+                .snapshots
+                .iter()
+                .all(|(pc, st)| !snap_uses_tainted(st) || safe_pcs.contains(pc))
+                && f.x87_snapshots
+                    .iter()
+                    .all(|(pc, xs)| !x87_snap_uses_tainted(xs) || safe_pcs.contains(pc));
+            if !ok_snaps {
+                continue;
+            }
+        }
+
+        let def = |v: Value| def_block.get(v.0 as usize).copied().unwrap_or(u32::MAX) as usize;
+        // Every `Op::X87Cmp` being sunk off a predecessor's hot path can set
+        // `FSW.IE` (via `FPSR.IOC`) on NaN operands even when `AX` is overwritten.
+        // Only allow sinking it if the same predecessor still executes an
+        // equivalent hot `X87CmpCond` or hot `X87Cmp` on the exact same operands
+        // (e.g. `fcomp; fnstsw ax; test ah, 0x44; jp`).
+        fn all_x87_cmps_shadowed(
+            f: &Func,
+            v: Value,
+            pred: usize,
+            hot: &[bool],
+            def_block: &[u32],
+            depth: u32,
+        ) -> bool {
+            match f.insts[v.0 as usize].op {
+                Op::X87Cmp { a, b, signal } => {
+                    if hot[v.0 as usize] || def_block[v.0 as usize] as usize != pred {
+                        return true;
+                    }
+                    f.blocks[pred].insts.iter().any(|&iv| {
+                        hot[iv.0 as usize]
+                            && match f.insts[iv.0 as usize].op {
+                                Op::X87CmpCond {
+                                    a: ha,
+                                    b: hb,
+                                    signal: hsig,
+                                    ..
+                                }
+                                | Op::X87Cmp {
+                                    a: ha,
+                                    b: hb,
+                                    signal: hsig,
+                                } => {
+                                    ((ha == a && hb == b) || (ha == b && hb == a))
+                                        && (!signal || hsig)
+                                }
+                                _ => false,
+                            }
+                    })
+                }
+                op if depth > 0 => op
+                    .args()
+                    .all(|arg| all_x87_cmps_shadowed(f, arg, pred, hot, def_block, depth - 1)),
+                _ => true,
+            }
+        }
+        if cold_idx.iter().any(|&pi| {
+            !all_x87_cmps_shadowed(f, a0_vec[pi], p0, &hot, &def_block, 12)
+                || !all_x87_cmps_shadowed(f, a1_vec[pi], p1, &hot, &def_block, 12)
+        }) {
+            continue;
+        }
+        let avail = |v: Value| def(v) < nb && dominates(def(v), j);
+        let mut visited: Vec<(Value, Value)> = Vec::new();
+        let mut leaves: Vec<(Value, Value)> = Vec::new();
+        let mut ok = true;
+        for &pi in &cold_idx {
+            if !unify_check(f, a0_vec[pi], a1_vec[pi], &avail, &mut visited, &mut leaves) {
+                ok = false;
+                break;
+            }
+        }
+        let max_params = DEFER_PARAMS[usize::from(f.x86)];
+        let final_params = f.blocks[j].params.len() - cold_idx.len() + leaves.len();
+        if !ok || final_params > max_params {
+            continue;
+        }
+
+        // Materialise leaf params and rebuild the cold x87 expressions at the top of `j`.
+        let block = crate::ir::Block(j as u32);
+        let mut memo: Vec<((Value, Value), Value)> =
+            Vec::with_capacity(visited.len() + leaves.len());
+        for &(l0, l1) in &leaves {
+            let lp = f.add_param(block, f.ty(l0));
+            memo.push(((l0, l1), lp));
+            if let Some(Term::Br(_, args)) = &mut f.blocks[p0].term {
+                args.push(l0);
+            }
+            if let Some(Term::Br(_, args)) = &mut f.blocks[p1].term {
+                args.push(l1);
+            }
+        }
+        let old_pairs: Vec<(Value, Value, Value)> = cold_idx
+            .iter()
+            .map(|&pi| {
+                let p = f.blocks[j].params[pi];
+                let x0 = match &f.blocks[p0].term {
+                    Some(Term::Br(_, a)) => a[pi],
+                    _ => unreachable!(),
+                };
+                let x1 = match &f.blocks[p1].term {
+                    Some(Term::Br(_, a)) => a[pi],
+                    _ => unreachable!(),
+                };
+                (p, x0, x1)
+            })
+            .collect();
+        let mut new_insts: Vec<Value> = Vec::new();
+        let mut remap: Vec<(Value, Value)> = Vec::with_capacity(old_pairs.len());
+        for &(old_p, x0, x1) in &old_pairs {
+            let rebuilt = unify_build(f, x0, x1, &avail, &mut memo, &mut new_insts);
+            remap.push((old_p, rebuilt));
+        }
+        let add_len = new_insts.len();
+        f.blocks[j].insts.extend_from_slice(&new_insts);
+        f.blocks[j].insts.rotate_right(add_len);
+
+        let sub = |a: Value| remap.iter().find(|&&(o, _)| o == a).map_or(a, |&(_, r)| r);
+        for b in &mut f.blocks {
+            for &v in &b.insts {
+                map_op_args(&mut f.insts[v.0 as usize].op, sub);
+            }
+            if let Some(t) = &mut b.term {
+                map_term_uses(t, sub);
+            }
+        }
+        for (_, st) in &mut f.snapshots {
+            map_exit_state(st, sub);
+        }
+        for (_, xs) in &mut f.x87_snapshots {
+            map_x87_snapshot(xs, sub);
+        }
+        for (_, xs) in &mut f.x87_exits {
+            map_x87_snapshot(xs, sub);
+        }
+
+        // Drop replaced cold params from `j` and both predecessors, renumbering remaining `Op::Param`.
+        let keep: Vec<bool> = (0..f.blocks[j].params.len())
+            .map(|pi| !cold_idx.contains(&pi))
+            .collect();
+        let mut k = 0usize;
+        f.blocks[j].params.retain(|_| {
+            let r = keep[k];
+            k += 1;
+            r
+        });
+        for (new_idx, &pv) in f.blocks[j].params.iter().enumerate() {
+            f.insts[pv.0 as usize].op = Op::Param(block, new_idx as u32);
+        }
+        for &pred in &[p0, p1] {
+            if let Some(Term::Br(_, args)) = &mut f.blocks[pred].term {
+                let mut k = 0usize;
+                args.retain(|_| {
+                    let r = keep[k];
+                    k += 1;
+                    r
+                });
+            }
+        }
+        // Grow `hot` and `def_block` so subsequent joins in the same pass see valid indices.
+        hot.resize(f.insts.len(), false);
+        def_block.resize(f.insts.len(), j as u32);
+        changed = true;
+    }
+
+    s.df_preds = preds;
+    s.df_idom = idom;
+    s.df_def_block = def_block;
+    s.df_hot = hot;
+    s.work = work;
+    changed
+}
+
 /// Remove dead instructions and dead/trivial block parameters across the DAG.
 pub fn dce(f: &mut Func) {
     dce_with(f, &mut Scratch::default());
@@ -1487,6 +2038,62 @@ fn dce_with(f: &mut Func, s: &mut Scratch) {
                 }
             }
             op => op.for_each_arg(|a| work.push(a.0)),
+        }
+    }
+    // Keep any `Op::X87Cmp` whose sticky `FPSR.IOC` (`FSW.IE`) side effect on NaN
+    // is not already covered by an equivalent live `X87Cmp` / `X87CmpCond` in the
+    // same block (with matching operands and at least as strong `signal`).
+    for b in &f.blocks {
+        for (idx, &v) in b.insts.iter().enumerate() {
+            if live[v.0 as usize] {
+                continue;
+            }
+            let Op::X87Cmp { a, b: rhs, signal } = f.insts[v.0 as usize].op else {
+                continue;
+            };
+            let limit = b.insts[idx + 1..]
+                .iter()
+                .position(|&iv| matches!(f.insts[iv.0 as usize].op, Op::GetX87Ioc))
+                .map_or(b.insts.len(), |off| idx + 1 + off);
+            let shadowed = b.insts[..limit].iter().any(|&iv| {
+                live[iv.0 as usize]
+                    && match f.insts[iv.0 as usize].op {
+                        Op::X87CmpCond {
+                            a: ha,
+                            b: hb,
+                            signal: hsig,
+                            ..
+                        }
+                        | Op::X87Cmp {
+                            a: ha,
+                            b: hb,
+                            signal: hsig,
+                        } => {
+                            ((ha == a && hb == rhs) || (ha == rhs && hb == a)) && (!signal || hsig)
+                        }
+                        _ => false,
+                    }
+            });
+            if !shadowed {
+                work.push(v.0);
+                while let Some(w) = work.pop() {
+                    if core::mem::replace(&mut live[w as usize], true) {
+                        continue;
+                    }
+                    match f.insts[w as usize].op {
+                        Op::Param(pb, pi) => {
+                            for &pred in &br_preds[pb.0 as usize] {
+                                if let Some(Term::Br(_, args)) = &f.blocks[pred].term
+                                    && let Some(&arg) = args.get(pi as usize)
+                                {
+                                    work.push(arg.0);
+                                }
+                            }
+                        }
+                        op => op.for_each_arg(|arg| work.push(arg.0)),
+                    }
+                }
+            }
         }
     }
 
@@ -2022,7 +2629,8 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
                                 }
                             }
                             Op::Bin(BinOp::Sub, x, c1) if let Some(k1) = konst(f, c1) => {
-                                if let Some(s) = imm12_reassoc(x, k1.wrapping_add(c2).wrapping_neg())
+                                if let Some(s) =
+                                    imm12_reassoc(x, k1.wrapping_add(c2).wrapping_neg())
                                 {
                                     return s;
                                 }
@@ -2223,6 +2831,32 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
         Op::Extract(a, lsb) => {
             if let Some(x) = konst(f, a) {
                 return Simp::SetOp(Op::Const((x >> lsb) & ty.mask()));
+            }
+            if let Op::Insert {
+                v: inner,
+                lsb: ilsb,
+                ..
+            } = f.insts[a.0 as usize].op
+                && lsb >= ilsb
+                && u32::from(lsb - ilsb) + ty.bits() <= f.insts[inner.0 as usize].ty.bits()
+            {
+                let nl = lsb - ilsb;
+                if nl == 0 && f.insts[inner.0 as usize].ty == ty {
+                    return Simp::Replace(inner);
+                }
+                return Simp::SetOp(Op::Extract(inner, nl));
+            }
+            if lsb >= 1
+                && let Op::Bin(BinOp::Or, x, y) = f.insts[a.0 as usize].op
+            {
+                // `Op::GetX87Ioc` only affects bit 0, so extracting bits `>= 1`
+                // (e.g. `fnstsw ax; test ah, 0x44`) does not depend on `FPSR.IOC`.
+                if f.insts[y.0 as usize].op == Op::GetX87Ioc {
+                    return Simp::SetOp(Op::Extract(x, lsb));
+                }
+                if f.insts[x.0 as usize].op == Op::GetX87Ioc {
+                    return Simp::SetOp(Op::Extract(y, lsb));
+                }
             }
             if lsb == 0 {
                 let from = f.insts[a.0 as usize].ty;
@@ -3567,11 +4201,16 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> (bool, bool) {
                 _ => {}
             }
 
-            // 4. Bounded local GVN / CSE for pure operations.
+            // 4. Bounded local GVN / CSE for pure operations. Refresh `prev_guest`
+            //    on hits so actively-reused address expressions (e.g. `base + idx << s`
+            //    across an unrolled loop body) stay CSE'd without stretching dead ranges.
             if let Some((key, max_win)) = gvn_key(f, vi, fused_flag[vi]) {
                 if let Some(&(prev, prev_guest)) = gvn.get(&key)
                     && guest_idx.saturating_sub(prev_guest) <= max_win
                 {
+                    if hot_live[vi] {
+                        gvn.insert(key, (prev, guest_idx));
+                    }
                     subst[vi] = subst[prev.0 as usize];
                     continue;
                 }

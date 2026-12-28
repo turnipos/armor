@@ -306,7 +306,7 @@ pub trait Host: Sync {
     /// Whether this host ever uses a cross-process work list (`xpwl_word`).
     /// Defaults to `true` (Wine initializes the list after `ProcessInit`); hosts
     /// without cross-process work lists (such as `armor-linux`) return `false` so
-    /// region `poll_entry` skips the dead 3-instruction `W_XPWL` check.
+    /// region `poll_entry`, `l2_probe`, and `ret_miss` skip the dead `W_XPWL` check.
     fn has_xpwl(&self) -> bool {
         true
     }

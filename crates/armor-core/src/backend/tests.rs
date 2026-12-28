@@ -4356,7 +4356,10 @@ fn static_ro_jump_table_lowers_x86_abs32_x64_abs64_and_rel32() {
             &mut |_| {},
         )
         .unwrap();
-        assert!(c.has_jump_table, "417-case 6-unique switch must lower to jump table");
+        assert!(
+            c.has_jump_table,
+            "417-case 6-unique switch must lower to jump table"
+        );
         assert!(c.ic_sites.is_empty(), "jump table must replace IC");
         // 1 side exit (`ja +0x20`) + 6 deduplicated unique jump-table exits (NOT 417!).
         assert_eq!(c.exits.len(), 1 + uniq.len(), "exits: {:?}", c.exits);
@@ -5075,8 +5078,10 @@ fn x86_coalesced_push_pop_align_elision_and_pow2_preheader_shift() {
 
     let hot_dis = |c: &Compiled| -> Vec<String> {
         let words: Vec<u32> = c.code[..c.hot()]
-            .chunks_exact(4)
-            .map(|ch| u32::from_le_bytes(ch.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&ch| u32::from_le_bytes(ch))
             .collect();
         disassemble(&words).unwrap()
     };
@@ -5090,15 +5095,26 @@ fn x86_coalesced_push_pop_align_elision_and_pow2_preheader_shift() {
         0x53, // push ebx
         0xc3, // ret
     ];
-    let c_push =
-        translate_with_scratch(&mut sc, pushes, 0x1000, &opts, &|_| false, &PolicyHints::EMPTY)
-            .unwrap();
+    let c_push = translate_with_scratch(
+        &mut sc,
+        pushes,
+        0x1000,
+        &opts,
+        &|_| false,
+        &PolicyHints::EMPTY,
+    )
+    .unwrap();
     let d_push = hot_dis(&c_push);
     let sub4 = d_push
         .iter()
         .filter(|l| l.contains("sub ") && l.contains("#4"))
         .count();
-    assert_eq!(sub4, 0, "chained pushes should coalesce ESP updates:\n{}", d_push.join("\n"));
+    assert_eq!(
+        sub4,
+        0,
+        "chained pushes should coalesce ESP updates:\n{}",
+        d_push.join("\n")
+    );
 
     // 2. Pure-x87 region with 2 `movaps` on same base `[ecx+0x70]` and `[ecx+0x60]` -> 1 `#0xf` check.
     #[rustfmt::skip]
@@ -5120,7 +5136,8 @@ fn x86_coalesced_push_pop_align_elision_and_pow2_preheader_shift() {
     let d_al = hot_dis(&c_al);
     let checks = d_al.iter().filter(|l| l.ends_with("#0xf")).count();
     assert_eq!(
-        checks, 1,
+        checks,
+        1,
         "x87 region movaps on same base mod 16 should emit 1 check:\n{}",
         d_al.join("\n")
     );
@@ -5145,8 +5162,179 @@ fn x86_coalesced_push_pop_align_elision_and_pow2_preheader_shift() {
     .unwrap();
     let d_lp = hot_dis(&c_lp);
     assert!(
-        !d_lp.iter().any(|l| l.contains("mul ") || l.contains("madd ")),
+        !d_lp
+            .iter()
+            .any(|l| l.contains("mul ") || l.contains("madd ")),
         "power-of-2 preheader align check must use shift, not mul:\n{}",
         d_lp.join("\n")
+    );
+}
+
+/// Win #4:
+/// 1. Multi-block x87 `fcomp; fnstsw ax; test ah, 0x44; jp/jnp` diamond sinks
+///    cold-only `fnstsw ax` / `GetX87Ioc` / `test ah` off the hot path (0 hot `mrs`).
+/// 2. Mixed SSE-FP + x87 region under `x87_fp_armed` splits cleanly before the
+///    transition (0 hot `mrs`/`msr`).
+/// 3. Repeated `cmpordps xmm*, xmm0` CSEs `fcmeq(v0, v0)` to one instruction.
+/// 4. Outer region hitting `max_insts` mid-loop stops cleanly at the inner loop header.
+#[test]
+fn win4_x87_diamond_mixed_fp_split_cmpord_cse_and_inner_loop_stop() {
+    use super::Compiled;
+    use crate::policy::{Policy, PolicyHints};
+    use crate::{Features, Mode, Options, Scratch, translate_with_scratch};
+
+    let mut sc = Scratch::new();
+    let opts = Options {
+        mode: Mode::X86,
+        policy: Policy::Proven,
+        relax_stack_tso: true,
+        relax_vector_tso: true,
+        wrap_guard: true,
+        fuel_poll: false,
+        in_region_loops: true,
+        x87_top: Some(0),
+        x87_fp_armed: true,
+        features: Features::BASELINE,
+        ..Options::default()
+    };
+    let hot_dis = |c: &Compiled| -> Vec<String> {
+        let words: Vec<u32> = c.code[..c.hot()]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&ch| u32::from_le_bytes(ch))
+            .collect();
+        disassemble(&words).unwrap()
+    };
+
+    // 1. x87 diamond: `fldz; fld st(0); fcomp [edx+0x40]; fnstsw ax; test ah, 0x44; jp skip;
+    //    mov eax, [ecx+0xc]; fld st(0); fcomp [eax+0x40]; fnstsw ax; test ah, 0x44; jnp +0x40;
+    //    skip: mov eax, [ecx+0xc]; add eax, 0x20; fstp st(0); ret`
+    #[rustfmt::skip]
+    let x87_diamond: &[u8] = &[
+        0xd9, 0xee,             // fldz
+        0xd9, 0xc0,             // fld st(0)
+        0xd8, 0x5a, 0x40,       // fcomp dword [edx+0x40]
+        0xdf, 0xe0,             // fnstsw ax
+        0xf6, 0xc4, 0x44,       // test ah, 0x44
+        0x7a, 0x0f,             // jp +15 (to skip)
+        0x8b, 0x41, 0x0c,       // mov eax, [ecx+0xc]
+        0xd9, 0xc0,             // fld st(0)
+        0xd8, 0x58, 0x40,       // fcomp dword [eax+0x40]
+        0xdf, 0xe0,             // fnstsw ax
+        0xf6, 0xc4, 0x44,       // test ah, 0x44
+        0x7b, 0x40,             // jnp +0x40 (side exit)
+        // skip:
+        0x8b, 0x41, 0x0c,       // mov eax, [ecx+0xc]
+        0x83, 0xc0, 0x20,       // add eax, 0x20
+        0xdd, 0xd8,             // fstp st(0)
+        0xc3,                   // ret
+    ];
+    let c1 = translate_with_scratch(
+        &mut sc,
+        x87_diamond,
+        0x1000,
+        &opts,
+        &|_| false,
+        &PolicyHints::EMPTY,
+    )
+    .unwrap();
+    let d1 = hot_dis(&c1);
+    assert!(
+        !d1.iter().any(|l| l.contains("mrs ") || l.contains("bfxil")),
+        "x87 diamond should sink fnstsw ax / mrs FPSR off hot path:\n{}",
+        d1.join("\n")
+    );
+
+    // 2. Mixed SSE FP (`divps`) + x87 (`fld dword [esp]`) splits cleanly at `fld` under `x87_fp_armed`.
+    #[rustfmt::skip]
+    let mixed_fp: &[u8] = &[
+        0x0f, 0x5e, 0xc1,       // divps xmm0, xmm1
+        0x0f, 0x29, 0x04, 0x24, // movaps [esp], xmm0
+        0xd9, 0x04, 0x24,       // fld dword [esp]
+        0xd8, 0xc0,             // fadd st(0), st(0)
+        0xc3,                   // ret
+    ];
+    let c2 = translate_with_scratch(
+        &mut sc,
+        mixed_fp,
+        0x2000,
+        &opts,
+        &|_| false,
+        &PolicyHints::EMPTY,
+    )
+    .unwrap();
+    let d2 = hot_dis(&c2);
+    assert_eq!(
+        c2.guest_insts,
+        2,
+        "expected clean split before fld:\n{}",
+        d2.join("\n")
+    );
+    assert!(
+        !d2.iter().any(|l| l.contains("mrs ") || l.contains("msr ")),
+        "split SSE half must emit 0 mrs/msr:\n{}",
+        d2.join("\n")
+    );
+
+    // 3. Repeated `cmpordps xmm1/2/3, xmm0` emits `fcmeq v*, v0, v0` only once.
+    #[rustfmt::skip]
+    let cmpord_seq: &[u8] = &[
+        0x0f, 0xc2, 0xc8, 0x07, // cmpordps xmm1, xmm0
+        0x0f, 0xc2, 0xd0, 0x07, // cmpordps xmm2, xmm0
+        0x0f, 0xc2, 0xd8, 0x07, // cmpordps xmm3, xmm0
+        0xc3,                   // ret
+    ];
+    let c3 = translate_with_scratch(
+        &mut sc,
+        cmpord_seq,
+        0x3000,
+        &opts,
+        &|_| false,
+        &PolicyHints::EMPTY,
+    )
+    .unwrap();
+    let d3 = hot_dis(&c3);
+    let v0_self = d3
+        .iter()
+        .filter(|l| l.contains("fcmeq") && l.ends_with("v0.4s, v0.4s"))
+        .count();
+    assert_eq!(
+        v0_self,
+        1,
+        "repeated cmpordps against xmm0 must CSE fcmeq(v0, v0):\n{}",
+        d3.join("\n")
+    );
+
+    // 4. Outer setup hitting `max_insts=8` mid-loop stops cleanly at inner loop header.
+    #[rustfmt::skip]
+    let outer_loop: &[u8] = &[
+        0x40, 0x40, 0x40, 0x40, 0x40, // 5x inc eax (setup)
+        // inner loop header at +5 (6 instructions long -> budget 8 cuts mid-loop):
+        0x40, 0x40, 0x40, 0x40, // 4x inc eax
+        0x49,                   // dec ecx
+        0x75, 0xf9,             // jnz -7 (back to +5)
+    ];
+    let opts4 = Options {
+        max_insts: 8,
+        ..opts
+    };
+    let c4 = translate_with_scratch(
+        &mut sc,
+        outer_loop,
+        0x4000,
+        &opts4,
+        &|_| false,
+        &PolicyHints::EMPTY,
+    )
+    .unwrap();
+    assert_eq!(
+        c4.guest_insts, 5,
+        "outer region should stop cleanly at inner loop header (+5)"
+    );
+    assert!(
+        c4.exits.iter().any(|x| x.target == 0x4005),
+        "expected direct exit to inner loop header 0x4005, got {:?}",
+        c4.exits
     );
 }

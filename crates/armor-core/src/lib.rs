@@ -612,6 +612,7 @@ pub fn translate_probed_with(
                 x87_top,
                 cpu_count: opts.cpu_count.max(1),
                 fuel_poll: opts.fuel_poll,
+                x87_fp_armed: opts.x87_fp_armed && opts.mxcsr_masks == MXCSR_ALL_MASKED,
             },
             &build_ctx,
         );

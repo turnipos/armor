@@ -80,23 +80,30 @@ fn a_store_into_translated_code_retranslates_it() {
 
 #[test]
 fn pure_spin_drains_when_xpwl_becomes_nonzero() {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, OnceLock};
+    // Remote process sets ONLY `*W_XPWL = 1` without calling our in-process
+    // `invalidate` first. The linked self-loop must poll `*W_XPWL` in
+    // `poll_entry` so `serve_poll` runs `host.drain()`, invalidating the page.
     let xpwl = Arc::new(AtomicU32::new(0));
     let drained = Arc::new(AtomicBool::new(false));
+    let patched = Arc::new(AtomicBool::new(false));
+    let cache_cell: Arc<OnceLock<Arc<Cache<MacHost>>>> = Arc::new(OnceLock::new());
+    const BASE: u64 = 0x40_0000;
+    const END: u64 = BASE + 7;
     let xpwl_d = xpwl.clone();
     let drained_d = drained.clone();
+    let cell_d = cache_cell.clone();
     let mut host = MacHost::new();
     host.xpwl = Some(xpwl.clone());
     host.on_drain = Some(Box::new(move || {
         if xpwl_d.swap(0, Ordering::AcqRel) != 0 {
+            if let Some(c) = cell_d.get() {
+                c.invalidate(None, BASE, END);
+            }
             drained_d.store(true, Ordering::Release);
         }
     }));
-    // Simulates a remote WriteProcessMemory + FlushInstructionCache:
-    // code flips from `mov eax, 1; jmp $-5` (infinite loop) to `mov eax, 7` (falls through to end).
-    let patched = Arc::new(AtomicBool::new(false));
-    let patched_d = patched.clone();
     let cache = Arc::new(
         Cache::new(
             host,
@@ -105,30 +112,40 @@ fn pure_spin_drains_when_xpwl_becomes_nonzero() {
                 arenas: 2,
                 l2_log2: 8,
                 max_threads: 4,
-                opts: armor_core::Options::default(),
+                opts: armor_core::Options {
+                    max_insts: 2,
+                    ..armor_core::Options::default()
+                },
                 smc: false,
                 ..Config::default()
             },
         )
         .unwrap(),
     );
-    const BASE: u64 = 0x40_0000;
-    const END: u64 = BASE + 7;
-    // Spin: mov eax, 1; jmp -7 (infinite loop); Patched: mov eax, 7; nop; nop
+    let _ = cache_cell.set(cache.clone());
     let spin: [u8; 7] = [0xb8, 1, 0, 0, 0, 0xeb, 0xf9];
     let done: [u8; 7] = [0xb8, 7, 0, 0, 0, 0x90, 0x90];
     let c2 = cache.clone();
-    let p2 = patched_d.clone();
+    let p2 = patched.clone();
     let d2 = drained.clone();
     let h = std::thread::spawn(move || {
-        // Wait until the spinner has compiled and entered the loop, then patch & signal xpwl.
-        while c2.stats.compiles.load(Ordering::Relaxed) == 0 {
+        let start = std::time::Instant::now();
+        while c2.stats.links.load(Ordering::Relaxed) == 0 {
+            if start.elapsed() >= std::time::Duration::from_secs(5) {
+                p2.store(true, Ordering::Release);
+                c2.invalidate(None, BASE, BASE + 0x1000);
+                panic!("timed out waiting for self-loop link");
+            }
             std::thread::yield_now();
         }
         p2.store(true, Ordering::Release);
-        c2.invalidate(None, BASE, END);
         xpwl.store(1, Ordering::Release);
+        let start = std::time::Instant::now();
         while !d2.load(Ordering::Acquire) {
+            if start.elapsed() >= std::time::Duration::from_secs(5) {
+                c2.invalidate(None, BASE, BASE + 0x1000);
+                panic!("timed out waiting for pure-spin XPWL drain");
+            }
             std::thread::yield_now();
         }
     });
@@ -584,4 +601,213 @@ fn self_decrypting_rip_relative_stub_retranslates_and_loops() {
         // SAFETY: unmapping our test page after disarming.
         unsafe { libc::munmap(page.cast(), ps) };
     }
+}
+
+#[test]
+fn two_region_backward_loop_drains_when_xpwl_becomes_nonzero() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, OnceLock};
+    // Two-region cycle `A -> B -> A` (where `dst_guest < src_guest`) must
+    // observe `*W_XPWL != 0` and drain without any direct in-process invalidate.
+    let xpwl = Arc::new(AtomicU32::new(0));
+    let drained = Arc::new(AtomicBool::new(false));
+    let patched = Arc::new(AtomicBool::new(false));
+    let cache_cell: Arc<OnceLock<Arc<Cache<MacHost>>>> = Arc::new(OnceLock::new());
+    const BASE_A: u64 = 0x41_0000;
+    const BASE_B: u64 = 0x42_0000;
+    const END_A: u64 = BASE_A + 10;
+    let xpwl_d = xpwl.clone();
+    let drained_d = drained.clone();
+    let cell_d = cache_cell.clone();
+    let mut host = MacHost::new();
+    host.xpwl = Some(xpwl.clone());
+    host.on_drain = Some(Box::new(move || {
+        if xpwl_d.swap(0, Ordering::AcqRel) != 0 {
+            if let Some(c) = cell_d.get() {
+                c.invalidate(None, BASE_A, BASE_A + 0x1000);
+            }
+            drained_d.store(true, Ordering::Release);
+        }
+    }));
+    let cache = Arc::new(
+        Cache::new(
+            host,
+            Config {
+                arena_size: 1 << 20,
+                arenas: 2,
+                l2_log2: 8,
+                max_threads: 4,
+                opts: armor_core::Options {
+                    max_insts: 2,
+                    ..armor_core::Options::default()
+                },
+                smc: false,
+                ..Config::default()
+            },
+        )
+        .unwrap(),
+    );
+    let _ = cache_cell.set(cache.clone());
+    let spin_a: [u8; 10] = [0xb8, 1, 0, 0, 0, 0xe9, 0xf6, 0xff, 0x00, 0x00];
+    let done_a: [u8; 10] = [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90];
+    let spin_b: [u8; 10] = [0xb9, 2, 0, 0, 0, 0xe9, 0xf6, 0xff, 0xfe, 0xff];
+    let c2 = cache.clone();
+    let p2 = patched.clone();
+    let d2 = drained.clone();
+    let h = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while c2.stats.links.load(Ordering::Relaxed) < 2 {
+            if start.elapsed() >= std::time::Duration::from_secs(5) {
+                p2.store(true, Ordering::Release);
+                c2.invalidate(None, BASE_A, BASE_A + 0x1000);
+                panic!("timed out waiting for A->B->A links");
+            }
+            std::thread::yield_now();
+        }
+        p2.store(true, Ordering::Release);
+        xpwl.store(1, Ordering::Release);
+        let start = std::time::Instant::now();
+        while !d2.load(Ordering::Acquire) {
+            if start.elapsed() >= std::time::Duration::from_secs(5) {
+                c2.invalidate(None, BASE_A, BASE_A + 0x1000);
+                panic!("timed out waiting for two-region XPWL drain");
+            }
+            std::thread::yield_now();
+        }
+    });
+    let mut t = cache.attach().unwrap();
+    t.state.rip = BASE_A;
+    t.state.fuel = u64::MAX / 2;
+    t.state.mxcsr = 0x1f80;
+    let fetch = |pc: u64, buf: &mut [u8]| {
+        let (base, src): (u64, &[u8]) = if pc >= BASE_B {
+            (BASE_B, &spin_b[..])
+        } else if patched.load(Ordering::Acquire) {
+            (BASE_A, &done_a[..])
+        } else {
+            (BASE_A, &spin_a[..])
+        };
+        let off = pc.saturating_sub(base) as usize;
+        if off >= src.len() {
+            return 0;
+        }
+        let n = (src.len() - off).min(buf.len());
+        buf[..n].copy_from_slice(&src[off..off + n]);
+        n
+    };
+    assert_eq!(cache.run(&mut t, &fetch, Some(END_A)), Stop::Done);
+    assert_eq!(t.state.gpr[0], 7);
+    assert!(drained.load(Ordering::Acquire));
+    h.join().unwrap();
+}
+
+#[test]
+fn polymorphic_indirect_loop_drains_when_xpwl_becomes_nonzero() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, OnceLock};
+    // Polymorphic indirect loop (`A` bounces between `B` and `C` via `jmp rdx`,
+    // bypassing monomorphic IC onto inline L1 probe) must still observe
+    // `*W_XPWL != 0` and drain without any direct in-process invalidate.
+    let xpwl = Arc::new(AtomicU32::new(0));
+    let drained = Arc::new(AtomicBool::new(false));
+    let patched = Arc::new(AtomicBool::new(false));
+    let cache_cell: Arc<OnceLock<Arc<Cache<MacHost>>>> = Arc::new(OnceLock::new());
+    const BASE_A: u64 = 0x41_0000;
+    const BASE_B: u64 = 0x42_0000;
+    const BASE_C: u64 = 0x43_0000;
+    const END_A: u64 = BASE_A + 8;
+    let xpwl_d = xpwl.clone();
+    let drained_d = drained.clone();
+    let cell_d = cache_cell.clone();
+    let mut host = MacHost::new();
+    host.xpwl = Some(xpwl.clone());
+    host.on_drain = Some(Box::new(move || {
+        if xpwl_d.swap(0, Ordering::AcqRel) != 0 {
+            if let Some(c) = cell_d.get() {
+                c.invalidate(None, BASE_A, BASE_A + 0x1000);
+            }
+            drained_d.store(true, Ordering::Release);
+        }
+    }));
+    let cache = Arc::new(
+        Cache::new(
+            host,
+            Config {
+                arena_size: 1 << 20,
+                arenas: 2,
+                l2_log2: 8,
+                max_threads: 4,
+                opts: armor_core::Options {
+                    inline_l1_indirect: true,
+                    ..armor_core::Options::default()
+                },
+                smc: false,
+                ..Config::default()
+            },
+        )
+        .unwrap(),
+    );
+    let _ = cache_cell.set(cache.clone());
+    // A: `xor rdx, rcx; jmp rdx` (alternates rdx between BASE_B and BASE_C when rcx = BASE_B ^ BASE_C)
+    //    48 31 ca  ff e2  90 90 90
+    let spin_a: [u8; 8] = [0x48, 0x31, 0xca, 0xff, 0xe2, 0x90, 0x90, 0x90];
+    // Done A: `mov eax, 7; nop*3`
+    let done_a: [u8; 8] = [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90];
+    // B and C: `jmp rbx` (rbx == BASE_A): ff e3
+    let jump_rbx: [u8; 2] = [0xff, 0xe3];
+    let c2 = cache.clone();
+    let p2 = patched.clone();
+    let d2 = drained.clone();
+    let h = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while c2.stats.compiles.load(Ordering::Relaxed) < 3 {
+            if start.elapsed() >= std::time::Duration::from_secs(5) {
+                p2.store(true, Ordering::Release);
+                c2.invalidate(None, BASE_A, BASE_A + 0x1000);
+                panic!("timed out waiting for polymorphic A/B/C compiles");
+            }
+            std::thread::yield_now();
+        }
+        // Let the polymorphic IC promote to bypassed inline L1 before signaling.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        p2.store(true, Ordering::Release);
+        xpwl.store(1, Ordering::Release);
+        let start = std::time::Instant::now();
+        while !d2.load(Ordering::Acquire) {
+            if start.elapsed() >= std::time::Duration::from_secs(5) {
+                c2.invalidate(None, BASE_A, BASE_A + 0x1000);
+                panic!("timed out waiting for polymorphic indirect XPWL drain");
+            }
+            std::thread::yield_now();
+        }
+    });
+    let mut t = cache.attach().unwrap();
+    t.state.rip = BASE_A;
+    t.state.gpr[3] = BASE_A; // rbx
+    t.state.gpr[1] = BASE_B ^ BASE_C; // rcx
+    t.state.gpr[2] = BASE_B; // rdx
+    t.state.fuel = u64::MAX / 2;
+    t.state.mxcsr = 0x1f80;
+    let fetch = |pc: u64, buf: &mut [u8]| {
+        let (base, src): (u64, &[u8]) = if pc >= BASE_C {
+            (BASE_C, &jump_rbx[..])
+        } else if pc >= BASE_B {
+            (BASE_B, &jump_rbx[..])
+        } else if patched.load(Ordering::Acquire) {
+            (BASE_A, &done_a[..])
+        } else {
+            (BASE_A, &spin_a[..])
+        };
+        let off = pc.saturating_sub(base) as usize;
+        if off >= src.len() {
+            return 0;
+        }
+        let n = (src.len() - off).min(buf.len());
+        buf[..n].copy_from_slice(&src[off..off + n]);
+        n
+    };
+    assert_eq!(cache.run(&mut t, &fetch, Some(END_A)), Stop::Done);
+    assert_eq!(t.state.gpr[0], 7);
+    assert!(drained.load(Ordering::Acquire));
+    h.join().unwrap();
 }

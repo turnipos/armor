@@ -60,6 +60,7 @@ pub(super) struct UndoMark {
     nzcv_len: usize,
     stored_len: usize,
     bits_len: usize,
+    fcmp_self_eq_len: usize,
     a16_len: usize,
     a32_len: usize,
     safe32_len: usize,
@@ -100,6 +101,7 @@ pub(super) struct LowerBufs {
     below4g: Vec<bool>,
     carry: Vec<Option<(Value, Option<Value>)>>,
     bits: Vec<((u32, u8), Reg)>,
+    fcmp_self_eq: Vec<((u32, u8, bool), Reg)>,
     exit_flags: Vec<bool>,
     eager_flags: Vec<bool>,
     needs_result: Vec<bool>,
@@ -156,6 +158,7 @@ pub(super) struct LowerBufs {
 #[derive(Default)]
 pub(super) struct AnalyseBufs {
     cold_trap_block: Vec<bool>,
+    proven_false_trap: Vec<bool>,
     sroot: Vec<usize>,
     idom: Vec<usize>,
     preds: Vec<Vec<usize>>,
@@ -326,6 +329,7 @@ pub(super) struct PathState {
     cmp0: Option<Value>,
     saved_nzcv: Vec<Option<Reg>>,
     bits: Vec<((u32, u8), Reg)>,
+    fcmp_self_eq: Vec<((u32, u8, bool), Reg)>,
     stored: Vec<bool>,
     cur_sp: Option<SpState>,
     aligned16: Vec<bool>,
@@ -394,6 +398,9 @@ pub(super) struct Lower<'a> {
     pub(super) carry: Vec<Option<(Value, Option<Value>)>>,
     /// Flag bits already computed on this path, by (flags value, flag).
     pub bits: Vec<((u32, u8), Reg)>,
+    /// Per-path CSE cache for `fcmeq(v, v)` (`cmpord`/`cmpunord` self-check):
+    /// keyed by `(value_id, esz, scalar)`, cleared on `SetMxcsr` / `BlockBegin`.
+    fcmp_self_eq: Vec<((u32, u8, bool), Reg)>,
     /// Flags values some hot exit writes back directly.
     pub exit_flags: Vec<bool>,
     /// Flags values safe to store PF/AF (and eager `cfinv`) at their producer:
@@ -639,6 +646,7 @@ impl<'a> Lower<'a> {
             below4g: filled(&mut bufs.below4g, n, false),
             carry: filled(&mut bufs.carry, n, None),
             bits: empty(&mut bufs.bits),
+            fcmp_self_eq: empty(&mut bufs.fcmp_self_eq),
             exit_flags: filled(&mut bufs.exit_flags, n, false),
             eager_flags: filled(&mut bufs.eager_flags, n, false),
             needs_result: filled(&mut bufs.needs_result, n, false),
@@ -820,6 +828,7 @@ pub(super) fn lower(
     bufs.below4g = l.below4g;
     bufs.carry = l.carry;
     bufs.bits = l.bits;
+    bufs.fcmp_self_eq = l.fcmp_self_eq;
     bufs.exit_flags = l.exit_flags;
     bufs.eager_flags = l.eager_flags;
     bufs.needs_result = l.needs_result;
@@ -1283,18 +1292,8 @@ impl<'a> Lower<'a> {
         // proven false by static `align_key` (`c == 0 && terms.is_empty()`) or a
         // dominating earlier alignment check on the same key. Skipping their
         // `cond` in `hot_live` / `hot_uses` eliminates dead `add` + `and #15`.
-        let mut proven_false_trap = alloc::vec![false; nb];
-        {
-            let mut blk_preds = alloc::vec![0u32; nb];
-            for b in &f.blocks {
-                if let Some(t) = &b.term {
-                    for s in t.succs() {
-                        if (s.0 as usize) < nb {
-                            blk_preds[s.0 as usize] += 1;
-                        }
-                    }
-                }
-            }
+        let mut proven_false_trap = filled(&mut ab.proven_false_trap, nb, false);
+        if nb >= 3 {
             let mut known16: Vec<AlignKey> = Vec::new();
             let mut known32: Vec<AlignKey> = Vec::new();
             let mut prev_inline_els: Option<usize> = None;
@@ -1308,8 +1307,8 @@ impl<'a> Lower<'a> {
                     && then.0 as usize == bi + 1
                     && els.0 as usize == bi + 2
                     && self.is_trap_exit(then)
-                    && blk_preds[then.0 as usize] == 1
-                    && blk_preds[els.0 as usize] == 1
+                    && ab.preds[then.0 as usize].len() == 1
+                    && ab.preds[els.0 as usize].len() == 1
                     && f.blocks[els.0 as usize].params.is_empty()
                 {
                     let is_false = self.konst(cond) == Some(0)
@@ -1379,6 +1378,66 @@ impl<'a> Lower<'a> {
                 && !core::mem::replace(&mut self.cold_live[v as usize], true)
             {
                 self.for_each_hot_arg(Value(v), |a| work.push((a.0, at)));
+            }
+        }
+        // Keep any unshadowed `Op::X87Cmp` on the hot path so its sticky
+        // `FPSR.IOC` (`FSW.IE`) side effect on NaN is never dropped when its
+        // `C3/C2/C0` value is dead or cold-only (`hot_uses[v] == 0` emits just
+        // `fcmp(e)` without the bitmask `csel` sequence).
+        for (bi, b) in f.blocks.iter().enumerate() {
+            if cold_trap_block[bi] {
+                continue;
+            }
+            for (idx, &v) in b.insts.iter().enumerate() {
+                if self.hot_live[v.0 as usize] {
+                    continue;
+                }
+                let Op::X87Cmp { a, b: rhs, signal } = f.op(v) else {
+                    continue;
+                };
+                // Only accept shadows placed before the first `GetX87Ioc` after `v`
+                // so a read of `FPSR.IOC` (`fnstsw ax`) never observes a missing `IE`.
+                let limit = b.insts[idx + 1..]
+                    .iter()
+                    .position(|&iv| matches!(f.op(iv), Op::GetX87Ioc))
+                    .map_or(b.insts.len(), |off| idx + 1 + off);
+                let shadowed = b.insts[..limit].iter().any(|&iv| {
+                    self.hot_live[iv.0 as usize]
+                        && match f.op(iv) {
+                            Op::X87CmpCond {
+                                a: ha,
+                                b: hb,
+                                signal: hsig,
+                                ..
+                            }
+                            | Op::X87Cmp {
+                                a: ha,
+                                b: hb,
+                                signal: hsig,
+                            } => {
+                                ((ha == a && hb == rhs) || (ha == rhs && hb == a))
+                                    && (!signal || hsig)
+                            }
+                            _ => false,
+                        }
+                });
+                if !shadowed {
+                    work.push((v.0, bi as u32));
+                    while let Some((wv, at)) = work.pop() {
+                        let d = def_block[wv as usize];
+                        if dominated(sroot[at as usize], d) {
+                            if !core::mem::replace(&mut self.hot_live[wv as usize], true) {
+                                self.for_each_hot_arg(Value(wv), |arg| {
+                                    work.push((arg.0, d as u32))
+                                });
+                            }
+                        } else if !self.hot_live[wv as usize]
+                            && !core::mem::replace(&mut self.cold_live[wv as usize], true)
+                        {
+                            self.for_each_hot_arg(Value(wv), |arg| work.push((arg.0, at)));
+                        }
+                    }
+                }
             }
         }
         for v in 0..n {
@@ -2381,6 +2440,7 @@ impl<'a> Lower<'a> {
         }
         self.analyse_x87_fp_params();
         ab.cold_trap_block = cold_trap_block;
+        ab.proven_false_trap = proven_false_trap;
         ab.sroot = sroot;
         ab.idom = idom;
         ab.work = work;
@@ -3412,6 +3472,7 @@ impl<'a> Lower<'a> {
         s.cmp0 = self.cmp0;
         s.saved_nzcv.clone_from(&self.saved_nzcv);
         s.bits.clone_from(&self.bits);
+        s.fcmp_self_eq.clone_from(&self.fcmp_self_eq);
         s.stored.clone_from(&self.stored);
         s.cur_sp = self.cur_sp;
         s.aligned16.clone_from(&self.aligned16);
@@ -3431,6 +3492,7 @@ impl<'a> Lower<'a> {
         self.cmp0 = s.cmp0;
         self.saved_nzcv.clone_from(&s.saved_nzcv);
         self.bits.clone_from(&s.bits);
+        self.fcmp_self_eq.clone_from(&s.fcmp_self_eq);
         self.stored.clone_from(&s.stored);
         self.cur_sp = s.cur_sp;
         self.aligned16.clone_from(&s.aligned16);
@@ -3451,6 +3513,7 @@ impl<'a> Lower<'a> {
         self.cmp0 = s.cmp0;
         core::mem::swap(&mut self.saved_nzcv, &mut s.saved_nzcv);
         core::mem::swap(&mut self.bits, &mut s.bits);
+        core::mem::swap(&mut self.fcmp_self_eq, &mut s.fcmp_self_eq);
         core::mem::swap(&mut self.stored, &mut s.stored);
         self.cur_sp = s.cur_sp;
         core::mem::swap(&mut self.aligned16, &mut s.aligned16);
@@ -3662,6 +3725,7 @@ impl<'a> Lower<'a> {
                     self.nzcv = None;
                     self.cmp0 = None;
                     self.bits.clear();
+                    self.fcmp_self_eq.clear();
                     self.aligned16.fill(false);
                     self.aligned16_keys.clear();
                     self.aligned32.fill(false);
@@ -4266,6 +4330,7 @@ impl<'a> Lower<'a> {
             nzcv_len: self.undo_nzcv.len(),
             stored_len: self.undo_stored.len(),
             bits_len: self.bits.len(),
+            fcmp_self_eq_len: self.fcmp_self_eq.len(),
             a16_len: self.undo_a16.len(),
             a32_len: self.undo_a32.len(),
             safe32_len: self.undo_safe32.len(),
@@ -4303,6 +4368,7 @@ impl<'a> Lower<'a> {
         self.aligned16_keys.truncate(m.a16_keys_len);
         self.aligned32_keys.truncate(m.a32_keys_len);
         self.bits.truncate(m.bits_len);
+        self.fcmp_self_eq.truncate(m.fcmp_self_eq_len);
         self.nzcv = m.nzcv;
         self.cmp0 = m.cmp0;
         self.cur_sp = m.cur_sp;
@@ -4610,6 +4676,26 @@ impl<'a> Lower<'a> {
                 });
                 self.set(v, d, true);
                 Ok(d)
+            }
+            Op::GetX87Ioc => {
+                let raw = self.new_v();
+                if self.x87_fp.is_some() || self.pure_x87 {
+                    self.emit(Inst::MrsFp {
+                        reg: FpReg::Fpsr,
+                        rd: raw,
+                    });
+                } else {
+                    self.emit(Inst::Ld {
+                        sz: MSz::H,
+                        rt: raw,
+                        rn: Reg::P(STATE),
+                        off: state::X87_FSW as i32,
+                        acq: false,
+                    });
+                }
+                let ioc = self.logimm(LogOp::And, Sz::W, raw, 1);
+                self.set(v, ioc, true);
+                Ok(ioc)
             }
             _ => Err(Error::Internal(format!("{v} used before it is lowered"))),
         }
@@ -5558,6 +5644,7 @@ impl<'a> Lower<'a> {
             }
             Op::SetMxcsr(a) => {
                 // New status flags replace the old: clear FPSR, which the exit glue folds in.
+                self.fcmp_self_eq.clear();
                 let ra = self.val(a)?;
                 self.emit(Inst::St {
                     sz: MSz::W,
@@ -6376,6 +6463,7 @@ impl<'a> Lower<'a> {
                     });
                 }
             }
+            Op::GetX87Ioc if !self.hot_live[v.0 as usize] && self.can_defer_ioc(v) => {}
             Op::GetX87Ioc => {
                 let raw = self.new_v();
                 if self.x87_fp.is_some() || self.pure_x87 {
@@ -6625,7 +6713,13 @@ impl<'a> Lower<'a> {
             }
             Op::X87Cmp { a, b, signal } => {
                 self.enter_x87_fp();
-                self.lower_x87_cmp(v, a, b, signal)?;
+                if self.hot_uses[v.0 as usize] == 0 {
+                    // Kept solely for sticky `FPSR.IOC` (`FSW.IE`) side effect on NaN;
+                    // any cold stub reading `v` materialises the `C3/C2/C0` bits on demand.
+                    self.x87_fcmp(a, b, signal)?;
+                } else {
+                    self.lower_x87_cmp(v, a, b, signal)?;
+                }
             }
             Op::FlagsBits(fl) => {
                 let d = self.flags_bits(fl)?;
@@ -10274,13 +10368,22 @@ impl<'a> Lower<'a> {
             });
             d
         };
+        let self_ord = |l: &mut Self, val: Value, r: Reg| {
+            let key = (val.0, esz, scalar);
+            if let Some(&(_, cached)) = l.fcmp_self_eq.iter().find(|&&(k, _)| k == key) {
+                return cached;
+            }
+            let d = cmp(l, V3Op::Fcmeq, r, r);
+            l.fcmp_self_eq.push((key, d));
+            d
+        };
         // Lane-0 mask for scalar negation (with AFP/NEP).
         let lane0 = if esz == 2 { 0xffff_ffff } else { u64::MAX };
         if pred >= 8 {
             // Extended AVX predicates 8..=31 (exact ordered/unordered + quiet/signaling).
             let q_ord = |l: &mut Self| {
-                let ta = cmp(l, V3Op::Fcmeq, ra, ra);
-                let tb = cmp(l, V3Op::Fcmeq, rb, rb);
+                let ta = self_ord(l, a, ra);
+                let tb = self_ord(l, b, rb);
                 l.vlog(VLog::And, ta, tb)
             };
             let q_lt = |l: &mut Self, x: Reg, y: Reg| {
@@ -10430,8 +10533,8 @@ impl<'a> Lower<'a> {
             2 => cmp(self, V3Op::Fcmge, rb, ra),
             _ => {
                 // ORD: (a == a) & (b == b).
-                let ta = cmp(self, V3Op::Fcmeq, ra, ra);
-                let tb = cmp(self, V3Op::Fcmeq, rb, rb);
+                let ta = self_ord(self, a, ra);
+                let tb = self_ord(self, b, rb);
                 if keep_lanes {
                     let k = self.movi(lane0, false);
                     let u = self.vlog(VLog::Bic, k, tb);
@@ -10866,6 +10969,114 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// True when a cold-only `Op::GetX87Ioc` (`!self.hot_live[v]`) can be skipped
+    /// on the hot path and materialised on demand inside its cold consumer(s):
+    /// no instruction writes `X87Ctrl::Fsw`/`X87LeaveFp`, and no x87 FP op runs
+    /// between `v` and any snapshot/exit reading `v` (directly or transitively).
+    fn can_defer_ioc(&self, v: Value) -> bool {
+        let f = self.f;
+        let n = f.insts.len();
+        if f.insts
+            .iter()
+            .any(|i| matches!(i.op, Op::SetX87Ctrl(X87Ctrl::Fsw, _) | Op::X87LeaveFp))
+        {
+            return false;
+        }
+        let mut tainted = alloc::vec![false; n];
+        tainted[v.0 as usize] = true;
+        let mut def_bi = None;
+        let mut def_pos = 0usize;
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for (pos, &u) in b.insts.iter().enumerate() {
+                if u == v {
+                    def_bi = Some(bi);
+                    def_pos = pos;
+                }
+                if f.insts[u.0 as usize]
+                    .op
+                    .args()
+                    .any(|a| tainted[a.0 as usize])
+                {
+                    tainted[u.0 as usize] = true;
+                }
+            }
+        }
+        let Some(bi) = def_bi else {
+            return false;
+        };
+        // Collect `GuestPc`s in `bi` after `v` before the first x87 FP op, and
+        // (if `bi` reached its terminator without an x87 FP op) in direct
+        // successors before their first x87 FP op.
+        let mut safe_pcs: Vec<u64> = Vec::new();
+        let mut hit_fp = false;
+        let scan_tail = |insts: &[Value], safe_pcs: &mut Vec<u64>| -> bool {
+            let mut saw_fp = false;
+            for &u in insts {
+                match f.insts[u.0 as usize].op {
+                    Op::GuestPc(pc) => {
+                        if !saw_fp {
+                            safe_pcs.push(pc);
+                        }
+                    }
+                    op if Self::needs_x87_fp(op)
+                        && !matches!(op, Op::X87Cmp { .. } | Op::X87CmpCond { .. }) =>
+                    {
+                        saw_fp = true;
+                    }
+                    _ => {}
+                }
+            }
+            saw_fp
+        };
+        hit_fp |= scan_tail(&f.blocks[bi].insts[def_pos + 1..], &mut safe_pcs);
+        if !hit_fp && let Some(t) = &f.blocks[bi].term {
+            for succ in t.succs() {
+                let si = succ.0 as usize;
+                if si < f.blocks.len() {
+                    let _ = scan_tail(&f.blocks[si].insts, &mut safe_pcs);
+                }
+            }
+        }
+        let st_uses = |st: &ExitState| {
+            st.gpr.iter().flatten().any(|u| tainted[u.0 as usize])
+                || st.xmm.iter().flatten().any(|u| tainted[u.0 as usize])
+                || st.ymm_hi.iter().flatten().any(|u| tainted[u.0 as usize])
+                || st.flags.is_some_and(|u| tainted[u.0 as usize])
+        };
+        let xs_uses = |xs: &X87Snapshot| {
+            xs.fsw.is_some_and(|u| tainted[u.0 as usize])
+                || xs.ftw.is_some_and(|u| tainted[u.0 as usize])
+                || xs.fip.is_some_and(|u| tainted[u.0 as usize])
+                || xs.mmx_mask.is_some_and(|u| tainted[u.0 as usize])
+                || xs.st.iter().any(|&(_, u)| tainted[u.0 as usize])
+        };
+        if !f
+            .snapshots
+            .iter()
+            .all(|(pc, st)| !st_uses(st) || safe_pcs.contains(pc))
+        {
+            return false;
+        }
+        if !f
+            .x87_snapshots
+            .iter()
+            .all(|(pc, xs)| !xs_uses(xs) || safe_pcs.contains(pc))
+        {
+            return false;
+        }
+        // Any exit reading `v` must be a direct successor of `bi` (before any x87 FP op).
+        if hit_fp {
+            for b in &f.blocks {
+                if let Some(Term::Exit { state, .. }) = &b.term
+                    && st_uses(state)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Enter hoisted x87 FP mode (once across a contiguous run of x87 ops):
     /// save hardware `FPCR`/`FPSR` and switch `FPCR` to `x87_fcw.RC` with
     /// `FTZ=0, DAZ=0` (keeping `AH` on AFP hosts; omitting `NEP` in loops so
@@ -10946,9 +11157,9 @@ impl<'a> Lower<'a> {
         });
         self.out.push(MInst::SkipEnd);
         self.out.push(MInst::Label(skip_set));
-        // Pack `(old_fpsr << 32) | ((diff != 0) << 31) | old_fpcr` into one GPR
+        // Pack `(old_fpsr << 32) | ((diff == 0) << 31) | old_fpcr` into one GPR
         // without clobbering NZCV (`FPCR[63:27]` and `FPSR[63:32]` are RES0):
-        // `clz(diff) == 64` iff `diff == 0`.
+        // `clz(diff) == 64` iff `diff == 0` (`(clz(diff) & 64) << 25` sets bit 31).
         let lz = self.new_v();
         self.emit(Inst::Unary {
             op: Un1::Clz,
@@ -10956,17 +11167,16 @@ impl<'a> Lower<'a> {
             rd: lz,
             rn: diff,
         });
-        let is_zero = self.ubfx(Sz::X, lz, 6, 1);
-        let changed = self.logimm(LogOp::Eor, Sz::X, is_zero, 1);
+        let unchanged_b6 = self.logimm(LogOp::And, Sz::X, lz, 64);
         let tagged_fpcr = self.new_v();
         self.alu_to(
             AluOp::Orr,
             Sz::X,
             tagged_fpcr,
             old_fpcr,
-            changed,
+            unchanged_b6,
             Shift::Lsl,
-            31,
+            25,
         );
         let saved = self.new_v();
         self.alu_to(
@@ -11164,7 +11374,7 @@ impl<'a> Lower<'a> {
         };
         let skip_rst = self.label();
         self.emit(Inst::Tbz {
-            nz: false,
+            nz: true,
             rt: env.saved,
             bit: 31,
             target: skip_rst,

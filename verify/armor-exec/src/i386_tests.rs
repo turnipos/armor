@@ -761,7 +761,7 @@ fn i386_proven_local_stack_relaxes_non_escaping_and_keeps_escapes_tso() {
 
     // Execute both snippets under Policy::Proven and verify exact architectural results.
     let (_g, mut x) = x86_with(Options {
-        policy: Policy::Proven,
+        policy: armor_core::policy::Policy::Proven,
         ..Options::default()
     });
     x.put32(ESP0 + 4, 100); // [ebp+8] = [ESP0 - 4 + 8] = [ESP0 + 4]
@@ -4303,4 +4303,154 @@ fn i386_ebp_stack_guard_relaxes_stack_and_recompiles_fpo_traps() {
         assert_eq!(x.f.cache.stats.ebp_guarded.load(Relaxed), 0);
         assert_eq!(x.f.cache.stats.ebp_not_stack.load(Relaxed), 0);
     }
+}
+
+#[test]
+fn defer_cold_x87_joins_preserves_fsw_ie_when_ax_overwritten() {
+    // Opus P2 regression: `fld; fcom; fnstsw ax; jne` then both diamond arms do
+    // `fcom [NaN]; fnstsw ax; test ah, 5` followed by `mov eax, 7` in the join.
+    // Even though `AX` is dead at the join, the NaN `fcom` in each arm sets
+    // `FSW.IE` (bit 0) and must NOT be sunk off the hot path!
+    let (_g, mut x) = x86_with(Options {
+        policy: armor_core::policy::Policy::Proven,
+        ..Options::default()
+    });
+    let nan_addr = MEM + 0x200;
+    let one_addr = MEM + 0x208;
+    x.put64(nan_addr, 0x7ff8_0000_0000_0000u64); // QNaN f64
+    x.put64(one_addr, 1.0f64.to_bits());
+    let code: &[u8] = &[
+        0xdd, 0x06, // fld qword [esi] (1.0)
+        0xd8, 0xd1, // fcom st(1)
+        0xdf, 0xe0, // fnstsw ax
+        0x85, 0xc9, // test ecx, ecx
+        0x75, 0x09, // jnz +9 (arm2)
+        // arm1: fcom qword [edi] (NaN); fnstsw ax; test ah, 5; jmp +7
+        0xdc, 0x17, // fcom qword [edi]
+        0xdf, 0xe0, // fnstsw ax
+        0xf6, 0xc4, 0x05, // test ah, 5
+        0xeb, 0x07, // jmp +7 (join)
+        // arm2: fcom qword [edi] (NaN); fnstsw ax; test ah, 5
+        0xdc, 0x17, // fcom qword [edi]
+        0xdf, 0xe0, // fnstsw ax
+        0xf6, 0xc4, 0x05, // test ah, 5
+        // join: mov eax, 7
+        0xb8, 0x07, 0x00, 0x00, 0x00,
+    ];
+    for ecx in [0u64, 1u64] {
+        let (stop, st) = x.run(code, &|s| {
+            s.gpr[ESI] = u64::from(one_addr);
+            s.gpr[EDI] = u64::from(nan_addr);
+            s.gpr[ECX] = ecx;
+            s.x87_fsw = 0;
+            s.x87_ftw = 0xffff;
+        });
+        done(&stop);
+        assert_eq!(st.gpr[EAX], 7);
+        assert_ne!(
+            st.x87_fsw & 1,
+            0,
+            "ecx={ecx}: FSW.IE must be set after fcom [NaN] (got fsw={:#06x})",
+            st.x87_fsw
+        );
+    }
+
+    // Head-NaN diamond + straight-line dead-AX `fcom [NaN]; fnstsw ax; fcom [2.0]; fnstsw ax; test ah, 5; mov eax, 7`:
+    // Even after `Extract(Insert)` / DCE makes the first `X87Cmp` value unused,
+    // its sticky `FSW.IE` (bit 0) must still be set!
+    let two_addr = MEM + 0x210;
+    x.put64(two_addr, 2.0f64.to_bits());
+    let head_nan_diamond: &[u8] = &[
+        0xdd, 0x06, // fld qword [esi] (1.0)
+        0xdc, 0x17, // fcom qword [edi] (NaN) -> must set FSW.IE!
+        0xdf, 0xe0, // fnstsw ax
+        0x85, 0xc9, // test ecx, ecx
+        0x75, 0x09, // jnz +9
+        0xdc, 0x12, // fcom qword [edx] (2.0)
+        0xdf, 0xe0, // fnstsw ax
+        0xf6, 0xc4, 0x05, // test ah, 5
+        0xeb, 0x07, // jmp +7
+        0xdc, 0x12, // fcom qword [edx] (2.0)
+        0xdf, 0xe0, // fnstsw ax
+        0xf6, 0xc4, 0x05, // test ah, 5
+        0xb8, 0x07, 0x00, 0x00, 0x00, // mov eax, 7
+    ];
+    for ecx in [0u64, 1u64] {
+        let (stop, st) = x.run(head_nan_diamond, &|s| {
+            s.gpr[ESI] = u64::from(one_addr);
+            s.gpr[EDI] = u64::from(nan_addr);
+            s.gpr[EDX] = u64::from(two_addr);
+            s.gpr[ECX] = ecx;
+            s.x87_fsw = 0;
+            s.x87_ftw = 0xffff;
+        });
+        done(&stop);
+        assert_eq!(st.gpr[EAX], 7);
+        assert_ne!(
+            st.x87_fsw & 1,
+            0,
+            "head_nan_diamond ecx={ecx}: FSW.IE lost (got fsw={:#06x})",
+            st.x87_fsw
+        );
+    }
+
+    let straight_line: &[u8] = &[
+        0xdd, 0x06, // fld qword [esi] (1.0)
+        0xdc, 0x17, // fcom qword [edi] (NaN) -> must set FSW.IE!
+        0xdf, 0xe0, // fnstsw ax
+        0xdc, 0x12, // fcom qword [edx] (2.0)
+        0xdf, 0xe0, // fnstsw ax
+        0xf6, 0xc4, 0x05, // test ah, 5
+        0xb8, 0x07, 0x00, 0x00, 0x00, // mov eax, 7
+    ];
+    let (stop, st) = x.run(straight_line, &|s| {
+        s.gpr[ESI] = u64::from(one_addr);
+        s.gpr[EDI] = u64::from(nan_addr);
+        s.gpr[EDX] = u64::from(two_addr);
+        s.x87_fsw = 0;
+        s.x87_ftw = 0xffff;
+    });
+    done(&stop);
+    assert_eq!(st.gpr[EAX], 7);
+    assert_ne!(
+        st.x87_fsw & 1,
+        0,
+        "straight_line: FSW.IE lost (got fsw={:#06x})",
+        st.x87_fsw
+    );
+
+    // LoopX87: dead `fcomi st(1)` inside an in-region x87 loop must still set
+    // `FSW.IE` when `st(1)` is NaN (`recompute_loop_x87_hot_live`).
+    drop(x);
+    drop(_g);
+    let loop_x87: &[u8] = &[
+        0xdc, 0x06, // fadd qword [esi]
+        0xdb, 0xf1, // fcomi st, st(1)
+        0xdc, 0x06, // fadd qword [esi]
+        0x49, // dec ecx
+        0x83, 0xf9, 0x00, // cmp ecx, 0
+        0x75, 0xf4, // jnz -12 (back to fadd)
+    ];
+    let (_gl, mut xl) = x86_with(Options {
+        policy: armor_core::policy::Policy::Proven,
+        in_region_loops: true,
+        ..Options::default()
+    });
+    xl.put64(one_addr, 1.0f64.to_bits());
+    let (stop, st) = xl.run(loop_x87, &|s| {
+        s.gpr[ESI] = u64::from(one_addr);
+        s.gpr[ECX] = 3;
+        s.x87_st[0] = 1.0f64.to_bits();
+        s.x87_st[1] = 0x7ff8_0000_0000_0000u64; // QNaN
+        s.x87_fsw = 0; // TOP=0
+        s.x87_ftw = 0xfff0; // ST(0), ST(1) valid
+    });
+    done(&stop);
+    assert_eq!(st.gpr[ECX], 0);
+    assert_ne!(
+        st.x87_fsw & 1,
+        0,
+        "loop_x87: FSW.IE lost on dead fcomi in LoopX87 (got fsw={:#06x})",
+        st.x87_fsw
+    );
 }

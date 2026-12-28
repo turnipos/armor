@@ -141,6 +141,7 @@ pub fn build_full(
             x87_top: None,
             cpu_count: 1,
             fuel_poll: false,
+            x87_fp_armed: false,
         },
     )
 }
@@ -172,6 +173,10 @@ pub struct Cfg {
     /// Keep backward jumps (`target <= cur_ip`) as explicit back-edge exits so
     /// software `CpuState.fuel` polling cannot be bypassed by backward superblocks.
     pub fuel_poll: bool,
+    /// Runtime manages lazy x87 FP mode (`Options::x87_fp_armed`): stop non-loop
+    /// regions cleanly at SSE-FP ↔ x87-FP transitions so each half stays pure
+    /// instead of paying inline `enter_x87_fp`/`leave_x87_fp` (`mrs`/`msr`).
+    pub x87_fp_armed: bool,
 }
 
 impl Cfg {
@@ -300,6 +305,234 @@ impl Scratch {
         self.tr = Some(t);
         f
     }
+}
+
+/// When forward region discovery hit `max_insts` without closing a loop back to
+/// `pc`, peek up to `INNER_LOOP_PEEK` instructions ahead (and inspect already-decoded
+/// instructions) for a backward jump targeting an inner loop header `L` with
+/// `pc < L <= last_ip`. Returning `Some(L)` stops the outer region cleanly at `L`
+/// instead of cutting mid-loop, letting `L` compile as its own in-region loop.
+fn inner_loop_header_stop_ip(
+    code: &[u8],
+    pc: u64,
+    bitness: u32,
+    decoded: &[(u64, Instruction)],
+) -> Option<u64> {
+    const INNER_LOOP_PEEK: usize = 32;
+    let &(last_ip, last_ins) = decoded.last()?;
+    let mut best: Option<u64> = None;
+    let mut consider = |ins: &Instruction, cur_ip: u64| {
+        if matches!(
+            ins.flow_control(),
+            iced_x86::FlowControl::ConditionalBranch | iced_x86::FlowControl::UnconditionalBranch
+        ) {
+            let target = ins.near_branch_target();
+            if target > pc
+                && target <= cur_ip
+                && target <= last_ip
+                && decoded.binary_search_by_key(&target, |&(ip, _)| ip).is_ok()
+            {
+                best = Some(best.map_or(target, |b| b.min(target)));
+            }
+        }
+    };
+    for &(ip, ref ins) in decoded {
+        consider(ins, ip);
+    }
+    let next_ip = last_ins.next_ip();
+    if let Some(off) = next_ip.checked_sub(pc).map(|d| d as usize)
+        && off < code.len()
+    {
+        let mut dec = Decoder::with_ip(bitness, &code[off..], next_ip, DecoderOptions::NONE);
+        let mut ins = Instruction::default();
+        for _ in 0..INNER_LOOP_PEEK {
+            if !dec.can_decode() {
+                break;
+            }
+            let cur_ip = dec.ip();
+            dec.decode_out(&mut ins);
+            if ins.is_invalid() {
+                break;
+            }
+            consider(&ins, cur_ip);
+            if matches!(
+                ins.flow_control(),
+                iced_x86::FlowControl::UnconditionalBranch
+                    | iced_x86::FlowControl::IndirectBranch
+                    | iced_x86::FlowControl::Call
+                    | iced_x86::FlowControl::IndirectCall
+                    | iced_x86::FlowControl::Return
+                    | iced_x86::FlowControl::Interrupt
+                    | iced_x86::FlowControl::Exception
+            ) {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// True if `ins` executes SSE/AVX floating-point arithmetic, compare, or
+/// conversion (uses SSE `FPCR`/`FPSR`, i.e., `leaves_x87_fp`), excluding pure
+/// vector data moves and bitwise ops (`movaps`/`xorps`/`andps`/`unpcklps`…).
+fn is_sse_fp_insn(ins: &Instruction) -> bool {
+    use Mnemonic as M;
+    matches!(
+        ins.mnemonic(),
+        M::Addps
+            | M::Addpd
+            | M::Addss
+            | M::Addsd
+            | M::Subps
+            | M::Subpd
+            | M::Subss
+            | M::Subsd
+            | M::Mulps
+            | M::Mulpd
+            | M::Mulss
+            | M::Mulsd
+            | M::Divps
+            | M::Divpd
+            | M::Divss
+            | M::Divsd
+            | M::Sqrtps
+            | M::Sqrtpd
+            | M::Sqrtss
+            | M::Sqrtsd
+            | M::Rcpps
+            | M::Rcpss
+            | M::Rsqrtps
+            | M::Rsqrtss
+            | M::Minps
+            | M::Minpd
+            | M::Minss
+            | M::Minsd
+            | M::Maxps
+            | M::Maxpd
+            | M::Maxss
+            | M::Maxsd
+            | M::Cmpps
+            | M::Cmppd
+            | M::Cmpss
+            | M::Cmpsd
+            | M::Comiss
+            | M::Comisd
+            | M::Ucomiss
+            | M::Ucomisd
+            | M::Addsubps
+            | M::Addsubpd
+            | M::Haddps
+            | M::Haddpd
+            | M::Hsubps
+            | M::Hsubpd
+            | M::Dpps
+            | M::Dppd
+            | M::Roundps
+            | M::Roundpd
+            | M::Roundss
+            | M::Roundsd
+            | M::Cvtdq2ps
+            | M::Cvtps2dq
+            | M::Cvttps2dq
+            | M::Cvtpd2dq
+            | M::Cvttpd2dq
+            | M::Cvtps2pd
+            | M::Cvtpd2ps
+            | M::Cvtss2sd
+            | M::Cvtsd2ss
+            | M::Cvtsi2ss
+            | M::Cvtsi2sd
+            | M::Cvtss2si
+            | M::Cvttss2si
+            | M::Cvtsd2si
+            | M::Cvttsd2si
+            | M::Cvtpi2ps
+            | M::Cvtps2pi
+            | M::Cvttps2pi
+            | M::Cvtpi2pd
+            | M::Cvtpd2pi
+            | M::Cvttpd2pi
+            | M::Stmxcsr
+            | M::Ldmxcsr
+    )
+}
+
+/// True if `ins` executes an x87 FP operation that requires `enter_x87_fp`.
+fn is_x87_fp_insn(ins: &Instruction) -> bool {
+    use Mnemonic as M;
+    match ins.mnemonic() {
+        M::Fld | M::Fst | M::Fstp => {
+            ins.op0_kind() == OpKind::Memory && ins.memory_size() == iced_x86::MemorySize::Float32
+        }
+        M::Fild
+        | M::Fist
+        | M::Fistp
+        | M::Fisttp
+        | M::Fadd
+        | M::Faddp
+        | M::Fiadd
+        | M::Fsub
+        | M::Fsubp
+        | M::Fisub
+        | M::Fsubr
+        | M::Fsubrp
+        | M::Fisubr
+        | M::Fmul
+        | M::Fmulp
+        | M::Fimul
+        | M::Fdiv
+        | M::Fdivp
+        | M::Fidiv
+        | M::Fdivr
+        | M::Fdivrp
+        | M::Fidivr
+        | M::Fcom
+        | M::Fcomp
+        | M::Fcompp
+        | M::Fucom
+        | M::Fucomp
+        | M::Fucompp
+        | M::Fcomi
+        | M::Fcomip
+        | M::Fucomi
+        | M::Fucomip
+        | M::Ficom
+        | M::Ficomp
+        | M::Ftst
+        | M::Fxam
+        | M::Fsqrt
+        | M::Frndint
+        | M::Fscale
+        | M::Fsin
+        | M::Fcos
+        | M::Fsincos
+        | M::Fptan
+        | M::Fpatan
+        | M::F2xm1
+        | M::Fyl2x
+        | M::Fyl2xp1
+        | M::Fprem
+        | M::Fprem1 => true,
+        _ => false,
+    }
+}
+
+/// When `x87_fp_armed` is active on a non-loop region, stop cleanly before the
+/// first SSE-FP ↔ x87-FP transition so the SSE half avoids `enter_x87_fp` /
+/// `leave_x87_fp` (`mrs`/`msr`) and the x87 half compiles as `pure_x87`.
+fn mixed_fp_stop_ip(pc: u64, decoded: &[(u64, Instruction)]) -> Option<u64> {
+    let mut saw_sse = false;
+    let mut saw_x87 = false;
+    for &(ip, ref ins) in decoded {
+        let sse = is_sse_fp_insn(ins);
+        let x87 = is_x87_fp_insn(ins);
+        if ip > pc && ((saw_sse && x87) || (saw_x87 && sse)) {
+            return Some(ip);
+        }
+        saw_sse |= sse;
+        saw_x87 |= x87;
+    }
+    None
 }
 
 /// [`build_cfg`] in `s`'s buffers.
@@ -475,7 +708,23 @@ pub fn build_cfg_with_in(
     };
     let stop_ip = starts
         .last_backedge_ip
-        .map(|back_end| post_loop_stop_ip(code, pc, back_end, bits, &s.decoded));
+        .map(|back_end| post_loop_stop_ip(code, pc, back_end, bits, &s.decoded))
+        .or_else(|| {
+            if starts.loops {
+                return None;
+            }
+            let inner = (starts.used >= max_insts)
+                .then(|| inner_loop_header_stop_ip(code, pc, bits, &s.decoded))
+                .flatten();
+            let mixed = cfg
+                .x87_fp_armed
+                .then(|| mixed_fp_stop_ip(pc, &s.decoded))
+                .flatten();
+            match (inner, mixed) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        });
     if let Some(end) = stop_ip {
         // Bound cold post-loop epilogue code past the last back-edge to `pc`
         // so cold `fldt`/outer-loop code never bloats or disqualifies the hot loop.

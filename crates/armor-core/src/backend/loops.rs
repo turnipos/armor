@@ -2133,7 +2133,10 @@ impl Lower<'_> {
                 continue;
             }
             for &v in &b.insts {
-                if f.op(v).has_effect() && !lb.deferred[v.0 as usize] {
+                if (f.op(v).has_effect()
+                    || (matches!(f.op(v), Op::X87Cmp { .. }) && self.hot_live[v.0 as usize]))
+                    && !lb.deferred[v.0 as usize]
+                {
                     lb.x87_work.push(v.0);
                 }
             }
@@ -2184,7 +2187,9 @@ impl Lower<'_> {
                 continue;
             }
             for &v in &b.insts {
-                if f.op(v).has_effect() {
+                if f.op(v).has_effect()
+                    || (matches!(f.op(v), Op::X87Cmp { .. }) && self.hot_live[v.0 as usize])
+                {
                     lb.x87_work.push(v.0);
                 }
             }
