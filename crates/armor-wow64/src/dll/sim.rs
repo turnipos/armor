@@ -2777,20 +2777,11 @@ pub fn check_wrap_guard_alloc(addr: u64, len: u64, ty: u32, prot: u32) {
 }
 
 /// `NtProtectVirtualMemory` variant of [`check_wrap_guard_overlap`]: skips
-/// `PAGE_NOACCESS` (non-`PAGE_GUARD`), and skips the pre-syscall revoke for
-/// requests wholly inside `[0, WRAP_GUARD)` when `[0, WRAP_GUARD)` is `MEM_FREE`.
-pub fn check_wrap_guard_protect(addr: u64, len: u64, prot: u32, after: bool) {
+/// `PAGE_NOACCESS` (non-`PAGE_GUARD`); revokes unconditionally for any
+/// accessible (or `PAGE_GUARD`) request overlapping an active wrap-guard window.
+pub fn check_wrap_guard_protect(addr: u64, len: u64, prot: u32) {
     let mode = WRAP_GUARD_ACTIVE.load(Relaxed);
-    if mode == 0 || mem::prot_inaccessible(prot) {
-        return;
-    }
-    let g = armor_core::WRAP_GUARD;
-    let end = addr.saturating_add(len.max(1));
-    let lo_free = !after
-        && addr < g
-        && end <= g
-        && host::query_raw(0).is_some_and(|m| m.state == mem::MEM_FREE && m.region_size >= g);
-    if mem::wrap_guard_protect_revokes(mode, addr, len, prot, after, lo_free) {
+    if mem::wrap_guard_protect_revokes(mode, addr, len, prot) {
         revoke_wrap_guard_now(addr, len);
     }
 }

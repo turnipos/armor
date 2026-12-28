@@ -124,24 +124,11 @@ pub fn wrap_guard_alloc_revokes(mode: u8, addr: u64, len: u64, ty: u32, prot: u3
 
 /// True iff an `NtProtectVirtualMemory` notification threatens an active
 /// 32-bit wrap-guard window. `PAGE_NOACCESS` (without `PAGE_GUARD`) keeps the
-/// range faulting. On the pre-syscall hook (`!after`), a request wholly inside
-/// `[0, WRAP_GUARD)` while `[0, WRAP_GUARD)` is `MEM_FREE` (`lo_free`) cannot
-/// expose accessible memory before the kernel runs; the post-syscall hook
-/// (`after`, on `st >= 0`) still checks unconditionally.
-pub fn wrap_guard_protect_revokes(
-    mode: u8,
-    addr: u64,
-    len: u64,
-    prot: u32,
-    after: bool,
-    lo_free: bool,
-) -> bool {
+/// range faulting; any accessible (or `PAGE_GUARD`) protection overlapping an
+/// active wrap-guard window revokes unconditionally (including pre-syscall,
+/// avoiding any TOCTOU window on `[0, WRAP_GUARD)`).
+pub fn wrap_guard_protect_revokes(mode: u8, addr: u64, len: u64, prot: u32) -> bool {
     if prot_inaccessible(prot) {
-        return false;
-    }
-    let g = armor_core::WRAP_GUARD;
-    let end = addr.saturating_add(len.max(1));
-    if !after && lo_free && addr < g && end <= g {
         return false;
     }
     wrap_guard_overlap_revokes(mode, addr, len, false)
@@ -466,29 +453,13 @@ mod tests {
         assert!(!prot_inaccessible(PAGE_EXECUTE_READ));
 
         // Wine/Mono `NtProtectVirtualMemory(0x1, 0xffff, PAGE_NOACCESS)` must not revoke.
-        assert!(!wrap_guard_protect_revokes(
-            1,
-            0x1,
-            0xffff,
-            PAGE_NOACCESS,
-            false,
-            false
-        ));
-        assert!(!wrap_guard_protect_revokes(
-            2,
-            0x1,
-            0xffff,
-            PAGE_NOACCESS,
-            true,
-            false
-        ));
+        assert!(!wrap_guard_protect_revokes(1, 0x1, 0xffff, PAGE_NOACCESS));
+        assert!(!wrap_guard_protect_revokes(2, 0x1, 0xffff, PAGE_NOACCESS));
         assert!(!wrap_guard_protect_revokes(
             1,
             LIMIT_4G - g,
             0x1000,
-            PAGE_NOACCESS,
-            false,
-            false
+            PAGE_NOACCESS
         ));
 
         // `PAGE_NOACCESS | PAGE_GUARD` MUST still revoke (guard bit clears on fault).
@@ -496,62 +467,28 @@ mod tests {
             1,
             0x1,
             0xffff,
-            PAGE_NOACCESS | PAGE_GUARD,
-            false,
-            false
+            PAGE_NOACCESS | PAGE_GUARD
         ));
         assert!(wrap_guard_protect_revokes(
             1,
             LIMIT_4G - g,
             0x1000,
-            PAGE_NOACCESS | PAGE_GUARD,
-            false,
-            false
+            PAGE_NOACCESS | PAGE_GUARD
         ));
 
-        // Pre-syscall protect wholly inside `[0, WRAP_GUARD)` skips when `[0, WRAP_GUARD)` is MEM_FREE,
-        // but post-syscall (`after = true`) still revokes unconditionally if it somehow succeeds,
-        // and spanning past `WRAP_GUARD` or hitting the high window revokes pre-syscall too.
-        assert!(!wrap_guard_protect_revokes(
-            1,
-            0x1,
-            0xffff,
-            PAGE_READWRITE,
-            false,
-            true
-        ));
-        assert!(wrap_guard_protect_revokes(
-            1,
-            0x1,
-            0xffff,
-            PAGE_READWRITE,
-            true,
-            true
-        ));
-        assert!(wrap_guard_protect_revokes(
-            1,
-            0x1,
-            0xffff,
-            PAGE_READWRITE,
-            false,
-            false
-        ));
-        assert!(wrap_guard_protect_revokes(
-            1,
-            0x1000,
-            g,
-            PAGE_READWRITE,
-            false,
-            true
-        ));
+        // Any accessible `Protect` overlapping `[0, 64 KiB)` or the high window MUST
+        // revoke unconditionally (no `lo_free` pre-syscall TOCTOU bypass).
+        assert!(wrap_guard_protect_revokes(1, 0x0, 0x1000, PAGE_READONLY));
+        assert!(wrap_guard_protect_revokes(1, 0x1, 0xffff, PAGE_READWRITE));
+        assert!(wrap_guard_protect_revokes(2, 0x1, 0xffff, PAGE_READWRITE));
+        assert!(wrap_guard_protect_revokes(1, 0x1000, g, PAGE_READWRITE));
         assert!(wrap_guard_protect_revokes(
             1,
             LIMIT_4G - g,
             0x1000,
-            PAGE_READWRITE,
-            false,
-            true
+            PAGE_READWRITE
         ));
+        assert!(!wrap_guard_protect_revokes(0, 0x1, 0xffff, PAGE_READWRITE));
 
         // Alloc: pure `MEM_RESERVE` and `PAGE_NOACCESS` (non-guard) do not revoke;
         // `MEM_COMMIT` with accessible or `PAGE_GUARD` protections MUST revoke.

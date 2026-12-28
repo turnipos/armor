@@ -355,7 +355,7 @@ pub extern "system" fn BTCpuNotifyMemoryProtect(
     if sim::active() {
         if after == 0 || st >= 0 {
             if !a.is_null() {
-                sim::check_wrap_guard_protect(a as u64, s as u64, prot, after != 0);
+                sim::check_wrap_guard_protect(a as u64, s as u64, prot);
             }
             host::vm_invalidate_range_or_all(a as u64, s as u64);
         }
