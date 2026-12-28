@@ -48,6 +48,9 @@ const MAX_FORWARD_SPAN: u64 = 512;
 const FLAG_LOOKAHEAD_INSTS: usize = 8;
 
 /// Callback for fetching non-contiguous superblock target bytes into a caller buffer.
+///
+/// Called with an empty slice (`dst.is_empty()`) at the start of each CFG discovery
+/// pass so callers can reset per-pass span-capture state across retry passes.
 pub type FetchSpanFn<'a> = &'a dyn Fn(u64, &mut [u8]) -> usize;
 
 /// Callback reporting whether a guest PC already has a linkable compiled region.
@@ -1123,6 +1126,9 @@ fn discover_cfg_in(
 ) -> Starts {
     decoded.clear();
     *extra_len = 0;
+    if let Some(fetch) = fetch_span {
+        let _ = fetch(pc, &mut []);
+    }
     if max_insts <= 1 || code.is_empty() {
         return Starts::one(pc);
     }

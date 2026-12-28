@@ -8016,12 +8016,18 @@ impl<H: Host> Cache<H> {
                         })
                     };
                     let fetch_span_cb = |target: u64, dst: &mut [u8]| -> usize {
+                        if dst.is_empty() {
+                            let mut st = cap_cell.borrow_mut();
+                            *st.3 = 0;
+                            st.1.fill((0, 0));
+                            st.2.fill(None);
+                            return 0;
+                        }
                         // Never chain superblocks into host-native code (e.g. ARM64EC
                         // function bodies sharing a hybrid PE `.text` section with x64
                         // fast-forward thunks, or redirected ntdll syscall stubs), or
                         // duplicate an already-compiled linkable target.
-                        if dst.is_empty()
-                            || self.host.is_native(target)
+                        if self.host.is_native(target)
                             || (allow_tail_dedup && is_compiled_cb(target))
                         {
                             return 0;
@@ -8128,8 +8134,8 @@ impl<H: Host> Cache<H> {
                                 st.0[idx][..got].copy_from_slice(&dst[..got]);
                                 st.1[idx] = (target, got);
                                 st.2[idx] = held_page;
-                                *st.3 = idx + 1;
                             }
+                            *st.3 = idx.saturating_add(1);
                         }
                         got
                     };
@@ -8313,7 +8319,9 @@ impl<H: Host> Cache<H> {
                     }
                 } else if Self::held_since_fetch_spans(
                     &pre,
+                    &extra_captured,
                     &extra_held,
+                    extra_captured_len,
                     &t,
                     rip,
                     rip + len as u64,
@@ -8328,21 +8336,25 @@ impl<H: Host> Cache<H> {
                 } else {
                     let mut changed = fetch(rip, &mut slot.again[..len]) < len
                         || slot.again[..len] != slot.buf[..len];
-                    if !changed {
-                        for &(epc, elen) in c.extra_spans.as_slice() {
-                            let elen = elen as usize;
-                            let orig_idx = extra_captured[..extra_captured_len]
-                                .iter()
-                                .position(|&(p, got)| p == epc && got >= elen);
-                            let Some(idx) = orig_idx else {
-                                changed = true;
-                                break;
-                            };
-                            if fetch(epc, &mut slot.extra_again[..elen]) < elen
-                                || slot.extra_again[..elen] != slot.extra_buf[idx][..elen]
-                            {
-                                changed = true;
-                                break;
+                    if !changed && !c.extra_spans.is_empty() {
+                        if extra_captured_len > extra_captured.len() {
+                            changed = true;
+                        } else {
+                            for &(epc, elen) in c.extra_spans.as_slice() {
+                                let elen = elen as usize;
+                                let orig_idx = extra_captured[..extra_captured_len]
+                                    .iter()
+                                    .position(|&(p, got)| p == epc && got >= elen);
+                                let Some(idx) = orig_idx else {
+                                    changed = true;
+                                    break;
+                                };
+                                if fetch(epc, &mut slot.extra_again[..elen]) < elen
+                                    || slot.extra_again[..elen] != slot.extra_buf[idx][..elen]
+                                {
+                                    changed = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -9664,12 +9676,17 @@ impl<H: Host> Cache<H> {
         s
     }
 
-    /// True when fetch #2 can be skipped (§3.6): every page under `[lo, hi)`
-    /// and any superblock `extra_spans` was already held read-only by Armor
-    /// before its fetch and `track_spans` saw the exact same generation.
+    /// True when fetch #2 can be skipped (§3.6): every Span 0 page under
+    /// `[lo, hi)` was held at `pre` with the exact generation `track_spans`
+    /// observed (never satisfied by `extra_held`), every extra span matches its
+    /// exact capture in `extra_captured` with matching `extra_held` generation,
+    /// and no extra-span capture overflowed `MAX_EXTRA_SPANS`.
+    #[allow(clippy::too_many_arguments)]
     fn held_since_fetch_spans(
         pre: &PreScan,
+        extra_captured: &[(u64, usize)],
         extra_held: &[Option<(u64, u64)>],
+        extra_captured_len: usize,
         t: &TrackedPages,
         lo: u64,
         hi: u64,
@@ -9679,10 +9696,58 @@ impl<H: Host> Cache<H> {
         if extra_spans.is_empty() {
             return Self::held_since_fetch(pre, t, lo, hi, ps);
         }
-        t.len > 0
-            && t.pages[..t.len]
-                .iter()
-                .all(|&pg| pre.held.contains(&Some(pg)) || extra_held.contains(&Some(pg)))
+        if t.len == 0
+            || hi <= lo
+            || extra_captured_len > armor_core::ir::MAX_EXTRA_SPANS
+            || extra_captured_len > extra_captured.len()
+            || extra_captured_len > extra_held.len()
+        {
+            return false;
+        }
+        let mask = !(ps - 1);
+        let first = lo & mask;
+        let span0_pages = (hi.saturating_sub(1) & mask).saturating_sub(first) / ps + 1;
+        if span0_pages as usize > pre.held.len() || t.len < span0_pages as usize {
+            return false;
+        }
+        for i in 0..span0_pages as usize {
+            let p = first + i as u64 * ps;
+            let Some(&t_pg) = t.pages[..t.len].iter().find(|&&(tp, _)| tp == p) else {
+                return false;
+            };
+            if pre.held[i] != Some(t_pg) {
+                return false;
+            }
+        }
+        for &(epc, elen) in extra_spans {
+            let elen_u64 = u64::from(elen);
+            if elen_u64 == 0 {
+                return false;
+            }
+            let Some(eend) = epc.checked_add(elen_u64) else {
+                return false;
+            };
+            let ep = epc & mask;
+            if (eend - 1) & mask != ep {
+                return false;
+            }
+            let Some(&t_pg) = t.pages[..t.len].iter().find(|&&(tp, _)| tp == ep) else {
+                return false;
+            };
+            let mut found = false;
+            for (idx, &(p, got)) in extra_captured[..extra_captured_len].iter().enumerate() {
+                if p == epc && got >= elen as usize {
+                    if extra_held[idx] != Some(t_pg) {
+                        return false;
+                    }
+                    found = true;
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+        true
     }
 
     /// True when fetch #2 can be skipped (§3.6): every page under `[lo, hi)`
@@ -17014,5 +17079,392 @@ mod tests {
         assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
         assert_eq!(c.stats.compactions.load(Ordering::Relaxed), 1);
         c.detach(t);
+    }
+
+    /// Regression for Adversarial P0 (`held_since_fetch_spans` stale-code SMC hole):
+    /// 1. Direct unit checks for all 3 failure modes + capture overflow + positive control.
+    /// 2. End-to-end deterministic `Cache::compile` reproductions proving Fetch #2 runs
+    ///    and publishes fresh `0x2222_2222` (NEVER stale `0x1111_1111`) for:
+    ///    (a) two extra spans on one untracked `[anon]` RWX page (`extra_held = [None, Some((PAGE_B, G1))]`),
+    ///    (b) untracked Span 0 (`pre.held[0] = None`) + extra span on same `PAGE_A` (`extra_held[0] = Some((PAGE_A, G1))`),
+    ///    (c) gen skew (`extra_held = [Some((PAGE_B, G1)), Some((PAGE_B, G2))]`).
+    #[test]
+    fn held_since_fetch_spans_blocks_stale_smc_across_all_failure_modes() {
+        const PS: u64 = 0x1000;
+        const PAGE_A: u64 = 0x50_0000;
+        const PAGE_B: u64 = 0x50_1000;
+
+        // ---- Part 1: direct `held_since_fetch_spans` unit checks ----
+        let mk_tracked = |pages: &[(u64, u64)]| -> TrackedPages {
+            let mut tp = [(0u64, 0u64); 6];
+            for (i, &p) in pages.iter().enumerate() {
+                tp[i] = p;
+            }
+            TrackedPages {
+                pages: tp,
+                len: pages.len(),
+                checked: false,
+                immutable: false,
+            }
+        };
+        let mk_pre = |held0: Option<(u64, u64)>| -> PreScan {
+            let mut held = [None; 2];
+            held[0] = held0;
+            PreScan {
+                checked: false,
+                held,
+                fetched: None,
+            }
+        };
+
+        let cap2 = [(PAGE_B, 6usize), (PAGE_B + 0x40, 6usize)];
+        let spans2 = [(PAGE_B, 6u16), (PAGE_B + 0x40, 6u16)];
+        let t_ab = mk_tracked(&[(PAGE_A, 1), (PAGE_B, 1)]);
+
+        // (a) `extra_held = [None, Some((PAGE_B, 1))]` must NOT skip Fetch #2.
+        assert!(!Cache::<ClockHost>::held_since_fetch_spans(
+            &mk_pre(Some((PAGE_A, 1))),
+            &cap2,
+            &[None, Some((PAGE_B, 1))],
+            2,
+            &t_ab,
+            PAGE_A,
+            PAGE_A + 14,
+            &spans2,
+            PS,
+        ));
+
+        // (b) Untracked Span 0 (`pre.held[0] = None`) + extra span on same `PAGE_A`
+        //     (`extra_held[0] = Some((PAGE_A, 1))`) must NOT skip Fetch #2.
+        assert!(!Cache::<ClockHost>::held_since_fetch_spans(
+            &mk_pre(None),
+            &[(PAGE_A + 0x300, 4), (0, 0)],
+            &[Some((PAGE_A, 1)), None],
+            1,
+            &mk_tracked(&[(PAGE_A, 1)]),
+            PAGE_A,
+            PAGE_A + 10,
+            &[(PAGE_A + 0x300, 4)],
+            PS,
+        ));
+
+        // (c1) Gen skew (`extra_held = [Some((PAGE_B, 1)), Some((PAGE_B, 2))]`) must NOT skip.
+        assert!(!Cache::<ClockHost>::held_since_fetch_spans(
+            &mk_pre(Some((PAGE_A, 1))),
+            &cap2,
+            &[Some((PAGE_B, 1)), Some((PAGE_B, 2))],
+            2,
+            &mk_tracked(&[(PAGE_A, 1), (PAGE_B, 2)]),
+            PAGE_A,
+            PAGE_A + 14,
+            &spans2,
+            PS,
+        ));
+
+        // (c2) Capture overflow (`extra_captured_len > MAX_EXTRA_SPANS`) must NOT skip.
+        assert!(!Cache::<ClockHost>::held_since_fetch_spans(
+            &mk_pre(Some((PAGE_A, 1))),
+            &cap2,
+            &[Some((PAGE_B, 1)), Some((PAGE_B, 1))],
+            armor_core::ir::MAX_EXTRA_SPANS + 1,
+            &t_ab,
+            PAGE_A,
+            PAGE_A + 14,
+            &spans2,
+            PS,
+        ));
+
+        // Positive control: Span 0 held at `pre` + every extra span held at exact `t` gen.
+        assert!(Cache::<ClockHost>::held_since_fetch_spans(
+            &mk_pre(Some((PAGE_A, 1))),
+            &cap2,
+            &[Some((PAGE_B, 1)), Some((PAGE_B, 1))],
+            2,
+            &t_ab,
+            PAGE_A,
+            PAGE_A + 14,
+            &spans2,
+            PS,
+        ));
+
+        // ---- Part 2: End-to-end deterministic `Cache::compile` SMC publication proofs ----
+        let c_ref = clock_cache();
+        let ref_stale = armor_core::translate(
+            &[0xb8, 0x11, 0x11, 0x11, 0x11, 0xc3],
+            0x60_0000,
+            &c_ref.cfg.opts,
+        )
+        .unwrap();
+        let ref_fresh = armor_core::translate(
+            &[0xb8, 0x22, 0x22, 0x22, 0x22, 0xc3],
+            0x60_0000,
+            &c_ref.cfg.opts,
+        )
+        .unwrap();
+        let words_of = |bytes: &[u8]| -> Vec<u32> {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&w| u32::from_le_bytes(w))
+                .collect()
+        };
+        let sw = words_of(&ref_stale.code[..ref_stale.hot()]);
+        let fw = words_of(&ref_fresh.code[..ref_fresh.hot()]);
+        let stale_only: Vec<u32> = sw.iter().copied().filter(|w| !fw.contains(w)).collect();
+        let fresh_only: Vec<u32> = fw.iter().copied().filter(|w| !sw.contains(w)).collect();
+        assert!(
+            !stale_only.is_empty() && !fresh_only.is_empty(),
+            "expected distinct ARM64 immediate words for 0x11111111 vs 0x22222222"
+        );
+        let assert_published_fresh = |info: &RegionInfo, label: &str| {
+            // SAFETY: `info.entry..info.end` lies inside the published arena.
+            let hot = unsafe {
+                core::slice::from_raw_parts(
+                    info.entry as *const u8,
+                    (info.end - info.entry) as usize,
+                )
+            };
+            // SAFETY: `info.cold()..info.cold_end()` lies inside the published arena.
+            let cold = unsafe {
+                core::slice::from_raw_parts(
+                    info.cold() as *const u8,
+                    (info.cold_end() - info.cold()) as usize,
+                )
+            };
+            let mut all = words_of(hot);
+            all.extend(words_of(cold));
+            assert!(
+                fresh_only.iter().all(|w| all.contains(w)),
+                "{label}: published code MUST contain fresh 0x22222222 words ({fresh_only:#x?})"
+            );
+            assert!(
+                stale_only.iter().all(|w| !all.contains(w)),
+                "{label}: published code MUST NEVER contain stale 0x11111111 words ({stale_only:#x?})"
+            );
+        };
+
+        // Case (a): Two extra spans on one untracked `[anon]` RWX page (`extra_held = [None, Some((PAGE_B, G1))]`).
+        {
+            let c = clock_cache();
+            let mut t = c.attach().unwrap();
+            let st: *mut CpuState = &mut *t.state;
+            const PA: u64 = 0x51_0000;
+            const PB: u64 = 0x51_1000;
+            {
+                let mut pr = c.host.prots.lock_with(|| {});
+                pr.insert(PA, Prot::ReadWriteExec);
+                pr.insert(PB, Prot::ReadWriteExec);
+            }
+            // Pre-track `PA` so `pre.held[0] = Some((PA, G0))`, leaving `PB` untracked.
+            let _ = c
+                .compile(st, PA + 0x200, MXCSR_ALL_MASKED, &|pc, dst| {
+                    if pc == PA + 0x200 && !dst.is_empty() {
+                        dst[0] = 0xc3;
+                        1
+                    } else {
+                        0
+                    }
+                })
+                .unwrap();
+            assert!(!c.pages.lock_with(|| {}).contains_key(&PB));
+
+            let mut buf_a = [0x90u8; 0x40];
+            // +0: test eax, eax (2); +2: jz +5 (2 -> +9); +4: jmp PB+0 (5); +9: jmp PB+0x400 (5)
+            buf_a[0x00..0x0e].copy_from_slice(&[
+                0x85, 0xc0, 0x74, 0x05, 0xe9, 0xf7, 0x0f, 0x00, 0x00, 0xe9, 0xf2, 0x13, 0x00, 0x00,
+            ]);
+            let buf_b = core::cell::RefCell::new({
+                let mut b = [0x90u8; 0x440];
+                b[0x00..0x06].copy_from_slice(&[0xb8, 0x11, 0x11, 0x11, 0x11, 0xc3]);
+                b[0x400..0x406].copy_from_slice(&[0xb8, 0x33, 0x33, 0x33, 0x33, 0xc3]);
+                b
+            });
+            let raced = core::cell::Cell::new(false);
+            let fetch = |pc: u64, dst: &mut [u8]| -> usize {
+                if (PA..PA + buf_a.len() as u64).contains(&pc) {
+                    let src = &buf_a[(pc - PA) as usize..];
+                    let n = src.len().min(dst.len());
+                    dst[..n].copy_from_slice(&src[..n]);
+                    return n;
+                }
+                if (PB..PB + 0x440).contains(&pc) {
+                    let n = {
+                        let b = buf_b.borrow();
+                        let src = &b[(pc - PB) as usize..];
+                        let n = src.len().min(dst.len());
+                        dst[..n].copy_from_slice(&src[..n]);
+                        n
+                    };
+                    if pc == PB && !raced.replace(true) {
+                        // Mutate PB+0 to fresh 0x22222222 and simulate another thread
+                        // tracking/protecting PB at G1 before PB+0x400 is fetched.
+                        buf_b.borrow_mut()[0x00..0x06]
+                            .copy_from_slice(&[0xb8, 0x22, 0x22, 0x22, 0x22, 0xc3]);
+                        c.host.prots.lock_with(|| {}).insert(PB, Prot::ReadExec);
+                        let mut pg = c.pages.lock_with(|| {});
+                        pg.insert(
+                            PB,
+                            PageRec {
+                                guest: Some(Prot::ReadWriteExec),
+                                generation: 1,
+                                ..PageRec::default()
+                            },
+                        );
+                    }
+                    return n;
+                }
+                0
+            };
+            let tr = c.compile(st, PA, MXCSR_ALL_MASKED, &fetch).unwrap();
+            let info = c.region_of_entry(tr.entry);
+            assert!(raced.get());
+            assert_eq!(info.extra_spans().len(), 2);
+            assert!(
+                c.stats.discarded.load(Ordering::Relaxed) >= 1,
+                "case (a): Fetch #2 must catch stale span 1 and discard pass 1"
+            );
+            assert_published_fresh(info, "case (a)");
+            c.detach(t);
+        }
+
+        // Case (b): Untracked Span 0 (`pre.held[0] = None`) + extra span on same `PAGE_A`.
+        {
+            let c = clock_cache();
+            let mut t = c.attach().unwrap();
+            let st: *mut CpuState = &mut *t.state;
+            const PA: u64 = 0x52_0000;
+            c.host
+                .prots
+                .lock_with(|| {})
+                .insert(PA, Prot::ReadWriteExec);
+            assert!(!c.pages.lock_with(|| {}).contains_key(&PA));
+
+            let buf_a = core::cell::RefCell::new({
+                let mut a = [0x90u8; 0x340];
+                // +0: mov eax, 0x11111111 (5); +5: jmp PA+0x300 (rel32 = 0x300 - 10 = 0x2f6)
+                a[0x00..0x0a]
+                    .copy_from_slice(&[0xb8, 0x11, 0x11, 0x11, 0x11, 0xe9, 0xf6, 0x02, 0x00, 0x00]);
+                // +0x300: mov edx, ecx; ret (preserves eax=0x22222222 in canonical RAX reg)
+                a[0x300..0x303].copy_from_slice(&[0x89, 0xca, 0xc3]);
+                a
+            });
+            let raced = core::cell::Cell::new(false);
+            let fetch = |pc: u64, dst: &mut [u8]| -> usize {
+                if !(PA..PA + 0x340).contains(&pc) {
+                    return 0;
+                }
+                let n = {
+                    let a = buf_a.borrow();
+                    let src = &a[(pc - PA) as usize..];
+                    let n = src.len().min(dst.len());
+                    dst[..n].copy_from_slice(&src[..n]);
+                    n
+                };
+                if pc == PA && !raced.replace(true) {
+                    // Mutate Span 0 to fresh 0x22222222 and track PA at G1 before
+                    // extra span PA+0x300 is fetched (so `extra_held[0] = Some((PA, 1))`).
+                    buf_a.borrow_mut()[0x00..0x05].copy_from_slice(&[0xb8, 0x22, 0x22, 0x22, 0x22]);
+                    c.host.prots.lock_with(|| {}).insert(PA, Prot::ReadExec);
+                    let mut pg = c.pages.lock_with(|| {});
+                    pg.insert(
+                        PA,
+                        PageRec {
+                            guest: Some(Prot::ReadWriteExec),
+                            generation: 1,
+                            ..PageRec::default()
+                        },
+                    );
+                }
+                n
+            };
+            let tr = c.compile(st, PA, MXCSR_ALL_MASKED, &fetch).unwrap();
+            let info = c.region_of_entry(tr.entry);
+            assert!(raced.get());
+            assert_eq!(info.extra_spans().len(), 1);
+            assert!(
+                c.stats.discarded.load(Ordering::Relaxed) >= 1,
+                "case (b): Fetch #2 must catch stale Span 0 even when extra_held has PAGE_A"
+            );
+            assert_published_fresh(info, "case (b)");
+            c.detach(t);
+        }
+
+        // Case (c): Gen skew (`extra_held = [Some((PAGE_B, G1)), Some((PAGE_B, G2))]`).
+        {
+            let c = clock_cache();
+            let mut t = c.attach().unwrap();
+            let st: *mut CpuState = &mut *t.state;
+            const PA: u64 = 0x53_0000;
+            const PB: u64 = 0x53_1000;
+            {
+                let mut pr = c.host.prots.lock_with(|| {});
+                pr.insert(PA, Prot::ReadWriteExec);
+                pr.insert(PB, Prot::ReadWriteExec);
+            }
+            // Pre-track both `PA` (G0) and `PB` (G1).
+            for addr in [PA + 0x200, PB + 0x200] {
+                let _ = c
+                    .compile(st, addr, MXCSR_ALL_MASKED, &|pc, dst| {
+                        if pc == addr && !dst.is_empty() {
+                            dst[0] = 0xc3;
+                            1
+                        } else {
+                            0
+                        }
+                    })
+                    .unwrap();
+            }
+            let g1 = c.pages.lock_with(|| {}).get(&PB).unwrap().generation;
+
+            let mut buf_a = [0x90u8; 0x40];
+            buf_a[0x00..0x0e].copy_from_slice(&[
+                0x85, 0xc0, 0x74, 0x05, 0xe9, 0xf7, 0x0f, 0x00, 0x00, 0xe9, 0xf2, 0x13, 0x00, 0x00,
+            ]);
+            let buf_b = core::cell::RefCell::new({
+                let mut b = [0x90u8; 0x440];
+                b[0x00..0x06].copy_from_slice(&[0xb8, 0x11, 0x11, 0x11, 0x11, 0xc3]);
+                b[0x400..0x406].copy_from_slice(&[0xb8, 0x33, 0x33, 0x33, 0x33, 0xc3]);
+                b
+            });
+            let raced = core::cell::Cell::new(false);
+            let fetch = |pc: u64, dst: &mut [u8]| -> usize {
+                if (PA..PA + buf_a.len() as u64).contains(&pc) {
+                    let src = &buf_a[(pc - PA) as usize..];
+                    let n = src.len().min(dst.len());
+                    dst[..n].copy_from_slice(&src[..n]);
+                    return n;
+                }
+                if (PB..PB + 0x440).contains(&pc) {
+                    let n = {
+                        let b = buf_b.borrow();
+                        let src = &b[(pc - PB) as usize..];
+                        let n = src.len().min(dst.len());
+                        dst[..n].copy_from_slice(&src[..n]);
+                        n
+                    };
+                    if pc == PB && !raced.replace(true) {
+                        // Mutate PB+0 to fresh 0x22222222 and bump PB's generation G1 -> G2
+                        // before PB+0x400 is fetched (`extra_held = [Some((PB, G1)), Some((PB, G2))]`).
+                        buf_b.borrow_mut()[0x00..0x06]
+                            .copy_from_slice(&[0xb8, 0x22, 0x22, 0x22, 0x22, 0xc3]);
+                        let mut pg = c.pages.lock_with(|| {});
+                        pg.get_mut(&PB).unwrap().generation = g1 + 1;
+                    }
+                    return n;
+                }
+                0
+            };
+            let tr = c.compile(st, PA, MXCSR_ALL_MASKED, &fetch).unwrap();
+            let info = c.region_of_entry(tr.entry);
+            assert!(raced.get());
+            assert_eq!(info.extra_spans().len(), 2);
+            assert!(
+                c.stats.discarded.load(Ordering::Relaxed) >= 1,
+                "case (c): Fetch #2 must catch gen skew between extra spans on PAGE_B"
+            );
+            assert_published_fresh(info, "case (c)");
+            c.detach(t);
+        }
     }
 }
