@@ -175,12 +175,21 @@ fn island_end_overlapping(off: usize, len: usize, arena_size: usize) -> Option<u
 /// (`quick_entry_flags_live`) and the corresponding lower-bound widening on
 /// exact-range `flag_deps_by_target` invalidations.
 const COLD_FLAG_LOOKAHEAD: usize = 48;
-/// Minimum hot bytes published in the active arena before post-warmup dead-code
-/// arena compaction can trigger (`24 MiB`; smaller games never flush early).
+/// Minimum hot bytes published in the active arena before Stage-1 post-warmup
+/// dead-code arena compaction can trigger (`24 MiB`; smaller games never flush early).
 const COMPACT_MIN_HOT_BYTES: u64 = 24 << 20;
 /// Quiet window after the last Checked page clears before arena compaction may
 /// trigger, avoiding mid-warmup churn while JIT pages are still promoting/demoting.
 const COMPACT_QUIET_AFTER_CHECKED_NS: u64 = 2_000_000_000;
+/// Hard lifetime cap on automatic post-warmup arena compactions:
+/// Stage 1 (`done == 0`, `>= 1x` threshold) after initial startup/JIT warmup, and
+/// Stage 2 (`done == 1`, `>= 2x` threshold, e.g. `48 MiB`) after world/level load.
+const MAX_COMPACTIONS: u8 = 2;
+/// Minimum cooldown between Stage 1 and Stage 2 arena compactions (30 s).
+const COMPACT_STAGE2_COOLDOWN_NS: u64 = 30_000_000_000;
+/// Quiet window since the last `unlink_batch` before Stage 2 may trigger (3 s),
+/// avoiding a flush while Mono/JIT is still actively unlinking pages.
+const COMPACT_STAGE2_QUIET_UNLINK_NS: u64 = 3_000_000_000;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -2156,8 +2165,12 @@ pub struct Cache<H: Host> {
     checked_sweep_cursor: AtomicU64,
     /// `host.now_ns()` stored with Release BEFORE `active_checked` drops to 0.
     checked_zero_since: AtomicU64,
-    /// True once the one-shot post-warmup arena compaction flush has fired.
-    compacted: AtomicBool,
+    /// Number of automatic post-warmup arena compactions completed (`<= MAX_COMPACTIONS`).
+    compactions_done: core::sync::atomic::AtomicU8,
+    /// `host.now_ns().max(1)` recorded when the most recent compaction fired (0 before Stage 1).
+    last_compact_ns: AtomicU64,
+    /// `host.now_ns()` of the most recent non-empty `unlink_batch` (updated `Relaxed`).
+    last_unlink_ns: AtomicU64,
     /// Fast hint set under `CodeLock` when the active arena crosses dead-code
     /// compaction thresholds; cleared on flush.
     compact_pending: AtomicBool,
@@ -3089,7 +3102,9 @@ impl<H: Host> Cache<H> {
             checked_sweep_ns: AtomicU64::new(0),
             checked_sweep_cursor: AtomicU64::new(0),
             checked_zero_since: AtomicU64::new(0),
-            compacted: AtomicBool::new(false),
+            compactions_done: core::sync::atomic::AtomicU8::new(0),
+            last_compact_ns: AtomicU64::new(0),
+            last_unlink_ns: AtomicU64::new(0),
             compact_pending: AtomicBool::new(false),
             compact_min_hot_bytes: COMPACT_MIN_HOT_BYTES,
             scratch_pool: CachePadded(SpinLock::new(Vec::new())),
@@ -5614,7 +5629,7 @@ impl<H: Host> Cache<H> {
             if self.active_checked.load(Ordering::Relaxed) != 0 {
                 self.maybe_sweep_checked_pages(st);
             }
-            if !self.compacted.load(Ordering::Relaxed)
+            if self.compactions_done.load(Ordering::Relaxed) < MAX_COMPACTIONS
                 && self.compact_pending.load(Ordering::Relaxed)
                 && self.active_checked.load(Ordering::Acquire) == 0
             {
@@ -5679,7 +5694,7 @@ impl<H: Host> Cache<H> {
         if self.active_checked.load(Ordering::Relaxed) != 0 {
             self.maybe_sweep_checked_pages(st);
         }
-        if !self.compacted.load(Ordering::Relaxed)
+        if self.compactions_done.load(Ordering::Relaxed) < MAX_COMPACTIONS
             && self.compact_pending.load(Ordering::Relaxed)
             && self.active_checked.load(Ordering::Acquire) == 0
         {
@@ -9341,12 +9356,15 @@ impl<H: Host> Cache<H> {
         }
     }
 
-    /// One-shot post-warmup dead-code compaction flush: when JIT warmup SMC
-    /// churn leaves >= 50% of a large active arena (`>= compact_min_hot_bytes`)
-    /// dead and all Checked pages have finished demoting, perform a single
-    /// clean `flush_st` so hot steady-state code packs tightly in L1i/L2/iTLB.
+    /// Bounded 2-stage post-warmup dead-code compaction flush (`MAX_COMPACTIONS = 2`):
+    /// - Stage 1 (`done == 0`): `>= compact_min_hot_bytes` (`24 MiB`), `>= 50%` dead,
+    ///   `>= 50%` unlinks, `active_checked == 0`, and `>= 2s` quiet after Checked cleared.
+    /// - Stage 2 (`done == 1`): `>= 2 * compact_min_hot_bytes` (`48 MiB`), `>= 50%` dead,
+    ///   `>= 50%` unlinks, `active_checked == 0`, `>= 30s` cooldown since Stage 1,
+    ///   `>= 2s` quiet after Checked cleared, and `>= 3s` quiet since `last_unlink_ns`.
     fn maybe_compact_arena(&self, st: Option<*mut CpuState>) -> bool {
-        if self.compacted.load(Ordering::Relaxed)
+        let done = self.compactions_done.load(Ordering::Acquire);
+        if done >= MAX_COMPACTIONS
             || !self.compact_pending.load(Ordering::Relaxed)
             || self.cfg.arenas < 2
             || self.active_checked.load(Ordering::Acquire) != 0
@@ -9358,10 +9376,25 @@ impl<H: Host> Cache<H> {
         if cz != 0 && now.saturating_sub(cz) < COMPACT_QUIET_AFTER_CHECKED_NS {
             return false;
         }
+        if done >= 1 {
+            let last_c = self.last_compact_ns.load(Ordering::Acquire);
+            if last_c == 0 || now.saturating_sub(last_c) < COMPACT_STAGE2_COOLDOWN_NS {
+                return false;
+            }
+            let last_u = self.last_unlink_ns.load(Ordering::Relaxed);
+            if last_u != 0 && now.saturating_sub(last_u) < COMPACT_STAGE2_QUIET_UNLINK_NS {
+                return false;
+            }
+        }
+        let min_hot = if done == 0 {
+            self.compact_min_hot_bytes
+        } else {
+            self.compact_min_hot_bytes.saturating_mul(2)
+        };
         let seen = {
             let g = self.lock_code(st);
             let total_regions = g.arenas[g.active].metas.len() as u64;
-            let ready = g.epoch_hot_bytes >= self.compact_min_hot_bytes
+            let ready = g.epoch_hot_bytes >= min_hot
                 && g.epoch_dead_hot_bytes.saturating_mul(2) >= g.epoch_hot_bytes
                 && g.epoch_unlinks.saturating_mul(2) >= total_regions;
             if !ready {
@@ -9371,12 +9404,13 @@ impl<H: Host> Cache<H> {
             self.epoch()
         };
         if self
-            .compacted
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compactions_done
+            .compare_exchange(done, done + 1, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
             return false;
         }
+        self.last_compact_ns.store(now.max(1), Ordering::Release);
         self.flush_st(st, seen);
         self.stats.compactions.fetch_add(1, Ordering::Relaxed);
         true
@@ -11710,15 +11744,23 @@ impl<H: Host> Cache<H> {
             fence(Ordering::SeqCst);
         }
         if unlinked != 0 {
+            self.last_unlink_ns
+                .store(self.host.now_ns(), Ordering::Relaxed);
             g.epoch_dead_hot_bytes = g.epoch_dead_hot_bytes.saturating_add(dead_hot_bytes);
             g.epoch_unlinks = g.epoch_unlinks.saturating_add(unlinked as u64);
-            if !self.compacted.load(Ordering::Relaxed)
-                && self.cfg.arenas >= 2
-                && g.epoch_hot_bytes >= self.compact_min_hot_bytes
-                && g.epoch_dead_hot_bytes.saturating_mul(2) >= g.epoch_hot_bytes
-                && g.epoch_unlinks.saturating_mul(2) >= g.arenas[k].metas.len() as u64
-            {
-                self.compact_pending.store(true, Ordering::Release);
+            let done = self.compactions_done.load(Ordering::Relaxed);
+            if done < MAX_COMPACTIONS && self.cfg.arenas >= 2 {
+                let min_hot = if done == 0 {
+                    self.compact_min_hot_bytes
+                } else {
+                    self.compact_min_hot_bytes.saturating_mul(2)
+                };
+                if g.epoch_hot_bytes >= min_hot
+                    && g.epoch_dead_hot_bytes.saturating_mul(2) >= g.epoch_hot_bytes
+                    && g.epoch_unlinks.saturating_mul(2) >= g.arenas[k].metas.len() as u64
+                {
+                    self.compact_pending.store(true, Ordering::Release);
+                }
             }
             self.stats
                 .unlinks
@@ -16205,8 +16247,65 @@ mod tests {
             assert_eq!(g.epoch_unlinks, 0, "flush_st must reset epoch_unlinks");
         }
 
-        // 4. Recompile & churn again even AFTER a long interval (120 s): one-shot
-        //    compaction must NEVER re-trigger mid-game!
+        // 4. Stage 2 requires >= 2x `compact_min_hot_bytes` (512 B), >= 30s cooldown
+        //    since Stage 1, and >= 3s quiet since `last_unlink_ns`.
+        //    First, churn with < 2x hot bytes (only 6 regions -> < 512 B) must NOT arm Stage 2.
+        for i in 0..6u64 {
+            let _ = c
+                .compile(st, P_WORK + i * 16, MXCSR_ALL_MASKED, &fetch)
+                .unwrap();
+        }
+        let _ = c.invalidate_hit_ex(Some(st), P_WORK, P_WORK + 4 * 16, None, true);
+        assert!(
+            !c.compact_pending.load(Ordering::Acquire),
+            "Stage 2 must not arm below 2x compact_min_hot_bytes"
+        );
+
+        //    Now compile 16 regions (>= 512 B) and unlink 12 (75% dead) -> arms Stage 2.
+        for i in 0..16u64 {
+            let _ = c
+                .compile(st, P_WORK + i * 16, MXCSR_ALL_MASKED, &fetch)
+                .unwrap();
+        }
+        let _ = c.invalidate_hit_ex(Some(st), P_WORK, P_WORK + 12 * 16, None, true);
+        assert!(
+            c.compact_pending.load(Ordering::Acquire),
+            "Stage 2 must arm when >= 2x compact_min_hot_bytes and >= 50% dead"
+        );
+
+        //    4a. Before 30s cooldown (even > 3s after last unlink): MUST NOT fire.
+        now += 15_000 * MS;
+        c.host.now.store(now, Ordering::Relaxed);
+        assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
+        assert_eq!(
+            c.stats.compactions.load(Ordering::Relaxed),
+            1,
+            "Stage 2 must enforce 30s cooldown since Stage 1"
+        );
+
+        //    4b. Past 30s cooldown, but with a fresh unlink < 3s ago: MUST NOT fire.
+        now += 20_000 * MS; // 35s since Stage 1
+        c.host.now.store(now, Ordering::Relaxed);
+        let _ = c.invalidate_hit_ex(Some(st), P_WORK + 12 * 16, P_WORK + 13 * 16, None, true);
+        now += 2_000 * MS; // only 2s since last unlink (< 3s)
+        c.host.now.store(now, Ordering::Relaxed);
+        assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
+        assert_eq!(
+            c.stats.compactions.load(Ordering::Relaxed),
+            1,
+            "Stage 2 must enforce 3s quiet-unlink gate"
+        );
+
+        //    4c. Advance past 3s quiet-unlink gate: Stage 2 fires!
+        now += 1_500 * MS; // 3.5s since last unlink
+        c.host.now.store(now, Ordering::Relaxed);
+        assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
+        assert_eq!(c.stats.compactions.load(Ordering::Relaxed), 2);
+        assert_eq!(c.stats.flushes.load(Ordering::Relaxed), 2);
+        assert!(!c.compact_pending.load(Ordering::Acquire));
+
+        // 5. Hard cap at `MAX_COMPACTIONS = 2`: further churn even after 120s
+        //    must NEVER arm `compact_pending` or fire a 3rd compaction!
         for i in 0..16u64 {
             let _ = c
                 .compile(st, P_WORK + i * 16, MXCSR_ALL_MASKED, &fetch)
@@ -16215,15 +16314,15 @@ mod tests {
         let _ = c.invalidate_hit_ex(Some(st), P_WORK, P_WORK + 12 * 16, None, true);
         assert!(
             !c.compact_pending.load(Ordering::Acquire),
-            "one-shot compaction must not re-arm compact_pending after firing"
+            "must not re-arm compact_pending after MAX_COMPACTIONS=2"
         );
         now += 120_000 * MS;
         c.host.now.store(now, Ordering::Relaxed);
         assert!(c.serve_poll(st, &mut t.maint_ticks).is_none());
         assert_eq!(
             c.stats.compactions.load(Ordering::Relaxed),
-            1,
-            "compaction must be strictly one-shot"
+            2,
+            "compaction must be hard-capped at MAX_COMPACTIONS=2"
         );
         c.detach(t);
     }
