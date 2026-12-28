@@ -2,6 +2,30 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.3] - 2026-12-27
+
+### Performance & Codegen (`armor-core`, `armor-wow64`)
+
+- Added an in-assembly WoW64 `Wow64SystemServiceEx` (`bridge+0`) syscall fast trampoline with synthetic 272-byte `.seh_proc` unwind frames for `RtlUnwind` safety, in-register x87 FP disarm (`FP_ARMED_X87 → OFF`), and the `ARMOR_WOW64_FAST_SYSCALL=0` opt-out (`docs/ENVIRONMENT.md`).
+- Gated and shrunk the 32-bit `ebp_stack_guard` sequence in `armor-core` policy/lowering and deduplicated large static jump-table exit blocks.
+- Coalesced adjacent x86 `push`/`pop` `ESP` adjustments, elided redundant x87 `movaps` stack-alignment sequences, and lowered power-of-two arithmetic to shifts.
+- Sunk cold x87 compare joins out-of-line, split mixed-FP regions, added `cmpord` CSE, stopped region expansion at inner loops, and reused `AnalyseBufs` across trap scans.
+
+### Correctness & Testing (`armor-core`, `armor-runtime`, `verify/armor-exec`)
+
+- Preserved unshadowed `Op::X87Cmp` `FSW.IE` sticky-flag side effects across DCE, `lower.rs` `analyse()`, and `LoopX87` hot-liveness tracking (respecting `GetX87Ioc` ordering and matching signaling semantics).
+- Added timed cross-process work-list (`XPWL`) drain tests covering pure-spin, two-region `A→B→A`, and polymorphic indirect loops, and clarified `Host::has_xpwl` documentation.
+
+### Verified Hardware Benchmarks (Snapdragon 8 Gen 2, 8 GB)
+
+Verified on an 8 GB Retroid Pocket 6 (Snapdragon 8 Gen 2, zero crashes):
+
+- **Black Ops II Zombies** (`720p`, Perf uncapped, 32-bit WoW64): **`119.93 comp FPS`** (`118.5 SF`) · **`54.9` 1% low** · `8.88 W` · `90.0 °C` · **`381K dispatches/s`** (**4.5× reduction** vs. `v0.3.2` `1.7M/s`, **`+4.93 comp FPS`** vs. `v0.3.2` `115.0`, prime core `p7` load `99% → 15%`, matching/beating same-build FEX `119.89 comp FPS` / `8.95 W` at `294%` vs. `348%` CPU).
+- **LEGO Star Wars III** (`720p`, Perf uncapped, 32-bit WoW64): **`100.2 comp FPS`** (`100.8 SF`) · **`51.3` 1% low** · `8.50 W` · **`89.6 °C`** (**`+3.8%` comp FPS**, `+1.7` 1% low, **`−3.9 °C`** vs. `v0.3.2` `96.5 comp` / `49.6` 1% / `93.5 °C` at matched clocks).
+- **Terraria** (`1080p`, Balanced 60, 32-bit Mono/XNA): **`55.7 FPS`** · **`24.0` 1% low** (`+2–4 FPS`, **`+9–14` 1% low** vs. `v0.3.2` `51.5–53.7` / `9.7–14.9`).
+- **Skyrim Special Edition** (`720p`, Balanced 60, 64-bit ARM64EC): **`60.0 FPS`** · **`47.8` 1% low** · `17 ms` p99 · **`0` stalls** (no regression vs. `v0.3.2`).
+- **Stardew Valley** (`1080p`, Balanced 60, 64-bit .NET 6): **`57.2 FPS`** · `7` stalls · `2.30 W` (parity vs. `v0.3.2` and FEX).
+
 ## [0.3.2] - 2026-12-26
 
 ### Performance & Codegen (`armor-core`, `armor-runtime`)

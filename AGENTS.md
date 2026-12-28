@@ -36,6 +36,18 @@ tools/gate-full.sh --skip-gate --require-docker        # armor-linux Docker smok
 - `verify/codegen/budget.txt` may only go down.
 - Performance claims include the command, the hardware, and before and after numbers.
 
+## Performance experiments
+
+Before setting up or shipping any performance experiment or optimization:
+
+1. **Check prior history first:** search git log, `CHANGELOG.md`, `docs/BENCHMARKS.md`, and `docs/ARCHITECTURE.md` to verify whether a similar approach was already tried, reverted, or known to regress L1i/1%-lows/compile time.
+2. **Study competitors (clean-room):** check how FEX-Emu, Box64, QEMU, Rosetta 2, or Prism solve the same problem — read their docs, design notes, and behavior (cite by project, file, and line; never copy code, tables, or comments) — and run paired head-to-head measurements against pinned FEX (`docs/MATCHED-BENCHMARKS.md`) on the same hardware and settings.
+3. **Gate experimental knobs cleanly:** put risky or L1i-sensitive experiments behind an opt-in `ARMOR_*` knob (`crates/armor-runtime/src/knobs.rs`, documented in `docs/ENVIRONMENT.md`) with clear hypothesis and revert criteria.
+4. **Run the full multi-archetype suite (never judge from one game or one CPU):**
+   - **Correctness & micro:** `tools/gate.sh --require-all`, `difffuzz smoke --strict`, `armor-litmus` soak (for TSO/stack/SMC/cache changes), `armor-codegen`, `armor-compile-bench`, `verify/wine` (ARM64EC + WoW64), and `armor-linux` Docker smoke.
+   - **Diverse real workloads (paired AB/BA, cold + warm, FPS, 1% low, p99, watts, RAM, TTFF):** cover both **64-bit (`ARM64EC`)** and **32-bit (`WoW64`)** plus **Linux ELF**, across distinct engines (**native C++**, **Unity/Mono**, **.NET/CoreCLR**, **Unreal Engine 4/5**, **Source / legacy x87**), graphics APIs (**DX9**, **DX11**, **DX12**, **OpenGL**, **Vulkan**), and **DRM / anti-cheat / SMC** titles on target ARM64 hardware (including 64 KiB L1i `!afp` cores, not only Apple Silicon).
+   - **Record the outcome:** update `README.md`, `docs/BENCHMARKS.md`, `docs/ENVIRONMENT.md`, and `CHANGELOG.md` for wins, or document why a rejected/reverted experiment failed.
+
 ## Ask first
 
 - Adding or upgrading a dependency, or anything `cargo deny check licenses` would flag (no copyleft in the default build).
