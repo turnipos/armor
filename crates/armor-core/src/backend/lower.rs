@@ -1577,7 +1577,7 @@ impl<'a> Lower<'a> {
                     // `Plain` scalar FP data goes straight between memory and a
                     // SIMD&FP register (`ldr s/d`, `str s/d`); a GPR copy is made
                     // only on demand (`val`), never a `ldr w/x; fmov` round trip.
-                    Op::VFromInt(a) if self.plain_scalar_load(a) => {
+                    Op::VFromInt(a) if self.hot_live[v.0 as usize] && self.plain_scalar_load(a) => {
                         self.x87_fp_use[a.0 as usize] = true;
                     }
                     Op::X87Un {
@@ -4598,7 +4598,8 @@ impl<'a> Lower<'a> {
             | Op::Extr { .. }
             | Op::Insert { .. }
             | Op::Icmp(..)
-            | Op::Cond(..) => true,
+            | Op::Cond(..)
+            | Op::VFromInt(..) => true,
             _ => false,
         }
     }
@@ -4660,6 +4661,7 @@ impl<'a> Lower<'a> {
             }
             // Folded into an `str s/d` but needed in a GPR elsewhere (cold paths).
             Op::VToInt(a) => self.lower_vtoint(v, a, ty),
+            Op::VFromInt(a) => self.lower_vfromint(v, a),
             Op::VMovMask { esz, a } => {
                 let d = self.movmask(esz, a)?;
                 self.set(v, d, true);
@@ -5551,26 +5553,7 @@ impl<'a> Lower<'a> {
                 self.set(v, d, false);
             }
             Op::VFromInt(a) => {
-                // `ldr s/d` already zeroed the upper lanes.
-                if let Some(q) = self.x87_dreg[a.0 as usize]
-                    && matches!(self.f.op(a), Op::Load { .. })
-                {
-                    self.set(v, q, false);
-                    return Ok(());
-                }
-                if self.konst(a) == Some(0) {
-                    let d = self.movi(0, true);
-                    self.set(v, d, false);
-                    return Ok(());
-                }
-                let ra = self.val(a)?;
-                let d = self.new_q();
-                self.emit(Inst::FmovToV {
-                    sz: sz_of(self.f.ty(a)),
-                    rd: d,
-                    rn: ra,
-                });
-                self.set(v, d, false);
+                self.lower_vfromint(v, a)?;
             }
             // Folded: the `Plain` store writes lane 0 with `str s/d`.
             Op::VToInt(_) if self.fold[v.0 as usize] => {}
@@ -11467,6 +11450,31 @@ impl<'a> Lower<'a> {
         ) && matches!(self.f.ty(a), Ty::I32 | Ty::I64)
     }
 
+    /// `VFromInt`: zero-extend scalar `I32`/`I64` `a` into lane 0 of a `V128`.
+    fn lower_vfromint(&mut self, v: Value, a: Value) -> Result<Reg, Error> {
+        // `ldr s/d` already zeroed the upper lanes.
+        if let Some(q) = self.x87_dreg[a.0 as usize]
+            && matches!(self.f.op(a), Op::Load { .. })
+        {
+            self.set(v, q, false);
+            return Ok(q);
+        }
+        if self.konst(a) == Some(0) {
+            let d = self.movi(0, true);
+            self.set(v, d, false);
+            return Ok(d);
+        }
+        let ra = self.val(a)?;
+        let d = self.new_q();
+        self.emit(Inst::FmovToV {
+            sz: sz_of(self.f.ty(a)),
+            rd: d,
+            rn: ra,
+        });
+        self.set(v, d, false);
+        Ok(d)
+    }
+
     /// `VToInt`: lane 0 of `a` (`I32`/`I64`) into a GPR.
     fn lower_vtoint(&mut self, v: Value, a: Value, ty: Ty) -> Result<Reg, Error> {
         let ra = self.val(a)?;
@@ -11493,7 +11501,9 @@ impl<'a> Lower<'a> {
             Op::Cast(Cast::Trunc, y) if self.fold[xi] => {
                 self.x87_dreg[y.0 as usize].map(|q| (q, true))
             }
-            _ if self.f.ty(x) == Ty::I64 => self.x87_dreg[xi].map(|q| (q, false)),
+            _ if matches!(self.f.ty(x), Ty::I32 | Ty::I64) => {
+                self.x87_dreg[xi].map(|q| (q, self.f.ty(x) == Ty::I32))
+            }
             _ => None,
         })
     }
@@ -13947,6 +13957,11 @@ impl<'a> Lower<'a> {
         for &g in state.gpr.iter().flatten() {
             if need_pre(self, g) {
                 self.val(g)?;
+            }
+        }
+        for &x in state.xmm.iter().flatten() {
+            if need_pre(self, x) {
+                self.val(x)?;
             }
         }
         if let Some((_, t)) = target

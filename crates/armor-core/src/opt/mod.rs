@@ -3042,6 +3042,21 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
             }
             Simp::Keep
         }
+        Op::VToInt(a) => match f.insts[a.0 as usize].op {
+            Op::VFromInt(x) => {
+                let xt = f.insts[x.0 as usize].ty;
+                if xt == ty {
+                    Simp::Replace(x)
+                } else if xt == Ty::I32 && ty == Ty::I64 {
+                    Simp::SetOp(Op::Cast(Cast::Zext, x))
+                } else if xt == Ty::I64 && ty == Ty::I32 {
+                    Simp::SetOp(Op::Cast(Cast::Trunc, x))
+                } else {
+                    Simp::Keep
+                }
+            }
+            _ => Simp::Keep,
+        },
         Op::VByteShift { a, amt: 0, .. }
         | Op::VShiftImm { a, amt: 0, .. }
         | Op::VAlign { lo: a, amt: 0, .. }
@@ -3951,6 +3966,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> (bool, bool) {
                     }
                     Simp::SetOp(new_op) => {
                         f.insts[vi].op = new_op;
+                        any_changed = true;
                     }
                     Simp::BinConst(new_bin, x, k_new) => {
                         let kv = Value(f.insts.len() as u32);
@@ -4984,5 +5000,81 @@ mod tests {
             .flat_map(|b| b.insts.iter())
             .any(|&v| f2.ty(v) == Ty::I64 && matches!(f2.op(v), Op::Bin(BinOp::Xor, ..)));
         assert!(!has_xor2, "(x ^ y) ^ y must fold to x:\n{f2}");
+    }
+
+    #[test]
+    fn vtoint_vfromint_folds_and_emits_zero_fmov_for_movss_copy() {
+        use crate::policy::Policy;
+        use crate::{Mode, Options, translate};
+
+        // 32-bit DXVK-style float copy (`movss xmm0, [eax]; movss [edx], xmm0`
+        // followed by overwriting `xmm0` before `ret`): must emit zero `fmov`
+        // (GPR <-> FP transfer) instructions under both `Strict` and `Proven`.
+        #[rustfmt::skip]
+        let movss_copy = [
+            0xf3, 0x0f, 0x10, 0x00,       // movss xmm0, [eax]
+            0xf3, 0x0f, 0x11, 0x02,       // movss [edx], xmm0
+            0xf3, 0x0f, 0x10, 0x40, 0x04, // movss xmm0, [eax+4]
+            0xf3, 0x0f, 0x11, 0x42, 0x04, // movss [edx+4], xmm0
+            0x0f, 0x28, 0xc1,             // movaps xmm0, xmm1
+            0xc3,                         // ret
+        ];
+        // AArch64 `FMOV` between GPR and S/D registers:
+        //   0x1e260000 = fmov w_d, s_n / 0x1e270000 = fmov s_d, w_n
+        //   0x9e660000 = fmov x_d, d_n / 0x9e670000 = fmov d_d, x_n
+        let is_gpr_fp_fmov = |w: u32| -> bool {
+            matches!(
+                w & 0xffff_fc00,
+                0x1e26_0000 | 0x1e27_0000 | 0x9e66_0000 | 0x9e67_0000
+            )
+        };
+        for policy in [Policy::Strict, Policy::Proven] {
+            let opts = Options {
+                mode: Mode::X86,
+                policy,
+                ..Options::default()
+            };
+            let out = translate(&movss_copy, 0x1000, &opts).unwrap();
+            let hot_bytes = if out.hot_len == 0 {
+                out.code.len()
+            } else {
+                out.hot_len as usize
+            };
+            let hot_words = hot_bytes / 4;
+            let fmovs = (0..hot_words)
+                .filter(|&i| {
+                    let w = u32::from_le_bytes(out.code[i * 4..(i + 1) * 4].try_into().unwrap());
+                    is_gpr_fp_fmov(w)
+                })
+                .count();
+            assert_eq!(
+                fmovs, 0,
+                "movss copy under {policy:?} should emit zero GPR<->FP fmovs, got {fmovs}"
+            );
+        }
+
+        // Mixed-width `VToInt(VFromInt(x))`: `movd xmm0, eax; movq rax, xmm0`
+        // must fold to `zext.i64(eax)` (and `movq xmm0, rcx; movd ecx, xmm0` to `trunc.i32(rcx)`).
+        #[rustfmt::skip]
+        let mixed = [
+            0x66, 0x0f, 0x6e, 0xc0,       // movd xmm0, eax
+            0x66, 0x48, 0x0f, 0x7e, 0xc0, // movq rax, xmm0
+            0x66, 0x48, 0x0f, 0x6e, 0xc1, // movq xmm0, rcx
+            0x66, 0x0f, 0x7e, 0xc1,       // movd ecx, xmm0
+            0x0f, 0x28, 0xc1,             // movaps xmm0, xmm1
+            0xc3,                         // ret
+        ];
+        let mut f = crate::frontend::build_cfg(&mixed, 0x2000, 64, crate::frontend::Cfg::default())
+            .unwrap();
+        run_cfg(&mut f, &mut Scratch::default(), Cfg::default());
+        crate::ir::verify::verify(&f).unwrap();
+        let any_vroundtrip = f.blocks.iter().flat_map(|b| b.insts.iter()).any(|&v| {
+            matches!(f.op(v), Op::VToInt(_) | Op::VFromInt(_))
+                && !matches!(f.op(v), Op::VFromInt(z) if konst(&f, z) == Some(0))
+        });
+        assert!(
+            !any_vroundtrip,
+            "mixed-width VToInt(VFromInt) must fold without round-tripping through V128:\n{f}"
+        );
     }
 }
