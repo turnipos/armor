@@ -118,6 +118,7 @@ pub(super) struct LowerBufs {
     aligned32: Vec<bool>,
     aligned32_keys: Vec<AlignKey>,
     proven_safe_32: Vec<bool>,
+    folded_32_dom: Vec<bool>,
     uz_s: Vec<bool>,
     uz_d: Vec<bool>,
     br_if_only: Vec<bool>,
@@ -168,6 +169,8 @@ pub(super) struct AnalyseBufs {
     br_preds: Vec<Vec<usize>>,
     def_block: Vec<usize>,
     memo: Vec<Option<bool>>,
+    safe_32: Vec<bool>,
+    b0_safe_32: Vec<u32>,
 }
 
 /// Ensure `v` has at least `n` cleared rows without truncating extra rows
@@ -465,6 +468,10 @@ pub(super) struct Lower<'a> {
     /// the current path (so `[x + d]` for `-256 <= d && d + bytes <= 0xFE00`
     /// cannot wrap 32 bits in either direction).
     proven_safe_32: Vec<bool>,
+    /// `Mode::X86` + `wrap_guard_ends`: `Load`/`Store` ops whose 32-bit base is
+    /// already proven in `[0x8000, 0xFFFF_00FF]` by a dominating unconditional
+    /// access, so `folded_addr_base` folds positive `[x + d]` offsets too.
+    folded_32_dom: Vec<bool>,
     /// Pinned vreg per loop-carried `GetYmmHi(n)` in `Block(0)`.
     loop_ymm_pinned: [Option<Reg>; 16],
     /// Pinned vreg per loop-carried x87 `ST(s)` home in `Block(0)`.
@@ -681,6 +688,11 @@ impl<'a> Lower<'a> {
             aligned32: filled(&mut bufs.aligned32, n, false),
             aligned32_keys: empty(&mut bufs.aligned32_keys),
             proven_safe_32: filled(&mut bufs.proven_safe_32, n, false),
+            folded_32_dom: if f.x86 && opts.wrap_guard_ends && !opts.wrap_guard {
+                filled(&mut bufs.folded_32_dom, n, false)
+            } else {
+                empty(&mut bufs.folded_32_dom)
+            },
             loop_ymm_pinned: [None; 16],
             loop_x87_pinned: [None; 8],
             uz_s: filled(&mut bufs.uz_s, n, false),
@@ -840,6 +852,7 @@ pub(super) fn lower(
     bufs.aligned32 = l.aligned32;
     bufs.aligned32_keys = l.aligned32_keys;
     bufs.proven_safe_32 = l.proven_safe_32;
+    bufs.folded_32_dom = l.folded_32_dom;
     bufs.uz_s = l.uz_s;
     bufs.uz_d = l.uz_d;
     bufs.br_if_only = l.br_if_only;
@@ -1178,6 +1191,54 @@ impl<'a> Lower<'a> {
         if f.x86 {
             self.below_4g_values();
         }
+        let mut ab = self.ab.take().unwrap_or_default();
+        if f.x86 && self.wrap_guard_ends && !self.wrap_guard {
+            let mut safe = empty(&mut ab.safe_32);
+            safe.resize(n, false);
+            let mut b0_safe = empty(&mut ab.b0_safe_32);
+            let note_acc =
+                |this: &Self, addr: Value, safe: &mut [bool], rec: &mut Option<&mut Vec<u32>>| {
+                    if let Some((x, d0, _)) = this.decompose_32(addr, true)
+                        && (-256..=0x7fff).contains(&d0)
+                        && this.below4g[x.0 as usize]
+                        && !safe[x.0 as usize]
+                    {
+                        safe[x.0 as usize] = true;
+                        if let Some(r) = rec.as_deref_mut() {
+                            r.push(x.0);
+                        }
+                    }
+                };
+            for (bi, b) in f.blocks.iter().enumerate() {
+                if bi > 0 {
+                    safe.fill(false);
+                    for &x in &b0_safe {
+                        safe[x as usize] = true;
+                    }
+                }
+                let mut rec = (bi == 0).then_some(&mut b0_safe);
+                for &v in &b.insts {
+                    match f.op(v) {
+                        Op::Load { addr, .. } | Op::Store { addr, .. } => {
+                            if let Some((x, d, _)) = self.decompose_32(addr, false)
+                                && safe[x.0 as usize]
+                                && d >= -256
+                                && self.below4g[x.0 as usize]
+                            {
+                                self.folded_32_dom[v.0 as usize] = true;
+                            }
+                            note_acc(self, addr, &mut safe, &mut rec);
+                        }
+                        Op::Rmw { addr, .. } | Op::Cas { addr, .. } | Op::Cas128 { addr, .. } => {
+                            note_acc(self, addr, &mut safe, &mut rec);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ab.safe_32 = safe;
+            ab.b0_safe_32 = b0_safe;
+        }
 
         // Account for static RO jump-table index uses before folding analyses
         // so `jt.idx` is never folded away into a dead shift/add chain.
@@ -1189,7 +1250,6 @@ impl<'a> Lower<'a> {
         }
 
         // Identify cold side-exit trap blocks (`BrIf` whose `then` is a trap exit).
-        let mut ab = self.ab.take().unwrap_or_default();
         let mut cold_trap_block = filled(&mut ab.cold_trap_block, f.blocks.len(), false);
         // Side exits that write cached x87 state back (`f.x87_exits`) leave x87
         // compare-and-branch code: their state (`fnstsw` AX, `test`/`sahf` flags)
@@ -11962,8 +12022,18 @@ impl<'a> Lower<'a> {
                 if d < -256 || d + i64::from(bytes) > crate::WRAP_GUARD as i64 {
                     return None;
                 }
-            } else if d < -256 || d + i64::from(bytes) > 0 {
-                return None;
+            } else {
+                let neg_ok = d >= -256 && d + i64::from(bytes) <= 0;
+                let dom_ok = self
+                    .folded_32_dom
+                    .get(v.0 as usize)
+                    .copied()
+                    .unwrap_or(false)
+                    && d >= -256
+                    && d + i64::from(bytes) <= 0xfe00;
+                if !(neg_ok || dom_ok) {
+                    return None;
+                }
             }
             if self.f.ty(x) != Ty::I64 || !self.below4g[x.0 as usize] {
                 return None;

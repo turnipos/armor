@@ -2550,7 +2550,7 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
                     {
                         return Simp::Replace(x);
                     }
-                    if let Some(c2) = kb {
+                    if let Some((other, c2)) = kb.map(|c| (a, c)).or_else(|| ka.map(|c| (b, c))) {
                         let re_ok = matches!(ty, Ty::I32 | Ty::I64);
                         let imm12_reassoc = |x: Value, delta: u64| -> Option<Simp> {
                             let d = delta & mask;
@@ -2567,22 +2567,34 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
                                 (neg < 4096).then_some(Simp::BinConst(BinOp::Sub, x, neg))
                             }
                         };
-                        match f.insts[a.0 as usize].op {
+                        match f.insts[other.0 as usize].op {
                             Op::Bin(BinOp::Sub, x, c1) if let Some(k1) = konst(f, c1) => {
                                 if let Some(s) = imm12_reassoc(x, c2.wrapping_sub(k1)) {
                                     return s;
                                 }
                             }
-                            Op::Bin(BinOp::Add, x, c1) if let Some(k1) = konst(f, c1) => {
+                            Op::Bin(BinOp::Add, x, c1) | Op::Bin(BinOp::Add, c1, x)
+                                if let Some(k1) = konst(f, c1) =>
+                            {
                                 if let Some(s) = imm12_reassoc(x, k1.wrapping_add(c2)) {
                                     return s;
                                 }
                             }
-                            Op::Bin(BinOp::Add, c1, x) if let Some(k1) = konst(f, c1) => {
-                                if let Some(s) = imm12_reassoc(x, k1.wrapping_add(c2)) {
-                                    return s;
+                            Op::Cast(Cast::Trunc, inner) => match f.insts[inner.0 as usize].op {
+                                Op::Bin(BinOp::Sub, w, c1)
+                                    if let Some(k1) = konst(f, c1)
+                                        && c2.wrapping_sub(k1) & mask == 0 =>
+                                {
+                                    return Simp::SetOp(Op::Cast(Cast::Trunc, w));
                                 }
-                            }
+                                Op::Bin(BinOp::Add, w, c1) | Op::Bin(BinOp::Add, c1, w)
+                                    if let Some(k1) = konst(f, c1)
+                                        && k1.wrapping_add(c2) & mask == 0 =>
+                                {
+                                    return Simp::SetOp(Op::Cast(Cast::Trunc, w));
+                                }
+                                _ => {}
+                            },
                             _ => {}
                         }
                     }
@@ -2635,6 +2647,21 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
                                     return s;
                                 }
                             }
+                            Op::Cast(Cast::Trunc, inner) => match f.insts[inner.0 as usize].op {
+                                Op::Bin(BinOp::Add, w, c1) | Op::Bin(BinOp::Add, c1, w)
+                                    if let Some(k1) = konst(f, c1)
+                                        && k1.wrapping_sub(c2) & mask == 0 =>
+                                {
+                                    return Simp::SetOp(Op::Cast(Cast::Trunc, w));
+                                }
+                                Op::Bin(BinOp::Sub, w, c1)
+                                    if let Some(k1) = konst(f, c1)
+                                        && k1.wrapping_add(c2) & mask == 0 =>
+                                {
+                                    return Simp::SetOp(Op::Cast(Cast::Trunc, w));
+                                }
+                                _ => {}
+                            },
                             _ => {}
                         }
                     }
@@ -5075,6 +5102,78 @@ mod tests {
         assert!(
             !any_vroundtrip,
             "mixed-width VToInt(VFromInt) must fold without round-tripping through V128:\n{f}"
+        );
+    }
+
+    #[test]
+    fn trunc_add_sub_constant_cancels_and_epilogue_esp_fault_adds_sink() {
+        use crate::policy::Policy;
+        use crate::{Mode, Options, translate};
+
+        // 32-bit `lea ecx, [eax + 0x10]; sub ecx, 0x10; xor edx, edx; ret`:
+        // `sub.i32(trunc.i32(add.i64(eax, 0x10)), 0x10)` must cancel cleanly to `eax`.
+        #[rustfmt::skip]
+        let lea_sub = [
+            0x8d, 0x48, 0x10, // lea ecx, [eax + 0x10]
+            0x83, 0xe9, 0x10, // sub ecx, 0x10
+            0x31, 0xd2,       // xor edx, edx (kills flags)
+            0xc3,             // ret
+        ];
+        let mut f = crate::frontend::build_cfg(
+            &lea_sub,
+            0x1000,
+            64,
+            crate::frontend::Cfg {
+                x86: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        run_cfg(&mut f, &mut Scratch::default(), Cfg::default());
+        crate::ir::verify::verify(&f).unwrap();
+        let any_add_sub_16 = f.blocks.iter().flat_map(|b| b.insts.iter()).any(|&v| {
+            matches!(f.op(v), Op::Bin(BinOp::Add | BinOp::Sub, _, c) if konst(&f, c) == Some(0x10))
+        });
+        assert!(
+            !any_add_sub_16,
+            "trunc(w + 0x10) - 0x10 must cancel cleanly:\n{f}"
+        );
+
+        // 32-bit epilogue `pop ebx; pop esi; pop edi; pop ebp; ret` under
+        // `wrap_guard_ends`: intermediate `ESP + 4/8/12/16` are only needed by
+        // cold fault snapshots and must NOT emit hot `add` instructions on `w19/x19`.
+        #[rustfmt::skip]
+        let epilogue = [
+            0x5b, // pop ebx
+            0x5e, // pop esi
+            0x5f, // pop edi
+            0x5d, // pop ebp
+            0xc3, // ret
+        ];
+        let opts = Options {
+            mode: Mode::X86,
+            policy: Policy::Proven,
+            wrap_guard_ends: true,
+            tso_forward: true,
+            ..Options::default()
+        };
+        let c = translate(&epilogue, 0x2000, &opts).unwrap();
+        let hot = c.hot();
+        // AArch64 `ADD (immediate)` (32b: 0x1100_0000, 64b: 0x9100_0000) with Rn = 19 (X86_ESP).
+        let esp_adds = c.code[..hot]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .filter(|&w| {
+                let op = w & 0x7f80_0000;
+                let rn = (w >> 5) & 0x1f;
+                op == 0x1100_0000 && rn == 19
+            })
+            .count();
+        assert_eq!(
+            esp_adds, 1,
+            "32-bit 4-pop epilogue should emit only 1 hot ESP add (+20), got {esp_adds} (hot={hot} B)"
         );
     }
 }
