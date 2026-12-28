@@ -184,7 +184,6 @@ impl FastToken {
 pub struct FastUnixCheck {
     pub poll: u64,
     pub xpwl: u32,
-    pub x87_armed: u8,
     pub eflags_sys: u32,
     pub mxcsr: u32,
     pub sampler_on: bool,
@@ -193,15 +192,15 @@ pub struct FastUnixCheck {
 }
 
 /// True iff all fast-path preconditions hold for the in-asm unixcall trampoline:
-/// no pending poll/doorbell/xpwl, not in lazy x87 FP mode, TF clear, all SSE
-/// exceptions masked, sampler off, valid dispatcher, and `[esp, esp + 20)` lies
-/// non-null within the 32-bit guest address space without wrapping 4 GiB.
+/// no pending poll/doorbell/xpwl, TF clear, all SSE exceptions masked, sampler
+/// off, valid dispatcher, and `[esp, esp + 20)` lies non-null within the 32-bit
+/// guest address space without wrapping 4 GiB. Both lazy SSE and lazy x87 FP
+/// modes are disarmed in-register, so neither forces a slow bailout.
 pub const fn unixcall_fast_eligible(c: &FastUnixCheck) -> bool {
     const EFLAGS_TF: u32 = 1 << 8;
     const MXCSR_ALL_MASKED: u32 = 0x1f80;
     if c.poll != 0
         || c.xpwl != 0
-        || c.x87_armed != 0
         || (c.eflags_sys & EFLAGS_TF) != 0
         || (c.mxcsr & MXCSR_ALL_MASKED) != MXCSR_ALL_MASKED
         || c.sampler_on
@@ -217,6 +216,78 @@ pub const fn unixcall_fast_eligible(c: &FastUnixCheck) -> bool {
         Some(end) => (end >> 32) == 0,
         None => false,
     }
+}
+
+/// Preconditions checked by the in-asm `armor_wow64_syscall_fast` trampoline
+/// (`bridge+0` -> `Wow64SystemServiceEx`) before committing to a direct syscall
+/// without exiting `Cache::run`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FastSyscallCheck {
+    pub poll: u64,
+    pub xpwl: u32,
+    pub eflags_sys: u32,
+    pub mxcsr: u32,
+    pub disabled: bool,
+    pub syscall_fn: usize,
+    pub esp: u64,
+}
+
+/// True iff all fast-path preconditions hold for the in-asm syscall trampoline:
+/// no pending poll/doorbell/xpwl, TF clear, all SSE exceptions masked, fast
+/// syscall enabled (not disabled by sampler or env toggle), valid
+/// `Wow64SystemServiceEx` pointer, and `[esp, esp + 8)` lies non-null within
+/// the 32-bit guest address space without wrapping 4 GiB (so `[esp]` is a valid
+/// return EIP, `esp + 4` does not wrap, and `args = esp + 8` does not wrap).
+pub const fn syscall_fast_eligible(c: &FastSyscallCheck) -> bool {
+    const EFLAGS_TF: u32 = 1 << 8;
+    const MXCSR_ALL_MASKED: u32 = 0x1f80;
+    if c.poll != 0
+        || c.xpwl != 0
+        || (c.eflags_sys & EFLAGS_TF) != 0
+        || (c.mxcsr & MXCSR_ALL_MASKED) != MXCSR_ALL_MASKED
+        || c.disabled
+        || c.syscall_fn == 0
+    {
+        return false;
+    }
+    let esp32 = c.esp as u32;
+    if esp32 == 0 {
+        return false;
+    }
+    match c.esp.checked_add(8) {
+        Some(end) => (end >> 32) == 0,
+        None => false,
+    }
+}
+
+/// Pure model of the in-register FP disarm performed by both
+/// `armor_wow64_unixcall_fast` and `armor_wow64_syscall_fast`:
+/// - `fp_armed == 0`: unarmed (no-op, returns `false`).
+/// - `fp_armed & 0x100 == 0` (SSE armed, `1` or `2`): folds `fpsr` (including
+///   `IDC` bit 7 -> `DE` bit 1) into `mxcsr`, returns `true` (clear FPSR & restore FPCR).
+/// - `fp_armed & 0x100 != 0` (x87 armed, `0x0100`): folds `fpsr.IOC` (bit 0)
+///   into `x87_fsw.IE` (bit 0) without touching `mxcsr`, returns `true`.
+pub const fn fold_bridge_fp_disarm(
+    fp_armed: u32,
+    fpsr: u64,
+    mxcsr: &mut u32,
+    x87_fsw: &mut u16,
+) -> bool {
+    if fp_armed == 0 {
+        return false;
+    }
+    if fpsr != 0 {
+        if (fp_armed & 0x100) != 0 {
+            if (fpsr & 1) != 0 {
+                *x87_fsw |= 1;
+            }
+        } else {
+            let f = fpsr as u32;
+            let folded = (f & 1) | (((f >> 7) & 1) << 1) | ((f & 0x1e) << 1);
+            *mxcsr |= folded;
+        }
+    }
+    true
 }
 
 /// The CPU area's `WOW64_CONTEXT` vs the live `CpuState`, per thread.
@@ -1048,7 +1119,7 @@ mod tests {
     #[test]
     fn fast_unixcall_asm_layout_contracts() {
         use core::mem::offset_of;
-        // `AreaSync` offsets consumed by `armor_wow64_unixcall_fast`.
+        // `AreaSync` offsets consumed by `armor_wow64_unixcall_fast` and `armor_wow64_syscall_fast`.
         assert_eq!(AreaSync::OFF_STALE, 0);
         assert_eq!(AreaSync::OFF_SET_GEN, 8);
         assert_eq!(AreaSync::OFF_SIM_GEN, 16);
@@ -1063,6 +1134,17 @@ mod tests {
         assert_eq!(offset_of!(Wow64Context, ebp), 0xb4);
         assert_eq!(offset_of!(Wow64Context, eip), 0xb8);
         assert_eq!(offset_of!(Wow64Context, esp), 0xc4);
+        // `OFF_FP_ARMED` (4-byte word) covers byte 0 (SSE) and byte 1 (`OFF_X87_ARMED`, `0x100`).
+        assert_eq!(
+            armor_runtime::rt::OFF_FP_ARMED + 1,
+            armor_runtime::rt::OFF_X87_ARMED
+        );
+        assert_eq!(armor_runtime::rt::OFF_FP_ARMED % 4, 0);
+        // `X87_FSW` is 2-byte aligned and within `ldrh`/`strh` unsigned imm12 range.
+        assert_eq!(armor_core::state::X87_FSW % 2, 0);
+        const { assert!(armor_core::state::X87_FSW / 2 < 4096) };
+        // `Reason::Access` encoded by `armor_wow64_{unixcall,syscall}_fault`.
+        assert_eq!(Reason::Access as u64, 3);
         // `glue::enter` frame layout popped by `.Lslow_ret`.
         assert_eq!(armor_runtime::glue::FRAME_BYTES, 176);
     }
@@ -1072,7 +1154,6 @@ mod tests {
         let base = FastUnixCheck {
             poll: 0,
             xpwl: 0,
-            x87_armed: 0,
             eflags_sys: 0,
             mxcsr: 0x1f80,
             sampler_on: false,
@@ -1090,10 +1171,6 @@ mod tests {
             ..base
         }));
         assert!(!unixcall_fast_eligible(&FastUnixCheck { xpwl: 1, ..base }));
-        assert!(!unixcall_fast_eligible(&FastUnixCheck {
-            x87_armed: 1,
-            ..base
-        }));
         assert!(!unixcall_fast_eligible(&FastUnixCheck {
             eflags_sys: 1 << 8,
             ..base
@@ -1119,6 +1196,93 @@ mod tests {
             esp: 0x1_0019_f000, // upper 32 bits non-zero
             ..base
         }));
+    }
+
+    #[test]
+    fn fast_syscall_eligibility_checks_every_slow_condition() {
+        let base = FastSyscallCheck {
+            poll: 0,
+            xpwl: 0,
+            eflags_sys: 0,
+            mxcsr: 0x1f80,
+            disabled: false,
+            syscall_fn: 0x7fff_2000_0000,
+            esp: 0x0019_f000,
+        };
+        assert!(syscall_fast_eligible(&base));
+        assert!(syscall_fast_eligible(&FastSyscallCheck {
+            esp: 0xffff_fff7, // + 8 = 0xffff_ffff (still < 4 GiB)
+            ..base
+        }));
+        assert!(!syscall_fast_eligible(&FastSyscallCheck {
+            poll: 1,
+            ..base
+        }));
+        assert!(!syscall_fast_eligible(&FastSyscallCheck {
+            poll: armor_runtime::rt::FLUSH,
+            ..base
+        }));
+        assert!(!syscall_fast_eligible(&FastSyscallCheck {
+            xpwl: 1,
+            ..base
+        }));
+        assert!(!syscall_fast_eligible(&FastSyscallCheck {
+            eflags_sys: 1 << 8,
+            ..base
+        }));
+        assert!(!syscall_fast_eligible(&FastSyscallCheck {
+            mxcsr: 0x1f00,
+            ..base
+        }));
+        assert!(!syscall_fast_eligible(&FastSyscallCheck {
+            disabled: true,
+            ..base
+        }));
+        assert!(!syscall_fast_eligible(&FastSyscallCheck {
+            syscall_fn: 0,
+            ..base
+        }));
+        assert!(!syscall_fast_eligible(&FastSyscallCheck { esp: 0, ..base }));
+        assert!(!syscall_fast_eligible(&FastSyscallCheck {
+            esp: 0xffff_fff8, // + 8 wraps 4 GiB
+            ..base
+        }));
+        assert!(!syscall_fast_eligible(&FastSyscallCheck {
+            esp: 0x1_0019_f000, // upper 32 bits non-zero
+            ..base
+        }));
+    }
+
+    #[test]
+    fn fast_bridge_fp_disarm_folds_sse_and_x87_accurately() {
+        // Unarmed: no fold.
+        let (mut mxcsr, mut fsw) = (0x1f80u32, 0x3800u16);
+        assert!(!fold_bridge_fp_disarm(0, 0x9f, &mut mxcsr, &mut fsw));
+        assert_eq!((mxcsr, fsw), (0x1f80, 0x3800));
+
+        // SSE armed (mode 1 and live-FPSR mode 2): folds IOC/DZC/OFC/UFC/IXC + IDC->DE into MXCSR.
+        for mode in [1u32, 2u32] {
+            let (mut mxcsr, mut fsw) = (0x1f80u32, 0x3800u16);
+            // IOC(bit0) | DZC(bit1) | OFC(bit2) | UFC(bit3) | IXC(bit4) | IDC(bit7)
+            assert!(fold_bridge_fp_disarm(mode, 0x9f, &mut mxcsr, &mut fsw));
+            assert_eq!(mxcsr, 0x1f80 | 0x3f, "mode {mode} folds all 6 MXCSR flags");
+            assert_eq!(fsw, 0x3800, "SSE disarm must not touch x87_fsw");
+        }
+        // SSE armed with only IDC (bit 7) sets DE (bit 1) in MXCSR.
+        let (mut mxcsr, mut fsw) = (0x1f80u32, 0u16);
+        assert!(fold_bridge_fp_disarm(2, 1 << 7, &mut mxcsr, &mut fsw));
+        assert_eq!(mxcsr, 0x1f80 | 0x02);
+        assert_eq!(fsw, 0);
+
+        // x87 armed (`0x0100`): folds ONLY FPSR.IOC (bit 0) into x87_fsw.IE (bit 0), never MXCSR.
+        let (mut mxcsr, mut fsw) = (0x1f80u32, 0x2000u16);
+        assert!(fold_bridge_fp_disarm(0x0100, 0x9e, &mut mxcsr, &mut fsw));
+        assert_eq!(mxcsr, 0x1f80, "x87 disarm must never leak FPSR into MXCSR");
+        assert_eq!(fsw, 0x2000, "non-IOC bits must not set x87_fsw.IE");
+
+        assert!(fold_bridge_fp_disarm(0x0100, 0x9f, &mut mxcsr, &mut fsw));
+        assert_eq!(mxcsr, 0x1f80);
+        assert_eq!(fsw, 0x2001, "FPSR.IOC sets x87_fsw.IE");
     }
 
     #[test]

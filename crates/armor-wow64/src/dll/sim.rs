@@ -13,8 +13,8 @@ use crate::{engine, mem};
 use alloc::boxed::Box;
 use armor_core::state::{self, CpuState, Reason};
 use armor_runtime::rt::{
-    OFF_FP_ARMED, OFF_X87_ARMED, W_FAULT_ADDR, W_GLUE_POLL, W_GLUE_RET, W_IN_SIM, W_INEXACT,
-    W_ISB_SEQ, W_POLL, W_RAS_SP, W_XPWL, off,
+    OFF_FP_ARMED, W_FAULT_ADDR, W_GLUE_POLL, W_GLUE_RET, W_IN_SIM, W_INEXACT, W_ISB_SEQ, W_POLL,
+    W_RAS_SP, W_XPWL, off,
 };
 use armor_runtime::{BarrierMode, Cache, Config, Stop, Thread};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering::*};
@@ -29,19 +29,27 @@ static BRIDGE_BASE: AtomicU32 = AtomicU32::new(0);
 static UNIX_DISPATCH: AtomicUsize = AtomicUsize::new(0);
 static EXEC_FLAGS: AtomicU32 = AtomicU32::new(0);
 
-/// Global parameters read lock-free by `armor_wow64_unixcall_fast`.
+/// Global parameters read lock-free by `armor_wow64_unixcall_fast` and
+/// `armor_wow64_syscall_fast`.
 #[repr(C)]
 struct Wow64Fast {
     /// Bit 0: `BarrierMode::Fence` (`1` => emit `dmb ish` after `W_IN_SIM = 1`).
     /// Bit 1: fast unixcall disabled (sampler active or `ARMOR_WOW64_FAST_UNIXCALL=0`).
     /// Bit 2: `!afp` (`1` => host lacks FEAT_AFP, so `FPCR == 0` satisfies default
     /// `mxcsr == 0x1f80` and fast return can pre-arm `OFF_FP_ARMED = 2`).
+    /// Bit 3: fast syscall disabled (sampler active, `ARMOR_WOW64_FAST_UNIXCALL=0`,
+    /// or `ARMOR_WOW64_FAST_SYSCALL=0`).
     flags: AtomicU32,
     /// Guest EIP of the unixcall bridge stub (`BRIDGE_BASE + 4`), reloaded into
     /// `w16` on cold bailout (`armor_wow64_unixcall_slow` / `fault`) so `glue::poll`
     /// and `glue::trap` always observe the exact bridge EIP.
     unixcall_rip: AtomicU32,
+    /// Guest EIP of the syscall bridge stub (`BRIDGE_BASE + 0`), reloaded into
+    /// `w16` on cold bailout (`armor_wow64_syscall_slow` / `fault`).
+    syscall_rip: AtomicU32,
+    _pad: u32,
     unix_dispatch: AtomicUsize,
+    syscall_fn: AtomicUsize,
     has_reused: AtomicPtr<AtomicBool>,
     pub_seq: AtomicPtr<AtomicU64>,
 }
@@ -49,11 +57,15 @@ struct Wow64Fast {
 const FAST_FLAG_FENCE: u32 = 1 << 0;
 const FAST_FLAG_DISABLED: u32 = 1 << 1;
 const FAST_FLAG_NO_AFP: u32 = 1 << 2;
+const FAST_FLAG_SYSCALL_DISABLED: u32 = 1 << 3;
 
 static WOW64_FAST: Wow64Fast = Wow64Fast {
-    flags: AtomicU32::new(FAST_FLAG_DISABLED),
+    flags: AtomicU32::new(FAST_FLAG_DISABLED | FAST_FLAG_SYSCALL_DISABLED),
     unixcall_rip: AtomicU32::new(0),
+    syscall_rip: AtomicU32::new(0),
+    _pad: 0,
     unix_dispatch: AtomicUsize::new(0),
+    syscall_fn: AtomicUsize::new(0),
     has_reused: AtomicPtr::new(core::ptr::null_mut()),
     pub_seq: AtomicPtr::new(core::ptr::null_mut()),
 };
@@ -476,22 +488,36 @@ pub fn process_init() -> Result<(), &'static str> {
         rt::env(rt::w!("ARMOR_WOW64_FAST_UNIXCALL"), &mut fast_env),
         Some(n) if fast_env[..n].iter().copied().eq("0".encode_utf16())
     );
+    let fast_syscall_off = matches!(
+        rt::env(rt::w!("ARMOR_WOW64_FAST_SYSCALL"), &mut fast_env),
+        Some(n) if fast_env[..n].iter().copied().eq("0".encode_utf16())
+    );
     let mut fast_flags = 0u32;
     if barrier == BarrierMode::Fence {
         fast_flags |= FAST_FLAG_FENCE;
     }
     if fast_off || armor_runtime::sampler::on() {
-        fast_flags |= FAST_FLAG_DISABLED;
+        fast_flags |= FAST_FLAG_DISABLED | FAST_FLAG_SYSCALL_DISABLED;
+    }
+    if fast_syscall_off {
+        fast_flags |= FAST_FLAG_SYSCALL_DISABLED;
     }
     if no_afp {
         fast_flags |= FAST_FLAG_NO_AFP;
     }
     // SAFETY: `c_ptr` is the live leaked `Cache<Wow64Host>`.
     let (has_reused, pub_seq) = unsafe { ((*c_ptr).has_reused_ptr(), (*c_ptr).pub_seq_ptr()) };
+    let bridge_base = BRIDGE_BASE.load(Relaxed);
     WOW64_FAST
         .unixcall_rip
-        .store(BRIDGE_BASE.load(Relaxed) + bridge::UNIXCALL_OFFSET, Relaxed);
+        .store(bridge_base + bridge::UNIXCALL_OFFSET, Relaxed);
+    WOW64_FAST
+        .syscall_rip
+        .store(bridge_base + bridge::SYSCALL_OFFSET, Relaxed);
     WOW64_FAST.unix_dispatch.store(dispatch, Relaxed);
+    WOW64_FAST
+        .syscall_fn
+        .store(Wow64SystemServiceEx as *const () as usize, Relaxed);
     WOW64_FAST.has_reused.store(has_reused.cast_mut(), Relaxed);
     WOW64_FAST.pub_seq.store(pub_seq.cast_mut(), Relaxed);
     WOW64_FAST.flags.store(fast_flags, Release);
@@ -987,7 +1013,13 @@ pub extern "C" fn simulate() {
             // A `call` to the bridge page: never compiled (Host::is_native).
             Stop::Native { rip } => match bridge().kind(rip) {
                 Some(Kind::Syscall) => {
-                    link_bridge_native(p, rip, c.glue().poll);
+                    let handler =
+                        if WOW64_FAST.flags.load(Relaxed) & FAST_FLAG_SYSCALL_DISABLED == 0 {
+                            armor_wow64_syscall_fast as *const () as u64
+                        } else {
+                            c.glue().poll
+                        };
+                    link_bridge_native(p, rip, handler);
                     syscall(p, area, true);
                 }
                 Some(Kind::UnixCall) => {
@@ -1234,13 +1266,14 @@ extern "C" fn armor_wow64_unixcall_park(p: *mut ThreadData) {
     }
 }
 
-/// Cold return helper for `armor_wow64_unixcall_fast`: runs when a nested
-/// callback, `BTCpuSetContext`, area rewrite, or pending `W_POLL`/`W_XPWL`
-/// occurred during `__wine_unix_call_dispatcher`. Leaves `CpuState` ready for
-/// `Cache::dispatch` to resume with `Reason::Exit` and `W_IN_SIM = 1` (since
-/// `Cache::run::enter_sim` holds `W_IN_SIM = 1` across `Cache::dispatch`).
+/// Shared cold return implementation for `armor_wow64_unixcall_fast` and
+/// `armor_wow64_syscall_fast`: runs when a nested callback, `BTCpuSetContext`,
+/// area rewrite, or pending `W_POLL`/`W_XPWL` occurred during the host call.
+/// Leaves `CpuState` ready for `Cache::dispatch` to resume with `Reason::Exit`
+/// and `W_IN_SIM = 1` (`serve_poll` at the top of `Cache::dispatch` drains any
+/// pending `W_XPWL` via `Wow64ProcessPendingCrossProcessItems` + `vm_invalidate_all`).
 #[inline(never)]
-extern "C" fn armor_wow64_unixcall_slow_return(
+fn bridge_slow_return(
     p: *mut ThreadData,
     r: NTSTATUS,
     set_gen: u64,
@@ -1261,7 +1294,7 @@ extern "C" fn armor_wow64_unixcall_slow_return(
         (*st).reason = Reason::Exit as u64;
         (*st).exit_site = 0;
         // Clear `entry` so `Cache::dispatch` knows this return came from the
-        // unixcall slow-return path rather than a JIT `arm_fp_slow` exit.
+        // bridge slow-return path rather than a JIT `arm_fp_slow` exit.
         (*st).entry = 0;
         (*st).rt[W_INEXACT] = 0;
         armor_runtime::rt::word(st, W_IN_SIM).store(1, Relaxed);
@@ -1283,6 +1316,30 @@ extern "C" fn armor_wow64_unixcall_slow_return(
     }
 }
 
+#[inline(never)]
+extern "C" fn armor_wow64_unixcall_slow_return(
+    p: *mut ThreadData,
+    r: NTSTATUS,
+    set_gen: u64,
+    sim_gen: u64,
+    depth: usize,
+    words: *const [u32; 9],
+) {
+    bridge_slow_return(p, r, set_gen, sim_gen, depth, words);
+}
+
+#[inline(never)]
+extern "C" fn armor_wow64_syscall_slow_return(
+    p: *mut ThreadData,
+    r: NTSTATUS,
+    set_gen: u64,
+    sim_gen: u64,
+    depth: usize,
+    words: *const [u32; 9],
+) {
+    bridge_slow_return(p, r, set_gen, sim_gen, depth, words);
+}
+
 const _: () = assert!(armor_runtime::glue::FRAME_BYTES == 176);
 
 // Direct in-asm WoW64 unixcall trampoline (`call bridge+4`).
@@ -1294,18 +1351,20 @@ const _: () = assert!(armor_runtime::glue::FRAME_BYTES == 176);
 // `d8..d15 = x87_st[0..8]`, `sp = td.host_stack`, `NZCV` live).
 //
 // Fast path:
-// 1. Pre-commit checks (`W_POLL`, `*W_XPWL`, `OFF_X87_ARMED`, `EFLAGS.TF`,
-//    `MXCSR` masks, `WOW64_FAST.flags`, `ESP` range) — 100% flag-free; any
-//    failure jumps to `armor_wow64_unixcall_slow` (`glue.poll`) with zero state mutated.
+// 1. Pre-commit checks (`W_POLL`, `*W_XPWL`, `EFLAGS.TF`, `MXCSR` masks,
+//    `WOW64_FAST.flags`, `ESP` range) — 100% flag-free; any failure jumps to
+//    `armor_wow64_unixcall_slow` (`glue.poll`) with zero state mutated. Both
+//    lazy SSE and lazy x87 FP modes are disarmed in-register (zero bailout).
 // 2. Fault-guarded load of `[esp..esp+20]` (`ret_eip, handle, code, args`);
 //    faults in `[flt_lo, flt_hi)` bounce via `reset_to_consistent_state` to
-//    `armor_wow64_unixcall_slow`.
+//    `armor_wow64_unixcall_fault` (`Reason::Access`).
 // 3. Save live guest regs (`gpr`, `rip`, `nzcv`, `xmm[0..8]`, `x87_st[0..8]`,
 //    `RAS_SP`) into `CpuState` (so `BTCpuGetContext` and nested `BTCpuSimulate`
-//    see exact state), disarm SSE `FPCR` if armed, fast-store 9 integer words
-//    into `*area`, mark `sync.stale = true`, switch `sp` to Wine's native stack
-//    (`orig_host_sp - 96`), leave runtime + Wine simulation (`W_IN_SIM = 0`,
-//    `in_simulation = 0`), check late suspend doorbell, call `__wine_unix_call_dispatcher`.
+//    see exact state), disarm SSE or x87 `FPCR`/`FPSR` if armed, fast-store 9
+//    integer words into `*area`, mark `sync.stale = true`, switch `sp` to
+//    Wine's native stack (`orig_host_sp - 96`), leave runtime + Wine simulation
+//    (`W_IN_SIM = 0`, `in_simulation = 0`), check late suspend doorbell, call
+//    `__wine_unix_call_dispatcher`.
 // 4. Re-enter simulation, verify `W_POLL | *W_XPWL | set_gen | sim_gen | 9 area words`
 //    unchanged in one branchless check, settle `FPSR`, write `EAX = NTSTATUS`,
 //    reload volatile regs (`ECX/EDX`, `v0..v7`, `NZCV`, `sp`), and return directly
@@ -1321,8 +1380,6 @@ core::arch::global_asm!(
     "  ldr  x9,  [x28, #{w_poll}]",
     "  ldr  x10, [x28, #{w_xpwl}]",
     "  ldr  w10, [x10]",
-    "  orr  x9,  x9,  x10",
-    "  ldrb w10, [x28, #{off_x87_armed}]",
     "  orr  x9,  x9,  x10",
     "  ldr  w10, [x28, #{eflags_sys}]",
     "  ubfx w10, w10, #8, #1",
@@ -1380,15 +1437,17 @@ core::arch::global_asm!(
     "  stp  d12, d13, [x10, #32]",
     "  stp  d14, d15, [x10, #48]",
 
-    // Disarm lazy SSE FP if armed (x87-armed calls already bailed at `:1281`
-    // via `off_x87_armed`; fold non-zero FPSR including IDC->DE into MXCSR,
-    // clear hardware FPSR so Wine unixlibs never see dirty guest flags, restore host FPCR).
+    // Disarm lazy SSE (`w10 & 0xff != 0`) or x87 (`w10 & 0x100 != 0`) FP in-register:
+    // - SSE: fold FPSR (including IDC->DE) into MXCSR, clear FPSR, restore host FPCR.
+    // - x87: fold FPSR.IOC (bit 0) into x87_fsw.IE (bit 0), clear FPSR, restore host FPCR.
+    // Writing 32-bit `wzr` to `OFF_FP_ARMED` clears both byte 0 (SSE) and byte 1 (x87).
     "  ldr  x24, [x28, #{host_sp}]",
     "  ldr  w10, [x28, #{off_fp_armed}]",
     "  cbz  w10, 1f",
     "  str  wzr, [x28, #{off_fp_armed}]",
     "  mrs  x3,  fpsr",
     "  cbz  x3,  2f",
+    "  tbnz w10, #8, 20f",
     "  ldr  w4,  [x28, #{mxcsr}]",
     "  and  w5,  w3,  #1",
     "  orr  w4,  w4,  w5",
@@ -1397,6 +1456,13 @@ core::arch::global_asm!(
     "  and  w5,  w3,  #0x1e",
     "  orr  w4,  w4,  w5, lsl #1",
     "  str  w4,  [x28, #{mxcsr}]",
+    "  b    21f",
+    "20:",
+    "  tbz  w3,  #0,  21f",
+    "  ldrh w4,  [x28, #{x87_fsw}]",
+    "  orr  w4,  w4,  #1",
+    "  strh w4,  [x28, #{x87_fsw}]",
+    "21:",
     "  msr  fpsr, xzr",
     "2:",
     "  ldr  x3,  [x24, #{host_fp}]",
@@ -1605,33 +1671,54 @@ core::arch::global_asm!(
     "  br   x30",
 
     // Guest fault reading `[esp..esp+20)` before any state mutation: deliver exact
-    // `Reason::Access` (`1`) via `glue_trap` so `simulate()` raises the 32-bit
+    // `Reason::Access` (`3`) via `glue_trap` so `simulate()` raises the 32-bit
     // `STATUS_GUARD_PAGE_VIOLATION` / `STATUS_ACCESS_VIOLATION` (`x16 = bridge+4`).
     ".globl armor_wow64_unixcall_fault",
     "armor_wow64_unixcall_fault:",
     "  adrp x16, {wow64_fast}",
     "  add  x16, x16, :lo12:{wow64_fast}",
     "  ldr  w16, [x16, #{fast_unixcall_rip}]",
-    "  mov  x17, #1",
+    "  mov  x17, #{reason_access}",
     "  ldr  x30, [x28, #{glue_trap}]",
     "  br   x30",
 
-    // SEH-described native call frame around `__wine_unix_call_dispatcher` (`x12`)
-    // so Windows ARM64 SEH / `RtlVirtualUnwind` / `RtlCaptureStackBackTrace` see a
-    // valid `.pdata` frame chained to `orig_host_sp`'s saved `x29` (not 32-bit EBP).
+    // SEH-described native call frame around `__wine_unix_call_dispatcher` (`x12`).
+    // Callers enter at `armor_wow64_unixcall_invoke` (past `.seh_endprologue`)
+    // with `sp = orig_host_sp - 96`; the unexecuted prologue emits exact `.xdata`
+    // unwinding the 96B trampoline frame + `glue::enter`'s 176B frame (= 272B)
+    // directly back to `Cache::dispatch` (`x19..x30` at `[sp+96..192]`, `d8..d15`
+    // at `[sp+192..256]`) so `RtlUnwind` / `NtCallbackReturn` `longjmp` never
+    // loops on unannotated trampoline or JIT code.
     ".balign 16",
-    ".seh_proc armor_wow64_unixcall_invoke",
-    "armor_wow64_unixcall_invoke:",
-    "  stp  x29, x30, [sp, #-16]!",
-    "  .seh_save_fplr_x 16",
-    "  mov  x29, sp",
-    "  .seh_set_fp",
+    ".seh_proc armor_wow64_unixcall_invoke_seh",
+    "armor_wow64_unixcall_invoke_seh:",
+    "  sub  sp, sp, #272",
+    "  .seh_stackalloc 272",
+    "  stp  x19, x20, [sp, #96]",
+    "  .seh_save_regp  x19, 96",
+    "  stp  x21, x22, [sp, #112]",
+    "  .seh_save_regp  x21, 112",
+    "  stp  x23, x24, [sp, #128]",
+    "  .seh_save_regp  x23, 128",
+    "  stp  x25, x26, [sp, #144]",
+    "  .seh_save_regp  x25, 144",
+    "  stp  x27, x28, [sp, #160]",
+    "  .seh_save_regp  x27, 160",
+    "  stp  x29, x30, [sp, #176]",
+    "  .seh_save_fplr  176",
+    "  stp  d8,  d9,  [sp, #192]",
+    "  .seh_save_fregp d8,  192",
+    "  stp  d10, d11, [sp, #208]",
+    "  .seh_save_fregp d10, 208",
+    "  stp  d12, d13, [sp, #224]",
+    "  .seh_save_fregp d12, 224",
+    "  stp  d14, d15, [sp, #240]",
+    "  .seh_save_fregp d14, 240",
     "  .seh_endprologue",
+    "armor_wow64_unixcall_invoke:",
+    "  str  x30, [sp, #48]",
     "  blr  x12",
-    "  .seh_startepilogue",
-    "  ldp  x29, x30, [sp], #16",
-    "  .seh_save_fplr_x 16",
-    "  .seh_endepilogue",
+    "  ldr  x30, [sp, #48]",
     "  ret",
     ".seh_endproc",
 
@@ -1646,8 +1733,8 @@ core::arch::global_asm!(
     w_glue_poll = const off(W_GLUE_POLL),
     w_glue_ret = const off(W_GLUE_RET),
     glue_trap = const state::GLUE_TRAP,
+    reason_access = const Reason::Access as u64,
     off_fp_armed = const OFF_FP_ARMED,
-    off_x87_armed = const OFF_X87_ARMED,
     rip = const state::RIP,
     nzcv = const state::NZCV,
     host_sp = const state::HOST_SP,
@@ -1658,6 +1745,7 @@ core::arch::global_asm!(
     xmm_64 = const state::XMM + 64,
     xmm_96 = const state::XMM + 96,
     x87_st = const state::X87_ST,
+    x87_fsw = const state::X87_FSW,
     host_fp = const 160usize,
     teb_armor_thread = const rt::TEB_TLS_SLOTS + 8 * rt::TLS_ARMOR_THREAD,
     fast_flags = const core::mem::offset_of!(Wow64Fast, flags),
@@ -1675,11 +1763,399 @@ core::arch::global_asm!(
     td_nested_depth = const core::mem::offset_of!(ThreadData, nested_depth),
 );
 
+// Direct in-asm WoW64 NT syscall trampoline (`call bridge+0` -> `Wow64SystemServiceEx`).
+//
+// Same `Mode::X86` JIT register contract as `armor_wow64_unixcall_fast`:
+// `[esp]` = stub return EIP, `[esp+4]` = caller return, `args = esp + 8`,
+// `num = EAX` (`w8`), commit pops `[esp]` (`esp += 4`, so `args = new_esp + 4`).
+// Pre-checks `*W_XPWL == 0` before committing (non-zero bails to slow path to
+// drain `Wow64ProcessPendingCrossProcessItems()` + `vm_invalidate_all()`) and
+// post-checks `W_POLL | *W_XPWL | set_gen | sim_gen | 9 area words` on return
+// (any mutation routes through `.Lslow_ret` -> `armor_wow64_syscall_slow_return`
+// -> `Cache::dispatch`).
+core::arch::global_asm!(
+    ".text",
+    ".balign 16",
+    ".globl armor_wow64_syscall_fast",
+    "armor_wow64_syscall_fast:",
+    "  ldr  x9,  [x28, #{w_poll}]",
+    "  ldr  x10, [x28, #{w_xpwl}]",
+    "  ldr  w10, [x10]",
+    "  orr  x9,  x9,  x10",
+    "  ldr  w10, [x28, #{eflags_sys}]",
+    "  ubfx w10, w10, #8, #1",
+    "  orr  x9,  x9,  x10",
+    "  ldr  w10, [x28, #{mxcsr}]",
+    "  and  w10, w10, #0x1f80",
+    "  eor  w10, w10, #0x1f80",
+    "  orr  x9,  x9,  x10",
+    "  adrp x11, {wow64_fast}",
+    "  add  x11, x11, :lo12:{wow64_fast}",
+    "  ldr  w10, [x11, #{fast_flags}]",
+    "  ubfx w10, w10, #3, #1",
+    "  orr  x9,  x9,  x10",
+    "  cbnz x9,  armor_wow64_syscall_slow",
+
+    "  ldr  x12, [x11, #{fast_syscall_fn}]",
+    "  cbz  x12, armor_wow64_syscall_slow",
+    "  ldr  x21, [x18, #{teb_armor_thread}]",
+    "  cbz  x21, armor_wow64_syscall_slow",
+    "  ldr  x22, [x21, #{td_area}]",
+    "  cbz  x22, armor_wow64_syscall_slow",
+
+    "  cbz  w19, armor_wow64_syscall_slow",
+    "  add  x9,  x19, #8",
+    "  lsr  x9,  x9,  #32",
+    "  cbnz x9,  armor_wow64_syscall_slow",
+
+    ".globl armor_wow64_syscall_flt_lo",
+    "armor_wow64_syscall_flt_lo:",
+    "  ldr  w9,  [x19]",
+    ".globl armor_wow64_syscall_flt_hi",
+    "armor_wow64_syscall_flt_hi:",
+
+    // Committed: pop stub return (`esp += 4`; `args = esp_old + 8 = w19 + 4`)
+    // and flush live guest state into CpuState.
+    "  add  w19, w19, #4",
+    "  str  x9,  [x28, #{rip}]",
+    "  stp  x8,  x0,  [x28, #0]",
+    "  stp  x1,  x27, [x28, #16]",
+    "  str  x29, [x28, #40]",
+    "  stp  x25, x26, [x28, #48]",
+    "  str  x19, [x28, #96]",
+    "  str  x23, [x28, #{w_ras_sp}]",
+    "  mrs  x10, nzcv",
+    "  str  x10, [x28, #{nzcv}]",
+    "  stp  q0,  q1,  [x28, #{xmm}]",
+    "  stp  q2,  q3,  [x28, #{xmm_32}]",
+    "  stp  q4,  q5,  [x28, #{xmm_64}]",
+    "  stp  q6,  q7,  [x28, #{xmm_96}]",
+    "  add  x10, x28, #{x87_st}",
+    "  stp  d8,  d9,  [x10, #0]",
+    "  stp  d10, d11, [x10, #16]",
+    "  stp  d12, d13, [x10, #32]",
+    "  stp  d14, d15, [x10, #48]",
+
+    // Disarm lazy SSE (`w10 & 0xff != 0`) or x87 (`w10 & 0x100 != 0`) FP in-register.
+    "  ldr  x24, [x28, #{host_sp}]",
+    "  ldr  w10, [x28, #{off_fp_armed}]",
+    "  cbz  w10, 1f",
+    "  str  wzr, [x28, #{off_fp_armed}]",
+    "  mrs  x3,  fpsr",
+    "  cbz  x3,  2f",
+    "  tbnz w10, #8, 20f",
+    "  ldr  w4,  [x28, #{mxcsr}]",
+    "  and  w5,  w3,  #1",
+    "  orr  w4,  w4,  w5",
+    "  ubfx w5,  w3,  #7,  #1",
+    "  orr  w4,  w4,  w5, lsl #1",
+    "  and  w5,  w3,  #0x1e",
+    "  orr  w4,  w4,  w5, lsl #1",
+    "  str  w4,  [x28, #{mxcsr}]",
+    "  b    21f",
+    "20:",
+    "  tbz  w3,  #0,  21f",
+    "  ldrh w4,  [x28, #{x87_fsw}]",
+    "  orr  w4,  w4,  #1",
+    "  strh w4,  [x28, #{x87_fsw}]",
+    "21:",
+    "  msr  fpsr, xzr",
+    "2:",
+    "  ldr  x3,  [x24, #{host_fp}]",
+    "  mrs  x4,  fpcr",
+    "  eor  x5,  x4,  x3",
+    "  cbz  x5,  1f",
+    "  msr  fpcr, x3",
+    "1:",
+
+    // Fast-store 9 integer words into `*area`, mark `sync.stale = true`, bump per-thread fast count.
+    "  stp  w26, w25, [x22, #0x9c]",
+    "  stp  w27, w1,  [x22, #0xa4]",
+    "  stp  w0,  w8,  [x22, #0xac]",
+    "  stp  w29, w9,  [x22, #0xb4]",
+    "  str  w19,      [x22, #0xc4]",
+    "  mov  w3,  #1",
+    "  strb w3,  [x21, #{td_sync_stale}]",
+    "  ldr  x3,  [x21, #{td_sync_stats_fast}]",
+    "  add  x3,  x3,  #1",
+    "  str  x3,  [x21, #{td_sync_stats_fast}]",
+
+    // Switch to Wine's native stack (`orig_host_sp - 96`), save metadata + FastToken
+    // words, and restore native FP (`[orig_host_sp + 80]`) across the native call.
+    "  sub  sp,  x24, #96",
+    "  ldr  x3,  [x21, #{td_sync_set_gen}]",
+    "  ldr  x4,  [x21, #{td_sync_sim_gen}]",
+    "  ldr  x5,  [x21, #{td_nested_depth}]",
+    "  stp  x3,  x4,  [sp, #0]",
+    "  str  x5,  [sp, #16]",
+    "  str  w9,       [sp, #24]",
+    "  str  w29,      [sp, #32]",
+    "  str  w8,       [sp, #36]",
+    "  stp  w0,  w1,  [sp, #40]",
+    "  ldr  x29,      [x24, #80]",
+
+    // Leave runtime + Wine simulation; RCsc check late suspend doorbell.
+    "  add  x3,  x28, #{w_in_sim}",
+    "  stlr xzr, [x3]",
+    "  add  x3,  x21, #{td_in_sim}",
+    "  stlrb wzr, [x3]",
+    "  add  x4,  x28, #{w_poll}",
+    "  ldar w4,  [x4]",
+    "  cbnz w4,  6f",
+
+    "7:",
+    "  mov  w0,  w8",
+    "  add  w1,  w19, #4",
+    "  bl   armor_wow64_syscall_invoke",
+    "  ldr  w29, [sp, #32]",
+
+    // Re-enter Wine + runtime simulation (Dekker pair + reused-arena ISB rule).
+    "  mov  w3,  #1",
+    "  add  x4,  x21, #{td_in_sim}",
+    "  stlrb w3, [x4]",
+    "  str  x3,  [x28, #{w_in_sim}]",
+    "  adrp x11, {wow64_fast}",
+    "  add  x11, x11, :lo12:{wow64_fast}",
+    "  ldr  w3,  [x11, #{fast_flags}]",
+    "  tbz  w3,  #0,  3f",
+    "  dmb  ish",
+    "3:",
+    "  ldr  x4,  [x11, #{fast_has_reused}]",
+    "  ldarb w4, [x4]",
+    "  cbnz w4,  8f",
+    "4:",
+
+    // Single combined branchless fast-return check: W_POLL, *W_XPWL, set_gen, sim_gen, 9 area words.
+    "  add  x4,  x28, #{w_poll}",
+    "  ldar x5,  [x4]",
+    "  ldr  x4,  [x28, #{w_xpwl}]",
+    "  ldr  w4,  [x4]",
+    "  orr  x5,  x5,  x4",
+    "  ldp  x6,  x7,  [sp, #0]",
+    "  ldr  x3,  [x21, #{td_sync_set_gen}]",
+    "  ldr  x4,  [x21, #{td_sync_sim_gen}]",
+    "  eor  x3,  x3,  x6",
+    "  eor  x4,  x4,  x7",
+    "  orr  x5,  x5,  x3",
+    "  orr  x5,  x5,  x4",
+    "  ldp  w9,  w10, [x22, #0x9c]",
+    "  eor  w9,  w9,  w26",
+    "  eor  w10, w10, w25",
+    "  orr  x5,  x5,  x9",
+    "  orr  x5,  x5,  x10",
+    "  ldp  w9,  w10, [x22, #0xa4]",
+    "  ldp  w11, w12, [sp, #40]",
+    "  eor  w9,  w9,  w27",
+    "  eor  w10, w10, w12",
+    "  orr  x5,  x5,  x9",
+    "  orr  x5,  x5,  x10",
+    "  ldp  w9,  w10, [x22, #0xac]",
+    "  ldr  w14,      [sp, #36]",
+    "  eor  w9,  w9,  w11",
+    "  eor  w10, w10, w14",
+    "  orr  x5,  x5,  x9",
+    "  orr  x5,  x5,  x10",
+    "  ldp  w9,  w10, [x22, #0xb4]",
+    "  ldr  w15,      [sp, #24]",
+    "  eor  w9,  w9,  w29",
+    "  eor  w10, w10, w15",
+    "  orr  x5,  x5,  x9",
+    "  orr  x5,  x5,  x10",
+    "  ldr  w9,       [x22, #0xc4]",
+    "  eor  w9,  w9,  w19",
+    "  orr  x5,  x5,  x9",
+    "  cbnz x5,  9f",
+
+    // Fast return: settle FPSR, pre-arm `OFF_FP_ARMED = 2` on `!afp` when eligible,
+    // write EAX = NTSTATUS, reload volatile regs, and return via W_GLUE_RET.
+    "  mrs  x3,  fpsr",
+    "  cbz  x3,  5f",
+    "  msr  fpsr, xzr",
+    "5:",
+    "  adrp x3,  {wow64_fast}",
+    "  add  x3,  x3,  :lo12:{wow64_fast}",
+    "  ldr  w3,  [x3, #{fast_flags}]",
+    "  tbz  w3,  #2,  50f",
+    "  ldr  w4,  [x28, #{mxcsr}]",
+    "  and  w4,  w4,  #0xffc0",
+    "  eor  w4,  w4,  #0x1f80",
+    "  cbnz w4,  50f",
+    "  mrs  x4,  fpcr",
+    "  cbnz x4,  50f",
+    "  mov  w4,  #2",
+    "  str  w4,  [x28, #{off_fp_armed}]",
+    "50:",
+    "  mov  w8,  w0",
+    "  mov  w16, w15",
+    "  ldp  x0,  x1,  [x28, #8]",
+    "  ldp  q0,  q1,  [x28, #{xmm}]",
+    "  ldp  q2,  q3,  [x28, #{xmm_32}]",
+    "  ldp  q4,  q5,  [x28, #{xmm_64}]",
+    "  ldp  q6,  q7,  [x28, #{xmm_96}]",
+    "  ldr  x3,  [x28, #{nzcv}]",
+    "  msr  nzcv, x3",
+    "  ldr  x3,  [x28, #32]",
+    "  mov  sp,  x3",
+    "  ldr  x30, [x28, #{w_glue_ret}]",
+    "  br   x30",
+
+    // Cold: late suspend doorbell before call.
+    "6:",
+    "  str  x12, [sp, #64]",
+    "  mov  x0,  x21",
+    "  bl   {park_helper}",
+    "  ldr  x12, [sp, #64]",
+    "  ldr  w8,  [sp, #36]",
+    "  b    7b",
+
+    // Cold: arena recycled while out of simulation -> sync W_ISB_SEQ.
+    "8:",
+    "  ldr  x4,  [x11, #{fast_pub_seq}]",
+    "  ldar x4,  [x4]",
+    "  ldr  x5,  [x28, #{w_isb_seq}]",
+    "  eor  x6,  x4,  x5",
+    "  cbz  x6,  4b",
+    "  isb",
+    "  add  x6,  x28, #{w_isb_seq}",
+    "  stlr x4,  [x6]",
+    "  b    4b",
+
+    // Cold: nested callback, SetContext, NtContinue, rewritten area word, or pending W_POLL/W_XPWL.
+    "9:",
+    "  str  w19,      [sp, #28]",
+    "  stp  w27, w25, [sp, #48]",
+    "  str  w26,      [sp, #56]",
+    "  ldr  x29,      [x24, #80]",
+    "  add  x4,  x28, #{w_in_sim}",
+    "  stlr xzr, [x4]",
+    "  mov  w1,  w0",
+    "  mov  x0,  x21",
+    "  ldp  x2,  x3,  [sp, #0]",
+    "  ldr  x4,  [sp, #16]",
+    "  add  x5,  sp,  #24",
+    "  bl   {slow_ret_helper}",
+    "  mov  sp,  x24",
+    "  ldp  x19, x20, [sp, #0]",
+    "  ldp  x21, x22, [sp, #16]",
+    "  ldp  x23, x24, [sp, #32]",
+    "  ldp  x25, x26, [sp, #48]",
+    "  ldp  x27, x28, [sp, #64]",
+    "  ldp  x29, x30, [sp, #80]",
+    "  ldp  d8,  d9,  [sp, #96]",
+    "  ldp  d10, d11, [sp, #112]",
+    "  ldp  d12, d13, [sp, #128]",
+    "  ldp  d14, d15, [sp, #144]",
+    "  add  sp,  sp,  #176",
+    "  ret",
+
+    ".globl armor_wow64_syscall_slow",
+    "armor_wow64_syscall_slow:",
+    "  adrp x16, {wow64_fast}",
+    "  add  x16, x16, :lo12:{wow64_fast}",
+    "  ldr  w16, [x16, #{fast_syscall_rip}]",
+    "  ldr  x30, [x28, #{w_glue_poll}]",
+    "  br   x30",
+
+    // Guest fault reading `[esp..esp+4)` before any state mutation: deliver exact
+    // `Reason::Access` (`3`) via `glue_trap` (`x16 = bridge+0`).
+    ".globl armor_wow64_syscall_fault",
+    "armor_wow64_syscall_fault:",
+    "  adrp x16, {wow64_fast}",
+    "  add  x16, x16, :lo12:{wow64_fast}",
+    "  ldr  w16, [x16, #{fast_syscall_rip}]",
+    "  mov  x17, #{reason_access}",
+    "  ldr  x30, [x28, #{glue_trap}]",
+    "  br   x30",
+
+    // SEH-described native call frame around `Wow64SystemServiceEx` (`x12`).
+    // Callers enter at `armor_wow64_syscall_invoke` (past `.seh_endprologue`)
+    // with `sp = orig_host_sp - 96`; the unexecuted prologue emits exact `.xdata`
+    // unwinding the 96B trampoline frame + `glue::enter`'s 176B frame (= 272B)
+    // directly back to `Cache::dispatch` so `wow64_NtCallbackReturn` -> `longjmp`
+    // -> `RtlUnwind` unwinds cleanly to Wine's `cpu_simulate`.
+    ".balign 16",
+    ".seh_proc armor_wow64_syscall_invoke_seh",
+    "armor_wow64_syscall_invoke_seh:",
+    "  sub  sp, sp, #272",
+    "  .seh_stackalloc 272",
+    "  stp  x19, x20, [sp, #96]",
+    "  .seh_save_regp  x19, 96",
+    "  stp  x21, x22, [sp, #112]",
+    "  .seh_save_regp  x21, 112",
+    "  stp  x23, x24, [sp, #128]",
+    "  .seh_save_regp  x23, 128",
+    "  stp  x25, x26, [sp, #144]",
+    "  .seh_save_regp  x25, 144",
+    "  stp  x27, x28, [sp, #160]",
+    "  .seh_save_regp  x27, 160",
+    "  stp  x29, x30, [sp, #176]",
+    "  .seh_save_fplr  176",
+    "  stp  d8,  d9,  [sp, #192]",
+    "  .seh_save_fregp d8,  192",
+    "  stp  d10, d11, [sp, #208]",
+    "  .seh_save_fregp d10, 208",
+    "  stp  d12, d13, [sp, #224]",
+    "  .seh_save_fregp d12, 224",
+    "  stp  d14, d15, [sp, #240]",
+    "  .seh_save_fregp d14, 240",
+    "  .seh_endprologue",
+    "armor_wow64_syscall_invoke:",
+    "  str  x30, [sp, #48]",
+    "  blr  x12",
+    "  ldr  x30, [sp, #48]",
+    "  ret",
+    ".seh_endproc",
+
+    wow64_fast = sym WOW64_FAST,
+    park_helper = sym armor_wow64_unixcall_park,
+    slow_ret_helper = sym armor_wow64_syscall_slow_return,
+    w_poll = const off(W_POLL),
+    w_xpwl = const off(W_XPWL),
+    w_in_sim = const off(W_IN_SIM),
+    w_isb_seq = const off(W_ISB_SEQ),
+    w_ras_sp = const off(W_RAS_SP),
+    w_glue_poll = const off(W_GLUE_POLL),
+    w_glue_ret = const off(W_GLUE_RET),
+    glue_trap = const state::GLUE_TRAP,
+    reason_access = const Reason::Access as u64,
+    off_fp_armed = const OFF_FP_ARMED,
+    rip = const state::RIP,
+    nzcv = const state::NZCV,
+    host_sp = const state::HOST_SP,
+    mxcsr = const state::MXCSR,
+    eflags_sys = const state::EFLAGS_SYS,
+    xmm = const state::XMM,
+    xmm_32 = const state::XMM + 32,
+    xmm_64 = const state::XMM + 64,
+    xmm_96 = const state::XMM + 96,
+    x87_st = const state::X87_ST,
+    x87_fsw = const state::X87_FSW,
+    host_fp = const 160usize,
+    teb_armor_thread = const rt::TEB_TLS_SLOTS + 8 * rt::TLS_ARMOR_THREAD,
+    fast_flags = const core::mem::offset_of!(Wow64Fast, flags),
+    fast_syscall_rip = const core::mem::offset_of!(Wow64Fast, syscall_rip),
+    fast_syscall_fn = const core::mem::offset_of!(Wow64Fast, syscall_fn),
+    fast_has_reused = const core::mem::offset_of!(Wow64Fast, has_reused),
+    fast_pub_seq = const core::mem::offset_of!(Wow64Fast, pub_seq),
+    td_area = const core::mem::offset_of!(ThreadData, area),
+    td_in_sim = const core::mem::offset_of!(ThreadData, cpu_area)
+        + core::mem::offset_of!(CpuAreaInfo, in_simulation),
+    td_sync_stale = const core::mem::offset_of!(ThreadData, sync) + AreaSync::OFF_STALE,
+    td_sync_set_gen = const core::mem::offset_of!(ThreadData, sync) + AreaSync::OFF_SET_GEN,
+    td_sync_sim_gen = const core::mem::offset_of!(ThreadData, sync) + AreaSync::OFF_SIM_GEN,
+    td_sync_stats_fast = const core::mem::offset_of!(ThreadData, sync) + AreaSync::OFF_STATS_FAST,
+    td_nested_depth = const core::mem::offset_of!(ThreadData, nested_depth),
+);
+
 unsafe extern "C" {
     fn armor_wow64_unixcall_fast();
     fn armor_wow64_unixcall_flt_lo();
     fn armor_wow64_unixcall_flt_hi();
     fn armor_wow64_unixcall_fault();
+    fn armor_wow64_syscall_fast();
+    fn armor_wow64_syscall_flt_lo();
+    fn armor_wow64_syscall_flt_hi();
+    fn armor_wow64_syscall_fault();
 }
 
 /// Deliver a guest exception through wow64 (it builds the 32-bit frame and
@@ -1963,12 +2439,22 @@ pub fn reset_to_consistent_state(ptrs: *mut ExceptionPointers) -> NTSTATUS {
         host::vm_invalidate(addr, 1);
     }
     // Fault reading guest `[esp..esp+20]` inside `armor_wow64_unixcall_fast`
-    // before any state mutation: record exact `DataFault` and exit via `glue_trap`
-    // (`Reason::Access`) so `simulate()` delivers `STATUS_GUARD_PAGE_VIOLATION`
-    // (extending `TEB32.StackLimit`) or `STATUS_ACCESS_VIOLATION` as a 32-bit guest exception.
+    // or `[esp..esp+4]` inside `armor_wow64_syscall_fast` before any state
+    // mutation: record exact `DataFault` and exit via `glue_trap` (`Reason::Access`)
+    // so `simulate()` delivers `STATUS_GUARD_PAGE_VIOLATION` (extending
+    // `TEB32.StackLimit`) or `STATUS_ACCESS_VIOLATION` as a 32-bit guest exception.
     let uflt_lo = armor_wow64_unixcall_flt_lo as *const () as u64;
     let uflt_hi = armor_wow64_unixcall_flt_hi as *const () as u64;
-    if pc >= uflt_lo && pc < uflt_hi {
+    let sflt_lo = armor_wow64_syscall_flt_lo as *const () as u64;
+    let sflt_hi = armor_wow64_syscall_flt_hi as *const () as u64;
+    let bridge_fault_target = if pc >= uflt_lo && pc < uflt_hi {
+        Some(armor_wow64_unixcall_fault as *const () as u64)
+    } else if pc >= sflt_lo && pc < sflt_hi {
+        Some(armor_wow64_syscall_fault as *const () as u64)
+    } else {
+        None
+    };
+    if let Some(target) = bridge_fault_target {
         let td = this_thread();
         if !td.is_null() {
             // SAFETY: this thread's data and faulting native context; no guest state was mutated.
@@ -1980,11 +2466,10 @@ pub fn reset_to_consistent_state(ptrs: *mut ExceptionPointers) -> NTSTATUS {
                     addr,
                     has_params,
                 });
-                (arm.add(ARM_PC) as *mut u64)
-                    .write_unaligned(armor_wow64_unixcall_fault as *const () as u64);
+                (arm.add(ARM_PC) as *mut u64).write_unaligned(target);
                 NtContinue(arm, 0);
             }
-            rt::fatal("NtContinue (unixcall-fault)", STATUS_NOT_IMPLEMENTED);
+            rt::fatal("NtContinue (bridge-fault)", STATUS_NOT_IMPLEMENTED);
         }
     }
     let c = cache();
