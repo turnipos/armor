@@ -2435,6 +2435,7 @@ impl Lower<'_> {
         let x16 = Reg::P(SCRATCH0);
         let x17 = Reg::P(SCRATCH1);
         let mut acc_set = false;
+        let mut base_reg: Option<Reg> = None;
         if chk.key.c != 0 {
             self.emit(Inst::MovWide {
                 op: MovOp::Z,
@@ -2445,7 +2446,22 @@ impl Lower<'_> {
             });
             acc_set = true;
         }
-        for &(g, coeff) in &chk.gpr_terms {
+        // When `chk.key.c == 0`, pick a `coeff == 1` term first so a subsequent
+        // power-of-2 term (`coeff = 2^k`) folds into a single `add x16, base, src, lsl #k`.
+        let first_unit = if !acc_set {
+            chk.gpr_terms
+                .iter()
+                .position(|&(g, coeff)| coeff == 1 && g != Gpr::RSP.0)
+        } else {
+            None
+        };
+        if let Some(ui) = first_unit {
+            base_reg = Some(Reg::P(HOMES[chk.gpr_terms[ui].0 as usize]));
+        }
+        for (ti, &(g, coeff)) in chk.gpr_terms.iter().enumerate() {
+            if Some(ti) == first_unit {
+                continue;
+            }
             let src = if g == Gpr::RSP.0 {
                 self.emit(Inst::AddImm {
                     op: AddOp::Add,
@@ -2459,12 +2475,16 @@ impl Lower<'_> {
             } else {
                 Reg::P(HOMES[g as usize])
             };
-            if coeff == 1 {
-                if !acc_set {
-                    self.alu_to(AluOp::Orr, Sz::X, x16, ZR, src, Shift::Lsl, 0);
+            if coeff.is_power_of_two() {
+                let sh = coeff.trailing_zeros() as u8;
+                if let Some(br) = base_reg.take() {
+                    self.alu_to(AluOp::Add, Sz::X, x16, br, src, Shift::Lsl, sh);
+                    acc_set = true;
+                } else if !acc_set {
+                    self.alu_to(AluOp::Orr, Sz::X, x16, ZR, src, Shift::Lsl, sh);
                     acc_set = true;
                 } else {
-                    self.alu_to(AluOp::Add, Sz::X, x16, x16, src, Shift::Lsl, 0);
+                    self.alu_to(AluOp::Add, Sz::X, x16, x16, src, Shift::Lsl, sh);
                 }
             } else {
                 self.emit(Inst::MovWide {
@@ -2482,7 +2502,10 @@ impl Lower<'_> {
                     rm: x17,
                     ra: ZR,
                 });
-                if !acc_set {
+                if let Some(br) = base_reg.take() {
+                    self.alu_to(AluOp::Add, Sz::X, x16, br, x17, Shift::Lsl, 0);
+                    acc_set = true;
+                } else if !acc_set {
                     self.alu_to(AluOp::Orr, Sz::X, x16, ZR, x17, Shift::Lsl, 0);
                     acc_set = true;
                 } else {
@@ -2490,11 +2513,12 @@ impl Lower<'_> {
                 }
             }
         }
+        let rn = base_reg.unwrap_or(x16);
         self.emit(Inst::LogImm {
             op: LogOp::And,
             sz: Sz::X,
             rd: x16,
-            rn: x16,
+            rn,
             imm: chk.mask as u64,
         });
     }

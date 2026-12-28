@@ -1631,6 +1631,8 @@ enum Simp {
     Keep,
     Replace(Value),
     SetOp(Op),
+    /// Rewrite `v` to `Op::Bin(bin, x, Const(k))` (reassociating chained constant `Add`/`Sub`).
+    BinConst(BinOp, Value, u64),
 }
 
 fn ty_id(ty: Ty) -> u8 {
@@ -1942,19 +1944,37 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
                         return Simp::Replace(x);
                     }
                     if let Some(c2) = kb {
+                        let re_ok = matches!(ty, Ty::I32 | Ty::I64);
+                        let imm12_reassoc = |x: Value, delta: u64| -> Option<Simp> {
+                            let d = delta & mask;
+                            if d == 0 {
+                                return Some(Simp::Replace(x));
+                            }
+                            if !re_ok {
+                                return None;
+                            }
+                            if d < 4096 {
+                                Some(Simp::BinConst(BinOp::Add, x, d))
+                            } else {
+                                let neg = d.wrapping_neg() & mask;
+                                (neg < 4096).then_some(Simp::BinConst(BinOp::Sub, x, neg))
+                            }
+                        };
                         match f.insts[a.0 as usize].op {
-                            Op::Bin(BinOp::Sub, x, c1) if konst(f, c1) == Some(c2) => {
-                                return Simp::Replace(x);
+                            Op::Bin(BinOp::Sub, x, c1) if let Some(k1) = konst(f, c1) => {
+                                if let Some(s) = imm12_reassoc(x, c2.wrapping_sub(k1)) {
+                                    return s;
+                                }
                             }
-                            Op::Bin(BinOp::Add, x, c1)
-                                if konst(f, c1).is_some_and(|k| k.wrapping_add(c2) & mask == 0) =>
-                            {
-                                return Simp::Replace(x);
+                            Op::Bin(BinOp::Add, x, c1) if let Some(k1) = konst(f, c1) => {
+                                if let Some(s) = imm12_reassoc(x, k1.wrapping_add(c2)) {
+                                    return s;
+                                }
                             }
-                            Op::Bin(BinOp::Add, c1, x)
-                                if konst(f, c1).is_some_and(|k| k.wrapping_add(c2) & mask == 0) =>
-                            {
-                                return Simp::Replace(x);
+                            Op::Bin(BinOp::Add, c1, x) if let Some(k1) = konst(f, c1) => {
+                                if let Some(s) = imm12_reassoc(x, k1.wrapping_add(c2)) {
+                                    return s;
+                                }
                             }
                             _ => {}
                         }
@@ -1977,16 +1997,35 @@ fn simplify_inst(f: &Func, vi: usize, fused_flag: bool) -> Simp {
                         }
                     }
                     if let Some(c2) = kb {
+                        let re_ok = matches!(ty, Ty::I32 | Ty::I64);
+                        let imm12_reassoc = |x: Value, delta: u64| -> Option<Simp> {
+                            let d = delta & mask;
+                            if d == 0 {
+                                return Some(Simp::Replace(x));
+                            }
+                            if !re_ok {
+                                return None;
+                            }
+                            if d < 4096 {
+                                Some(Simp::BinConst(BinOp::Add, x, d))
+                            } else {
+                                let neg = d.wrapping_neg() & mask;
+                                (neg < 4096).then_some(Simp::BinConst(BinOp::Sub, x, neg))
+                            }
+                        };
                         match f.insts[a.0 as usize].op {
                             Op::Bin(BinOp::Add, x, c1) | Op::Bin(BinOp::Add, c1, x)
-                                if konst(f, c1) == Some(c2) =>
+                                if let Some(k1) = konst(f, c1) =>
                             {
-                                return Simp::Replace(x);
+                                if let Some(s) = imm12_reassoc(x, k1.wrapping_sub(c2)) {
+                                    return s;
+                                }
                             }
-                            Op::Bin(BinOp::Sub, x, c1)
-                                if konst(f, c1).is_some_and(|k| k.wrapping_add(c2) & mask == 0) =>
-                            {
-                                return Simp::Replace(x);
+                            Op::Bin(BinOp::Sub, x, c1) if let Some(k1) = konst(f, c1) => {
+                                if let Some(s) = imm12_reassoc(x, k1.wrapping_add(c2).wrapping_neg())
+                                {
+                                    return s;
+                                }
                             }
                             _ => {}
                         }
@@ -3245,6 +3284,7 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> (bool, bool) {
 
         let block_had_insts = !f.blocks[bi].insts.is_empty();
         let mut blk_mem_ops = 0u32;
+        let mut blk_inserts: Vec<(usize, Value)> = Vec::new();
         for k in 0..f.blocks[bi].insts.len() {
             let v = f.blocks[bi].insts[k];
             let vi = v.0 as usize;
@@ -3277,6 +3317,24 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> (bool, bool) {
                     }
                     Simp::SetOp(new_op) => {
                         f.insts[vi].op = new_op;
+                    }
+                    Simp::BinConst(new_bin, x, k_new) => {
+                        let kv = Value(f.insts.len() as u32);
+                        let ty = f.insts[vi].ty;
+                        f.insts.push(crate::ir::InstData {
+                            op: Op::Const(k_new),
+                            ty,
+                        });
+                        subst.push(kv);
+                        eliminated.push(false);
+                        hot_live.push(hot_live[vi]);
+                        fused_flag.push(false);
+                        proven_private.push(false);
+                        proven_readonly.push(false);
+                        hw_tso_access.push(false);
+                        f.insts[vi].op = Op::Bin(new_bin, x, kv);
+                        blk_inserts.push((k, kv));
+                        any_changed = true;
                     }
                 }
             }
@@ -3525,6 +3583,19 @@ fn optimize(f: &mut Func, s: &mut Scratch, cfg: Cfg) -> (bool, bool) {
             }
         }
 
+        if !blk_inserts.is_empty() {
+            let old = core::mem::take(&mut f.blocks[bi].insts);
+            let mut rebuilt = Vec::with_capacity(old.len() + blk_inserts.len());
+            let mut ins_i = 0usize;
+            for (idx, iv) in old.into_iter().enumerate() {
+                while ins_i < blk_inserts.len() && blk_inserts[ins_i].0 == idx {
+                    rebuilt.push(blk_inserts[ins_i].1);
+                    ins_i += 1;
+                }
+                rebuilt.push(iv);
+            }
+            f.blocks[bi].insts = rebuilt;
+        }
         if let Some(term) = &mut f.blocks[bi].term {
             map_term_uses(term, |a| subst[a.0 as usize]);
         }

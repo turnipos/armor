@@ -1166,6 +1166,9 @@ impl<'a> Lower<'a> {
     fn analyse(&mut self) {
         let f = self.f;
         let n = f.insts.len();
+        if f.x86 {
+            self.below_4g_values();
+        }
 
         // Account for static RO jump-table index uses before folding analyses
         // so `jt.idx` is never folded away into a dead shift/add chain.
@@ -1276,6 +1279,72 @@ impl<'a> Lower<'a> {
             }
             d == r
         };
+        // Pre-scan single-predecessor inline trap chains for alignment checks
+        // proven false by static `align_key` (`c == 0 && terms.is_empty()`) or a
+        // dominating earlier alignment check on the same key. Skipping their
+        // `cond` in `hot_live` / `hot_uses` eliminates dead `add` + `and #15`.
+        let mut proven_false_trap = alloc::vec![false; nb];
+        {
+            let mut blk_preds = alloc::vec![0u32; nb];
+            for b in &f.blocks {
+                if let Some(t) = &b.term {
+                    for s in t.succs() {
+                        if (s.0 as usize) < nb {
+                            blk_preds[s.0 as usize] += 1;
+                        }
+                    }
+                }
+            }
+            let mut known16: Vec<AlignKey> = Vec::new();
+            let mut known32: Vec<AlignKey> = Vec::new();
+            let mut prev_inline_els: Option<usize> = None;
+            for (bi, b) in f.blocks.iter().enumerate() {
+                if prev_inline_els != Some(bi) {
+                    known16.clear();
+                    known32.clear();
+                }
+                prev_inline_els = None;
+                if let Some(Term::BrIf { cond, then, els }) = b.term
+                    && then.0 as usize == bi + 1
+                    && els.0 as usize == bi + 2
+                    && self.is_trap_exit(then)
+                    && blk_preds[then.0 as usize] == 1
+                    && blk_preds[els.0 as usize] == 1
+                    && f.blocks[els.0 as usize].params.is_empty()
+                {
+                    let is_false = self.konst(cond) == Some(0)
+                        || self.aligned_check_addr(cond).is_some_and(|(a, mask)| {
+                            self.align_key(a, mask).is_some_and(|k| {
+                                (k.c == 0 && k.is_empty())
+                                    || if mask == 31 {
+                                        known32.contains(&k)
+                                    } else {
+                                        known16.contains(&k)
+                                    }
+                            })
+                        });
+                    if is_false {
+                        proven_false_trap[bi] = true;
+                    } else if let Some((a, mask)) = self.aligned_check_addr(cond) {
+                        if let Some(k16) = self.align_key(a, 15)
+                            && !k16.is_empty()
+                            && !known16.contains(&k16)
+                        {
+                            known16.push(k16);
+                        }
+                        if mask == 31
+                            && let Some(k32) = self.align_key(a, 31)
+                            && !k32.is_empty()
+                            && !known32.contains(&k32)
+                        {
+                            known32.push(k32);
+                        }
+                    }
+                    prev_inline_els = Some(els.0 as usize);
+                }
+            }
+        }
+
         let mut work: Vec<(u32, u32)> = empty(&mut ab.work);
         for (bi, b) in f.blocks.iter().enumerate() {
             for &v in &b.insts {
@@ -1291,6 +1360,8 @@ impl<'a> Lower<'a> {
                 {
                     work.push((jt.idx.0, bi as u32));
                     state.for_each(|a| work.push((a.0, bi as u32)));
+                } else if proven_false_trap[bi] {
+                    // Proven-false inline trap: `cond` is never branched on.
                 } else {
                     t.for_each_use(|a| work.push((a.0, bi as u32)));
                 }
@@ -1302,23 +1373,28 @@ impl<'a> Lower<'a> {
             if dominated(sroot[at as usize], d) {
                 // Needed where it is defined.
                 if !core::mem::replace(&mut self.hot_live[v as usize], true) {
-                    f.insts[v as usize]
-                        .op
-                        .for_each_arg(|a| work.push((a.0, d as u32)));
+                    self.for_each_hot_arg(Value(v), |a| work.push((a.0, d as u32)));
                 }
             } else if !self.hot_live[v as usize]
                 && !core::mem::replace(&mut self.cold_live[v as usize], true)
             {
-                f.insts[v as usize]
-                    .op
-                    .for_each_arg(|a| work.push((a.0, at)));
+                self.for_each_hot_arg(Value(v), |a| work.push((a.0, at)));
             }
         }
         for v in 0..n {
             if self.hot_live[v] {
                 self.cold_live[v] = false;
-                let hot_uses = &mut self.hot_uses;
-                f.insts[v].op.for_each_arg(|a| hot_uses[a.0 as usize] += 1);
+                let mut args = [None; 4];
+                let mut len = 0usize;
+                self.for_each_hot_arg(Value(v as u32), |a| {
+                    if len < 4 {
+                        args[len] = Some(a);
+                        len += 1;
+                    }
+                });
+                for a in args[..len].iter().flatten() {
+                    self.hot_uses[a.0 as usize] += 1;
+                }
             }
         }
         for (bi, b) in f.blocks.iter().enumerate() {
@@ -1330,6 +1406,8 @@ impl<'a> Lower<'a> {
                 {
                     self.hot_uses[jt.idx.0 as usize] += 1;
                     state.for_each(|a| self.hot_uses[a.0 as usize] += 1);
+                } else if proven_false_trap[bi] {
+                    // Proven-false inline trap: `cond` is never branched on.
                 } else {
                     t.for_each_use(|a| self.hot_uses[a.0 as usize] += 1);
                 }
@@ -1691,9 +1769,6 @@ impl<'a> Lower<'a> {
             }
         }
         ab.low32 = low32;
-        if f.x86 {
-            self.below_4g_values();
-        }
         // Wave 4B folds: Sext(Load), Madd/Msub, indexed LdReg/StReg, VMovMask zero/all-1s, Tbz.
         let can_tbz_region = f.insts.len() < 2048;
         let fl_refs = |fl: Value, x: Value| -> u32 {
@@ -3499,9 +3574,10 @@ impl<'a> Lower<'a> {
         }
         // Trap exits and exits that write cached x87 state back are cold: out of
         // line, so the fallthrough runs straight on.
+        let trap_exit = self.is_trap_exit(then);
         let x87_exit = self.f.x87_exit(then).is_some();
-        if self.is_trap_exit(then) || x87_exit {
-            if !x87_exit && self.is_proven_false_trap(cond) {
+        if trap_exit || x87_exit {
+            if trap_exit && self.is_proven_false_trap(cond) {
                 return Ok((els.0 as usize, true));
             }
             self.branch_if_cold(cond, block_labels[then.0 as usize])?;
@@ -11570,6 +11646,108 @@ impl<'a> Lower<'a> {
         Ok((self.not_zr(r), off as i32))
     }
 
+    /// Iterate the hot operands of `v`, substituting the folded base `(x, gb)`
+    /// for `Load`/`Store` addresses guaranteed to fold inside `addr_mode` so
+    /// chained constant-delta `Add`/`Sub` address/stack updates stay off the hot
+    /// path (and materialise on demand inside cold `FaultBegin..FaultEnd` stubs).
+    fn for_each_hot_arg(&self, v: Value, mut f_cb: impl FnMut(Value)) {
+        let op = self.f.op(v);
+        match op {
+            Op::Load { addr, ord, .. } => {
+                let ty = self.f.ty(v);
+                let is_v128 = ty == Ty::V128;
+                let bytes = if is_v128 { 16 } else { ty.bits() / 8 };
+                if let Some((base, gb)) = self.folded_addr_base(v, addr, bytes, ord, is_v128) {
+                    f_cb(base);
+                    if let Some(c) = gb {
+                        f_cb(c);
+                    }
+                    return;
+                }
+            }
+            Op::Store {
+                addr, v: val, ord, ..
+            } => {
+                let ty = self.f.ty(val);
+                let is_v128 = ty == Ty::V128;
+                let bytes = if is_v128 { 16 } else { ty.bits() / 8 };
+                if let Some((base, gb)) = self.folded_addr_base(v, addr, bytes, ord, is_v128) {
+                    f_cb(base);
+                    if let Some(c) = gb {
+                        f_cb(c);
+                    }
+                    f_cb(val);
+                    return;
+                }
+            }
+            _ => {}
+        }
+        op.for_each_arg(f_cb);
+    }
+
+    fn folded_addr_base(
+        &self,
+        v: Value,
+        addr: Value,
+        bytes: u32,
+        ord: Ordering,
+        is_v128: bool,
+    ) -> Option<(Value, Option<Value>)> {
+        if self.f.unwindless_gapped.binary_search(&v).is_ok() {
+            return None;
+        }
+        let plain = match ord {
+            Ordering::Plain | Ordering::TsoSplit => true,
+            Ordering::Tso if !is_v128 && self.feat.lrcpc2 => false,
+            _ => return None,
+        };
+        if is_v128 && ord != Ordering::Plain {
+            return None;
+        }
+        if self.f.x86 {
+            if !(self.wrap_guard || self.wrap_guard_ends) {
+                return None;
+            }
+            let (x, d, gb_val) = self.decompose_32(addr, false)?;
+            if !off_fits(d, bytes, plain) {
+                return None;
+            }
+            if self.wrap_guard {
+                if d < -256 || d + i64::from(bytes) > crate::WRAP_GUARD as i64 {
+                    return None;
+                }
+            } else if d < -256 || d + i64::from(bytes) > 0 {
+                return None;
+            }
+            if self.f.ty(x) != Ty::I64 || !self.below4g[x.0 as usize] {
+                return None;
+            }
+            return Some((x, gb_val));
+        }
+        let mut base = addr;
+        let mut off = 0i64;
+        while self.f.ty(base) == Ty::I64 {
+            let (x, next) = match self.f.op(base) {
+                Op::Bin(BinOp::Add, x, c) if let Some(k) = self.konst(c) => {
+                    (x, off.wrapping_add(k as i64))
+                }
+                Op::Bin(BinOp::Add, c, x) if let Some(k) = self.konst(c) => {
+                    (x, off.wrapping_add(k as i64))
+                }
+                Op::Bin(BinOp::Sub, x, c) if let Some(k) = self.konst(c) => {
+                    (x, off.wrapping_sub(k as i64))
+                }
+                _ => break,
+            };
+            if !off_fits(next, bytes, plain) {
+                break;
+            }
+            base = x;
+            off = next;
+        }
+        (base != addr).then_some((base, None))
+    }
+
     /// Decompose a `Mode::X86` guest address into `(base, signed_disp, guest_base_val)`
     /// where `base` is an `I64` SSA value whose 32-bit wrapped offset is `signed_disp`.
     /// When `allow_bare` is true, also accepts an unwrapped `below_4g` base with `d = 0`
@@ -11589,7 +11767,7 @@ impl<'a> Lower<'a> {
             // intermediate `below_4g` anchor if peeling further would lose it.
             let mut cur = t;
             let mut d_u32 = 0u32;
-            for _ in 0..4 {
+            for _ in 0..16 {
                 match self.f.op(cur) {
                     Op::Bin(BinOp::Add, a, c) if let Some(k) = self.konst(c) => {
                         d_u32 = d_u32.wrapping_add(k as u32);

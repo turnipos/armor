@@ -5045,3 +5045,108 @@ fn sunk_cold_arm_with_nested_tso_checked_traps_and_faults_compiles() {
         }
     }
 }
+
+/// Win #3:
+/// 1. Chained `Mode::X86` `push`/`pop` coalesces consecutive constant `ESP` updates
+///    into one hot `sub`/`add w19` while keeping cold fault stubs exact.
+/// 2. Redundant `movaps` alignment checks elide even in x87 regions (`x87_top = Some(0)`).
+/// 3. Preheader loop alignment check folds power-of-2 `coeff` (`[esi + 2*edx]`) with a shift,
+///    no `mul`.
+#[test]
+fn x86_coalesced_push_pop_align_elision_and_pow2_preheader_shift() {
+    use super::Compiled;
+    use crate::policy::{Policy, PolicyHints};
+    use crate::{Features, Mode, Options, Scratch, translate_with_scratch};
+
+    let mut sc = Scratch::new();
+    let opts = Options {
+        mode: Mode::X86,
+        policy: Policy::Proven,
+        relax_stack_tso: true,
+        relax_vector_tso: true,
+        wrap_guard: true,
+        fuel_poll: false,
+        in_region_loops: true,
+        x87_top: Some(0),
+        x87_fp_armed: true,
+        features: Features::BASELINE,
+        ..Options::default()
+    };
+
+    let hot_dis = |c: &Compiled| -> Vec<String> {
+        let words: Vec<u32> = c.code[..c.hot()]
+            .chunks_exact(4)
+            .map(|ch| u32::from_le_bytes(ch.try_into().unwrap()))
+            .collect();
+        disassemble(&words).unwrap()
+    };
+
+    // 1. 4 chained pushes -> 1 hot `sub w.., w19, #16` (0 chained `sub #4`), 4 folded `stur`.
+    #[rustfmt::skip]
+    let pushes: &[u8] = &[
+        0x50, // push eax
+        0x51, // push ecx
+        0x52, // push edx
+        0x53, // push ebx
+        0xc3, // ret
+    ];
+    let c_push =
+        translate_with_scratch(&mut sc, pushes, 0x1000, &opts, &|_| false, &PolicyHints::EMPTY)
+            .unwrap();
+    let d_push = hot_dis(&c_push);
+    let sub4 = d_push
+        .iter()
+        .filter(|l| l.contains("sub ") && l.contains("#4"))
+        .count();
+    assert_eq!(sub4, 0, "chained pushes should coalesce ESP updates:\n{}", d_push.join("\n"));
+
+    // 2. Pure-x87 region with 2 `movaps` on same base `[ecx+0x70]` and `[ecx+0x60]` -> 1 `#0xf` check.
+    #[rustfmt::skip]
+    let x87_movaps: &[u8] = &[
+        0xd9, 0xee,                   // fldz
+        0x0f, 0x28, 0x41, 0x70,       // movaps xmm0, [ecx+0x70]
+        0x0f, 0x28, 0x49, 0x60,       // movaps xmm1, [ecx+0x60]
+        0xdd, 0xd8,                   // fstp st(0)
+    ];
+    let c_al = translate_with_scratch(
+        &mut sc,
+        x87_movaps,
+        0x2000,
+        &opts,
+        &|_| false,
+        &PolicyHints::EMPTY,
+    )
+    .unwrap();
+    let d_al = hot_dis(&c_al);
+    let checks = d_al.iter().filter(|l| l.ends_with("#0xf")).count();
+    assert_eq!(
+        checks, 1,
+        "x87 region movaps on same base mod 16 should emit 1 check:\n{}",
+        d_al.join("\n")
+    );
+
+    // 3. Loop with `movntps [esi + 2*edx - 0x30], xmm0; add edx, 0x20; dec ecx; jnz`
+    //    uses shifted `add` (no `mul`) for preheader align check.
+    #[rustfmt::skip]
+    let pow2_loop: &[u8] = &[
+        0x0f, 0x2b, 0x44, 0x56, 0xd0, // movntps [esi + 2*edx - 0x30], xmm0
+        0x83, 0xc2, 0x20,             // add edx, 0x20
+        0x49,                         // dec ecx
+        0x75, 0xf5,                   // jnz -11
+    ];
+    let c_lp = translate_with_scratch(
+        &mut sc,
+        pow2_loop,
+        0x3000,
+        &opts,
+        &|_| false,
+        &PolicyHints::EMPTY,
+    )
+    .unwrap();
+    let d_lp = hot_dis(&c_lp);
+    assert!(
+        !d_lp.iter().any(|l| l.contains("mul ") || l.contains("madd ")),
+        "power-of-2 preheader align check must use shift, not mul:\n{}",
+        d_lp.join("\n")
+    );
+}
