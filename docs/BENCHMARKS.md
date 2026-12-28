@@ -191,6 +191,19 @@ Measured on a physical 8 GB Snapdragon 8 Gen 2 handheld (Balanced 60 FPS cap, ze
 | **Skyrim Special Edition** (`720p`, 64-bit ARM64EC, Helgen courtyard) | 59.7 FPS · 17 ms p99 · 70.1 °C · 2,533 MB | **59.9 FPS** · **42.6 1% low** · **17 ms p99** · **0 stalls** · **6.65 W** · **67.7 °C** · **2,463 MB** | **−2.4 °C · −70 MB · 0 stalls** |
 | **Black Ops II Zombies** (`720p`, 32-bit WoW64, regression check) | — | **55.8 FPS** · 29.8 1% low · 26 ms p99 · **0 stalls** · **2.97 W** · **53.5 °C** · 2,002 MB (`flushes=0`, `hot_kb=11.3 MB`, `ebp_guarded=668`, `ebp_sp_relaxed=207`, `ebp_not_stack=152`) | **0 stalls · 0 flushes · clean visuals** |
 
+### Paired Snapdragon 8 Gen 2 verification: `v0.3.4` vs. `v0.3.3`
+
+Measured on a physical 8 GB Retroid Pocket 6 (Snapdragon 8 Gen 2, 6 archetypes, zero crashes).
+
+| Game (Arch / Setup) | `v0.3.4` | Delta vs. `v0.3.3` |
+|---|---|---|
+| **Black Ops II Zombies** (`720p`, Perf uncapped, 32-bit WoW64) | **119.95 comp FPS** (`119.0 SF`) · **65.7 1% low** · **9 ms p99** | **+10.8 1% low · p99 halved (`17 → 9 ms`)** |
+| **Skyrim Special Edition** (`720p`, Balanced 60, 64-bit ARM64EC) | **60.0 FPS** · **39.0 1% low** · **6.32 W** | **+5.5 1% low · −0.69 W (−9.8%)** |
+| **Left 4 Dead 2** (`720p`, Perf uncapped, 32-bit WoW64) | **106.51 comp FPS** · **50.0 1% low** · **8.94 W** · **90.3 °C** | **+1.5 comp FPS · +3.3 1% low · −0.24 W · −4.0 °C** |
+| **Stardew Valley** (`1080p`, Balanced 60, 64-bit .NET 6) | **59.9 FPS** · **2.15 W** · **0 stalls** | **−0.15 W (−6.5%) · 0 stalls** |
+| **LEGO Star Wars III** (`720p`, Perf uncapped, 32-bit WoW64) | **57.1 1% low** · **8.27 W** · **0 stalls** | **+1.2 1% low · −0.27 W · 0 stalls** |
+| **Terraria** (`1080p`, Balanced 60, 32-bit Mono/XNA) | **57.2 FPS** · **4.70 W** · **3 stalls** | **−0.13 W · stalls `5–7 → 3` · `checked_dispatches` −51%** |
+
 ## In-register `live_fpsr` SSE ↔ x87 arming
 
 100,000 tight `SSE → x87 → SSE` transitions (200,000 FP-mode boundary crossings) on Apple M4 Pro (`cargo test --release -p armor-exec --test live_fpsr_x87 -- --nocapture --test-threads=1`). Exact IEEE-754 sticky exception bits (`MXCSR[5:0]`, `x87_fsw.IE`, `IDC`), `FPCR` rounding/FTZ/DAZ, and `NZCV` are preserved across every crossing.

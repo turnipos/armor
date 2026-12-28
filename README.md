@@ -86,15 +86,16 @@ Measured on the same 8 GB RP6 (Snapdragon 8 Gen 2, 720p, Balanced, Smart fan, ba
 
 | Game | Arch / API | ARMOR result | Comparison |
 |---|---|---|---|
-| **Terraria** (`v0.3.3`, 1080p) | x86-32 · Mono/XNA | **55.7 FPS** · **24.0 1% low** (Balanced 60) | **+2–4 FPS, +9–14 1% low** vs. `v0.3.2` (`51.5–53.7 FPS` / `9.7–14.9` 1% low) and **+69.3% FPS** vs. `v0.3.1` (`32.9 FPS`) on the same scene |
-| **Black Ops II Zombies** (`v0.3.3`) | x86-32 · DX11 | **119.93 comp FPS** (`118.5 SF`) · **54.9 1% low** · 8.88 W · 90.0 °C · **381K dispatches/s** (Perf uncapped) | **4.5× fewer dispatches/s** (`1.7M → 381K/s`), **+4.93 comp FPS** (`115.0 → 119.93`), `p7` load `99% → 15%` vs. `v0.3.2`; matches/beats same-build FEX (`119.89 comp FPS` / `8.95 W`, `294%` vs. `348%` CPU) |
-| **Skyrim SE** (`v0.3.2`) | x64 · DX11 | **59.9 FPS** · 42.6 1% low · 17 ms p99 · 6.65 W · 67.7 °C · 2,463 MB · 0 stalls | **−2.4 °C, −70 MB** vs. `v0.3.1` (`70.1 °C · 2,533 MB`) and **−9 ms p99, −7.6 °C, −418 MB** vs. `v0.3.0` (Snapdragon 8 Gen 2, 8 GB) |
-| **Stardew Valley** (`v0.3.1`, 1080p) | x64 · .NET 6 | **56.5 FPS** · 8 stalls · 2.16 W · 2,535 MB | **−3 stalls, −0.12 W, −67 MB** vs. `v0.3.0` (paired Snapdragon 8 Gen 2, 8 GB) |
+| **Terraria** (`v0.3.4`, 1080p) | x86-32 · Mono/XNA | **57.2 FPS** · **4.70 W** · **3 stalls** (Balanced 60) | **−0.13 W, stalls `5–7 → 3`, `checked_dispatches` −51%** vs. `v0.3.3` (`55.7 FPS`) and **+73.9% FPS** vs. `v0.3.1` (`32.9 FPS`) on the same scene |
+| **Black Ops II Zombies** (`v0.3.4`) | x86-32 · DX11 | **119.95 comp FPS** (`119.0 SF`) · **65.7 1% low** · **9 ms p99** (Perf uncapped) | **+10.8 1% low, p99 halved (`17 → 9 ms`)** vs. `v0.3.3` (`119.93 comp FPS` / `54.9` 1% low) |
+| **Left 4 Dead 2** (`v0.3.4`) | x86-32 · Source DX9 | **106.51 comp FPS** · **50.0 1% low** · **8.94 W** · **90.3 °C** (Perf uncapped) | **+1.5 comp FPS, +3.3 1% low, −0.24 W, −4.0 °C** vs. `v0.3.3` |
+| **Skyrim SE** (`v0.3.4`) | x64 · DX11 | **60.0 FPS** · **39.0 1% low** · **6.32 W** (Balanced 60) | **+5.5 1% low, −0.69 W (−9.8%)** vs. `v0.3.3` |
+| **Stardew Valley** (`v0.3.4`, 1080p) | x64 · .NET 6 | **59.9 FPS** · **2.15 W** · **0 stalls** (Balanced 60) | **−0.15 W (−6.5%), 0 stalls** vs. `v0.3.3` (`2.30 W`) |
 | **Muck** | x64 · Unity DX11 | **36 FPS** · 6.81 W | **−7.3% power** at identical FPS vs. same-build FEX (`7.35 W`) |
 | **Fallout 3 GOTY** | x86-32 · DX9 | **60 FPS** · 53.3 1% low · 49 °C · 1.89 W | **+18% 1% low, −3.6 °C** vs. same-build FEX (`45.2` · `52 °C`) |
 | **Tails Noir** | x64 · UE4 DX11 | **60 FPS** · 0 stalls · 1,448 MB RAM · 289 warm compiles | **−92.5% warm compiles, 4.6× lower max compile hitch, −23.6% hot code** vs. `v0.2.0` (`4737b95`) |
 | **Hero's Hour** | x86-32 · CPU-bound | **106.2 FPS** · 41.1 1% low · 17 ms p99 | **+3.6% FPS, +2.9 1% low, −35% p99** (`26 → 17 ms`) vs. `v0.2.0` (`4737b95`) |
-| **LEGO Star Wars III** (`v0.3.3`) | x86-32 · DX9 | **100.2 comp FPS** (`100.8 SF`) · **51.3 1% low** · 8.50 W · **89.6 °C** (Perf uncapped) | **+3.8% comp FPS, +1.7 1% low, −3.9 °C** vs. `v0.3.2` (`96.5 comp` / `49.6` 1% / `93.5 °C`) at matched clocks |
+| **LEGO Star Wars III** (`v0.3.4`) | x86-32 · DX9 | **57.1 1% low** · **8.27 W** · **0 stalls** (Perf uncapped) | **+1.2 1% low, −0.27 W, 0 stalls** vs. `v0.3.3` |
 | **Aperture Desk Job** | x64 · Source 2 DX11 | **55 FPS** · 6.92 W · 73 °C | **+6 FPS, −0.58 W, −8.3 °C** vs. prior ARMOR |
 | **DOGWALK** (`.armorcache`) | x64 · Godot Vulkan | **5.2 s warm start** · 98.7% cached | **5.4× faster warm start** (`28.2 s → 5.2 s`), −99.9% warm compiles |
 

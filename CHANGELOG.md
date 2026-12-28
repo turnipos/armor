@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.4] - 2026-12-28
+
+### Performance & Codegen (`armor-core`, `armor-runtime`, `armor-wow64`)
+
+- Skipped `wrap_guard` revocation on non-guard `PAGE_NOACCESS` protects and pure `MEM_RESERVE` allocations (keeping accessible/`PAGE_GUARD` pre-syscall revocation unconditional to avoid TOCTOU).
+- Folded `VToInt(VFromInt(x)) => x` (with width-preserving casts) in `armor-core::opt` and deferred cold-snapshot-only `VFromInt` out of the hot path in `lower.rs`.
+- Tracked short cold-exit CFG arms (`MAX_COLD_EXIT_ARMS = 4`) separately from hot CFG blocks and enabled `[anon]` committed RX/RWX superblock chaining in `Cache`.
+- Bounded post-warmup dead-code arena compaction to 2 cooled-down stages (`MAX_COMPACTIONS = 2`, Stage 2 gated on `>= 48 MiB`, `>= 30 s` cooldown, and `>= 3 s` quiet since last unlink).
+- Cancelled commuted `c + (w - c)` and `trunc(w ± c) ∓ c` constant pairs in `armor-core::opt` and sunk dead i386 epilogue `AddImm(ESP, k)` fault-snapshot additions out of the hot path under `wrap_guard_ends`.
+
+### Correctness & Soundness (`armor-core`, `armor-runtime`, `armor-wow64`)
+
+- Mapped out-of-line `TsoChecked` slow-path faults and grouped `v128` store fast-path (`stlur`) faults to exact guest PCs while keeping `RegionInfo::inst_count()` exact via an O(1) `RI2_SINGLE_INST` fast path (preserving 64-byte `RegionInfo` and `.armorcache` `FORMAT_VERSION`).
+- Fixed `held_since_fetch_spans` per-span SMC verification across multi-span superblocks so Fetch #2 is skipped only when every Span 0 page and every extra span matches its exact capture and generation without capture overflow.
+
+### Verified Hardware Benchmarks (Snapdragon 8 Gen 2, 8 GB)
+
+Verified on an 8 GB Retroid Pocket 6 (Snapdragon 8 Gen 2, 6 archetypes, zero crashes):
+
+- **Black Ops II Zombies** (`720p`, Perf uncapped, 32-bit WoW64): **`119.95 comp FPS`** (`119.0 SF`) · **`65.7` 1% low** (`+10.8`) · **`9 ms` p99** (halved from `17 ms`).
+- **Skyrim Special Edition** (`720p`, Balanced 60, 64-bit ARM64EC): **`60.0 FPS`** · **`39.0` 1% low** (`+5.5`) · **`6.32 W`** (`−0.69 W` / `−9.8%`).
+- **Left 4 Dead 2** (`720p`, Perf uncapped, 32-bit WoW64): **`106.51 comp FPS`** (`+1.5`) · **`50.0` 1% low** (`+3.3`) · **`8.94 W`** (`−0.24 W`) · **`90.3 °C`** (`−4.0 °C`).
+- **Stardew Valley** (`1080p`, Balanced 60, 64-bit .NET 6): **`59.9 FPS`** · **`2.15 W`** (`−0.15 W` / `−6.5%`) · **`0` stalls**.
+- **LEGO Star Wars III** (`720p`, Perf uncapped, 32-bit WoW64): **`57.1` 1% low** (`+1.2`) · **`8.27 W`** (`−0.27 W`) · **`0` stalls**.
+- **Terraria** (`1080p`, Balanced 60, 32-bit Mono/XNA): **`57.2 FPS`** · **`4.70 W`** (`−0.13 W`) · stalls **`5–7 → 3`** · `checked_dispatches` **`−51%`**.
+
 ## [0.3.3] - 2026-12-27
 
 ### Performance & Codegen (`armor-core`, `armor-wow64`)
