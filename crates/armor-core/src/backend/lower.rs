@@ -8464,6 +8464,11 @@ impl<'a> Lower<'a> {
             }
         }
         for (i, &slot) in resolved[..count].iter().enumerate() {
+            if i > 0
+                && let Some(si) = slot.snap
+            {
+                self.out.push(MInst::GuestPc(self.f.snapshots[si].0));
+            }
             self.emit(Inst::Umov {
                 esz: 3,
                 rd: x16,

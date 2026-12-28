@@ -5262,6 +5262,93 @@ fn sunk_cold_arm_with_nested_tso_checked_traps_and_faults_compiles() {
     }
 }
 
+#[test]
+fn grouped_v128_store_fast_and_slow_faults_map_to_exact_guest_pcs() {
+    use crate::policy::{Policy, PolicyHints};
+    use crate::{Features, Mode, Options, Scratch, translate_with_scratch};
+
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        0x0f, 0x11, 0x00,       // +0: movups [rax], xmm0
+        0x0f, 0x11, 0x40, 0x10, // +3: movups [rax+16], xmm0
+        0xc3,                   // +7: ret
+    ];
+    let pc = 0x1000_0000u64;
+    let opts = Options {
+        mode: Mode::X64,
+        policy: Policy::Strict,
+        features: Features::MODERN,
+        ..Options::default()
+    };
+    let mut scratch = Scratch::new();
+    let c = translate_with_scratch(
+        &mut scratch,
+        code,
+        pc,
+        &opts,
+        &|_| false,
+        &PolicyHints::EMPTY,
+    )
+    .unwrap();
+    let hot = c.hot() as u32;
+    let mut fast_pc0 = 0usize;
+    let mut slow_pc0 = 0usize;
+    let mut fast_pc3 = 0usize;
+    let mut slow_pc3 = 0usize;
+    let mut ret_hits = 0usize;
+    for &(at, _) in &c.faults {
+        let i = c.pcs.partition_point(|&(o, _)| o <= at);
+        let got = c
+            .pcs
+            .get(i.checked_sub(1).expect("fault before first pc"))
+            .unwrap()
+            .1;
+        let is_fast = at < hot;
+        match got {
+            p if p == pc => {
+                if is_fast {
+                    fast_pc0 += 1;
+                } else {
+                    slow_pc0 += 1;
+                }
+            }
+            p if p == pc + 3 => {
+                if is_fast {
+                    fast_pc3 += 1;
+                } else {
+                    slow_pc3 += 1;
+                }
+            }
+            p if p == pc + 7 => ret_hits += 1,
+            other => panic!(
+                "unexpected guest PC {other:#x} for fault at {at:#x} (hot={hot:#x})\npcs={:#x?}\nfaults={:#x?}",
+                c.pcs, c.faults
+            ),
+        }
+    }
+    assert_eq!(
+        fast_pc0, 2,
+        "movups [rax] fast path must have 2 stlur faults at pc+0\npcs={:#x?}\nfaults={:#x?}",
+        c.pcs, c.faults
+    );
+    assert_eq!(
+        slow_pc0, 1,
+        "movups [rax] slow path must have 1 stq fault at pc+0\npcs={:#x?}\nfaults={:#x?}",
+        c.pcs, c.faults
+    );
+    assert_eq!(
+        fast_pc3, 2,
+        "movups [rax+16] fast path must have 2 stlur faults at pc+3 (never pc+0)\npcs={:#x?}\nfaults={:#x?}",
+        c.pcs, c.faults
+    );
+    assert_eq!(
+        slow_pc3, 1,
+        "movups [rax+16] slow path must have 1 stq fault at pc+3\npcs={:#x?}\nfaults={:#x?}",
+        c.pcs, c.faults
+    );
+    assert!(ret_hits >= 1, "expected ret fault at pc+7");
+}
+
 /// Win #3:
 /// 1. Chained `Mode::X86` `push`/`pop` coalesces consecutive constant `ESP` updates
 ///    into one hot `sub`/`add w19` while keeping cold fault stubs exact.
