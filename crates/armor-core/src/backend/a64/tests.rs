@@ -889,6 +889,16 @@ fn encodings_match_llvm_mc() {
             "strb wzr, [x28, #201]"
         ),
         (
+            LdpW {
+                rt: x(16),
+                rt2: x(17),
+                rn: x(20),
+                off: 4
+            },
+            0,
+            "ldp w16, w17, [x20, #4]"
+        ),
+        (
             LdpX {
                 rt: x(19),
                 rt2: x(20),

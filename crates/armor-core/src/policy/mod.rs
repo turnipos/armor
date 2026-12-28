@@ -272,6 +272,7 @@ pub struct Scratch {
     rsp_taint: Vec<bool>,
     preds: Vec<u32>,
     entry: Vec<Option<(Option<i64>, bool, u64)>>,
+    jt_buf: Vec<u8>,
 }
 
 impl core::fmt::Debug for Scratch {
@@ -1413,6 +1414,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
         apply_ebp_stack_guard(f, hints, &const_val, &sp_track, &preds, relax);
     }
     fence_listed(f, &fenced);
+    let jt_buf = core::mem::take(&mut s.jt_buf);
     *s = Scratch {
         const_val,
         addr_range,
@@ -1422,6 +1424,7 @@ fn apply_proven(f: &mut Func, hints: &PolicyHints<'_>, relax: Relax, s: &mut Scr
         rsp_taint,
         preds,
         entry,
+        jt_buf,
     };
 }
 
@@ -1462,10 +1465,12 @@ fn apply_ebp_stack_guard(
     let sp_idx = crate::state::X86_ESP;
 
     // 1. Disqualify if any atomic/fence exists, or if a loop back-edge mutates
-    //    `EBP` (e.g. FPO `add ebp, 4`) or moves `ESP` away from entry.
-    let mut has_loop = false;
+    //    `EBP` (e.g. FPO `add ebp, 4`) or moves `ESP` away from entry. Also
+    //    compute `in_loop[bi]` (blocks that can reach a back-edge to `f.pc`) so
+    //    post-loop `[ebp±k]` loads alone never pay for a loop preheader guard.
+    let mut in_loop = alloc::vec![false; nb];
     let mut saw_get_ebp = false;
-    for b in &f.blocks {
+    for (bi, b) in f.blocks.iter().enumerate() {
         for &v in &b.insts {
             match f.op(v) {
                 Op::GetReg(EBP) => saw_get_ebp = true,
@@ -1483,7 +1488,7 @@ fn apply_ebp_stack_guard(
         }) = &b.term
             && *target == f.pc
         {
-            has_loop = true;
+            in_loop[bi] = true;
             if let Some(v) = state.gpr[rbp_idx]
                 && f.op(v) != Op::GetReg(EBP)
             {
@@ -1498,6 +1503,22 @@ fn apply_ebp_stack_guard(
     }
     if !saw_get_ebp {
         return;
+    }
+    for bi in (0..nb).rev() {
+        if in_loop[bi] {
+            continue;
+        }
+        let reaches = match &f.blocks[bi].term {
+            Some(Term::Br(t, _)) => (t.0 as usize) < nb && in_loop[t.0 as usize],
+            Some(Term::BrIf { then, els, .. }) => {
+                ((then.0 as usize) < nb && in_loop[then.0 as usize])
+                    || ((els.0 as usize) < nb && in_loop[els.0 as usize])
+            }
+            _ => false,
+        };
+        if reaches {
+            in_loop[bi] = true;
+        }
     }
 
     // 2. Track affine entry-`GetReg(EBP) + const` values (mirroring `sp_track`).
@@ -1599,7 +1620,7 @@ fn apply_ebp_stack_guard(
         esp_entry[0] = Some(0);
         esp_seen[0] = preds[0];
     }
-    let mut cands: Vec<(Value, u64, bool)> = Vec::new();
+    let mut cands: Vec<(Value, u64, bool, bool)> = Vec::new();
     let mut min_off: i64 = 0;
     let mut max_end: i64 = 0;
     let mut max_esp_up: i64 = 0;
@@ -1693,7 +1714,7 @@ fn apply_ebp_stack_guard(
                     min_off = min_off.min(off);
                     max_end = max_end.max(end);
                     max_esp_up = max_esp_up.max(cur_sp.max(0));
-                    cands.push((v, pc, !is_load));
+                    cands.push((v, pc, !is_load, in_loop[bi]));
                 }
             }
         }
@@ -1722,13 +1743,10 @@ fn apply_ebp_stack_guard(
         }
     }
 
-    let any_store = cands.iter().any(|&(_, _, is_store)| is_store);
-    let min_cands = if (has_loop && relax.in_region_loops) || any_store {
-        1
-    } else {
-        2
-    };
-    if cands.len() < min_cands {
+    let any_store = cands.iter().any(|&(_, _, is_store, _)| is_store);
+    let any_in_loop = cands.iter().any(|&(_, _, _, in_l)| in_l);
+    let profitable = any_store || (relax.in_region_loops && any_in_loop) || cands.len() >= 3;
+    if !profitable {
         return;
     }
     f.ebp_stack_guard = Some(crate::ir::EbpStackGuard {
@@ -1736,7 +1754,7 @@ fn apply_ebp_stack_guard(
         max_end: max_end as i32,
         max_esp_up: max_esp_up as i32,
     });
-    for (v, pc, _) in cands {
+    for (v, pc, _, _) in cands {
         match &mut f.insts[v.0 as usize].op {
             Op::Load { ord, .. }
             | Op::Store { ord, .. }
@@ -1759,9 +1777,10 @@ fn apply_ebp_stack_guard(
 /// Static read-only jump-table detection (`B1a`): after IR optimization, scan
 /// `ExitKind::Indirect(target)` exits fed by a `PROOF_READONLY_PAGE` plain load
 /// of affine address `table_base + idx * stride` (`stride ∈ {4, 8}`,
-/// `0 <= idx <= K_max`, `1 <= N <= 64`, `total_exits + N <= 384`), read the `N`
-/// entries via `read_ro`, validate canonical targets, record `[table_base, table_end)`
-/// in `f.ro_ranges`, and populate `f.jump_tables`.
+/// `0 <= idx <= K_max`, `1 <= N <= 512`, `unique_targets <= 64`,
+/// `total_exits + unique_targets <= 384`), read the `N` entries via `read_ro`,
+/// validate canonical targets, record `[table_base, table_end)` in
+/// `f.ro_ranges`, and populate `f.jump_tables`.
 #[inline(never)]
 pub fn detect_jump_tables(
     f: &mut Func,
@@ -1769,7 +1788,8 @@ pub fn detect_jump_tables(
     read_ro: Option<crate::ReadRoFn<'_>>,
     s: &mut Scratch,
 ) {
-    const MAX_JT_CASES: u64 = 64;
+    const MAX_JT_CASES: u64 = 512;
+    const MAX_JT_UNIQUE: usize = 64;
     const MAX_TOTAL_EXITS: usize = 384;
     f.jump_tables.clear();
     let Some(read_ro) = read_ro else {
@@ -2090,7 +2110,7 @@ pub fn detect_jump_tables(
         }
     }
 
-    let mut buf = [0u8; 64 * 8];
+    let mut buf = core::mem::take(&mut s.jt_buf);
     for bi in 0..nb {
         let Some(Term::Exit {
             kind: ExitKind::Indirect(mut target),
@@ -2184,9 +2204,6 @@ pub fn detect_jump_tables(
             continue;
         }
         let cases = (k_max + 1) as usize;
-        if cur_exits + cases > MAX_TOTAL_EXITS {
-            continue;
-        }
         let byte_len = (cases as u64) * stride;
         let Some(table_end) = table_base.checked_add(byte_len) else {
             continue;
@@ -2197,11 +2214,15 @@ pub fn detect_jump_tables(
         if find_range(hints.readonly_ranges, table_base, byte_len).is_none() {
             continue;
         }
+        if buf.len() < byte_len as usize {
+            buf.resize(byte_len as usize, 0);
+        }
         let slice = &mut buf[..byte_len as usize];
         if !read_ro(table_base, slice) {
             continue;
         }
         let mut targets = Vec::with_capacity(cases);
+        let mut unique = Vec::new();
         let mut ok = true;
         for i in 0..cases {
             let off = i * (stride as usize);
@@ -2228,9 +2249,16 @@ pub fn detect_jump_tables(
                 ok = false;
                 break;
             }
+            if !unique.contains(&g) {
+                if unique.len() >= MAX_JT_UNIQUE {
+                    ok = false;
+                    break;
+                }
+                unique.push(g);
+            }
             targets.push(g);
         }
-        if !ok {
+        if !ok || cur_exits + unique.len() > MAX_TOTAL_EXITS {
             continue;
         }
         let table_range = AddrRange::new(table_base, table_end);
@@ -2244,9 +2272,10 @@ pub fn detect_jump_tables(
             targets,
             table_range,
         });
-        cur_exits += cases;
+        cur_exits += unique.len();
     }
 
+    s.jt_buf = buf;
     s.const_val = const_val;
     s.addr_range = addr_range;
     s.block_bound = block_bound;
@@ -5300,7 +5329,8 @@ mod tests {
         assert!(fs.ebp_stack_guard.is_some());
         assert_eq!(access_ords(&fs), [(0x1000, Ordering::Plain)]);
 
-        // 8. Loop with 1 `[ebp+8]` access qualifies when `in_region_loops` is on.
+        // 8. Loop with 1 `[ebp+8]` access INSIDE the loop qualifies when `in_region_loops` is on,
+        //    while a post-loop `[ebp+8]` load (not inside the loop) does NOT pay for a guard!
         #[rustfmt::skip]
         let loop1 = [
             0x03, 0x45, 0x08, // add eax, [ebp+8]
@@ -5310,6 +5340,37 @@ mod tests {
         let fl = run(&loop1, Policy::Proven, on, &PolicyHints::EMPTY);
         assert!(fl.ebp_stack_guard.is_some());
         assert_eq!(access_ords(&fl), [(0x1000, Ordering::Plain)]);
+
+        #[rustfmt::skip]
+        let post_loop_load = [
+            0x49,             // 0x1000: dec ecx
+            0x75, 0xfd,       // 0x1001: jnz 0x1000 (loop back-edge)
+            0x8b, 0x45, 0x08, // 0x1003: mov eax, [ebp+8] (post-loop only!)
+        ];
+        let fpl = run(&post_loop_load, Policy::Proven, on, &PolicyHints::EMPTY);
+        assert!(
+            fpl.ebp_stack_guard.is_none(),
+            "single post-loop [ebp+8] load must not emit ebp_stack_guard"
+        );
+        assert_eq!(access_ords(&fpl), [(0x1003, Ordering::Tso)]);
+
+        // 8b. Non-loop load-only regions require >= 3 `[ebp±k]` loads (2 loads stay TSO).
+        #[rustfmt::skip]
+        let two_loads = [
+            0x8b, 0x45, 0x08, // mov eax, [ebp+8]
+            0x03, 0x45, 0x0c, // add eax, [ebp+12]
+        ];
+        let f2 = run(&two_loads, Policy::Proven, on, &PolicyHints::EMPTY);
+        assert!(f2.ebp_stack_guard.is_none());
+        #[rustfmt::skip]
+        let three_loads = [
+            0x8b, 0x45, 0x08, // mov eax, [ebp+8]
+            0x03, 0x45, 0x0c, // add eax, [ebp+12]
+            0x03, 0x45, 0x10, // add eax, [ebp+16]
+        ];
+        let f3 = run(&three_loads, Policy::Proven, on, &PolicyHints::EMPTY);
+        assert!(f3.ebp_stack_guard.is_some());
+        assert!(access_ords(&f3).iter().all(|&(_, o)| o == Ordering::Plain));
 
         // 9. Listed `/volatileMetadata` access stays Tso while non-listed store relaxes.
         let vol = [AddrRange::new(0x1000, 0x1003)];

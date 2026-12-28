@@ -4294,6 +4294,118 @@ fn static_ro_jump_table_lowers_x86_abs32_x64_abs64_and_rel32() {
 
     // 1. Mode::X86 abs32 (`cmp dl, 3; ja +0x20; movzx edx, dl; jmp dword ptr [tab + edx*4]`)
     //    with non-zero `guest_base`.
+    // 1b. Large Mode::X86 switch (>64 cases, <=64 unique targets) deduplicates cold ExitSites.
+    {
+        let tab_big: u64 = 0x0045_0000;
+        let uniq: [u64; 6] = [
+            0x0041_1000,
+            0x0041_1040,
+            0x0041_1080,
+            0x0041_10c0,
+            0x0041_1100,
+            0x0041_1140,
+        ];
+        let cases = 417usize;
+        let mut tab_bytes = vec![0u8; cases * 4];
+        for i in 0..cases {
+            let t = uniq[i % uniq.len()] as u32;
+            tab_bytes[i * 4..i * 4 + 4].copy_from_slice(&t.to_le_bytes());
+        }
+        let mut code = Vec::new();
+        // sub eax, 1; cmp eax, 416; ja +0x20; jmp dword ptr [tab_big + eax*4]
+        code.extend_from_slice(&[0x83, 0xe8, 0x01]); // sub eax, 1
+        code.extend_from_slice(&[0x3d, 0xa0, 0x01, 0x00, 0x00]); // cmp eax, 0x1a0
+        code.extend_from_slice(&[0x77, 0x20]); // ja +0x20
+        code.extend_from_slice(&[0xff, 0x24, 0x85]); // jmp dword ptr [disp32 + eax*4]
+        code.extend_from_slice(&(tab_big as u32).to_le_bytes());
+        let read_big = |addr: u64, dst: &mut [u8]| -> bool {
+            if addr == tab_big && dst.len() == tab_bytes.len() {
+                dst.copy_from_slice(&tab_bytes);
+                true
+            } else {
+                false
+            }
+        };
+        let ro_big = [AddrRange::new(tab_big, tab_big + 0x1000)];
+        let hints_big = PolicyHints {
+            readonly_ranges: &ro_big,
+            ..PolicyHints::EMPTY
+        };
+        let opts_big = Options {
+            mode: Mode::X86,
+            guest_base: 0,
+            policy: Policy::Proven,
+            indirect_ic: true,
+            inline_l1_indirect: true,
+            fuel_poll: false,
+            ..Options::default()
+        };
+        let ctx_big = CompileCtx {
+            read_ro: Some(&read_big),
+            ..CompileCtx::default()
+        };
+        let mut sc = Scratch::new();
+        let c = translate_probed_with(
+            &mut sc,
+            &code,
+            0x0041_0000,
+            &opts_big,
+            &|_| false,
+            &hints_big,
+            &ctx_big,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(c.has_jump_table, "417-case 6-unique switch must lower to jump table");
+        assert!(c.ic_sites.is_empty(), "jump table must replace IC");
+        // 1 side exit (`ja +0x20`) + 6 deduplicated unique jump-table exits (NOT 417!).
+        assert_eq!(c.exits.len(), 1 + uniq.len(), "exits: {:?}", c.exits);
+        for &u in &uniq {
+            assert!(
+                c.exits.iter().any(|x| x.target == u),
+                "missing deduplicated ExitSite for {u:#x}"
+            );
+        }
+        // >64 unique targets must stay rejected (IC fallback).
+        let mut many_bytes = vec![0u8; 70 * 4];
+        for i in 0..70u32 {
+            many_bytes[(i as usize) * 4..(i as usize) * 4 + 4]
+                .copy_from_slice(&(0x0042_0000 + i * 0x10).to_le_bytes());
+        }
+        let mut code_many = Vec::new();
+        code_many.extend_from_slice(&[0x83, 0xe8, 0x01]); // sub eax, 1
+        code_many.extend_from_slice(&[0x83, 0xf8, 69]); // cmp eax, 69
+        code_many.extend_from_slice(&[0x77, 0x20]); // ja +0x20
+        code_many.extend_from_slice(&[0xff, 0x24, 0x85]);
+        code_many.extend_from_slice(&(tab_big as u32).to_le_bytes());
+        let read_many = |addr: u64, dst: &mut [u8]| -> bool {
+            if addr == tab_big && dst.len() == many_bytes.len() {
+                dst.copy_from_slice(&many_bytes);
+                true
+            } else {
+                false
+            }
+        };
+        let ctx_many = CompileCtx {
+            read_ro: Some(&read_many),
+            ..CompileCtx::default()
+        };
+        let cm = translate_probed_with(
+            &mut sc,
+            &code_many,
+            0x0041_0000,
+            &opts_big,
+            &|_| false,
+            &hints_big,
+            &ctx_many,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(!cm.has_jump_table, ">64 unique targets must stay rejected");
+    }
+
+    // 1. Mode::X86 abs32 (`cmp dl, 3; ja +0x20; movzx edx, dl; jmp dword ptr [tab + edx*4]`)
+    //    with non-zero `guest_base`.
     let tab32: u64 = 0x0044_e620;
     let targets32: [u64; 4] = [0x0041_52a6, 0x0041_52b3, 0x0041_52d0, 0x0041_5300];
     let mut tab32_bytes = [0u8; 16];

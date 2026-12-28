@@ -13492,14 +13492,24 @@ impl<'a> Lower<'a> {
 
         self.stubs.push(MInst::Label(jtab));
         let n = self.f.jump_tables[jt_idx].targets.len();
+        // Deduplicate cold `ExitSite` / `direct_stub` pairs per unique target RIP:
+        // the first entry for a unique target hosts the patchable `ExitSite`
+        // (`b .Lstub_u`), and duplicate cases branch straight to that slot so
+        // linking/unlinking patches one site for all aliases.
+        let mut seen: Vec<(u64, Label)> = Vec::new();
         for i in 0..n {
             let target = self.f.jump_tables[jt_idx].targets[i];
-            let site = self.label();
-            let stub = self.label();
-            self.stubs.push(MInst::Label(site));
-            self.stubs.push(MInst::I(Inst::B(stub)));
-            self.exits.push((site, target));
-            self.direct_stubs.push((stub, site, target, false));
+            if let Some(&(_, site)) = seen.iter().find(|&&(t, _)| t == target) {
+                self.stubs.push(MInst::I(Inst::B(site)));
+            } else {
+                let site = self.label();
+                let stub = self.label();
+                self.stubs.push(MInst::Label(site));
+                self.stubs.push(MInst::I(Inst::B(stub)));
+                self.exits.push((site, target));
+                self.direct_stubs.push((stub, site, target, false));
+                seen.push((target, site));
+            }
         }
         Ok(())
     }
@@ -14130,26 +14140,15 @@ impl<'a> Lower<'a> {
             }
         };
 
-        // 1. `x17 = (x_ebp - x_esp) - (max_esp_up - min_off)`: bit 63 == 0 iff
-        //    `x_ebp + min_off >= x_esp + max_esp_up` (and `x_ebp >= x_esp + max_esp_up`).
         debug_assert!(g.min_off <= 0 && g.max_end >= 0 && g.max_esp_up >= 0);
         let need_lo = (i64::from(g.max_esp_up) - i64::from(g.min_off)) as u32;
         let max_end = g.max_end as u32;
-        self.out.push(MInst::I(Inst::Alu {
-            op: AluOp::Sub,
-            sz: Sz::X,
-            rd: x17,
-            rn: x_ebp,
-            rm: x_esp,
-            shift: Shift::Lsl,
-            amt: 0,
-        }));
-        emit_sub_pos(&mut self.out, x17, need_lo);
 
-        // 2. Windows WoW64 TEB32 check: require `FS_BASE_REG != 0`,
-        //    `TEB32.StackLimit ([fs + 8]) <= x_esp` (rejects custom coroutine
-        //    stacks placed below a heap object sitting below `StackBase`), and
-        //    `x_ebp + max_end <= TEB32.StackBase ([fs + 4])`.
+        // Windows WoW64 TEB32 check: require `FS_BASE_REG != 0`,
+        // `TEB32.StackLimit ([fs + 8]) <= x_esp` (rejects custom coroutine
+        // stacks placed below a heap object sitting below `StackBase`),
+        // `x_ebp + max_end <= TEB32.StackBase ([fs + 4])`, and
+        // `x_ebp + min_off >= x_esp + max_esp_up`.
         let fs = Reg::P(FS_BASE_REG);
         self.out.push(MInst::I(Inst::Cbz {
             nz: false,
@@ -14158,22 +14157,35 @@ impl<'a> Lower<'a> {
             target: miss,
         }));
         if self.f.guest_base == 0 {
-            self.out.push(MInst::I(Inst::Ld {
-                sz: MSz::W,
+            // Load both `TEB32.StackBase` (`w16`) and `TEB32.StackLimit` (`w17`)
+            // in one pair load (zero-extended to 64 bits).
+            self.out.push(MInst::I(Inst::LdpW {
                 rt: x16,
+                rt2: x17,
                 rn: fs,
-                off: 8,
-                acq: false,
+                off: 4,
             }));
+            // `x17 = x_esp - StackLimit` (bit 63 == 0 iff `StackLimit <= x_esp`).
+            self.out.push(MInst::I(Inst::Alu {
+                op: AluOp::Sub,
+                sz: Sz::X,
+                rd: x17,
+                rn: x_esp,
+                rm: x17,
+                shift: Shift::Lsl,
+                amt: 0,
+            }));
+            // `x16 = StackBase - x_ebp - max_end` (bit 63 == 0 iff `x_ebp + max_end <= StackBase`).
             self.out.push(MInst::I(Inst::Alu {
                 op: AluOp::Sub,
                 sz: Sz::X,
                 rd: x16,
-                rn: x_esp,
-                rm: x16,
+                rn: x16,
+                rm: x_ebp,
                 shift: Shift::Lsl,
                 amt: 0,
             }));
+            emit_sub_pos(&mut self.out, x16, max_end);
             self.out.push(MInst::I(Inst::Alu {
                 op: AluOp::Orr,
                 sz: Sz::X,
@@ -14183,14 +14195,30 @@ impl<'a> Lower<'a> {
                 shift: Shift::Lsl,
                 amt: 0,
             }));
-            self.out.push(MInst::I(Inst::Ld {
-                sz: MSz::W,
-                rt: x16,
-                rn: fs,
-                off: 4,
-                acq: false,
+            // `x16 = (x_ebp - x_esp) - (max_esp_up - min_off)` (bit 63 == 0 iff
+            // `x_ebp + min_off >= x_esp + max_esp_up`).
+            self.out.push(MInst::I(Inst::Alu {
+                op: AluOp::Sub,
+                sz: Sz::X,
+                rd: x16,
+                rn: x_ebp,
+                rm: x_esp,
+                shift: Shift::Lsl,
+                amt: 0,
             }));
+            emit_sub_pos(&mut self.out, x16, need_lo);
         } else {
+            // `x17 = (x_ebp - x_esp) - (max_esp_up - min_off)`.
+            self.out.push(MInst::I(Inst::Alu {
+                op: AluOp::Sub,
+                sz: Sz::X,
+                rd: x17,
+                rn: x_ebp,
+                rm: x_esp,
+                shift: Shift::Lsl,
+                amt: 0,
+            }));
+            emit_sub_pos(&mut self.out, x17, need_lo);
             for insn in mov_imm_seq(x16, ZR, self.f.guest_base, Sz::X) {
                 self.out.push(MInst::I(insn));
             }
@@ -14247,18 +14275,18 @@ impl<'a> Lower<'a> {
                 off: 4,
                 acq: false,
             }));
+            // `x16 = StackBase - x_ebp - max_end`.
+            self.out.push(MInst::I(Inst::Alu {
+                op: AluOp::Sub,
+                sz: Sz::X,
+                rd: x16,
+                rn: x16,
+                rm: x_ebp,
+                shift: Shift::Lsl,
+                amt: 0,
+            }));
+            emit_sub_pos(&mut self.out, x16, max_end);
         }
-        // `x16 = StackBase - x_ebp - max_end`: bit 63 == 0 iff `x_ebp + max_end <= StackBase`.
-        self.out.push(MInst::I(Inst::Alu {
-            op: AluOp::Sub,
-            sz: Sz::X,
-            rd: x16,
-            rn: x16,
-            rm: x_ebp,
-            shift: Shift::Lsl,
-            amt: 0,
-        }));
-        emit_sub_pos(&mut self.out, x16, max_end);
         self.out.push(MInst::I(Inst::Alu {
             op: AluOp::Orr,
             sz: Sz::X,

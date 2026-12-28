@@ -762,6 +762,12 @@ pub enum Inst<R> {
         ext: MemExt,
         scaled: bool,
     },
+    LdpW {
+        rt: R,
+        rt2: R,
+        rn: R,
+        off: i16,
+    },
     LdpX {
         rt: R,
         rt2: R,
@@ -1626,6 +1632,15 @@ impl<R: Copy> Inst<R> {
                 ext,
                 scaled,
             },
+            LdpW { rt, rt2, rn, off } => {
+                let rn = f(rn, Use);
+                LdpW {
+                    rt: f(rt, Def),
+                    rt2: f(rt2, Def),
+                    rn,
+                    off,
+                }
+            }
             LdpX { rt, rt2, rn, off } => {
                 let rn = f(rn, Use);
                 LdpX {
@@ -2506,7 +2521,10 @@ impl<R: Copy> Inst<R> {
                 f(rn, Use);
                 f(rd, if merge { UseDef } else { Def });
             }
-            LdpX { rt, rt2, rn, .. } | LdpQ { rt, rt2, rn, .. } | Ldaxp { rt, rt2, rn } => {
+            LdpW { rt, rt2, rn, .. }
+            | LdpX { rt, rt2, rn, .. }
+            | LdpQ { rt, rt2, rn, .. }
+            | Ldaxp { rt, rt2, rn } => {
                 f(rn, Use);
                 f(rt, Def);
                 f(rt2, Def);
@@ -3091,6 +3109,9 @@ impl Inst<PReg> {
                     | (scaled as u32) << 12
                     | s(rn)? << 5
                     | z(rt)?
+            }
+            LdpW { rt, rt2, rn, off } => {
+                pair(0x2940_0000, off, 4)? | z(rt2)? << 10 | s(rn)? << 5 | z(rt)?
             }
             LdpX { rt, rt2, rn, off } => {
                 pair(0xA940_0000, off, 8)? | z(rt2)? << 10 | s(rn)? << 5 | z(rt)?
